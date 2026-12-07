@@ -98,6 +98,11 @@ import WorkspaceNoticeStrip, {
   type WorkspaceNoticeItem,
 } from '@/features/curation/workspace/WorkspaceNoticeStrip'
 import {
+  extractPendingSupplementsFromExtractionResults,
+  formatCurationPendingSupplementsWarning,
+} from '@/features/documents/pendingSupplements'
+import { usePaperFiles } from '@/features/documents/usePaperFiles'
+import {
   broadcastDocumentReferenceChanged,
   dispatchDocumentsListInvalidated,
   fetchDocumentSourceProviderConfiguration,
@@ -1325,9 +1330,36 @@ function CurationWorkspacePageContent({
     submissionWipDialogOpen,
   ])
 
+  const initialPendingSupplements = workspace.session.document.pending_supplements ?? []
+  const polledPaperFiles = usePaperFiles(
+    initialPendingSupplements.length > 0 ? workspace.session.document.document_id : null,
+  )
+  const livePendingSupplements = initialPendingSupplements.length > 0 && !polledPaperFiles.isLoading && !polledPaperFiles.isError
+    ? polledPaperFiles.pendingSupplements
+    : initialPendingSupplements
+  const extractionPendingSupplements = useMemo(
+    () => extractPendingSupplementsFromExtractionResults(workspace.session.extraction_results),
+    [workspace.session.extraction_results],
+  )
+  const pendingSupplementsWarning = useMemo(
+    () => formatCurationPendingSupplementsWarning(
+      livePendingSupplements,
+      extractionPendingSupplements,
+    ),
+    [extractionPendingSupplements, livePendingSupplements],
+  )
+
   // Consolidate all workspace alert sources into a single compact notice strip.
   const notices = useMemo<WorkspaceNoticeItem[]>(() => {
     const items: WorkspaceNoticeItem[] = []
+    if (pendingSupplementsWarning) {
+      items.push({
+        id: 'pending-supplements-warning',
+        severity: 'warning',
+        label: 'Supplements',
+        message: pendingSupplementsWarning,
+      })
+    }
     if (runtimeWarning) {
       items.push({ id: 'runtime-warning', severity: 'warning', message: runtimeWarning })
     }
@@ -1379,6 +1411,7 @@ function CurationWorkspacePageContent({
     envelopeRowsQuery.isPending,
     exportError,
     horizontalGridModel,
+    pendingSupplementsWarning,
     referenceSyncWarning,
     runtimeWarning,
     submissionError,
@@ -1424,6 +1457,7 @@ function CurationWorkspacePageContent({
         headerSlot={(
           <WorkspaceHeader
             isPdfVisible={isPdfVisible}
+            livePendingSupplements={livePendingSupplements}
             onShowPdf={showPdf}
             referenceSlot={shouldShowReferenceControl ? (
               <DocumentReferenceControl

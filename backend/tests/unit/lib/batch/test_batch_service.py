@@ -546,6 +546,8 @@ class TestBatchToResponseMocked:
             "origin_session_id": "origin-1",
         }
         with patch.object(service, 'get_document_titles', return_value={}), patch.object(
+            service, 'get_documents_pending_supplements', return_value={},
+        ), patch.object(
             service,
             'get_documents_handoff_metadata',
             return_value={mock_doc1.id: handoff_metadata},
@@ -611,6 +613,8 @@ class TestBatchToResponseMocked:
         batch.documents = [document]
 
         with patch.object(service, "get_document_titles", return_value={}), patch.object(
+            service, "get_documents_pending_supplements", return_value={},
+        ), patch.object(
             service,
             "get_documents_handoff_metadata",
             return_value={document.id: {}},
@@ -659,6 +663,8 @@ class TestBatchToResponseMocked:
 
         # Mock document titles lookup
         with patch.object(service, 'get_document_titles', return_value={doc_id: "My Document"}) as mock_titles, patch.object(
+            service, 'get_documents_pending_supplements', return_value={},
+        ), patch.object(
             service,
             'get_documents_handoff_metadata',
             return_value={mock_doc.id: {

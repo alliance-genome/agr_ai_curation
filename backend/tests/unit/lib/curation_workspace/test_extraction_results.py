@@ -125,8 +125,9 @@ class _NestedTransaction:
 
 @pytest.fixture(autouse=True)
 def _no_recorded_reads(monkeypatch):
-    # The files-read lookup runs on PostgreSQL (persistence suite); these fakes record none.
+    # The files-read and pending-supplement lookups run on PostgreSQL (persistence suite); these fakes record none.
     monkeypatch.setattr(module, "files_read_for_result", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(module, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(module, "write_extraction_trace_event", lambda **_kwargs: None)
 
 

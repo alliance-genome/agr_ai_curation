@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.models.sql.batch import BatchStatus, BatchDocumentStatus
 from src.schemas.curation_workspace import ExtractionFileRead
+from src.schemas.viewer_files import PendingSupplementRef
 
 MAX_BATCH_DOCUMENTS = 10
 
@@ -92,6 +93,8 @@ class BatchDocumentResponse(BaseModel):
     status: BatchDocumentStatus
     selected_file_ids: Optional[List[str]] = None
     files_read: Optional[List[ExtractionFileRead]] = None
+    pending_supplements: List[PendingSupplementRef] = Field(default_factory=list)
+    extraction_pending_supplements: List[PendingSupplementRef] = Field(default_factory=list)
     skip_reason: Optional[str] = None
     result_files: List[BatchResultFile] = Field(default_factory=list)
     output_status: Optional[Literal["complete", "partial", "none", "failed"]] = None

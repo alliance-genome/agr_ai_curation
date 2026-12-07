@@ -492,7 +492,7 @@ def _http(status: int):
     # end the wait; the waiting file is not converted in time; the converted one joins.
     (502, 3, {"20": ("added", None), "30": ("left_out", IN_TIME)}),
     # The login was refused: nothing more can be asked of ABC with it, the add included.
-    (401, 1, {"20": ("queued", None), "30": ("waiting", None)}),
+    (401, 1, {"20": ("added", None), "30": ("waiting", None)}),
 ], ids=["abc_502", "login_expired"])
 async def test_failed_reads_end_the_wait_after_the_tolerated_count_a_refused_login_at_once(
     job, status, reads, expected,
@@ -1190,7 +1190,7 @@ async def test_a_stage_whose_wait_time_is_used_up_adds_only_what_abc_already_con
 
     assert client.requests == 0  # no conversion request, no polling
     assert paper.listings == 1
-    assert sorted(file.provider_file_id for file in add.calls[0]) == ["20", "40"]
+    assert [[file.provider_file_id for file in call] for call in add.calls] == [["20"], ["40"]]
     assert _final_entries(job) == {
         "20": ("added", None), "30": ("left_out", "wait_limit_reached"), "40": ("added", None),
     }
@@ -1975,32 +1975,38 @@ async def test_queued_supplement_revalidated_against_latest_poll_before_add_with
 
     kinds = [kind for kind, _ in client.calls]
     assert kinds.count("reference") == 1
-    assert kinds.count("show_all") == 3  # 1 initial + 2 polls; zero extra show_all for revalidation or add
-    # Only the 1 check download during initial listing; ZERO add downloads after revocation/removal.
-    assert kinds.count("download") == 1
+    assert kinds.count("show_all") == 3  # 1 initial + 2 polls; zero extra show_all for add
+    # Under one-by-one readiness, pre-converted 20 is added immediately while still valid (1 check + 1 add download).
+    assert kinds.count("download") == 2
     assert _final_entries(job) == {
-        "20": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
+        "20": ("added", None),
         "30": ("left_out", IN_TIME),
     }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("extension", "fail_download_n", "expected_downloads"),
+    ("extension", "fail_download_n", "expected_downloads", "expected_polls", "expected_entries"),
     [
-        # 2 files convert on polls 1..2 (2 check downloads). In add: download #3 (file 0 text) returns 401 -> stops immediately.
-        ("xlsx", 3, 3),
-        # 2 PDFs convert on polls 1..2 (2 check downloads). In add: download #3 (file 0 text) succeeds, #4 (file 0 PDF) returns 401 -> stops before file 1!
-        ("pdf", 4, 4),
+        # File 0 converts on poll 1 (check download #1). Immediate add download #2 (text) returns 401 -> stops immediately before poll 2.
+        ("xlsx", 2, 2, 1, {"30": ("queued", None), "32": ("waiting", None)}),
+        # File 0 PDF converts on poll 1 (check download #1). Immediate add download #2 (text) succeeds, #3 (original PDF) returns 401 -> stops before poll 2.
+        ("pdf", 3, 3, 1, {"30": ("queued", None), "32": ("waiting", None)}),
+        # File 0 adds on poll 1 (#1 check, #2 text). File 1 converts on poll 2 (#3 check); add download #4 returns 401 -> file 0 stays added, file 1 pauses queued.
+        ("xlsx", 4, 4, 2, {"30": ("added", None), "32": ("queued", None)}),
     ],
-    ids=["401_on_converted_text_download", "401_on_original_pdf_download"],
+    ids=[
+        "401_on_converted_text_download",
+        "401_on_original_pdf_download",
+        "401_on_second_file_preserves_first_added",
+    ],
 )
 async def test_401_during_real_add_pauses_without_further_requests(
-    job, monkeypatch, tmp_path, extension, fail_download_n, expected_downloads,
+    job, monkeypatch, tmp_path, extension, fail_download_n, expected_downloads, expected_polls, expected_entries,
 ):
-    """ALL-1751 review: a 401 on either converted-text or original-PDF download during the real
-    add propagates DocumentSourceLoginExpired, pauses all unadded files, and sends
-    zero subsequent requests."""
+    """A 401 on converted-text or original-PDF download during an incremental add
+    propagates DocumentSourceLoginExpired, preserves already-added siblings, pauses
+    unfinished files, and sends zero subsequent requests."""
     polls, total, client = await _one_supplement_wait(
         monkeypatch, job, wait=300, poll=60, files=2,
         converts_at=lambda n: n - 1 if n <= 2 else None,
@@ -2008,16 +2014,13 @@ async def test_401_during_real_add_pauses_without_further_requests(
         extension=extension, real_add=True, tmp_path=tmp_path,
     )
 
-    assert polls == 2
+    assert polls == expected_polls
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (
-        1, 3, expected_downloads,
+        1, 1 + expected_polls, expected_downloads,
     )
-    assert total == 1 + 2 + 3 + expected_downloads
-    assert _final_entries(job) == {
-        "30": ("queued", None),
-        "32": ("queued", None),
-    }
+    assert total == 1 + expected_polls + (1 + expected_polls) + expected_downloads
+    assert _final_entries(job) == expected_entries
 
 
 @pytest.mark.asyncio
@@ -2359,64 +2362,50 @@ async def test_max_failed_reads_on_waiting_file_does_not_retry_a_fourth_time_and
     kinds = [kind for kind, _ in client.calls]
     assert client.polls == 3
     assert kinds.count("reference") == 1
-    assert kinds.count("show_all") == 4  # 1 initial + 3 polls; zero on final revalidation or add
+    assert kinds.count("show_all") == 4  # 1 initial + 3 polls; zero extra show_all
     assert b_check_downloads == 3  # strictly max_failed_reads (3), never a 4th attempt
-    if mode == "valid":
-        # 1 initial check for A + 3 failed checks for B + 1 add download for A = 5
-        assert kinds.count("download") == 5
-        assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
-    else:
-        # 1 initial check for A + 3 failed checks for B + 0 add downloads = 4
-        assert kinds.count("download") == 4
-        assert _final_entries(job) == {
-            "20": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
-            "30": ("left_out", IN_TIME),
-        }
+    # Pre-converted A is added immediately at t=0 (1 check + 1 add download) while valid,
+    # and B strictly stops at 3 failed check attempts.
+    assert kinds.count("download") == 5
+    assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
 
 
 @pytest.mark.asyncio
 async def test_cancel_at_wait_expiry_stops_before_final_pre_add_revalidation(job, monkeypatch):
-    """ALL-1751 review: stage.checkpoint() runs before final pre-add revalidation so a cancel
-    requested as the wait expires stops cleanly without rebuilding the listing or adding."""
+    """stage.checkpoint() runs before pre-add revalidation so a cancel requested as a
+    file finishes stops cleanly without rebuilding the listing or adding."""
     monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "60")
     clock = _Clock()
     paper = _Paper(
-        [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "xlsx")],
-        payloads={"21": GOOD_TABLE},
+        [_abc_show_all_main_pdf(10, "FB"), _unconverted(30, "xlsx")],
+        groups=(), licence_open=True, licence_name="CC BY 4.0",
     )
 
-    def _cancel_after_first_poll():
-        # Poll 1 runs at t=60 (setting latest_artifacts), then the next sleep reaches t=120.
-        # Request cancellation during poll 1 so expiry triggers checkpoint before revalidation.
-        pass
-
-    async def _sleep_and_cancel(seconds: float) -> None:
-        clock.now += seconds
-        if clock.now >= 1_000_120.0:
-            job.cancel_requested = True
-        await asyncio.sleep(0)
+    def _convert_and_cancel_on_poll():
+        paper.rows = [_abc_show_all_main_pdf(10, "FB"), *_pair(30, "FB")]
+        paper.payloads = {"31": GOOD_TABLE}
+        job.cancel_requested = True
 
     revalidation_calls = 0
-    original_from_artifacts = paper.list_files_from_artifacts
+    original_resolve = _AbcClient.show_reference
 
-    async def _counting_from_artifacts(*args, **kwargs):
+    async def _counting_resolve(self, *args, **kwargs):
         nonlocal revalidation_calls
         revalidation_calls += 1
-        return await original_from_artifacts(*args, **kwargs)
+        return await original_resolve(self, *args, **kwargs)
 
-    paper.list_files_from_artifacts = _counting_from_artifacts  # type: ignore[method-assign]
+    monkeypatch.setattr(_AbcClient, "show_reference", _counting_resolve)
     _client, add, outcomes = await _run(
-        chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")],
+        chosen=[_chosen("30")],
         paper=paper, last_answer_payload=RUNNING, clock=clock,
-        on_read={1: _cancel_after_first_poll}, sleep=_sleep_and_cancel,
+        on_read={1: _convert_and_cancel_on_poll},
     )
 
     assert revalidation_calls == 0
     assert add.calls == []
     assert outcomes.ended == ["cancelled"]
     assert _final_entries(job) == {
-        "20": ("left_out", "import_cancelled"),
         "30": ("left_out", "import_cancelled"),
     }
 
@@ -2497,30 +2486,21 @@ async def test_stage_catches_file_removal_unfinished_cleanly_without_stage_failu
         "unchanged",
         "resolve_error",
         "resolve_401",
-        "all_polls_fail_then_restricted",
-        "deadline_during_first_sleep_then_restricted",
     ],
 )
 async def test_open_access_reference_revalidated_once_before_add_after_polls(
     job, monkeypatch, tmp_path, licence_outcome,
 ):
-    """ALL-1751 review: an open-access (GLOBAL) reference revalidates GET /reference once
-    before adding whenever wait time elapsed (after polls, when all polls fail, or when
-    the wait hits its deadline during its first sleep). If the licence became restricted,
-    show_all is refreshed once with the new reference so a queued Office supplement that
-    lost access is NOT added (0 add downloads). If GET /reference returns 401, it ends
-    login_expired. If unchanged, 0 extra show_all calls are made and the file joins."""
+    """An open-access (GLOBAL) reference revalidates GET /reference once before adding
+    a supplement that converted after wall-clock wait time elapsed. If the licence became
+    restricted, show_all is refreshed once with the new reference so the file is NOT added
+    (0 add downloads). If GET /reference returns 401, it pauses. If unchanged, 0 extra
+    show_all calls are made and the file joins."""
     from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
     from src.lib.document_sources import file_listing_service, supplement_add
     from tests.unit.lib.document_sources.test_file_listing import _Store
 
-    if licence_outcome == "all_polls_fail_then_restricted":
-        wait_seconds = "600"
-    elif licence_outcome == "deadline_during_first_sleep_then_restricted":
-        wait_seconds = "45"
-    else:
-        wait_seconds = "120"
-    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", wait_seconds)
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "60")
     clock = _Clock()
     store = _Store()
@@ -2528,34 +2508,28 @@ async def test_open_access_reference_revalidated_once_before_add_after_polls(
 
     class _OpenAccessHttpAbc(_HttpAbc):
         def _rows(self):
-            # Both main and supplements belong to FB only; the WB curator can read them
+            # Both main and supplement belong to FB only; the WB curator can read them
             # ONLY while the reference's open copyright licence grants GLOBAL access.
-            return [
-                _abc_show_all_main_pdf(10, "FB"),
-                *_pair(20, "FB", content=GOOD_TABLE),
-                _unconverted(30, "xlsx"),
-            ]
+            rows = [_abc_show_all_main_pdf(10, "FB")]
+            if self.polls >= 1:
+                rows.extend(_pair(30, "FB", content=GOOD_TABLE))
+            else:
+                rows.append(_unconverted(30, "xlsx"))
+            return rows
 
         def handle(self, request):
-            if (
-                (self.polls >= 1 and licence_outcome in ("restricted", "all_polls_fail_then_restricted"))
-                or (licence_outcome == "deadline_during_first_sleep_then_restricted" and clock() > 1_000_000.0)
-            ):
+            if self.polls >= 1 and licence_outcome == "restricted":
                 self.show_reference_payload = _abc_reference_record(
                     copyright_license_open_access=False,
                     copyright_license_name="Restricted License",
                 )
             return super().handle(request)
 
-    def _fails(kind: str, n: int, in_listing: bool):
+    def _fails(kind: str, n: int, _in_listing: bool):
         if licence_outcome == "resolve_error" and kind == "reference" and n == 2:
             return 500
         if licence_outcome == "resolve_401" and kind == "reference" and n == 2:
             return 401
-        if licence_outcome == "all_polls_fail_then_restricted" and kind == "show_all" and not in_listing and n <= 4:
-            # Show-all #1 is initial listing; #2..#4 are the 3 failed polls hitting max_failed_reads=3;
-            # #5 is the post-licence-change refresh which succeeds with the updated reference.
-            return 502
         return False
 
     client = _OpenAccessHttpAbc(
@@ -2574,7 +2548,7 @@ async def test_open_access_reference_revalidated_once_before_add_after_polls(
         await stage.run_supplement_stage(
             job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7,
             plan=SupplementPlan(
-                chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")),
+                chosen=(_chosen("30"),),
                 request_context=_context(), login_expires_at=clock() + 86400, owner_user_id=7,
             ),
             conversion_requested=True, last_answer=_map_conversion_result(RUNNING, provider="abc_literature"),
@@ -2589,50 +2563,30 @@ async def test_open_access_reference_revalidated_once_before_add_after_polls(
     kinds = [kind for kind, _ in client.calls]
     assert kinds.count("reference") == 2  # 1 initial + 1 pre-add open-licence check
     if licence_outcome == "restricted":
-        # 1 initial + 1 poll + 1 refresh after licence changed = 3 show_all; 0 add downloads (only 1 initial check)
+        # 1 initial + 1 poll + 1 refresh after licence changed = 3 show_all; 0 add downloads (only 1 poll check)
         assert kinds.count("show_all") == 3
         assert kinds.count("download") == 1
         assert _final_entries(job) == {
-            "20": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
-            "30": ("left_out", IN_TIME),
-        }
-    elif licence_outcome == "all_polls_fail_then_restricted":
-        # 1 initial + 3 failed polls + 1 refresh after licence changed = 5 show_all; 0 add downloads
-        assert kinds.count("show_all") == 5
-        assert kinds.count("download") == 1
-        assert _final_entries(job) == {
-            "20": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
-            "30": ("left_out", IN_TIME),
-        }
-    elif licence_outcome == "deadline_during_first_sleep_then_restricted":
-        # Slept once for 45s and hit deadline with 0 wait polls; 1 initial + 1 post-licence-change refresh = 2 show_all
-        assert clock() == 1_000_045.0
-        assert kinds.count("show_all") == 2
-        assert kinds.count("download") == 1
-        assert _final_entries(job) == {
-            "20": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
-            "30": ("left_out", IN_TIME),
+            "30": ("left_out", FileReason.FILE_NOT_IN_REFERENCE.value),
         }
     elif licence_outcome == "unchanged":
         # 1 initial + 1 poll; ZERO extra show_all when reference metadata is unchanged
         assert kinds.count("show_all") == 2
-        assert kinds.count("download") == 2  # 1 initial check + 1 add download
-        assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
+        assert kinds.count("download") == 2  # 1 poll check + 1 add download
+        assert _final_entries(job) == {"30": ("added", None)}
     elif licence_outcome == "resolve_401":
-        # 401 on pre-add resolve_reference maps to DocumentSourceLoginExpired -> login_expired (0 add downloads)
+        # 401 on pre-add resolve_reference maps to DocumentSourceLoginExpired -> paused (0 add downloads)
         assert kinds.count("show_all") == 2
         assert kinds.count("download") == 1
         assert _final_entries(job) == {
-            "20": ("queued", None),
-            "30": ("left_out", IN_TIME),
+            "30": ("queued", None),
         }
     else:
         # Fail closed on pre-add resolve_reference 500: 0 extra show_all, 0 add downloads
         assert kinds.count("show_all") == 2
         assert kinds.count("download") == 1
         assert _final_entries(job) == {
-            "20": ("left_out", FileReason.SOURCE_UNAVAILABLE.value),
-            "30": ("left_out", IN_TIME),
+            "30": ("left_out", FileReason.SOURCE_UNAVAILABLE.value),
         }
 
 
@@ -2739,8 +2693,8 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
         ),
         (
             "poll_exhausted_and_revalidation_503",
-            "poll_exhausted",
-            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 4},
+            "pre_add_revalidation",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 3},
             {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
         ),
     ],
@@ -2844,24 +2798,24 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         )
         client._rows = lambda: [  # type: ignore[method-assign]
             _abc_show_all_main_pdf(10, "WB"),
-            *_pair(20, "WB", content=GOOD_TABLE),
+            *(_pair(20, "WB", content=GOOD_TABLE) if client.polls >= 1 else [_unconverted(20, "xlsx")]),
             _unconverted(30, "pdf"),
         ]
-        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        chosen = (_chosen("20", display_name=secret_filename), _chosen("30"))
         last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
         conversion_requested = True
-        # End the wait after 1 normal poll so only pre-add global reference revalidation fails.
+        # End the wait after 1 poll (when 20 converts and pre-add revalidation fails once at deadline).
         monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "90")
         login_expires_in = 86400
     else:
-        # Poll retries exhaust with 3x 502 AND pre-add global reference revalidation also gets 503.
+        # 20 converts on poll 1 and pre-add global reference revalidation exhausts 3x 503 retries,
+        # which also exhausts the stage failure budget for waiting sibling 30.
         client = _HttpAbc(
             ids=[],
             extension="xlsx",
             converts_at=lambda _n: None,
             fails=lambda kind, n, _in_listing: (
-                502 if kind == "show_all" and n >= 2
-                else (503 if kind == "reference" and n >= 2 else False)
+                503 if kind == "reference" and n >= 2 else False
             ),
         )
         client.show_reference_payload = _abc_reference_record(
@@ -2870,10 +2824,10 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         )
         client._rows = lambda: [  # type: ignore[method-assign]
             _abc_show_all_main_pdf(10, "WB"),
-            *_pair(20, "WB", content=GOOD_TABLE),
+            *(_pair(20, "WB", content=GOOD_TABLE) if client.polls >= 1 else [_unconverted(20, "xlsx")]),
             _unconverted(30, "pdf"),
         ]
-        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        chosen = (_chosen("20", display_name=secret_filename), _chosen("30"))
         last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
         conversion_requested = True
         login_expires_in = 86400
@@ -3208,7 +3162,7 @@ async def test_listing_outage_stays_quiet_when_job_finalized_after_last_checkpoi
         sleep=clock.sleep,
     )
 
-    assert client.reads == 3
+    assert client.reads == (0 if path == "file_removal_unfinished" else 3)
     assert outcomes.ended == ["completed"]
     assert reported == []
 
@@ -3575,3 +3529,227 @@ async def test_global_pre_add_retries_transient_reference_read_within_budget(
         assert [chosen.provider_file_id for chosen in add.calls[0]] == ["30"]
         assert _final_entries(job) == {"30": ("added", None)}
         assert not reports
+
+
+@pytest.mark.asyncio
+async def test_supplements_become_readable_one_by_one_as_each_converts(job):
+    """Each converted supplement is added immediately instead of waiting for siblings."""
+    clock = _Clock()
+    paper = _Paper([
+        _abc_show_all_main_pdf(10, "WB"),
+        _unconverted(30, "xlsx"),
+        _unconverted(50, "pdf"),
+    ])
+    added_at_reads: list[tuple[int, list[str]]] = []
+
+    class _TrackingAdd(_Add):
+        async def __call__(self, *args, **kwargs):
+            files = args[3]
+            added_at_reads.append((client.reads, [f.provider_file_id for f in files]))
+            return await super().__call__(*args, **kwargs)
+
+    def _abc_converts_30():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), _unconverted(50, "pdf")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    def _abc_converts_50():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), *_pair(50, "WB")]
+        paper.payloads = {"31": GOOD_TABLE, "51": GOOD_TABLE}
+
+    add = _TrackingAdd()
+    client = _AbcClient(
+        [RUNNING],
+        paper=paper,
+        on_read={1: _abc_converts_30, 3: _abc_converts_50},
+    )
+    provider = provider_from_fake(client)
+    from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
+
+    outcomes = _Outcomes()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7,
+        plan=SupplementPlan(
+            chosen=(_chosen("30", display_name="Table_S1.xlsx"), _chosen("50", display_name="Table_S2.pdf")),
+            request_context=_context(), login_expires_at=clock() + 24 * 3600, owner_user_id=7,
+        ),
+        conversion_requested=True,
+        last_answer=_map_conversion_result(RUNNING, provider="abc_literature"),
+        main_ready_at=clock(), provider=provider, weaviate_client=object(),
+        outcomes=outcomes, list_files=paper.list_files,
+        list_files_from_artifacts=paper.list_files_from_artifacts, add_files=add,
+        clock=clock, sleep=clock.sleep,
+    )
+
+    assert added_at_reads == [(1, ["30"]), (3, ["50"])]
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {"30": ("added", None), "50": ("added", None)}
+    # Between poll 1 and poll 2, progress persisted 30 as added while 50 stayed waiting.
+    mid_wait = [
+        p for p in job.progress
+        if p["stage"] == "waiting_for_supplements"
+        and any(e["provider_file_id"] == "30" and e["state"] == "added" for e in p["metadata"]["supplements"])
+        and any(e["provider_file_id"] == "50" and e["state"] == "waiting" for e in p["metadata"]["supplements"])
+    ]
+    assert mid_wait
+
+
+@pytest.mark.asyncio
+async def test_already_converted_supplement_added_before_polling_unconverted_sibling(job):
+    """Pre-converted supplements become readable right away before sleeping for unconverted ones."""
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],
+        payloads={"21": GOOD_TABLE},
+    )
+    add_timestamps: list[tuple[float, list[str]]] = []
+
+    class _TimedAdd(_Add):
+        async def __call__(self, *args, **kwargs):
+            add_timestamps.append((clock(), [f.provider_file_id for f in args[3]]))
+            return await super().__call__(*args, **kwargs)
+
+    def _abc_converts_30():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), *_pair(30, "WB")]
+        paper.payloads = {"21": GOOD_TABLE, "31": GOOD_TABLE}
+
+    add = _TimedAdd()
+    client, _, outcomes = await _run(
+        chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")],
+        paper=paper, last_answer_payload=RUNNING, clock=clock, add=add,
+        on_read={2: _abc_converts_30},
+    )
+
+    assert add_timestamps == [(1_000_000.0, ["20"]), (1_000_120.0, ["30"])]
+    assert client.reads == 2
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {"20": ("added", None), "30": ("added", None)}
+
+
+@pytest.mark.asyncio
+async def test_auth_expiry_after_first_supplement_added_preserves_added_and_pauses_remaining(job):
+    """When login expires mid-wait, already-added files stay added and remaining ones pause."""
+    clock = _Clock()
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "xlsx"), _unconverted(50, "pdf")])
+
+    def _abc_converts_30():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), _unconverted(50, "pdf")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("50")],
+        paper=paper, last_answer_payload=RUNNING, clock=clock,
+        abc_answers=[RUNNING, DocumentSourceLoginExpired("expired")],
+        on_read={1: _abc_converts_30},
+    )
+
+    assert [[f.provider_file_id for f in call] for call in add.calls] == [["30"]]
+    assert job.status == "paused"
+    assert not outcomes.ended
+    assert _final_entries(job) == {"30": ("added", None), "50": ("waiting", None)}
+    assert job.progress[-1]["metadata"]["supplements"][0]["file_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_wait_keeps_already_added_supplement_and_cancels_remaining(job):
+    """Cancelling after supplement 1 became ready leaves supplement 1 added and cancels supplement 2."""
+    clock = _Clock()
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "xlsx"), _unconverted(50, "pdf")])
+
+    def _abc_converts_30():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), _unconverted(50, "pdf")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    async def _sleep_then_cancel(seconds: float) -> None:
+        await clock.sleep(seconds)
+        if any(
+            e["provider_file_id"] == "30" and e["state"] == "added"
+            for p in job.progress
+            for e in (p.get("metadata") or {}).get("supplements", [])
+        ):
+            job.cancel_requested = True
+
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("50")],
+        paper=paper, last_answer_payload=RUNNING, clock=clock,
+        on_read={1: _abc_converts_30}, sleep=_sleep_then_cancel,
+    )
+
+    assert [[f.provider_file_id for f in call] for call in add.calls] == [["30"]]
+    assert outcomes.ended == ["cancelled"]
+    assert _final_entries(job) == {"30": ("added", None), "50": ("left_out", "import_cancelled")}
+
+
+@pytest.mark.asyncio
+async def test_single_file_download_error_leaves_only_that_file_out_and_keeps_waiting(job):
+    """A provider download error while adding file 1 must not abort still-waiting file 2."""
+    from src.lib.document_sources.models import DocumentSourceError
+
+    clock = _Clock()
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "xlsx"), _unconverted(50, "pdf")])
+
+    def _abc_converts_30():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), _unconverted(50, "pdf")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    def _abc_converts_50():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), *_pair(50, "WB")]
+        paper.payloads = {"31": GOOD_TABLE, "51": GOOD_TABLE}
+
+    class _FailFirstAdd(_Add):
+        async def __call__(self, *args, **kwargs):
+            files = args[3]
+            if files[0].provider_file_id == "30":
+                raise DocumentSourceError("download failed")
+            return await super().__call__(*args, **kwargs)
+
+    add = _FailFirstAdd()
+    _, _, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("50")],
+        paper=paper, last_answer_payload=RUNNING, clock=clock, add=add,
+        on_read={1: _abc_converts_30, 2: _abc_converts_50},
+    )
+
+    assert [[f.provider_file_id for f in call] for call in add.calls] == [["50"]]
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {
+        "30": ("left_out", FileReason.SOURCE_UNAVAILABLE.value),
+        "50": ("added", None),
+    }
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_already_added_and_adds_newly_converted_immediately(job):
+    """On resume, files already added stay untouched and newly finished files add before polling."""
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), *_pair(40, "WB"), _unconverted(50, "pdf")],
+        payloads={"31": GOOD_TABLE, "41": GOOD_TABLE},
+    )
+
+    def _abc_converts_50():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), *_pair(40, "WB"), *_pair(50, "WB")]
+        paper.payloads = {"31": GOOD_TABLE, "41": GOOD_TABLE, "51": GOOD_TABLE}
+
+    client = _AbcClient([RUNNING], paper=paper, on_read={1: _abc_converts_50})
+    provider = provider_from_fake(client)
+    plan = SupplementPlan(
+        chosen=(_chosen("30"), _chosen("40"), _chosen("50")),
+        request_context=_context(), login_expires_at=None, owner_user_id=7,
+    )
+    saved_entries = [
+        {"provider_file_id": "30", "display_name": "S1.xlsx", "state": "added", "reason_code": None, "observed_at": None, "file_id": str(uuid4()), "measured_value": None, "limit_value": None},
+        {"provider_file_id": "40", "display_name": "S2.xlsx", "state": "waiting", "reason_code": None, "observed_at": None, "file_id": None, "measured_value": None, "limit_value": None},
+        {"provider_file_id": "50", "display_name": "S3.pdf", "state": "waiting", "reason_code": None, "observed_at": None, "file_id": None, "measured_value": None, "limit_value": None},
+    ]
+    outcomes, add = _Outcomes(), _Add()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7, plan=plan,
+        resume_entries=saved_entries, conversion_requested=False, last_answer=None,
+        main_ready_at=clock(), provider=provider, weaviate_client=None, outcomes=outcomes,
+        list_files=paper.list_files, list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=add, clock=clock, sleep=clock.sleep,
+    )
+
+    assert [[f.provider_file_id for f in call] for call in add.calls] == [["40"], ["50"]]
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {"30": ("added", None), "40": ("added", None), "50": ("added", None)}

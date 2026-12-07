@@ -31,6 +31,7 @@ from src.models.sql.database import Base
 from src.models.sql.user import User
 from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.models.sql.pdf_document import PDFDocumentFile
+from src.models.sql.pdf_processing_job import PdfProcessingJob
 from src.schemas.curation_workspace import (
     CurationActionType,
     CurationCandidateSource,
@@ -63,6 +64,7 @@ TEST_TABLES = [
     User.__table__,
     PDFDocument.__table__,
     PDFDocumentFile.__table__,
+    PdfProcessingJob.__table__,
     DocumentReferenceLink.__table__,
     ReviewSessionModel.__table__,
     CurationSessionAgentRevision.__table__,

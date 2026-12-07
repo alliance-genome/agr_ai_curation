@@ -428,10 +428,16 @@ export function useChatController({
     return {
       documentId: activeDocumentId,
       readyFiles: paperFiles.readyFiles,
+      pendingSupplements: paperFiles.pendingSupplements,
       selectedFileIds: selectedReadingFileIds,
       customized: isReadingCustomizedForDocument,
       label: formatReadingLabel(paperFiles.readyFiles, selectedReadingFileIds),
-      tooltip: formatReadingTooltip(paperFiles.readyFiles, selectedReadingFileIds),
+      tooltip: formatReadingTooltip(
+        paperFiles.readyFiles,
+        selectedReadingFileIds,
+        undefined,
+        paperFiles.pendingSupplements,
+      ),
       isEmptySelection: isReadingSelectionEmpty,
       isLoadingFiles: paperFiles.isLoading,
       filesError: paperFilesErrorMessage,
@@ -442,6 +448,7 @@ export function useChatController({
     isReadingCustomizedForDocument,
     isReadingSelectionEmpty,
     paperFiles.isLoading,
+    paperFiles.pendingSupplements,
     paperFiles.readyFiles,
     paperFilesErrorMessage,
     selectedReadingFileIds,
@@ -2135,6 +2142,7 @@ export function useChatController({
           : undefined
     return {
       readyFiles: paperFiles.readyFiles,
+      pendingSupplements: paperFiles.pendingSupplements,
       selectedFileIds: selectedReadingFileIds,
       isLoadingFiles: paperFiles.isLoading,
       filesError: paperFilesErrorMessage,
@@ -2151,6 +2159,7 @@ export function useChatController({
     isLoading,
     normalizedSessionId,
     paperFiles.isLoading,
+    paperFiles.pendingSupplements,
     paperFiles.readyFiles,
     paperFiles.refetch,
     paperFilesErrorMessage,
@@ -2368,6 +2377,10 @@ export function useChatController({
         blocking_reasons: unsupportedOnlyPrep
           ? [UNSUPPORTED_CURATION_REVIEW_MESSAGE]
           : prepPreview.blocking_reasons,
+        pending_supplements:
+          prepPreview.pending_supplements && prepPreview.pending_supplements.length > 0
+            ? prepPreview.pending_supplements
+            : paperFiles.pendingSupplements,
       }
     : null
   const prepSupplementalNotice = prepPreview?.ready && hasUnsupportedEvidenceMessages

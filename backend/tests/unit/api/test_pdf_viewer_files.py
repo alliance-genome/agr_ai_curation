@@ -105,22 +105,45 @@ def _four_files():
 
 
 class _Result:
-    def __init__(self, record):
+    def __init__(self, record=None, rows=None):
         self._record = record
+        self._rows = list(rows or [])
 
     def scalar_one_or_none(self):
         return self._record
 
+    def all(self):
+        return list(self._rows)
+
 
 class _Db:
-    """Answers ``require_owned_document``'s one lookup by paper id."""
+    """Answers ``require_owned_document`` and pending-supplement lookups from in-memory papers."""
 
     def __init__(self, *papers):
         self.papers = {paper.id: paper for paper in papers}
 
     def execute(self, statement):
-        document_id = statement.compile().params["id_1"]
-        return _Result(self.papers.get(document_id))
+        compiled = statement.compile()
+        sql = str(compiled)
+        params = compiled.params
+        if "FROM pdf_documents" in sql and "id_1" in params:
+            return _Result(self.papers.get(params["id_1"]))
+        if "FROM pdf_processing_jobs" in sql:
+            return _Result(rows=[])
+        if "FROM pdf_document_files" in sql:
+            rows = []
+            for paper in self.papers.values():
+                for file_row in sorted(paper.files, key=lambda f: f.tab_order):
+                    if file_row.role == "supplement" and file_row.status == "pending":
+                        rows.append((
+                            paper.id,
+                            file_row.id,
+                            file_row.display_name,
+                            file_row.source_provider_source_file_id,
+                            file_row.source_provider_pdf_artifact_id,
+                        ))
+            return _Result(rows=rows)
+        return _Result(rows=[])
 
     def commit(self):
         return None
@@ -336,6 +359,13 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "content_url": None,
                 "download_url": None,
                 "text_url": None,
+            },
+        ],
+        "pending_supplements": [
+            {
+                "display_name": "Table_S3.docx",
+                "state": "adding",
+                "pause_reason": None,
             },
         ],
     }

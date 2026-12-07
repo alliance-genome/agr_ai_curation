@@ -81,7 +81,17 @@ import { listFlows, type FlowSummaryResponse } from '@/services/agentStudioServi
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache';
 import { safeGetJson, safeRemoveItem, safeSetJson } from '@/lib/browserStorage';
 import FileReadingMenu, { getReadyViewerFiles } from '@/components/documents/FileReadingMenu';
-import { fetchViewerFiles, type ViewerFile } from '@/components/pdfViewer/viewerFiles';
+import {
+  fetchViewerFiles,
+  parsePendingSupplements,
+  type PendingSupplement,
+  type ViewerFile,
+} from '@/components/pdfViewer/viewerFiles';
+import { PAPER_FILES_PENDING_POLL_INTERVAL_MS } from '@/features/documents/documentIntakeConfig';
+import {
+  formatBatchRunPendingSupplementsNote,
+  formatBatchSetupPendingSupplementsWarning,
+} from '@/features/documents/pendingSupplements';
 import SetAsideRecordsDialog, { type SetAsidePaper } from '@/features/curation/setAside/SetAsideRecordsDialog';
 import {
   type FlowSetAsideSummary,
@@ -327,6 +337,8 @@ export interface BatchDocument {
   status: DocumentStatus;
   selected_file_ids?: string[] | null;
   files_read?: BatchFileRead[] | null;
+  pending_supplements?: PendingSupplement[];
+  extraction_pending_supplements?: PendingSupplement[];
   skip_reason?: string | null;
   result_files: BatchResultFile[];
   output_status?: 'complete' | 'partial' | 'none' | 'failed';
@@ -351,6 +363,8 @@ export function mapBatchDocument(doc: BatchDocumentResponse): BatchDocument {
     status: doc.status,
     selected_file_ids: parseOptionalSelectedFileIds(doc.selected_file_ids, `Batch document ${doc.document_id}`) ?? null,
     files_read: parseOptionalFilesRead(doc.files_read, `Batch document ${doc.document_id}`) ?? null,
+    pending_supplements: parsePendingSupplements(doc.pending_supplements),
+    extraction_pending_supplements: parsePendingSupplements(doc.extraction_pending_supplements),
     skip_reason: parseOptionalSkipReason(doc.skip_reason, `Batch document ${doc.document_id}`) ?? null,
     result_files: doc.result_files,
     output_status: doc.output_status,
@@ -456,6 +470,7 @@ interface SetupDocumentFilesState {
   status: 'loading' | 'ready' | 'error';
   files: ViewerFile[];
   readyFiles: ViewerFile[];
+  pendingSupplements: PendingSupplement[];
   error: string | null;
 }
 
@@ -695,6 +710,7 @@ const BatchPage: React.FC = () => {
         status: 'loading',
         files: prev[docId]?.files ?? [],
         readyFiles: prev[docId]?.readyFiles ?? [],
+        pendingSupplements: prev[docId]?.pendingSupplements ?? [],
         error: null,
       },
     }));
@@ -705,12 +721,14 @@ const BatchPage: React.FC = () => {
         return;
       }
       const readyFiles = getReadyViewerFiles(payload.files);
+      const pendingSupplements = payload.pending_supplements ?? [];
       setFilesByDocId((prev) => ({
         ...prev,
         [docId]: {
           status: 'ready',
           files: payload.files,
           readyFiles,
+          pendingSupplements,
           error: null,
         },
       }));
@@ -729,6 +747,7 @@ const BatchPage: React.FC = () => {
           status: 'error',
           files: [],
           readyFiles: [],
+          pendingSupplements: [],
           error: error instanceof Error ? error.message : 'Failed to load paper files',
         },
       }));
@@ -2027,8 +2046,36 @@ const BatchPage: React.FC = () => {
   const isFlowInvalid = isSetup && Boolean(batchState.flowValidation && !batchState.flowValidation.valid);
   const isFlowValid = isSetup && Boolean(batchState.flowValidation?.valid);
 
+  const setupPendingDocIdsKey = batchState.status === 'setup'
+    ? batchState.documents
+        .filter((doc) => (filesByDocId[doc.document_id]?.pendingSupplements.length ?? 0) > 0)
+        .map((doc) => doc.document_id)
+        .join('\0')
+    : '';
+
+  useEffect(() => {
+    if (batchState.status !== 'setup' || !setupPendingDocIdsKey) {
+      return;
+    }
+    const pendingDocIds = setupPendingDocIdsKey.split('\0');
+    const timer = window.setInterval(() => {
+      for (const docId of pendingDocIds) {
+        void loadDocumentFiles(docId);
+      }
+    }, PAPER_FILES_PENDING_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [batchState.status, loadDocumentFiles, setupPendingDocIdsKey]);
+
+  const setupPendingPapersCount = isSetup
+    ? batchState.documents.filter(
+        (doc) => (filesByDocId[doc.document_id]?.pendingSupplements.length ?? 0) > 0,
+      ).length
+    : 0;
+
   const hasActiveNotices = Boolean(
-    (isSetup && (flowLoadError || isFlowInvalid || anyFilesError))
+    (isSetup && (flowLoadError || isFlowInvalid || anyFilesError || setupPendingPapersCount > 0))
     || (isTerminal && setAsideDocuments.length > 1),
   );
 
@@ -2184,6 +2231,7 @@ const BatchPage: React.FC = () => {
       isFileLoading: boolean;
       fileError: string | null;
       readyFiles: ViewerFile[];
+      pendingSupplements: PendingSupplement[];
       selectedIds: string[];
       skipWarning: string | null;
     },
@@ -2217,12 +2265,26 @@ const BatchPage: React.FC = () => {
           ) : (
             <FileReadingMenu
               files={setupMeta.readyFiles}
+              pendingSupplements={setupMeta.pendingSupplements}
               selectedFileIds={setupMeta.selectedIds}
               onChange={(nextIds) => handleDocumentReadingChange(doc.document_id, nextIds)}
               disabled={isStartingBatch}
               ariaLabel="Reading"
               size="small"
             />
+          )}
+          {setupMeta.pendingSupplements.length > 0 && (
+            <Typography
+              variant="caption"
+              data-testid={`batch-setup-pending-warning-${doc.document_id}`}
+              sx={{
+                display: 'block',
+                mt: 0.5,
+                color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark,
+              }}
+            >
+              {formatBatchSetupPendingSupplementsWarning(setupMeta.pendingSupplements)}
+            </Typography>
           )}
           {setupMeta.skipWarning && (
             <Typography
@@ -2240,38 +2302,56 @@ const BatchPage: React.FC = () => {
       );
     }
 
+    const livePending = doc.pending_supplements ?? [];
+    const extractionPending = doc.extraction_pending_supplements ?? [];
+    const runPendingNote = livePending.length > 0
+      ? formatBatchRunPendingSupplementsNote(livePending, 'live')
+      : extractionPending.length > 0
+        ? formatBatchRunPendingSupplementsNote(extractionPending, 'at_extraction')
+        : null;
+
     const provenanceSection = renderFilesReadRowSection(doc);
-    if (provenanceSection) {
-      return provenanceSection;
-    }
-
-    if (doc.status === 'skipped') {
-      return (
-        <Typography variant="caption" color="text.secondary">
-          0 files
-        </Typography>
-      );
-    }
-
-    if (Array.isArray(doc.selected_file_ids)) {
-      if (doc.selected_file_ids.length === 0) {
-        return (
+    const primaryReadNode = provenanceSection ?? (
+      doc.status === 'skipped'
+        ? (
           <Typography variant="caption" color="text.secondary">
             0 files
           </Typography>
-        );
-      }
-      return (
-        <Typography variant="caption" color="text.secondary">
-          {doc.selected_file_ids.length} {doc.selected_file_ids.length === 1 ? 'file' : 'files'} selected
-        </Typography>
-      );
+        )
+        : Array.isArray(doc.selected_file_ids)
+          ? (
+            <Typography variant="caption" color="text.secondary">
+              {doc.selected_file_ids.length === 0
+                ? '0 files'
+                : `${doc.selected_file_ids.length} ${doc.selected_file_ids.length === 1 ? 'file' : 'files'} selected`}
+            </Typography>
+          )
+          : (
+            <Typography variant="caption" color="text.secondary">
+              —
+            </Typography>
+          )
+    );
+
+    if (!runPendingNote) {
+      return primaryReadNode;
     }
 
     return (
-      <Typography variant="caption" color="text.secondary">
-        —
-      </Typography>
+      <Box>
+        {primaryReadNode}
+        <Typography
+          variant="caption"
+          data-testid={`batch-run-pending-warning-${doc.document_id}`}
+          sx={{
+            display: 'block',
+            mt: 0.5,
+            color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark,
+          }}
+        >
+          {runPendingNote}
+        </Typography>
+      </Box>
     );
   };
 
@@ -2794,6 +2874,18 @@ const BatchPage: React.FC = () => {
                 </Alert>
               )}
 
+              {isSetup && setupPendingPapersCount > 0 && (
+                <Alert
+                  severity="warning"
+                  data-testid="batch-setup-pending-supplements-alert"
+                  sx={{ py: 0.5 }}
+                >
+                  {setupPendingPapersCount === 1
+                    ? '1 paper in this batch still has pending supplements. Running now will only read files that are already ready.'
+                    : `${setupPendingPapersCount} papers in this batch still have pending supplements. Running now will only read files that are already ready.`}
+                </Alert>
+              )}
+
               {isTerminal && setAsideDocuments.length > 1 && (
                 <Alert
                   severity={setAsideAnyLeftOut ? 'warning' : 'info'}
@@ -2982,6 +3074,7 @@ const BatchPage: React.FC = () => {
                       const isFileLoading = !fileState || fileState.status === 'loading';
                       const fileError = fileState?.status === 'error' ? fileState.error : null;
                       const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
+                      const pendingSupplements = fileState?.status === 'ready' ? fileState.pendingSupplements : [];
                       const selectedIds = selectedFileIdsByDocId[doc.document_id] ?? [];
                       const skipWarning = fileState?.status === 'ready'
                         ? getSetupSkipWarning(
@@ -2991,7 +3084,7 @@ const BatchPage: React.FC = () => {
                         )
                         : null;
                       const setupMeta = isSetup
-                        ? { isFileLoading, fileError, readyFiles, selectedIds, skipWarning }
+                        ? { isFileLoading, fileError, readyFiles, pendingSupplements, selectedIds, skipWarning }
                         : undefined;
                       const statusPill = getDocumentStatusPill(doc, setupMeta);
                       const isProcessingRow = doc.status === 'processing';

@@ -297,6 +297,7 @@ def client(test_db, get_auth_mock, monkeypatch):
     from src.models.sql.database import get_db
     from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
     from src.models.sql.pdf_document import PDFDocumentFile
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
     from src.models.sql.prompts import PromptExecutionLog, PromptTemplate
     from src.models.sql.user import User
 
@@ -308,6 +309,7 @@ def client(test_db, get_auth_mock, monkeypatch):
             User.__table__,
             PDFDocument.__table__,
             PDFDocumentFile.__table__,
+            PdfProcessingJob.__table__,
             DocumentReferenceLink.__table__,
             Project.__table__,
             ProjectMember.__table__,
@@ -1060,6 +1062,7 @@ def test_execute_flow_projects_sample_pdf_artifact_to_runtime_json_file(
     from src.models.sql.database import Base
     from src.models.sql.file_output import FileOutput
     from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument, PDFDocumentFile
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
     from src.models.sql.user import User
 
     sample_pdf_path = (
@@ -1074,6 +1077,7 @@ def test_execute_flow_projects_sample_pdf_artifact_to_runtime_json_file(
         tables=[
             PDFDocument.__table__,
             PDFDocumentFile.__table__,
+            PdfProcessingJob.__table__,
             DocumentReferenceLink.__table__,
             FileOutput.__table__,
         ],

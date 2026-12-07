@@ -20,13 +20,14 @@ import {
 import { alpha, type SxProps, type Theme } from '@mui/material/styles'
 
 import FileReadingMenu from '@/components/documents/FileReadingMenu'
-import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
+import type { PendingSupplement, ViewerFile } from '@/components/pdfViewer/viewerFiles'
 import { MONO_FONT_FAMILY } from '@/theme'
 
 import type { ActiveDocument, ConversationStatus } from './types'
 
 export interface ChatHeaderReadingControl {
   readyFiles: readonly ViewerFile[]
+  pendingSupplements?: readonly PendingSupplement[]
   selectedFileIds: readonly string[]
   isLoadingFiles: boolean
   filesError: string | null
@@ -252,6 +253,7 @@ function ChatHeader({
                 ) : (
                   <FileReadingMenu
                     files={reading.readyFiles}
+                    pendingSupplements={reading.pendingSupplements}
                     selectedFileIds={reading.selectedFileIds}
                     onChange={reading.onChange}
                     disabled={reading.disabled}

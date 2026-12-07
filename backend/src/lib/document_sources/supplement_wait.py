@@ -7,17 +7,20 @@ file id) and the answer's overall status. The provider's free-text errors are
 never read, so a cause the provider states only in words (its group rule, its
 size limits) is not known here.
 
-``run_supplement_stage`` is the supplement stage of an import (KANBAN-1976 /
-ALL-1460, P7b): after the main paper is ready, it waits for the provider to
-convert the chosen supplements, then adds the converted ones in one write. The
-poll loop reads conversion status and then the current file listing. An Add Files job may first
-request conversion once for its revalidated selection. ``start_supplement_stage`` runs it as its own in-process
-task, so the next paper of the request starts meanwhile.
+``run_supplement_stage`` is the supplement stage of an import: after the main
+paper is ready, it watches the provider for the chosen supplements and adds each
+converted supplement immediately (one by one) as soon as it is ready, instead of
+waiting for every chosen supplement to finish converting first. The poll loop
+reads conversion status and then the current file listing. An Add Files job may
+first request conversion once for its revalidated selection.
+``start_supplement_stage`` runs it as its own in-process task, so the next paper
+of the request starts meanwhile.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -26,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID
 
-from src.lib.document_sources.file_listing import FileListing, FileListingError
+from src.lib.document_sources.file_listing import FileListing, FileListingError, report_download_outage
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
 from src.lib.document_sources.import_selection import poll_conversion_status
 from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices, request_supplement_conversion
@@ -269,6 +272,25 @@ def _maybe_report_listing_outage(
         added_count=len(stage.ids_in(SupplementState.ADDED)),
         unavailable_count=outage.unavailable_count,
         failed_read_count=outage.failed_read_count,
+    )
+
+
+def _maybe_report_add_download_outages(
+    *,
+    stage: _Stage,
+    download_unavailable_ids: set[str],
+) -> None:
+    if not download_unavailable_ids:
+        return
+    report_download_outage(
+        component="document_files",
+        operation="supplement_add_download_unavailable",
+        message="Document source unavailable for some chosen supplements",
+        counts={
+            "unavailable_count": len(download_unavailable_ids),
+            "added_count": len(stage.ids_in(SupplementState.ADDED)),
+            "chosen_count": len(stage.entries),
+        },
     )
 
 
@@ -527,6 +549,7 @@ async def run_supplement_stage(
             raise DocumentSourceLoginExpired("Curator sign-in expired")
 
         outage = _ListingOutage()
+        download_unavailable_ids: set[str] = set()
         initial_failed_reads = 0
         initial_listing_unavailable = False
         revalidation_failed_reads = 0
@@ -580,6 +603,19 @@ async def run_supplement_stage(
                 _waiting_message(stage, provider_id=getattr(provider, "provider_id", None)),
             )
 
+        async def _finish_with_removal_refusal(error_code: str) -> None:
+            await stage.checkpoint()
+            await stage.record(
+                pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
+                "Supplements finished",
+                error_code=error_code,
+            )
+            if await outcomes.completed():
+                _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
+                _maybe_report_add_download_outages(
+                    stage=stage, download_unavailable_ids=download_unavailable_ids,
+                )
+
         if time_used_up:
             # The wait time was used up (for example while queued) but the login is
             # valid: no conversion request and no polling; files the provider has
@@ -607,11 +643,37 @@ async def run_supplement_stage(
             for provider_file_id in waiting:
                 stage.leave_out(provider_file_id, FileReason.WAIT_LIMIT_REACHED)
         elif resume_entries is not None and listing is not None:
-            listing, revalidation_failed_reads = await _poll_until_done(
-                stage=stage, provider=provider, document_id=document_id, owner_user_id=owner_user_id,
-                listing=listing, sleep=sleep, list_files_from_artifacts=list_files_from_artifacts,
-                outage=outage, resuming=True, initial_retries=initial_failed_reads,
+            # Add any supplements that are already converted in the initial listing
+            # immediately before polling for remaining waiting supplements.
+            stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
+            refused_code = await _add_ready_supplements(
+                stage=stage,
+                document_id=document_id,
+                owner_user_id=owner_user_id,
+                provider=provider,
+                weaviate_client=weaviate_client,
+                add_files=add_files,
+                listing=listing,
+                outage=outage,
+                download_unavailable_ids=download_unavailable_ids,
+                lifetime_end=lifetime_end,
+                clock=clock,
             )
+            if refused_code is not None:
+                await _finish_with_removal_refusal(refused_code)
+                return
+            if stage.ids_in(SupplementState.WAITING):
+                listing, revalidation_failed_reads, refused_code = await _poll_until_done(
+                    stage=stage, provider=provider, document_id=document_id, owner_user_id=owner_user_id,
+                    listing=listing, sleep=sleep, list_files_from_artifacts=list_files_from_artifacts,
+                    weaviate_client=weaviate_client, add_files=add_files,
+                    lifetime_end=lifetime_end, clock=clock,
+                    outage=outage, download_unavailable_ids=download_unavailable_ids,
+                    resuming=True, initial_retries=initial_failed_reads,
+                )
+                if refused_code is not None:
+                    await _finish_with_removal_refusal(refused_code)
+                    return
         elif stage.ids_in(SupplementState.WAITING):
             if not conversion_requested or last_answer is None or listing is None:
                 # Nothing asked the provider to convert them in this import, or the
@@ -635,124 +697,69 @@ async def run_supplement_stage(
                 # classify once and never ask again.
                 stage.apply_answer(provider, last_answer, listing)
             else:
-                listing, revalidation_failed_reads = await _poll_until_done(
-                    stage=stage, provider=provider,
-                    document_id=document_id, owner_user_id=owner_user_id,
-                    listing=listing, sleep=sleep,
-                    list_files_from_artifacts=list_files_from_artifacts,
-                    last_answer=last_answer,
-                    outage=outage, initial_retries=initial_failed_reads,
+                # Make any supplements already converted in the initial listing readable
+                # immediately instead of waiting for unconverted siblings to finish.
+                stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
+                refused_code = await _add_ready_supplements(
+                    stage=stage,
+                    document_id=document_id,
+                    owner_user_id=owner_user_id,
+                    provider=provider,
+                    weaviate_client=weaviate_client,
+                    add_files=add_files,
+                    listing=listing,
+                    outage=outage,
+                    download_unavailable_ids=download_unavailable_ids,
+                    lifetime_end=lifetime_end,
+                    clock=clock,
                 )
+                if refused_code is not None:
+                    await _finish_with_removal_refusal(refused_code)
+                    return
+                if stage.ids_in(SupplementState.WAITING):
+                    listing, revalidation_failed_reads, refused_code = await _poll_until_done(
+                        stage=stage, provider=provider,
+                        document_id=document_id, owner_user_id=owner_user_id,
+                        listing=listing, sleep=sleep,
+                        list_files_from_artifacts=list_files_from_artifacts,
+                        weaviate_client=weaviate_client, add_files=add_files,
+                        lifetime_end=lifetime_end, clock=clock,
+                        last_answer=last_answer,
+                        outage=outage, download_unavailable_ids=download_unavailable_ids,
+                        initial_retries=initial_failed_reads,
+                    )
+                    if refused_code is not None:
+                        await _finish_with_removal_refusal(refused_code)
+                        return
 
         if clock() >= lifetime_end:
             stage.end_unfinished(FileReason.NOT_CONVERTED_IN_TIME)
-        to_add = [stage.entries[key] for key in stage.ids_in(SupplementState.QUEUED)]
-        if to_add and stage.login_gone():
-            raise DocumentSourceLoginExpired("Curator sign-in expired")
-        if to_add and listing is None:
-            if initial_listing_unavailable:
-                outage.record(
-                    phase=_OUTAGE_PHASE_INITIAL_LISTING,
-                    left_out_ids=(entry.provider_file_id for entry in to_add),
-                    failed_reads=initial_failed_reads,
-                )
-            elif revalidation_failed_reads:
-                outage.record(
-                    phase=_OUTAGE_PHASE_PRE_ADD_REVALIDATION,
-                    left_out_ids=(entry.provider_file_id for entry in to_add),
-                    failed_reads=revalidation_failed_reads,
-                )
-            stage.end_unfinished(FileReason.SOURCE_UNAVAILABLE)
-            to_add = []
-        if to_add:
-            await stage.checkpoint()
-            for entry in to_add:
-                entry.state = SupplementState.ADDING
-            await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Adding supplements")
-            from src.lib.document_sources.supplement_add import ChosenFile, FileRemovalUnfinished
-
-            settled_outcomes: dict[str, Any] = {}
-            display_names: dict[str, str | None] = {}
-            try:
-                result = await add_files(
-                    UUID(document_id),
-                    owner_user_id,
-                    plan.request_context,
-                    [
-                        ChosenFile(
-                            provider_file_id=entry.provider_file_id,
-                            md5=entry.md5,
-                            converted_md5=entry.converted_md5,
-                        )
-                        for entry in to_add
-                    ],
-                    listing=listing,
-                    job_id=UUID(job_id),
-                    provider=provider,
-                    weaviate_client=weaviate_client,
-                    stage_checkpoint=stage.checkpoint,
-                    settled_outcomes=settled_outcomes,
-                    display_names=display_names,
-                )
-            except FileRemovalUnfinished as refused:
-                # An earlier removal on this paper has not finished clearing its row;
-                # close the open files cleanly and preserve the named stop code on the
-                # job metadata without failing/reporting the stage as a crash.
-                stage.end_unfinished(FileReason.PAPER_BUSY_WHEN_READY)
-                await stage.checkpoint()
-                await stage.record(
-                    pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
-                    "Supplements finished",
-                    error_code=refused.code,
-                )
-                if await outcomes.completed():
-                    _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
-                return
-            except DocumentSourceLoginExpired:
-                for outcome in settled_outcomes.values():
-                    entry = stage.entries.get(outcome.provider_file_id)
-                    if entry is None:
-                        continue
-                    cleaned_name = _clean_display_name(outcome.display_name)
-                    if cleaned_name is not None:
-                        entry.display_name = cleaned_name
-                    stage.leave_out(
-                        outcome.provider_file_id,
-                        outcome.reason_code,
-                        measured_value=outcome.measured_value,
-                        limit_value=outcome.limit_value,
-                    )
-                for file_id, name in display_names.items():
-                    entry = stage.entries.get(file_id)
-                    cleaned_name = _clean_display_name(name)
-                    if entry is not None and cleaned_name is not None:
-                        entry.display_name = cleaned_name
-                raise
-            except DocumentSourceMarkdownValidatorUnavailable:
-                raise
-            except DocumentSourceError:
-                # The provider failed during the add (its listing or downloads):
-                # the add wrote nothing; the files are left out.
-                stage.end_unfinished(FileReason.SOURCE_UNAVAILABLE)
-            else:
-                for outcome in result.files:
-                    entry = stage.entries[outcome.provider_file_id]
-                    cleaned_name = _clean_display_name(outcome.display_name)
-                    if cleaned_name is not None:
-                        entry.display_name = cleaned_name
-                    if outcome.outcome == "added":
-                        entry.state = SupplementState.ADDED
-                        entry.file_id = str(outcome.file_id)
-                    else:
-                        stage.leave_out(
-                            outcome.provider_file_id, outcome.reason_code,
-                            measured_value=outcome.measured_value,
-                            limit_value=outcome.limit_value,
-                        )
+        refused_code = await _add_ready_supplements(
+            stage=stage,
+            document_id=document_id,
+            owner_user_id=owner_user_id,
+            provider=provider,
+            weaviate_client=weaviate_client,
+            add_files=add_files,
+            listing=listing,
+            outage=outage,
+            download_unavailable_ids=download_unavailable_ids,
+            lifetime_end=lifetime_end,
+            clock=clock,
+            initial_listing_unavailable=initial_listing_unavailable,
+            initial_failed_reads=initial_failed_reads,
+            revalidation_failed_reads=revalidation_failed_reads,
+        )
+        if refused_code is not None:
+            await _finish_with_removal_refusal(refused_code)
+            return
         await stage.checkpoint()
         await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Supplements finished")
         if await outcomes.completed():
             _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
+            _maybe_report_add_download_outages(
+                stage=stage, download_unavailable_ids=download_unavailable_ids,
+            )
     except DocumentSourceLoginExpired:
         # The add unwinds its anonymous spools before returning a refused login.
         for key in stage.ids_in(SupplementState.ADDING):
@@ -778,6 +785,170 @@ async def run_supplement_stage(
         raise
 
 
+async def _add_ready_supplements(
+    *,
+    stage: _Stage,
+    document_id: str,
+    owner_user_id: int,
+    provider: DocumentSourceProvider,
+    weaviate_client: Any,
+    add_files: Callable[..., Awaitable[Any]],
+    listing: FileListing | None,
+    outage: _ListingOutage,
+    download_unavailable_ids: set[str] | None = None,
+    lifetime_end: float,
+    clock: Callable[[], float],
+    initial_listing_unavailable: bool = False,
+    initial_failed_reads: int = 0,
+    revalidation_failed_reads: int = 0,
+) -> str | None:
+    """Make each currently queued supplement readable one by one in listing order.
+
+    Commits each supplement individually via ``add_files`` so viewer tabs,
+    reading menus, and search see it right away without waiting for unconverted
+    siblings. Returns a ``FileRemovalUnfinished`` stop code if an unfinished
+    removal on the paper refuses the add; otherwise ``None``.
+    """
+
+    queued_ids = stage.ids_in(SupplementState.QUEUED)
+    if not queued_ids:
+        return None
+    if clock() >= lifetime_end:
+        for provider_file_id in queued_ids:
+            stage.leave_out(provider_file_id, FileReason.NOT_CONVERTED_IN_TIME)
+        return None
+    if stage.login_gone():
+        raise DocumentSourceLoginExpired("Curator sign-in expired")
+    if listing is None:
+        if initial_listing_unavailable:
+            outage.record(
+                phase=_OUTAGE_PHASE_INITIAL_LISTING,
+                left_out_ids=queued_ids,
+                failed_reads=initial_failed_reads,
+            )
+        elif revalidation_failed_reads:
+            outage.record(
+                phase=_OUTAGE_PHASE_PRE_ADD_REVALIDATION,
+                left_out_ids=queued_ids,
+                failed_reads=revalidation_failed_reads,
+            )
+        for provider_file_id in queued_ids:
+            stage.leave_out(provider_file_id, FileReason.SOURCE_UNAVAILABLE)
+        return None
+
+    from src.lib.document_sources.supplement_add import ChosenFile, FileRemovalUnfinished
+
+    listing_order = {item.provider_file_id: idx for idx, item in enumerate(listing.files)}
+    to_add = sorted(
+        (stage.entries[key] for key in queued_ids),
+        key=lambda entry: listing_order.get(entry.provider_file_id, len(listing_order)),
+    )
+
+    supports_caller_outage_report = (
+        "caller_reports_download_outages" in inspect.signature(add_files).parameters
+    )
+
+    for entry in to_add:
+        await stage.checkpoint()
+        if clock() >= lifetime_end:
+            for remaining_id in stage.ids_in(SupplementState.QUEUED):
+                stage.leave_out(remaining_id, FileReason.NOT_CONVERTED_IN_TIME)
+            break
+        if stage.login_gone():
+            raise DocumentSourceLoginExpired("Curator sign-in expired")
+        entry.state = SupplementState.ADDING
+        await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Adding supplements")
+        settled_outcomes: dict[str, Any] = {}
+        display_names: dict[str, str | None] = {}
+        add_kwargs: dict[str, Any] = {
+            "listing": listing,
+            "job_id": UUID(stage.job_id),
+            "provider": provider,
+            "weaviate_client": weaviate_client,
+            "stage_checkpoint": stage.checkpoint,
+            "settled_outcomes": settled_outcomes,
+            "display_names": display_names,
+        }
+        if supports_caller_outage_report:
+            add_kwargs["caller_reports_download_outages"] = True
+        try:
+            result = await add_files(
+                UUID(document_id),
+                owner_user_id,
+                stage.plan.request_context,
+                [
+                    ChosenFile(
+                        provider_file_id=entry.provider_file_id,
+                        md5=entry.md5,
+                        converted_md5=entry.converted_md5,
+                    )
+                ],
+                **add_kwargs,
+            )
+        except FileRemovalUnfinished as refused:
+            # An earlier removal on this paper has not finished clearing its row;
+            # preserve any already-added files, close open ones cleanly, and keep
+            # the named stop code on the job metadata without failing the stage.
+            stage.end_unfinished(FileReason.PAPER_BUSY_WHEN_READY)
+            return refused.code
+        except DocumentSourceLoginExpired:
+            for outcome in settled_outcomes.values():
+                settled_entry = stage.entries.get(outcome.provider_file_id)
+                if settled_entry is None:
+                    continue
+                cleaned_name = _clean_display_name(outcome.display_name)
+                if cleaned_name is not None:
+                    settled_entry.display_name = cleaned_name
+                stage.leave_out(
+                    outcome.provider_file_id,
+                    outcome.reason_code,
+                    measured_value=outcome.measured_value,
+                    limit_value=outcome.limit_value,
+                )
+            for file_id, name in display_names.items():
+                named_entry = stage.entries.get(file_id)
+                cleaned_name = _clean_display_name(name)
+                if named_entry is not None and cleaned_name is not None:
+                    named_entry.display_name = cleaned_name
+            raise
+        except DocumentSourceMarkdownValidatorUnavailable:
+            raise
+        except DocumentSourceError:
+            # The provider failed while adding this supplement: leave only this
+            # supplement out so already-added and still-waiting siblings continue.
+            stage.leave_out(entry.provider_file_id, FileReason.SOURCE_UNAVAILABLE)
+        else:
+            for outcome in result.files:
+                outcome_entry = stage.entries[outcome.provider_file_id]
+                cleaned_name = _clean_display_name(outcome.display_name)
+                if cleaned_name is not None:
+                    outcome_entry.display_name = cleaned_name
+                if outcome.outcome == "added":
+                    outcome_entry.state = SupplementState.ADDED
+                    outcome_entry.file_id = str(outcome.file_id)
+                else:
+                    if (
+                        supports_caller_outage_report
+                        and download_unavailable_ids is not None
+                        and outcome.reason_code is FileReason.SOURCE_UNAVAILABLE
+                    ):
+                        download_unavailable_ids.add(outcome.provider_file_id)
+                    stage.leave_out(
+                        outcome.provider_file_id,
+                        outcome.reason_code,
+                        measured_value=outcome.measured_value,
+                        limit_value=outcome.limit_value,
+                    )
+
+    if stage.ids_in(SupplementState.WAITING):
+        await stage.checkpoint()
+        await stage.record(
+            pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
+            _waiting_message(stage, provider_id=getattr(provider, "provider_id", None)),
+        )
+    return None
+
+
 async def _poll_until_done(
     *,
     stage: _Stage,
@@ -787,19 +958,25 @@ async def _poll_until_done(
     listing: FileListing,
     sleep: Callable[[float], Awaitable[None]],
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
+    weaviate_client: Any,
+    add_files: Callable[..., Awaitable[Any]],
+    lifetime_end: float,
+    clock: Callable[[], float],
     last_answer: SourceConversionResult | None = None,
     outage: _ListingOutage | None = None,
+    download_unavailable_ids: set[str] | None = None,
     resuming: bool = False,
     initial_retries: int = 0,
-) -> tuple[FileListing | None, int]:
-    """Watch the provider's read-only file listing until every chosen file is converted.
+) -> tuple[FileListing | None, int, str | None]:
+    """Watch the provider's read-only file listing and add each supplement as it converts.
 
-    Each poll reads status, then artifacts using the resolved reference. This
-    fresh listing confirms files published concurrently with a terminal status.
-    Reuse the rows for access and checksum checks and for pre-add revalidation.
+    Each poll reads status, then artifacts using the resolved reference. As soon
+    as any waiting supplement publishes converted text, it is revalidated (when
+    globally scoped and wall-clock time elapsed) and added immediately one by one
+    while remaining supplements stay waiting.
     Transient read failures share the existing consecutive-failure budget.
 
-    Returns the current listing and the number of failed reads on a terminal revalidation outage.
+    Returns ``(listing, revalidation_failed_reads, removal_refusal_code)``.
     """
 
     resolved_reference = listing.reference
@@ -810,6 +987,8 @@ async def _poll_until_done(
     failed_reads = 0
     unavailable_reads = 0
     poll_exhausted_unavailable = False
+    poll_exhausted_phase = _OUTAGE_PHASE_POLL_EXHAUSTED
+    poll_exhausted_failed_reads = 0
     waited = False
     latest_artifacts: list[SourceArtifact] | None = None
     token = stage.plan.request_context.curator_token
@@ -820,7 +999,113 @@ async def _poll_until_done(
     # Resume reads immediately. Count that pair and any listing retries against
     # the same configured request cap as the timed polling loop.
     remaining_pairs = get_document_source_max_polls_per_wait() // 2 - initial_retries
-    while remaining_pairs > 0 and (first_resume_read or stage.ids_in(SupplementState.WAITING)):
+
+    async def _revalidate_for_queued(queued_ids: set[str]) -> tuple[FileListing | None, int]:
+        nonlocal resolved_reference, remaining_pairs, latest_artifacts
+        # A globally-scoped queued file may depend on reference-level licence
+        # metadata that per-poll artifact reads do not re-fetch; revalidate the
+        # reference once before adding whenever wall-clock wait time elapsed.
+        needs_global_ref_check = waited and (
+            any(
+                item.provider_file_id in queued_ids
+                and item.source_artifact.access_policy.scope is SourceAccessScope.GLOBAL
+                for item in listing.files
+            )
+            or any(
+                artifact.artifact_id in queued_ids
+                and artifact.access_policy.scope is SourceAccessScope.GLOBAL
+                for artifact in (latest_artifacts or ())
+            )
+        )
+        if latest_artifacts is None and not needs_global_ref_check:
+            return listing, 0
+
+        async def revalidate(*, refresh_artifacts: bool) -> FileListing | None:
+            nonlocal resolved_reference, latest_artifacts
+            reference = resolved_reference
+            rows = latest_artifacts
+            if needs_global_ref_check:
+                lookup = (reference.reference_curie or reference.reference_id or "").strip()
+                if not lookup:
+                    return None
+                reference = await provider.resolve_reference(lookup, request_bearer_token=token)
+            # Access or file identity may have changed during a retry delay.
+            if refresh_artifacts or reference != resolved_reference:
+                rows = await provider.list_artifacts(reference, request_bearer_token=token)
+            if rows is None:
+                resolved_reference = reference
+                return listing
+            rebuilt = await list_files_from_artifacts(
+                UUID(document_id),
+                owner_user_id=owner_user_id,
+                provider=provider,
+                context=stage.plan.request_context,
+                reference=reference,
+                artifacts=rows,
+                conversion_result=last_answer,
+                check_unchecked=False,
+                caller_reports_download_outages=True,
+            )
+            resolved_reference = reference
+            latest_artifacts = None
+            return rebuilt
+
+        revalidation_failures = 0
+        while True:
+            await stage.checkpoint()
+            if stage.login_gone():
+                raise DocumentSourceLoginExpired("Curator sign-in expired")
+            try:
+                return await revalidate(refresh_artifacts=revalidation_failures > 0), 0
+            except DocumentSourceLoginExpired:
+                raise
+            except DocumentSourceUnavailable:
+                revalidation_failures += 1
+                remaining = stage.wait_ends_at - stage.clock()
+                if (
+                    failed_reads + revalidation_failures >= max_failed_reads
+                    or remaining_pairs <= 0
+                    or remaining <= 0
+                ):
+                    return None, revalidation_failures
+                await sleep(min(poll_seconds, remaining))
+                if stage.clock() >= stage.wait_ends_at:
+                    return None, revalidation_failures
+                remaining_pairs -= 1
+            except DocumentSourceError:
+                return None, 0
+
+    async def _flush_queued() -> tuple[int, str | None]:
+        nonlocal listing
+        queued_ids = set(stage.ids_in(SupplementState.QUEUED))
+        if not queued_ids:
+            return 0, None
+        if clock() >= lifetime_end:
+            for provider_file_id in stage.ids_in(SupplementState.QUEUED):
+                stage.leave_out(provider_file_id, FileReason.NOT_CONVERTED_IN_TIME)
+            return 0, None
+        if stage.login_gone():
+            raise DocumentSourceLoginExpired("Curator sign-in expired")
+        revalidated, rev_failures = await _revalidate_for_queued(queued_ids)
+        if revalidated is not None:
+            listing = revalidated
+        refused_code = await _add_ready_supplements(
+            stage=stage,
+            document_id=document_id,
+            owner_user_id=owner_user_id,
+            provider=provider,
+            weaviate_client=weaviate_client,
+            add_files=add_files,
+            listing=revalidated,
+            outage=outage if outage is not None else _ListingOutage(),
+            download_unavailable_ids=download_unavailable_ids,
+            lifetime_end=lifetime_end,
+            clock=clock,
+            revalidation_failed_reads=rev_failures,
+        )
+        return rev_failures, refused_code
+
+    while remaining_pairs > 0 and stage.ids_in(SupplementState.WAITING):
         remaining_pairs -= 1
         await stage.record(
             pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
@@ -837,6 +1122,7 @@ async def _poll_until_done(
         if stage.clock() >= stage.wait_ends_at:
             break
         waiting = set(stage.ids_in(SupplementState.WAITING))
+        poll_error: DocumentSourceUnavailable | None = None
         try:
             poll_answer = await poll_conversion_status(
                 provider, resolved_reference, request_bearer_token=token, job_id=stage.job_id, document_id=document_id,
@@ -871,7 +1157,7 @@ async def _poll_until_done(
             if isinstance(poll_answer, DocumentSourceUnavailable):
                 stage.apply(_converted_in(listing, waiting), listing)
                 if stage.ids_in(SupplementState.WAITING):
-                    raise poll_answer
+                    poll_error = poll_answer
             else:
                 if resuming and poll_answer.status in (SourceConversionStatus.FAILED, SourceConversionStatus.NOT_CONVERTED) and not confirming:
                     stage.apply(_converted_in(listing, waiting), listing)
@@ -887,8 +1173,34 @@ async def _poll_until_done(
                 unavailable_reads += 1
             if failed_reads >= max_failed_reads:
                 poll_exhausted_unavailable = unavailable_reads > 0
+                poll_exhausted_phase = _OUTAGE_PHASE_POLL_EXHAUSTED
+                poll_exhausted_failed_reads = failed_reads
                 break
             continue
+
+        if stage.ids_in(SupplementState.QUEUED):
+            rev_failures, refused_code = await _flush_queued()
+            if refused_code is not None:
+                return listing, 0, refused_code
+            if rev_failures:
+                failed_reads += rev_failures
+                unavailable_reads += rev_failures
+                if failed_reads >= max_failed_reads:
+                    poll_exhausted_unavailable = unavailable_reads > 0
+                    poll_exhausted_phase = _OUTAGE_PHASE_PRE_ADD_REVALIDATION
+                    poll_exhausted_failed_reads = rev_failures
+                    break
+
+        if poll_error is not None:
+            failed_reads += 1
+            unavailable_reads += 1
+            if failed_reads >= max_failed_reads:
+                poll_exhausted_unavailable = unavailable_reads > 0
+                poll_exhausted_phase = _OUTAGE_PHASE_POLL_EXHAUSTED
+                poll_exhausted_failed_reads = failed_reads
+                break
+            continue
+
         failed_reads = 0
         unavailable_reads = 0
     if stage.login_ended() and stage.ids_in(SupplementState.WAITING):
@@ -896,81 +1208,19 @@ async def _poll_until_done(
     waiting_left_out = stage.ids_in(SupplementState.WAITING)
     if poll_exhausted_unavailable and outage is not None:
         outage.record(
-            phase=_OUTAGE_PHASE_POLL_EXHAUSTED,
+            phase=poll_exhausted_phase,
             left_out_ids=waiting_left_out,
-            failed_reads=failed_reads,
+            failed_reads=poll_exhausted_failed_reads,
         )
     for provider_file_id in waiting_left_out:
         stage.leave_out(provider_file_id, FileReason.NOT_CONVERTED_IN_TIME)
-    queued_ids = set(stage.ids_in(SupplementState.QUEUED))
-    if queued_ids and not stage.login_gone():
-        # A globally-scoped queued file may depend on reference-level licence
-        # metadata that per-poll artifact reads do not re-fetch; revalidate the
-        # reference once before adding whenever wall-clock wait time elapsed.
-        needs_global_ref_check = waited and (
-            any(
-                item.provider_file_id in queued_ids
-                and item.source_artifact.access_policy.scope is SourceAccessScope.GLOBAL
-                for item in listing.files
-            )
-            or any(
-                artifact.artifact_id in queued_ids
-                and artifact.access_policy.scope is SourceAccessScope.GLOBAL
-                for artifact in (latest_artifacts or ())
-            )
-        )
-
-        async def revalidate(*, refresh_artifacts: bool) -> FileListing | None:
-            reference = resolved_reference
-            rows = latest_artifacts
-            if needs_global_ref_check:
-                lookup = (reference.reference_curie or reference.reference_id or "").strip()
-                if not lookup:
-                    return None
-                reference = await provider.resolve_reference(lookup, request_bearer_token=token)
-            # Access or file identity may have changed during a retry delay.
-            if refresh_artifacts or reference != resolved_reference:
-                rows = await provider.list_artifacts(reference, request_bearer_token=token)
-            if rows is None:
-                return listing
-            return await list_files_from_artifacts(
-                UUID(document_id),
-                owner_user_id=owner_user_id,
-                provider=provider,
-                context=stage.plan.request_context,
-                reference=reference,
-                artifacts=rows,
-                conversion_result=last_answer,
-                check_unchecked=False,
-                caller_reports_download_outages=True,
-            )
-
-        if latest_artifacts is not None or needs_global_ref_check:
-            revalidation_failures = 0
-            while True:
-                await stage.checkpoint()
-                if stage.login_gone():
-                    raise DocumentSourceLoginExpired("Curator sign-in expired")
-                try:
-                    return await revalidate(refresh_artifacts=revalidation_failures > 0), 0
-                except DocumentSourceLoginExpired:
-                    raise
-                except DocumentSourceUnavailable:
-                    revalidation_failures += 1
-                    remaining = stage.wait_ends_at - stage.clock()
-                    if (
-                        failed_reads + revalidation_failures >= max_failed_reads
-                        or remaining_pairs <= 0
-                        or remaining <= 0
-                    ):
-                        return None, revalidation_failures
-                    await sleep(min(poll_seconds, remaining))
-                    if stage.clock() >= stage.wait_ends_at:
-                        return None, revalidation_failures
-                    remaining_pairs -= 1
-                except DocumentSourceError:
-                    return None, 0
-    return listing, 0
+    if stage.ids_in(SupplementState.QUEUED):
+        rev_failures, refused_code = await _flush_queued()
+        if refused_code is not None:
+            return listing, 0, refused_code
+        if rev_failures:
+            return None, rev_failures, None
+    return listing, 0, None
 
 
 def _converted_in(listing: FileListing, provider_file_ids: Iterable[str]) -> dict[str, str]:

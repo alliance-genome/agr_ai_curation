@@ -38,7 +38,7 @@ from src.models.sql.pdf_document import (
     PDFDocument as PdfDocumentModel,
     PDFDocumentFile,
 )
-from src.schemas.viewer_files import DisplayBlock, ViewerFileRef
+from src.schemas.viewer_files import DisplayBlock, PendingSupplementRef, ViewerFileRef
 from src.services.document_access import (
     owned_documents_select,
     protected_pdf_url,
@@ -98,6 +98,10 @@ class ViewerURLResponse(BaseModel):
 class DocumentFilesResponse(BaseModel):
     document_id: UUID
     files: List[ViewerFileRef] = Field(..., description="Every file of the paper, in tab order")
+    pending_supplements: List[PendingSupplementRef] = Field(
+        default_factory=list,
+        description="Chosen or uploading supplemental files not readable yet",
+    )
 
 
 class FileTextResponse(BaseModel):
@@ -346,9 +350,14 @@ def list_document_files(
     user: dict = get_auth_dependency(),
 ) -> DocumentFilesResponse:
     """Every file of the paper, in tab order, with URLs for the files the viewer can show."""
+    from src.lib.document_files.pending_supplements import pending_supplements_for_document
 
     record = _get_document(db, document_id, user).record
-    return DocumentFilesResponse(document_id=record.id, files=viewer_file_refs(record))
+    return DocumentFilesResponse(
+        document_id=record.id,
+        files=viewer_file_refs(record),
+        pending_supplements=pending_supplements_for_document(db, record.id),
+    )
 
 
 @router.get("/documents/{document_id}/files/{file_id}/content", response_class=FileResponse)

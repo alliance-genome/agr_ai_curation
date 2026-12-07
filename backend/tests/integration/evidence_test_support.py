@@ -50,6 +50,7 @@ def client(test_db, get_auth_mock, monkeypatch):
     from src.models.sql.database import Base
     from src.models.sql.database import get_db
     from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument, PDFDocumentFile
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
     from src.models.sql.user import User
 
     app = create_app()
@@ -63,6 +64,7 @@ def client(test_db, get_auth_mock, monkeypatch):
             User.__table__,
             PDFDocument.__table__,
             PDFDocumentFile.__table__,
+            PdfProcessingJob.__table__,
             DocumentReferenceLink.__table__,
             ChatSession.__table__,
             ChatMessage.__table__,
@@ -105,6 +107,7 @@ def evidence_integration_context(client: TestClient, evidence_fixture, test_db):
     )
     from src.models.sql.database import Base
     from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument, PDFDocumentFile
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
     from src.models.sql.user import User
 
     Base.metadata.create_all(
@@ -113,6 +116,7 @@ def evidence_integration_context(client: TestClient, evidence_fixture, test_db):
             User.__table__,
             PDFDocument.__table__,
             PDFDocumentFile.__table__,
+            PdfProcessingJob.__table__,
             DocumentReferenceLink.__table__,
             CurationReviewSession.__table__,
             CurationExtractionResultRecord.__table__,

@@ -1,5 +1,7 @@
 /** Batch processing API and SSE contract types. */
 
+import type { PendingSupplement } from '@/components/pdfViewer/viewerFiles';
+
 export type BatchLifecycleStatus = 'pending' | 'running' | 'completed' | 'cancelled';
 
 export type BatchDocumentStatus =
@@ -74,6 +76,8 @@ export interface BatchDocumentResponse {
   status: BatchDocumentStatus;
   selected_file_ids?: string[] | null;
   files_read?: BatchFileRead[] | null;
+  pending_supplements?: PendingSupplement[];
+  extraction_pending_supplements?: PendingSupplement[];
   skip_reason?: string | null;
   result_files: BatchResultFile[];
   output_status?: 'complete' | 'partial' | 'none' | 'failed';

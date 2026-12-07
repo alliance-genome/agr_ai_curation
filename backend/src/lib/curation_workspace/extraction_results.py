@@ -27,6 +27,11 @@ from src.lib.curation_workspace.models import (
     CurationExtractionResultRecord as CurationExtractionResultRecordModel,
 )
 from src.lib.document_files.files_read import files_read_for_result, union_files_read
+from src.lib.document_files.pending_supplements import (
+    PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+    pending_supplements_for_document,
+    serialize_pending_supplements,
+)
 from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
 from src.models.sql.database import SessionLocal
 from src.schemas.curation_workspace import (
@@ -999,6 +1004,11 @@ def _build_extraction_result_record(
 
     # A new row is fresh output: none of its declared values may pass as legacy.
     require_recorded_resolution_states(request.payload_json, adapter_key=request.adapter_key)
+    metadata = dict(request.metadata)
+    if request.input_files_read is None and PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY not in metadata:
+        pending = pending_supplements_for_document(session, UUID(str(request.document_id)))
+        if pending:
+            metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(pending)
     return CurationExtractionResultRecordModel(
         agent_revision_id=request.execution_receipt.agent_revision_id if request.execution_receipt else None,
         execution_receipt=request.execution_receipt.model_dump(mode="json") if request.execution_receipt else None,
@@ -1015,7 +1025,7 @@ def _build_extraction_result_record(
         payload_json=sanitize_persisted_json_value(request.payload_json),
         idempotency_key=sanitize_persisted_text(request.idempotency_key),
         payload_hash=sanitize_persisted_text(request.payload_hash),
-        extraction_metadata=sanitize_persisted_json_value(dict(request.metadata)),
+        extraction_metadata=sanitize_persisted_json_value(metadata),
         files_read=_files_read(session, request),
     )
 

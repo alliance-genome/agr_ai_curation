@@ -4,6 +4,7 @@ import { Alert, Box, Button, CircularProgress, Collapse, IconButton, Stack, Tool
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import ExpandLessIcon from '@mui/icons-material/ExpandLess'
 import type { ChatReadingSummary } from '@/components/documents/FileReadingMenu'
+import { formatFlowPendingSupplementsWarning } from '@/features/documents/pendingSupplements'
 import type { SSEEvent } from '@/hooks/useChatStream'
 import { getStreamEventSessionId } from '@/lib/streamEventSession'
 import FlowRunCompletionCard, { type FlowRunCompletionSummary } from './FlowRunCompletionCard'
@@ -175,6 +176,9 @@ export default function CurationFlows({
   const readingFilesError = readingSummary?.documentId && !isReadingSelectionEmpty
     ? (readingSummary.filesError ?? null)
     : null
+  const pendingSupplements = readingSummary?.documentId
+    ? (readingSummary.pendingSupplements ?? [])
+    : []
   const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
   const run = async (flow: FlowSummaryResponse) => {
     if (!sessionId || isExecuting || isReadingBlocked) return
@@ -240,6 +244,11 @@ export default function CurationFlows({
       {readingFilesError && (
         <Alert severity="warning">
           Unable to verify Reading files: {readingFilesError}
+        </Alert>
+      )}
+      {pendingSupplements.length > 0 && (
+        <Alert severity="warning" data-testid="flows-pending-supplements-warning">
+          {formatFlowPendingSupplementsWarning(pendingSupplements)}
         </Alert>
       )}
       {latestCompletedRun && <FlowRunCompletionCard run={latestCompletedRun} />}

@@ -644,6 +644,7 @@ def submission_e2e_context(client: TestClient, test_db):
     from src.models.sql.database import Base
     from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
     from src.models.sql.pdf_document import PDFDocumentFile
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
     from src.models.sql.user import User
 
     Base.metadata.create_all(
@@ -652,6 +653,7 @@ def submission_e2e_context(client: TestClient, test_db):
             User.__table__,
             PDFDocument.__table__,
             PDFDocumentFile.__table__,
+            PdfProcessingJob.__table__,
             DocumentReferenceLink.__table__,
             CurationReviewSession.__table__,
             CurationExtractionResultRecord.__table__,

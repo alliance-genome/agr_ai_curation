@@ -151,4 +151,41 @@ describe('CurationFlows Reading context', () => {
     expect(screen.getByText('Select at least one file in Reading to run a flow.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
   })
+
+  it('shows a non-blocking warning when supplements are still converting', async () => {
+    renderFlows({
+      documentId: 'doc-1',
+      readyFiles: [
+        {
+          file_id: 'f-main',
+          role: 'main',
+          display_name: 'paper.pdf',
+          display_mode: 'local_pdf',
+          status: 'ready',
+          tab_order: 0,
+          page_count: 10,
+          content_url: '/api/pdf-viewer/documents/doc-1/files/f-main/content',
+          download_url: '/api/weaviate/documents/doc-1/files/f-main/download',
+          text_url: null,
+        },
+      ],
+      pendingSupplements: [
+        { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+        { display_name: 'Table_S2.pdf', state: 'waiting', pause_reason: null },
+      ],
+      selectedFileIds: ['f-main'],
+      customized: false,
+      label: 'Main paper',
+      tooltip: 'paper.pdf (main paper)',
+      isEmptySelection: false,
+      isLoadingFiles: false,
+    })
+
+    expect(await screen.findByText('Gene Extraction')).toBeInTheDocument()
+    const warning = screen.getByTestId('flows-pending-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '2 supplements are still converting and will not be included in this flow run (Table_S1.xlsx, Table_S2.pdf).',
+    )
+    expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+  })
 })

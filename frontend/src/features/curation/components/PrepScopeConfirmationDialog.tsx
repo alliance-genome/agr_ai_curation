@@ -20,6 +20,7 @@ import { alpha } from '@mui/material/styles'
 
 import RemoveRecordDialog from '@/features/curation/grid/RemoveRecordDialog'
 import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
+import { formatCurationPendingSupplementsWarning } from '@/features/documents/pendingSupplements'
 import type {
   CurationPrepPreview,
   PendingPrepRecord,
@@ -140,6 +141,11 @@ function PrepScopeConfirmationDialog({
       : preview?.conversation_message_count ?? 0
   )
 
+  const pendingSupplementsWarning = formatCurationPendingSupplementsWarning(
+    preview?.pending_supplements ?? [],
+    preview?.extraction_pending_supplements ?? [],
+  )
+
   const refreshPreview = async () => {
     await onRefreshPreview?.()
   }
@@ -236,6 +242,12 @@ function PrepScopeConfirmationDialog({
                     <ScopePill label="Discussed adapters" values={preview.discussed_adapter_keys} />
                   ) : null}
                 </Box>
+
+                {pendingSupplementsWarning ? (
+                  <Alert severity="warning" data-testid="prep-pending-supplements-warning">
+                    {pendingSupplementsWarning}
+                  </Alert>
+                ) : null}
 
                 {supplementalNotice ? (
                   <Alert severity="warning">{supplementalNotice}</Alert>

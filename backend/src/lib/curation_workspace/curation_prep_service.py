@@ -675,6 +675,31 @@ def _build_persistence_request(
     document_id: str,
     primary_extraction_result: CurationExtractionResultRecord,
 ) -> CurationExtractionPersistenceRequest:
+    from src.lib.document_files.pending_supplements import (
+        PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+        collect_extraction_pending_supplements,
+        serialize_pending_supplements,
+    )
+
+    prep_metadata: dict[str, Any] = {
+        "final_run_metadata": prep_output.run_metadata.model_dump(mode="json"),
+        "scope_confirmed": scope_confirmation.confirmed,
+        "scope_adapter_keys": list(scope_confirmation.adapter_keys),
+        "source_extraction_result_ids": [
+            record.extraction_result_id for record in extraction_results
+        ],
+        "envelope_refs": [
+            envelope_ref.model_dump(mode="json")
+            for envelope_ref in prep_output.envelope_refs
+        ],
+    }
+    extraction_pending = collect_extraction_pending_supplements(
+        record.metadata for record in extraction_results
+    )
+    if extraction_pending:
+        prep_metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(
+            extraction_pending
+        )
     return CurationExtractionPersistenceRequest(
         document_id=document_id,
         agent_key=CURATION_PREP_AGENT_ID,
@@ -693,20 +718,9 @@ def _build_persistence_request(
             persistence_context,
         ),
         payload_json=prep_output.model_dump(mode="json"),
-        # The prepared rows come from these results, so their files are the ones read (ALL-1460).
+        # The prepared rows come from these results, so their files are the ones read.
         input_files_read=[record.files_read for record in extraction_results],
-        metadata={
-            "final_run_metadata": prep_output.run_metadata.model_dump(mode="json"),
-            "scope_confirmed": scope_confirmation.confirmed,
-            "scope_adapter_keys": list(scope_confirmation.adapter_keys),
-            "source_extraction_result_ids": [
-                record.extraction_result_id for record in extraction_results
-            ],
-            "envelope_refs": [
-                envelope_ref.model_dump(mode="json")
-                for envelope_ref in prep_output.envelope_refs
-            ],
-        },
+        metadata=prep_metadata,
     )
 
 

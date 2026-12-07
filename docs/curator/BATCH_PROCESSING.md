@@ -14,7 +14,7 @@ Configure output columns and instructions in the flow before starting. CSV, TSV,
 
 1. Open **Documents** and select the papers using their checkboxes. Wait for processing to finish for papers you have just uploaded.
 2. Choose **Start Batch** in the selection bar.
-3. Choose which ready files to read for each paper using its **Reading** menu (all ready files are selected by default). You can also apply one of the **Reading scope** shortcuts:
+3. Choose which ready files to read for each paper using its **Reading** menu (all ready files are selected by default). Papers with supplements that are still converting, paused, or being added display a warning alongside their ready files so you know which files will not be included yet. You can also apply one of the **Reading scope** shortcuts:
    - **All files** ticks every ready file on each paper.
    - **Main only** ticks only each paper's main PDF.
    - **Supplements** ticks only ready supplement files. Papers with no ready supplements are cleared to **Nothing selected** and will be skipped rather than falling back to the main paper.

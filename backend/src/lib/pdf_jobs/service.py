@@ -1539,25 +1539,38 @@ def _polling_stopped(job: PdfProcessingJob, *, now: datetime) -> bool:
     return (now - _last_activity_timestamp(job)).total_seconds() > dead_after_seconds
 
 
+def _has_waiting_supplement_entries(job: PdfProcessingJob) -> bool:
+    metadata = job.metadata_json
+    if not isinstance(metadata, dict):
+        return False
+    entries = metadata.get("supplements")
+    if not isinstance(entries, list):
+        return False
+    return any(isinstance(entry, dict) and entry.get("state") == "waiting" for entry in entries)
+
+
 def supplement_wait_active(session, document_id: UUID | str) -> bool:
     """Whether a living import is waiting for the provider to convert this paper's supplements.
 
-    For the reading outline (interface agreed with P8a): a job of the paper in the
-    supplement-wait stage, queued (``pending``: behind the limit on simultaneous
-    stages, or before its first heartbeat) or polling (``running``), whose last
-    activity is recent by the same test as the dead-wait cancel. A job asked to
-    stop, or ended by any route, does not count. Uses the caller's session;
-    never cached.
+    For the reading outline: a job of the paper in the supplement-wait stage,
+    queued (``pending``: behind the limit on simultaneous stages, or before its
+    first heartbeat) or polling (``running``), whose last activity is recent by
+    the same test as the dead-wait cancel — or currently in ``adding_supplements``
+    for an already-converted supplement while other chosen supplements are still
+    in ``waiting``. A job asked to stop, or ended by any route, does not count.
+    Uses the caller's session; never cached.
     """
     job = session.execute(
         select(PdfProcessingJob).where(
             PdfProcessingJob.document_id == _to_uuid(document_id),
             PdfProcessingJob.status.in_((PdfJobStatus.PENDING.value, PdfJobStatus.RUNNING.value)),
-            PdfProcessingJob.current_stage == WAITING_FOR_SUPPLEMENTS_STAGE,
+            PdfProcessingJob.current_stage.in_((WAITING_FOR_SUPPLEMENTS_STAGE, ADDING_SUPPLEMENTS_STAGE)),
         )
     ).scalar_one_or_none()
     if job is None:
         return False
+    if job.current_stage == ADDING_SUPPLEMENTS_STAGE:
+        return _has_waiting_supplement_entries(job)
     return not _polling_stopped(job, now=datetime.now(timezone.utc))
 
 

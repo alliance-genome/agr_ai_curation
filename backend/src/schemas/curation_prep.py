@@ -20,6 +20,7 @@ from .curation_workspace import (
     CurationEvidenceSource,
     EvidenceAnchor,
 )
+from .viewer_files import PendingSupplementRef
 
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -438,6 +439,14 @@ class CurationPrepChatPreviewResponse(CurationPrepBaseModel):
     retired_records: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Retired extracted records with saved history and restoration metadata",
+    )
+    pending_supplements: list[PendingSupplementRef] = Field(
+        default_factory=list,
+        description="Supplemental files on the paper that are still pending or converting now",
+    )
+    extraction_pending_supplements: list[PendingSupplementRef] = Field(
+        default_factory=list,
+        description="Supplemental files that were still pending or converting when the session's extractions ran",
     )
 
 

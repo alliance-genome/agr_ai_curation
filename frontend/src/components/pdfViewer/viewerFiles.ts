@@ -10,6 +10,14 @@
 export type ViewerFileRole = 'main' | 'supplement'
 export type ViewerFileDisplayMode = 'local_pdf' | 'provider_pdf_proxy' | 'text'
 export type ViewerFileStatus = 'pending' | 'ready' | 'failed'
+export type PendingSupplementState = 'queued' | 'waiting' | 'adding' | 'paused'
+export type PendingSupplementPauseReason = 'auth_expired' | 'backend_restart'
+
+export interface PendingSupplement {
+  display_name: string | null
+  state: PendingSupplementState
+  pause_reason: PendingSupplementPauseReason | null
+}
 
 export interface ViewerFile {
   file_id: string
@@ -31,6 +39,7 @@ export interface ViewerFile {
 export interface ViewerFilesPayload {
   document_id: string
   files: ViewerFile[]
+  pending_supplements?: PendingSupplement[]
 }
 
 export type DisplayBlockKind = 'heading' | 'paragraph' | 'list_item' | 'code' | 'table'
@@ -76,6 +85,8 @@ export class ViewerFilesContractError extends Error {
 const ROLES: readonly ViewerFileRole[] = ['main', 'supplement']
 const DISPLAY_MODES: readonly ViewerFileDisplayMode[] = ['local_pdf', 'provider_pdf_proxy', 'text']
 const STATUSES: readonly ViewerFileStatus[] = ['pending', 'ready', 'failed']
+const PENDING_SUPPLEMENT_STATES: readonly PendingSupplementState[] = ['queued', 'waiting', 'adding', 'paused']
+const PENDING_SUPPLEMENT_PAUSE_REASONS: readonly PendingSupplementPauseReason[] = ['auth_expired', 'backend_restart']
 const PAPER_FILE_DOWNLOAD_PATH_PATTERN = /^\/api\/weaviate\/documents\/[^/?#]+\/files\/[^/?#]+\/download$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,6 +216,38 @@ export function parseViewerFiles(value: unknown): ViewerFile[] {
   return files
 }
 
+export function parsePendingSupplement(value: unknown): PendingSupplement {
+  if (!isRecord(value)) {
+    throw new ViewerFilesContractError('A pending supplement must be an object')
+  }
+  const rawName = value.display_name
+  if (rawName !== undefined && rawName !== null && typeof rawName !== 'string') {
+    throw new ViewerFilesContractError('Pending supplement field "display_name" must be a string or null')
+  }
+  const displayName = typeof rawName === 'string' ? (rawName.trim() || null) : null
+  const state = requireOneOf(value, 'state', PENDING_SUPPLEMENT_STATES)
+  const rawPauseReason = value.pause_reason
+  let pauseReason: PendingSupplementPauseReason | null = null
+  if (rawPauseReason !== undefined && rawPauseReason !== null) {
+    pauseReason = requireOneOf(value, 'pause_reason', PENDING_SUPPLEMENT_PAUSE_REASONS)
+  }
+  return {
+    display_name: displayName,
+    state,
+    pause_reason: state === 'paused' ? pauseReason : null,
+  }
+}
+
+export function parsePendingSupplements(value: unknown): PendingSupplement[] {
+  if (value === undefined) {
+    return []
+  }
+  if (!Array.isArray(value)) {
+    throw new ViewerFilesContractError('The paper\'s pending supplements must be a list')
+  }
+  return value.map(parsePendingSupplement)
+}
+
 export function parseViewerFilesPayload(value: unknown): ViewerFilesPayload {
   if (!isRecord(value)) {
     throw new ViewerFilesContractError('The files payload must be an object')
@@ -213,7 +256,11 @@ export function parseViewerFilesPayload(value: unknown): ViewerFilesPayload {
   if (typeof documentId !== 'string' || documentId.length === 0) {
     throw new ViewerFilesContractError('The files payload must name its paper')
   }
-  return { document_id: documentId, files: parseViewerFiles(value.files) }
+  return {
+    document_id: documentId,
+    files: parseViewerFiles(value.files),
+    pending_supplements: parsePendingSupplements(value.pending_supplements),
+  }
 }
 
 /** The files that get a tab: every file with a URL, in tab order. */

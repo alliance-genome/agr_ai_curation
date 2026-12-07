@@ -445,6 +445,7 @@ async def add_files_to_paper_with_listing(
     commit_state: SupplementAddCommit | None = None,
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
+    caller_reports_download_outages: bool = False,
 ) -> AddResult:
     """Add the chosen converted supplements using a listing the caller already holds.
 
@@ -501,8 +502,9 @@ async def add_files_to_paper_with_listing(
         commit_state=commit_state,
         settled_outcomes=settled_outcomes,
         display_names=display_names,
+        caller_reports_download_outages=caller_reports_download_outages,
     )
-    if not result.added:
+    if not result.added and not caller_reports_download_outages:
         # No ready-file commit reported this import's download outages.
         _report_add_download_outages(result)
     return result
@@ -523,6 +525,7 @@ async def _add_files_using_listing(
     complete_job_id: UUID | None = None,
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
+    caller_reports_download_outages: bool = False,
 ) -> AddResult:
     from src.lib.openai_agents.config import (
         get_document_file_max_converted_text_bytes,
@@ -564,6 +567,7 @@ async def _add_files_using_listing(
             download_cap=download_cap, weaviate_client=weaviate_client, stage_checkpoint=stage_checkpoint,
             commit_state=commit,
             complete_job_id=complete_job_id,
+            caller_reports_download_outages=caller_reports_download_outages,
         )
     finally:
         for item in accepted:
@@ -593,6 +597,7 @@ async def _check_and_write(
     stage_checkpoint: Checkpoint,
     commit_state: SupplementAddCommit,
     complete_job_id: UUID | None = None,
+    caller_reports_download_outages: bool = False,
 ) -> None:
     from src.lib.openai_agents.config import get_document_file_max_pdf_bytes
 
@@ -729,6 +734,7 @@ async def _check_and_write(
             ordered=ordered,
             outcomes=outcomes,
             complete_job_id=complete_job_id,
+            caller_reports_download_outages=caller_reports_download_outages,
         )
         for item in accepted:
             provider_file_id = item.listed.provider_file_id
@@ -1124,6 +1130,7 @@ async def _write(
     ordered: Sequence[ChosenFile],
     outcomes: Mapping[str, FileOutcome],
     complete_job_id: UUID | None = None,
+    caller_reports_download_outages: bool = False,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import DocumentFileError, mark_files_ready
     from src.lib.document_sources.ingestion import _save_processed_json, _save_source_markdown
@@ -1175,7 +1182,8 @@ async def _write(
             await asyncio.to_thread(mark_files_ready, sizes)
         commit_state.committed = True
         commit_state.result = committed_result
-        _report_add_download_outages(committed_result)
+        if not caller_reports_download_outages:
+            _report_add_download_outages(committed_result)
         try:
             await _after_add(document_id, subject, weaviate_client)
         except Exception as exc:

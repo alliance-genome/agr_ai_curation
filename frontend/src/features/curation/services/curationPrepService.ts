@@ -1,4 +1,5 @@
 import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText'
+import type { PendingSupplement } from '@/components/pdfViewer/viewerFiles'
 import type { RetirableRecord, RetiredRecord } from '@/features/curation/types'
 
 import {
@@ -27,6 +28,8 @@ export interface CurationPrepPreview {
   blocking_reasons: string[]
   pending_records?: PendingPrepRecord[]
   retired_records?: RetiredRecord[]
+  pending_supplements?: PendingSupplement[]
+  extraction_pending_supplements?: PendingSupplement[]
 }
 
 export interface CurationPrepRunRequest {

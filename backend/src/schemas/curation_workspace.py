@@ -27,7 +27,7 @@ from pydantic.json_schema import SkipJsonSchema
 from src.schemas.domain_envelope import DomainEnvelopeStatus, validate_field_path_syntax
 from src.schemas.domain_validator import CandidateSearchSummary
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
-from src.schemas.viewer_files import ViewerFileRef
+from src.schemas.viewer_files import PendingSupplementRef, ViewerFileRef
 
 
 class EvidenceAnchorKind(str, Enum):
@@ -589,6 +589,10 @@ class CurationSessionDocumentRef(CurationDocumentRef):
         default=0,
         ge=0,
         description="Count of live provider-sourced supplemental files attached to this paper",
+    )
+    pending_supplements: list[PendingSupplementRef] = Field(
+        default_factory=list,
+        description="Supplemental files on this paper that are not readable yet",
     )
 
 

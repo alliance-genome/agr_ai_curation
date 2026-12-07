@@ -39,6 +39,24 @@ class ViewerFileRef(BaseModel):
     )
 
 
+class PendingSupplementRef(BaseModel):
+    """One supplemental file that is not readable yet (queued, converting, paused, or adding)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(
+        default=None,
+        description="Human-readable file name when known; null when unnamed",
+    )
+    state: Literal["queued", "waiting", "adding", "paused"] = Field(
+        description="Current pending state of the supplemental file",
+    )
+    pause_reason: Literal["auth_expired", "backend_restart"] | None = Field(
+        default=None,
+        description="Why a paused supplement wait needs curator resume, when state is paused",
+    )
+
+
 class DisplayTableRow(BaseModel):
     """One table row: its exact stored line and its cells."""
 

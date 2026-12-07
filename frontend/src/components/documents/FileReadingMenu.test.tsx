@@ -207,4 +207,33 @@ describe('FileReadingMenu', () => {
     expect(screen.queryByRole('menu', { name: 'Reading files' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeDisabled()
   })
+
+  it('surfaces pending supplements in the trigger and non-interactive menu section', async () => {
+    const user = userEvent.setup()
+
+    render(
+      <FileReadingMenu
+        files={[MAIN_FILE]}
+        pendingSupplements={[
+          { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+          { display_name: 'Dataset_S2.pdf', state: 'paused', pause_reason: 'auth_expired' },
+        ]}
+        selectedFileIds={['file-main']}
+        onChange={vi.fn()}
+      />,
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Reading: Main paper, 2 pending' })
+    expect(trigger).toHaveAttribute('data-reading-pending-count', '2')
+    expect(trigger).toHaveTextContent('Main paper')
+    expect(trigger).toHaveTextContent('2 pending')
+
+    await user.click(trigger)
+    const pendingSection = screen.getByTestId('reading-menu-pending-section')
+    expect(pendingSection).toHaveTextContent('Not ready yet (not read by AI)')
+    expect(pendingSection).toHaveTextContent('Table_S1.xlsx')
+    expect(pendingSection).toHaveTextContent('Converting')
+    expect(pendingSection).toHaveTextContent('Dataset_S2.pdf')
+    expect(pendingSection).toHaveTextContent('Paused (sign in to resume)')
+  })
 })

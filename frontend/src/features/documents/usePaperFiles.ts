@@ -1,16 +1,22 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { getReadyViewerFiles } from '@/components/documents/FileReadingMenu'
 import {
   onPDFDocumentChanged,
   onPaperFilesRefresh,
+  showPaperFilesInViewer,
 } from '@/components/pdfViewer/pdfEvents'
-import type { ViewerFile, ViewerFilesPayload } from '@/components/pdfViewer/viewerFiles'
+import type {
+  PendingSupplement,
+  ViewerFile,
+  ViewerFilesPayload,
+} from '@/components/pdfViewer/viewerFiles'
 import {
   fetchPaperFilesForQuery,
   paperFilesQueryKey,
 } from '@/components/weaviate/DocumentFilesSection'
+import { PAPER_FILES_PENDING_POLL_INTERVAL_MS } from '@/features/documents/documentIntakeConfig'
 
 function viewerFileListsMatch(
   existing: readonly ViewerFile[] | undefined,
@@ -39,6 +45,7 @@ function viewerFileListsMatch(
 export interface UsePaperFilesResult {
   files: ViewerFile[]
   readyFiles: ViewerFile[]
+  pendingSupplements: PendingSupplement[]
   isLoading: boolean
   isError: boolean
   error: Error | null
@@ -59,7 +66,33 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
     enabled: Boolean(normalizedDocumentId),
     retry: false,
     refetchOnWindowFocus: false,
+    refetchInterval: (query) => (
+      (query.state.data?.pending_supplements?.length ?? 0) > 0
+        ? PAPER_FILES_PENDING_POLL_INTERVAL_MS
+        : false
+    ),
   })
+
+  const lastPublishedFilesRef = useRef<{ documentId: string; files: ViewerFile[] } | null>(null)
+  useEffect(() => {
+    if (!normalizedDocumentId || !filesQuery.data) {
+      lastPublishedFilesRef.current = null
+      return
+    }
+    const previous = lastPublishedFilesRef.current
+    const nextFiles = filesQuery.data.files
+    lastPublishedFilesRef.current = { documentId: normalizedDocumentId, files: nextFiles }
+    if (
+      previous
+      && previous.documentId === normalizedDocumentId
+      && !viewerFileListsMatch(previous.files, nextFiles)
+    ) {
+      showPaperFilesInViewer(normalizedDocumentId, nextFiles, {
+        refreshOnlyIfOpen: true,
+        broadcast: false,
+      })
+    }
+  }, [filesQuery.data, normalizedDocumentId])
 
   useEffect(() => {
     if (!normalizedDocumentId) {
@@ -81,6 +114,7 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
           return {
             document_id: normalizedDocumentId,
             files: combined,
+            pending_supplements: existing?.pending_supplements ?? [],
           }
         },
       )
@@ -106,6 +140,10 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
     [filesQuery.data?.files, normalizedDocumentId],
   )
   const readyFiles = useMemo(() => getReadyViewerFiles(files), [files])
+  const pendingSupplements = useMemo(
+    () => (normalizedDocumentId ? filesQuery.data?.pending_supplements ?? [] : []),
+    [filesQuery.data?.pending_supplements, normalizedDocumentId],
+  )
   const error = filesQuery.error instanceof Error
     ? filesQuery.error
     : filesQuery.error
@@ -115,6 +153,7 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
   return {
     files,
     readyFiles,
+    pendingSupplements,
     isLoading: Boolean(normalizedDocumentId) && filesQuery.isPending,
     isError: Boolean(normalizedDocumentId) && filesQuery.isError,
     error,
