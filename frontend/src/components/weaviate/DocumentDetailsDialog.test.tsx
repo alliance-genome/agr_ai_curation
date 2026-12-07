@@ -1158,7 +1158,9 @@ describe('DocumentDetailsDialog', () => {
       const user = userEvent.setup();
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
-      const refetchMock = vi.fn().mockResolvedValue(undefined);
+      const cancelSpy = vi.spyOn(queryClient, 'cancelQueries');
+      const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+      const refetchMock = vi.fn().mockResolvedValue({ data: undefined });
       const onRefreshRequested = vi.fn().mockResolvedValue(undefined);
 
       const linkedUpload = normalizeDocumentDetailResponse({
@@ -1200,6 +1202,22 @@ describe('DocumentDetailsDialog', () => {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
+        }
+        if (url === '/api/weaviate/documents/doc-upload-linked/source-files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              provider: 'abc_literature',
+              reference_id: '55',
+              reference_curie: 'AGRKB:101000000055784',
+              main_status: 'ready',
+              not_shown_count: 0,
+              duplicate_copies_count: 0,
+              check_version: 'v1',
+              existing_document_id: null,
+              files: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
         }
         if (url.startsWith('/api/weaviate/pdf-jobs?') && method === 'GET') {
           return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
@@ -1266,9 +1284,361 @@ describe('DocumentDetailsDialog', () => {
         });
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-workspace'] });
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-session-list'] });
+        expect(cancelSpy).toHaveBeenCalledWith({ queryKey: ['paper-source-files', 'doc-upload-linked'] });
+        expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['paper-source-files', 'doc-upload-linked'] });
       } finally {
         invalidateSpy.mockRestore();
+        cancelSpy.mockRestore();
+        removeSpy.mockRestore();
       }
+    });
+
+    it('lists ABC supplements on a curator-linked uploaded PDF and warns on unlink when ABC supplements are attached', async () => {
+      const user = userEvent.setup();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+      const linkedWithSupplements = normalizeDocumentDetailResponse({
+        document_id: 'doc-linked-supps',
+        job_id: null,
+        user_id: 5,
+        filename: 'private-upload.pdf',
+        title: 'Private Upload Study',
+        status: 'COMPLETED',
+        upload_timestamp: '2026-12-01T00:00:00Z',
+        processing_started_at: null,
+        processing_completed_at: null,
+        file_size_bytes: 2048,
+        weaviate_tenant: 'tenant-user-1',
+        chunk_count: 14,
+        ready_file_count: 2,
+        error_message: null,
+        source_provenance: null,
+        reference_link: {
+          provider: 'abc_literature',
+          reference_curie: 'AGRKB:101000000055784',
+          reference_source: 'curator_link',
+          reference_title: 'Canonical ABC Paper Title',
+          external_ids: { pmid: '23970418' },
+          linked_at: '2026-12-03T12:00:00Z',
+          provider_supplement_count: 1,
+        },
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/weaviate/documents/source-provider' && method === 'GET') {
+          return new Response(JSON.stringify(abcProviderConfig), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/pdf-viewer/documents/doc-linked-supps/files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-linked-supps',
+              files: [
+                {
+                  file_id: 'file-main',
+                  role: 'main',
+                  display_name: 'private-upload.pdf',
+                  display_mode: 'local_pdf',
+                  status: 'ready',
+                  tab_order: 0,
+                  page_count: 8,
+                  content_url: '/api/pdf-viewer/documents/doc-linked-supps/files/file-main/content',
+                  download_url: '/api/weaviate/documents/doc-linked-supps/files/file-main/download',
+                  text_url: null,
+                },
+                {
+                  file_id: 'file-supp-1',
+                  role: 'supplement',
+                  display_name: 'Table_S1.xlsx',
+                  display_mode: 'text',
+                  status: 'ready',
+                  tab_order: 1,
+                  page_count: null,
+                  content_url: null,
+                  download_url: '/api/weaviate/documents/doc-linked-supps/files/file-supp-1/download',
+                  text_url: '/api/pdf-viewer/documents/doc-linked-supps/files/file-supp-1/text',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/weaviate/documents/doc-linked-supps/source-files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              provider: 'abc_literature',
+              reference_id: '55',
+              reference_curie: 'AGRKB:101000000055784',
+              main_status: 'ready',
+              not_shown_count: 0,
+              duplicate_copies_count: 0,
+              check_version: 'v1',
+              existing_document_id: null,
+              files: [
+                {
+                  provider_file_id: '20',
+                  converted_text_id: '21',
+                  display_name: 'Table_S1.xlsx',
+                  file_role: 'supplement',
+                  md5: 'aaaa',
+                  converted_md5: 'bbbb',
+                  format: 'xlsx',
+                  category: 'convertible',
+                  status: 'ready',
+                  in_this_paper: true,
+                  tickable: false,
+                  not_tickable_reason: 'already_in_paper',
+                  last_provider_observation: null,
+                  check: {
+                    status: 'passed',
+                    reason: null,
+                    measured_value: null,
+                    limit_value: null,
+                    few_characters_count: null,
+                  },
+                },
+                {
+                  provider_file_id: '30',
+                  converted_text_id: '31',
+                  display_name: 'Table_S2.xlsx',
+                  file_role: 'supplement',
+                  md5: 'cccc',
+                  converted_md5: 'dddd',
+                  format: 'xlsx',
+                  category: 'convertible',
+                  status: 'ready',
+                  in_this_paper: false,
+                  tickable: true,
+                  not_tickable_reason: null,
+                  last_provider_observation: null,
+                  check: {
+                    status: 'passed',
+                    reason: null,
+                    measured_value: null,
+                    limit_value: null,
+                    few_characters_count: null,
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?') && method === 'GET') {
+          return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/weaviate/documents/doc-linked-supps/reference' && method === 'DELETE') {
+          return new Response(
+            JSON.stringify({
+              status: 'unlinked',
+              message: "Removed this paper's link to AGRKB:101000000055784.",
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const refetchMock = vi.fn().mockResolvedValue({ data: linkedWithSupplements });
+      useDocumentMock.mockReturnValue({
+        data: linkedWithSupplements,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: refetchMock,
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DocumentDetailsDialog
+            open
+            documentId="doc-linked-supps"
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      // Files section lists ABC supplements for the curator-linked uploaded PDF.
+      const filesSection = screen.getByTestId('document-details-files-section');
+      expect(await within(filesSection).findByText('Also in ABC Literature')).toBeInTheDocument();
+      expect(await within(filesSection).findByRole('checkbox', { name: 'Table_S2.xlsx' })).toBeInTheDocument();
+
+      // Unlink shows the explicit warning about attached ABC supplements and does NOT block unlink.
+      const sourceSection = screen.getByTestId('document-details-source-section');
+      await user.click(await within(sourceSection).findByRole('button', { name: 'Unlink' }));
+      const unlinkDialog = await screen.findByRole('dialog', { name: 'Unlink this paper?' });
+      expect(within(unlinkDialog).getByTestId('unlink-provider-supplements-warning')).toHaveTextContent(
+        '1 supplemental file from ABC Literature is attached to this paper. It will stay on this paper after unlinking unless you remove it manually.',
+      );
+      await user.click(within(unlinkDialog).getByRole('button', { name: 'Unlink this paper' }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Unlink this paper?' })).not.toBeInTheDocument();
+      });
+    });
+
+    it('scopes source-files cache by reference CURIE so relinking never shows the previous reference files', async () => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      let resolveSecondListing!: (response: Response) => void;
+      let listingCalls = 0;
+
+      const makeLinkedDoc = (curie: string) =>
+        normalizeDocumentDetailResponse({
+          document_id: 'doc-relink-scope',
+          job_id: null,
+          user_id: 5,
+          filename: 'upload.pdf',
+          title: 'Relink Test Paper',
+          status: 'COMPLETED',
+          upload_timestamp: '2026-12-01T00:00:00Z',
+          processing_started_at: null,
+          processing_completed_at: null,
+          file_size_bytes: 2048,
+          weaviate_tenant: 'tenant-user-1',
+          chunk_count: 8,
+          ready_file_count: 1,
+          error_message: null,
+          source_provenance: null,
+          reference_link: {
+            provider: 'abc_literature',
+            reference_curie: curie,
+            reference_source: 'curator_link',
+            reference_title: `Title for ${curie}`,
+            external_ids: null,
+            linked_at: '2026-12-03T12:00:00Z',
+            provider_supplement_count: 0,
+          },
+        });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/weaviate/documents/source-provider') {
+          return new Response(JSON.stringify(abcProviderConfig), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/pdf-viewer/documents/doc-relink-scope/files') {
+          return new Response(JSON.stringify({ document_id: 'doc-relink-scope', files: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?')) {
+          return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/weaviate/documents/doc-relink-scope/source-files') {
+          listingCalls += 1;
+          if (listingCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                provider: 'abc_literature',
+                reference_id: '101',
+                reference_curie: 'AGRKB:AAA',
+                main_status: 'ready',
+                not_shown_count: 0,
+                duplicate_copies_count: 0,
+                check_version: 'v1',
+                existing_document_id: null,
+                files: [
+                  {
+                    provider_file_id: '20',
+                    converted_text_id: '21',
+                    display_name: 'Old_Ref_A_Table.xlsx',
+                    file_role: 'supplement',
+                    md5: 'aaaa',
+                    converted_md5: 'bbbb',
+                    format: 'xlsx',
+                    category: 'convertible',
+                    status: 'ready',
+                    in_this_paper: false,
+                    tickable: true,
+                    not_tickable_reason: null,
+                    last_provider_observation: null,
+                    check: {
+                      status: 'passed',
+                      reason: null,
+                      measured_value: null,
+                      limit_value: null,
+                      few_characters_count: null,
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return await new Promise<Response>((resolve) => {
+            resolveSecondListing = resolve;
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const docA = makeLinkedDoc('AGRKB:AAA');
+      const docB = makeLinkedDoc('AGRKB:BBB');
+      useDocumentMock.mockReturnValue({
+        data: docA,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn().mockResolvedValue({ data: docA }),
+      });
+
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <DocumentDetailsDialog open documentId="doc-relink-scope" onClose={vi.fn()} />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText('Old_Ref_A_Table.xlsx')).toBeInTheDocument();
+
+      // Simulate relinking in another tab to AGRKB:BBB while Details re-renders with updated metadata.
+      useDocumentMock.mockReturnValue({
+        data: docB,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn().mockResolvedValue({ data: docB }),
+      });
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <DocumentDetailsDialog open documentId="doc-relink-scope" onClose={vi.fn()} />
+        </QueryClientProvider>,
+      );
+
+      // Must show loading for AGRKB:BBB, NOT Old_Ref_A_Table.xlsx from AGRKB:AAA's cache.
+      expect(await screen.findByText("Checking ABC Literature for this paper's files...")).toBeInTheDocument();
+      expect(screen.queryByText('Old_Ref_A_Table.xlsx')).not.toBeInTheDocument();
+
+      resolveSecondListing(
+        new Response(
+          JSON.stringify({
+            provider: 'abc_literature',
+            reference_id: '202',
+            reference_curie: 'AGRKB:BBB',
+            main_status: 'ready',
+            not_shown_count: 0,
+            duplicate_copies_count: 0,
+            check_version: 'v1',
+            existing_document_id: null,
+            files: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      expect(await screen.findByText('ABC Literature has no other files for this paper.')).toBeInTheDocument();
     });
 
     it('uses neutral Reference label when referenceLink.provider does not match the active provider config', async () => {

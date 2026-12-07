@@ -21,6 +21,9 @@ export const NOT_TICKABLE_REASON_CODES = [
   // P6f (agreed with b-p6f 23 Nov): the provider's main file is not the paper's stored
   // main. The per-paper listing never offers a main for adding.
   'main_differs_from_paper',
+  // Curator-linked local upload: the curator's uploaded PDF stays private as the paper's
+  // main file rather than swapping in the provider's main PDF.
+  'main_is_uploaded_pdf',
   // Card 36's `pdf_supplement_not_supported_yet` was retired from listings after P7c2
   // (ALL-1738 item 1); it remains only in historical job-entry outcomes (`supplementProgress.ts`).
   'paper_not_importable',

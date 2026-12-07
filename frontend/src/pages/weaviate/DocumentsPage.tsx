@@ -9,6 +9,10 @@ import type {
   DocumentSortModel,
 } from '@/features/documents/documentTableTypes';
 import {
+  paperSourceFilesQueryKey,
+  paperUploadOptionsQueryKey,
+} from '@/components/weaviate/DocumentFilesSection';
+import {
   fetchDocumentList,
   markDocumentsListRefreshHandled,
   subscribeDocumentReferenceChanged,
@@ -200,6 +204,14 @@ const DocumentsPage: React.FC = () => {
         queryKey: ['document', changedDocumentId],
         refetchType: 'inactive',
       });
+      void queryClient.invalidateQueries({
+        queryKey: paperUploadOptionsQueryKey(changedDocumentId),
+      });
+      void queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) });
+        });
       void handleRefresh();
     });
     return () => {

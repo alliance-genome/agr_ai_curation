@@ -232,6 +232,8 @@ def _session_document_ref(
 ) -> CurationSessionDocumentRef:
     """The session's document with its files, as the viewer's files route lists them."""
 
+    from src.lib.curation_workspace.document_reference import provider_supplement_count
+
     document = _require_session_document(document)
     include_curator_link = _curator_link_visible_to_viewer(document, viewer_user_id)
     base_ref = _document_ref(document, include_curator_link=include_curator_link)
@@ -243,6 +245,9 @@ def _session_document_ref(
             getattr(reference_link, "reference_title", None)
             if base_ref.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
             else None
+        ),
+        provider_supplement_count=(
+            provider_supplement_count(document) if include_curator_link else 0
         ),
     )
 

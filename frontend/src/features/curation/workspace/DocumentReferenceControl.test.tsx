@@ -6,6 +6,7 @@ import type { CurationDocumentRef } from '@/features/curation/types'
 import { ApiHttpError, type DocumentSourceProviderMetadata } from '@/services/weaviate'
 import DocumentReferenceControl, {
   type DocumentReferenceActions,
+  type DocumentReferenceTarget,
 } from './DocumentReferenceControl'
 
 const presentation: DocumentSourceProviderMetadata = {
@@ -15,7 +16,9 @@ const presentation: DocumentSourceProviderMetadata = {
   identifierExamples: ['PMID:123'],
 }
 
-function document(overrides: Partial<CurationDocumentRef> = {}): CurationDocumentRef {
+function document(
+  overrides: Partial<CurationDocumentRef & DocumentReferenceTarget> = {},
+): CurationDocumentRef & DocumentReferenceTarget {
   return { document_id: 'doc-1', title: 'My uploaded paper', filename: 'upload.pdf', ...overrides }
 }
 
@@ -26,7 +29,7 @@ const mockActions = {
 }
 
 function renderControl(
-  overrides: Partial<CurationDocumentRef> = {},
+  overrides: Partial<CurationDocumentRef & DocumentReferenceTarget> = {},
   importEnabled = true,
   extraProps: {
     actions?: DocumentReferenceActions
@@ -202,10 +205,116 @@ describe('DocumentReferenceControl', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
     expect(mockActions.unlink).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('unlink-provider-supplements-warning')).not.toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink this paper' }))
 
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
     expect(mockActions.unlink).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a warning and still allows unlinking when provider supplements are attached', async () => {
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl({
+      reference_curie: 'SOURCE:2',
+      reference_source: 'curator_link',
+      provider_supplement_count: 1,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '1 supplemental file from Fixture Source is attached to this paper. It will stay on this paper after unlinking unless you remove it manually.',
+    )
+
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(mockActions.unlink).toHaveBeenCalledTimes(1)
+  })
+
+  it('pluralizes the unlink warning when multiple provider supplements are attached', async () => {
+    renderControl({
+      reference_curie: 'SOURCE:2',
+      reference_source: 'curator_link',
+      provider_supplement_count: 3,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '3 supplemental files from Fixture Source are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.',
+    )
+  })
+
+  it('refreshes provider supplement count on opening the unlink dialog so stale 0 still shows the warning', async () => {
+    let resolveRefresh!: (count: number) => void
+    const refreshProviderSupplementCount = vi.fn(
+      () => new Promise<number>((resolve) => { resolveRefresh = resolve }),
+    )
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl(
+      {
+        reference_curie: 'SOURCE:2',
+        reference_source: 'curator_link',
+        provider_supplement_count: 0,
+      },
+      true,
+      {
+        actions: {
+          ...mockActions,
+          refreshProviderSupplementCount,
+        },
+      },
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    expect(await screen.findByText('Checking attached supplemental files...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeDisabled()
+
+    resolveRefresh(2)
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '2 supplemental files from Fixture Source are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.',
+    )
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a non-blocking fallback warning if checking attached supplements fails when opening unlink', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockRejectedValue(new Error('network blip'))
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl(
+      {
+        reference_curie: 'SOURCE:2',
+        reference_source: 'curator_link',
+        provider_supplement_count: 0,
+      },
+      true,
+      {
+        actions: {
+          ...mockActions,
+          refreshProviderSupplementCount,
+        },
+      },
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      'Could not verify whether supplemental files from Fixture Source are attached. Any attached supplemental files will stay on this paper after unlinking unless you remove them manually.',
+    )
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
   })
 
   it('locks the identifier during Find and links the identifier that was found', async () => {
@@ -499,5 +608,171 @@ describe('DocumentReferenceControl', () => {
       expect(screen.queryByRole('button', { name: 'Unlink' })).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: /Link/ })).not.toBeInTheDocument()
     })
+  })
+
+  it('updates an open unlink dialog warning when a newer supplement count arrives from the parent', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockResolvedValue(0)
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+    await waitFor(() => expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1))
+    expect(screen.queryByTestId('unlink-provider-supplements-warning')).not.toBeInTheDocument()
+
+    // While the confirmation stays open, a background supplement add finishes and updates the parent count.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(/1 supplemental file from Fixture Source is attached/i)
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
+  it('discards a late 0 count check after a newer parent count arrives while unlink dialog is open', async () => {
+    let resolveOpeningCheck!: (value: number) => void
+    const refreshProviderSupplementCount = vi.fn(
+      () => new Promise<number>((resolve) => { resolveOpeningCheck = resolve }),
+    )
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+    expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1)
+
+    // Before the opening GET resolves, a background supplement add finishes and parent passes count 1.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByTestId('unlink-provider-supplements-warning')).toHaveTextContent(
+      /1 supplemental file from Fixture Source is attached/i,
+    )
+
+    // Now the stale opening GET resolves with 0; it must NOT hide the warning.
+    resolveOpeningCheck(0)
+    await waitFor(() => {
+      expect(screen.getByTestId('unlink-provider-supplements-warning')).toHaveTextContent(
+        /1 supplemental file from Fixture Source is attached/i,
+      )
+    })
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
+  it('shows the non-blocking warning and keeps unlink enabled when the opening count check is discarded (undefined)', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockResolvedValue(undefined)
+    render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      /Could not verify whether supplemental files from Fixture Source are attached/i,
+    )
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
+  it('dismisses an open unlink confirmation if the document is relinked to another reference', async () => {
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:A',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={mockActions}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    expect(await screen.findByText('Unlink this paper?')).toBeInTheDocument()
+
+    // Another tab or opening refresh reports the document is now linked to SOURCE:B.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:B',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={mockActions}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+    })
+    expect(screen.getByText('Fixture Source: SOURCE:B')).toBeInTheDocument()
+    expect(mockActions.unlink).not.toHaveBeenCalled()
   })
 })

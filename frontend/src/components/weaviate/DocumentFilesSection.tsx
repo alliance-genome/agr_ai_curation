@@ -107,7 +107,15 @@ import {
 
 /** Query keys, shared with the dialog's "Refresh details". */
 export const paperFilesQueryKey = (documentId: string) => ['paper-files', documentId] as const
-export const paperSourceFilesQueryKey = (documentId: string) => ['paper-source-files', documentId] as const
+export const paperSourceFilesQueryKey = (
+  documentId: string,
+  provider?: string | null,
+  referenceKey?: string | null,
+) => (
+  provider !== undefined || referenceKey !== undefined
+    ? (['paper-source-files', documentId, provider ?? null, referenceKey ?? null] as const)
+    : (['paper-source-files', documentId] as const)
+)
 export const paperActiveJobsQueryKey = (documentId: string) => ['paper-active-jobs', documentId] as const
 export const documentSourceProviderConfigQueryKey = () =>
   ['document-source-provider-configuration'] as const
@@ -379,10 +387,12 @@ export interface DocumentFilesSectionProps {
   documentId: string
   /** Optional display title/filename for dialog context when uploading supplemental files. */
   documentTitle?: string | null
-  /** The provider's display label when the paper was imported from one; null for an upload. */
+  /** The provider's display label when the paper is imported from or linked to one; null otherwise. */
   providerLabel: string | null
   /** The provider's short label when configured (e.g. `providerMetadata.shortLabel`); falls back to `providerLabel`. */
   providerShortLabel?: string | null
+  /** Optional reference identifier (e.g. CURIE) to reset provider listing state if a paper is re-linked. */
+  providerReferenceKey?: string | null
   /** Optional override for the server's configured provider short label on uploaded papers (Card 34). */
   configuredProviderShortLabel?: string | null
   /** The paper's processing status; Library Add fails closed unless explicitly `completed`. */
@@ -1162,6 +1172,7 @@ function ProviderFilesPart({
   documentId,
   provider,
   providerShortLabel,
+  providerReferenceKey,
   processingStatus,
   open,
   onFilesChanged,
@@ -1176,6 +1187,7 @@ function ProviderFilesPart({
   documentId: string
   provider: string
   providerShortLabel?: string | null
+  providerReferenceKey?: string | null
   processingStatus: string | null
   open: boolean
   onFilesChanged?: () => void
@@ -1261,7 +1273,7 @@ function ProviderFilesPart({
   }, [removalResetSeq])
 
   const listingQuery = useQuery({
-    queryKey: paperSourceFilesQueryKey(documentId),
+    queryKey: paperSourceFilesQueryKey(documentId, provider, providerReferenceKey),
     queryFn: ({ signal }) => fetchPaperSourceFiles(documentId, signal),
     enabled: open,
     retry: false,
@@ -2032,6 +2044,7 @@ export default function DocumentFilesSection({
   documentTitle,
   providerLabel,
   providerShortLabel,
+  providerReferenceKey,
   configuredProviderShortLabel,
   processingStatus,
   open,
@@ -2259,6 +2272,7 @@ export default function DocumentFilesSection({
         queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
         queryClient.invalidateQueries({ queryKey: ['documents'] }),
         queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
+        queryClient.invalidateQueries({ queryKey: ['curation-workspace'], refetchType: 'none' }),
       ])
     },
     [queryClient],
@@ -2335,6 +2349,7 @@ export default function DocumentFilesSection({
         queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
         queryClient.invalidateQueries({ queryKey: ['documents'] }),
         queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
+        queryClient.invalidateQueries({ queryKey: ['curation-workspace'], refetchType: 'none' }),
       ]).then(() => {
         dispatchDocumentsListInvalidated(notifyFilesChanged)
       })
@@ -2817,10 +2832,11 @@ export default function DocumentFilesSection({
         ) : null}
         {providerLabel ? (
           <ProviderFilesPart
-            key={documentId}
+            key={`${documentId}:${providerReferenceKey ?? ''}`}
             documentId={documentId}
             provider={providerLabel}
             providerShortLabel={providerShortLabel}
+            providerReferenceKey={providerReferenceKey}
             processingStatus={processingStatus}
             open={open}
             onFilesChanged={onFilesChanged}

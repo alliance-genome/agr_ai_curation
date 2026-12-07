@@ -88,10 +88,10 @@ function sentenceLead(provider: string): string {
     : provider
 }
 
-/** Approved Card 34 line for papers not imported from the configured document-source provider. */
+/** Approved line for papers neither imported from nor linked to the configured document-source provider. */
 export function uploadedPaperFilesText(provider?: string | null): string {
   const label = nonEmptyLabel(provider) ?? DEFAULT_PROVIDER_LABEL
-  return `Files from ${label} can be added only to papers imported from ${label}.`
+  return `Files from ${label} can be added only to papers imported from or linked to ${label}.`
 }
 
 /**
@@ -108,6 +108,7 @@ export const NOT_TICKABLE_REASON_TEXT: Record<NotTickableReasonCode, ProviderTex
   already_in_paper: () => 'Already in this paper',
   main_differs_from_paper: (provider) =>
     `${provider} now has a different main file for this paper than the one in the Library`,
+  main_is_uploaded_pdf: () => 'This paper uses your uploaded PDF as its main file',
   paper_not_importable: (provider) => `This paper cannot be imported from ${provider}`,
   paper_already_in_library: () => 'You already have this paper in the Library',
 }

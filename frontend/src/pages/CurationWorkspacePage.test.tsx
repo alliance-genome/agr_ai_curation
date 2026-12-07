@@ -1786,6 +1786,368 @@ describe('CurationWorkspacePage', () => {
     }
   })
 
+  it('dismisses unlink confirmation and updates the displayed reference if fresh workspace fetch shows a relink', async () => {
+    const workspaceA = buildWorkspace()
+    workspaceA.session = {
+      ...workspaceA.session,
+      document: {
+        ...workspaceA.session.document,
+        reference_curie: 'AGRKB:101000000000001',
+        reference_source: 'curator_link',
+        provider_supplement_count: 0,
+      },
+    }
+    const workspaceB = buildWorkspace()
+    workspaceB.session = {
+      ...workspaceB.session,
+      session_version: workspaceA.session.session_version + 1,
+      document: {
+        ...workspaceB.session.document,
+        reference_curie: 'AGRKB:101000000000002',
+        reference_source: 'curator_link',
+        provider_supplement_count: 1,
+      },
+    }
+
+    documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+      provider: 'fixture_source',
+      importEnabled: true,
+      presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+    })
+    serviceMocks.fetchCurationWorkspace
+      .mockResolvedValueOnce(workspaceA)
+      .mockResolvedValueOnce(workspaceB)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: workspaceA.session,
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+    expect(await screen.findByText('Fixture Source: AGRKB:101000000000001')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+
+    await waitFor(() => {
+      expect(screen.getByText('Fixture Source: AGRKB:101000000000002')).toBeInTheDocument()
+      expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+    })
+    expect(serviceMocks.unlinkDocumentReference).not.toHaveBeenCalled()
+  })
+
+  it('discards a late older-version unlink refresh after a newer cross-tab broadcast updates the reference', async () => {
+    const channels = new Set<FakeBroadcastChannel>()
+    class FakeBroadcastChannel {
+      readonly name: string
+      private listeners = new Set<(event: MessageEvent<unknown>) => void>()
+
+      constructor(name: string) {
+        this.name = name
+        channels.add(this)
+      }
+
+      addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.add(listener)
+        }
+      }
+
+      removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.delete(listener)
+        }
+      }
+
+      postMessage(data: unknown) {
+        for (const target of channels) {
+          if (target !== this && target.name === this.name) {
+            for (const listener of target.listeners) {
+              listener({ data } as MessageEvent<unknown>)
+            }
+          }
+        }
+      }
+
+      close() {
+        channels.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      const workspaceA = buildWorkspace()
+      workspaceA.session = {
+        ...workspaceA.session,
+        session_version: 1,
+        document: {
+          ...workspaceA.session.document,
+          reference_curie: 'AGRKB:101000000000001',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        },
+      }
+      const workspaceB = buildWorkspace()
+      workspaceB.session = {
+        ...workspaceB.session,
+        session_version: 3,
+        document: {
+          ...workspaceB.session.document,
+          reference_curie: 'AGRKB:101000000000002',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        },
+      }
+
+      let resolveOpeningFetch!: (value: typeof workspaceA) => void
+      const openingFetchPromise = new Promise<typeof workspaceA>((resolve) => {
+        resolveOpeningFetch = resolve
+      })
+
+      documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+        provider: 'fixture_source',
+        importEnabled: true,
+        presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+      })
+      serviceMocks.fetchCurationWorkspace
+        .mockResolvedValueOnce(workspaceA)
+        .mockReturnValueOnce(openingFetchPromise)
+        .mockResolvedValueOnce(workspaceB)
+      serviceMocks.updateCurationSession.mockResolvedValue({
+        session: workspaceA.session,
+        action_log_entry: null,
+      })
+
+      renderPage('/curation/session-1/candidate-pending')
+      expect(await screen.findByText('Fixture Source: AGRKB:101000000000001')).toBeInTheDocument()
+
+      // Open unlink (starts opening GET which stays pending at version 1).
+      fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+      await screen.findByText('Unlink this paper?')
+
+      // Meanwhile a cross-tab broadcast triggers a newer GET resolving B at version 3.
+      const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference')
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: workspaceA.session.document.document_id,
+        senderId: 'other-tab-id',
+      })
+      remoteChannel.close()
+
+      await waitFor(() => {
+        expect(screen.getByText('Fixture Source: AGRKB:101000000000002')).toBeInTheDocument()
+        expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+      })
+
+      // Now the older opening GET resolves with A at version 1; it must NOT restore A.
+      resolveOpeningFetch(workspaceA)
+      await waitFor(() => {
+        expect(screen.getByText('Fixture Source: AGRKB:101000000000002')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('Fixture Source: AGRKB:101000000000001')).not.toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('prefers a higher session_version over request order when broadcast and unlink refresh race', async () => {
+    const channels = new Set<FakeBroadcastChannel>()
+    class FakeBroadcastChannel {
+      readonly name: string
+      private listeners = new Set<(event: MessageEvent<unknown>) => void>()
+
+      constructor(name: string) {
+        this.name = name
+        channels.add(this)
+      }
+
+      addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.add(listener)
+        }
+      }
+
+      removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.delete(listener)
+        }
+      }
+
+      postMessage(data: unknown) {
+        for (const target of channels) {
+          if (target !== this && target.name === this.name) {
+            for (const listener of target.listeners) {
+              listener({ data } as MessageEvent<unknown>)
+            }
+          }
+        }
+      }
+
+      close() {
+        channels.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      const workspaceA = buildWorkspace()
+      workspaceA.session = {
+        ...workspaceA.session,
+        session_version: 1,
+        document: {
+          ...workspaceA.session.document,
+          reference_curie: 'AGRKB:101000000000001',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        },
+      }
+      const workspaceB = buildWorkspace()
+      workspaceB.session = {
+        ...workspaceB.session,
+        session_version: 2,
+        document: {
+          ...workspaceB.session.document,
+          reference_curie: 'AGRKB:101000000000002',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        },
+      }
+
+      let resolveBroadcastFetch!: (value: typeof workspaceB) => void
+      const broadcastFetchPromise = new Promise<typeof workspaceB>((resolve) => {
+        resolveBroadcastFetch = resolve
+      })
+
+      documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+        provider: 'fixture_source',
+        importEnabled: true,
+        presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+      })
+      serviceMocks.fetchCurationWorkspace
+        .mockResolvedValueOnce(workspaceA)
+        .mockReturnValueOnce(broadcastFetchPromise)
+        .mockResolvedValueOnce(workspaceA)
+      serviceMocks.updateCurationSession.mockResolvedValue({
+        session: workspaceA.session,
+        action_log_entry: null,
+      })
+
+      renderPage('/curation/session-1/candidate-pending')
+      expect(await screen.findByText('Fixture Source: AGRKB:101000000000001')).toBeInTheDocument()
+
+      // Broadcast starts first (seq 1) and stays pending while carrying newer version 2 (B).
+      const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference')
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: workspaceA.session.document.document_id,
+        senderId: 'other-tab-id',
+      })
+      remoteChannel.close()
+
+      // Unlink starts second (seq 2) and resolves first with older version 1 (A).
+      fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+      expect(await screen.findByText('Unlink this paper?')).toBeInTheDocument()
+      await waitFor(() => expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(3))
+
+      // Earlier-issued broadcast now resolves with newer version 2 (B); higher version MUST win and dismiss dialog.
+      resolveBroadcastFetch(workspaceB)
+      await waitFor(() => {
+        expect(screen.getByText('Fixture Source: AGRKB:101000000000002')).toBeInTheDocument()
+        expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('invalidates document details and clears source-file cache on cross-tab broadcast for any document', async () => {
+    const channels = new Set<FakeBroadcastChannel>()
+    class FakeBroadcastChannel {
+      readonly name: string
+      private listeners = new Set<(event: MessageEvent<unknown>) => void>()
+
+      constructor(name: string) {
+        this.name = name
+        channels.add(this)
+      }
+
+      addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.add(listener)
+        }
+      }
+
+      removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.delete(listener)
+        }
+      }
+
+      postMessage(data: unknown) {
+        for (const target of channels) {
+          if (target !== this && target.name === this.name) {
+            for (const listener of target.listeners) {
+              listener({ data } as MessageEvent<unknown>)
+            }
+          }
+        }
+      }
+
+      close() {
+        channels.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      const workspace = buildWorkspace()
+      documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+        provider: 'fixture_source',
+        importEnabled: true,
+        presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+      })
+      serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+      serviceMocks.updateCurationSession.mockResolvedValue({
+        session: workspace.session,
+        action_log_entry: null,
+      })
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: false,
+            gcTime: Infinity,
+          },
+        },
+      })
+      const otherDocId = 'doc-viewed-in-library'
+      queryClient.setQueryData(['document', otherDocId], { id: otherDocId })
+      queryClient.setQueryData(['paper-source-files', otherDocId, 'Fixture Source', 'AGRKB:OLD'], {
+        files: [{ provider_file_id: 'old-file' }],
+      })
+      queryClient.setQueryData(['paper-upload-options', otherDocId], { can_upload: true })
+
+      renderPage('/curation/session-1/candidate-pending', queryClient)
+      expect(await screen.findByText('Not linked to Fixture Source')).toBeInTheDocument()
+
+      const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference')
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: otherDocId,
+        senderId: 'other-tab-id',
+      })
+      remoteChannel.close()
+
+      await waitFor(() => {
+        expect(
+          queryClient.getQueryData(['paper-source-files', otherDocId, 'Fixture Source', 'AGRKB:OLD']),
+        ).toBeUndefined()
+      })
+      expect(queryClient.getQueryState(['document', otherDocId])?.isInvalidated).toBe(true)
+      expect(queryClient.getQueryState(['paper-upload-options', otherDocId])?.isInvalidated).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('surfaces a warning when cross-tab reference sync fails and clears it on a subsequent successful sync', async () => {
     const channels = new Set<FakeBroadcastChannel>()
     class FakeBroadcastChannel {

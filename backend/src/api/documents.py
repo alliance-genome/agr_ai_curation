@@ -2357,7 +2357,7 @@ async def list_document_source_files_for_paper(
     document_id: str = Path(..., description="Document ID"),
     user: dict[str, Any] = get_auth_dependency(),
 ):
-    """List an imported paper's provider files; files already in the paper are marked."""
+    """List an imported or curator-linked paper's provider files; files already in the paper are marked."""
     from ..lib.document_sources.file_listing_service import list_files_for_paper
 
     if not external_document_source_import_enabled():

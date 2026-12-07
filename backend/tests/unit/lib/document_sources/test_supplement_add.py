@@ -107,8 +107,11 @@ def storage(monkeypatch):
 
     monkeypatch.setattr(ingestion, "_save_source_markdown", save_markdown)
     monkeypatch.setattr(ingestion, "_save_processed_json", save_json)
-    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None):
+    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None, *, expected_curator_link=None):
         record.inserted.extend(rows)
+        if not hasattr(record, "expected_curator_links"):
+            record.expected_curator_links = []
+        record.expected_curator_links.append(expected_curator_link)
         return {}
 
     monkeypatch.setattr(supplement_add, "_insert_rows", _fake_insert)
@@ -3594,3 +3597,211 @@ async def test_supplement_add_job_routes_validator_unavailable_to_operational_fa
     assert report.call_args.kwargs["context"] == {
         "exception_type": "DocumentSourceMarkdownValidatorUnavailable"
     }
+
+
+@pytest.mark.asyncio
+async def test_curator_linked_upload_pulls_abc_supplements_enforcing_caps_access_and_keeping_local_main(
+    monkeypatch, storage,
+):
+    """Curator-linked uploaded PDFs can pull authorized ABC supplements while keeping
+    their local PDF private as the main file and enforcing paper text/file caps."""
+    from src.schemas.curation_workspace import CurationDocumentReferenceSource
+
+    rows = [
+        _abc_show_all_main_pdf(10, "WB"),
+        *_pair(20, "WB", content=GOOD["21"]),
+        *_pair(40, "FB", content=GOOD["41"]),
+    ]
+    client, provider = _provider(rows, GOOD)
+
+    monkeypatch.setattr(
+        file_listing_service,
+        "_paper_lookup",
+        lambda *_: file_listing_service._PaperSource(
+            provider="abc_literature",
+            reference_id=None,
+            reference_curie="AGRKB:101",
+            file_ids=(),
+            provider_observations={},
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            file_count=1,
+            ready_text_bytes=100,
+            source_provider="abc_literature",
+            source_provider_reference_id=None,
+            source_provider_reference_curie="AGRKB:101",
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+
+    main_choice = ChosenFile(provider_file_id="10", md5="md5-10", converted_md5="deadbeef" * 4)
+    result = await _add(provider, [main_choice, _chosen(20), _chosen(40)])
+    outcomes = _by_id(result)
+    assert outcomes["10"].outcome == "left_out"
+    assert outcomes["10"].reason_code is FileReason.FILE_NOT_TICKABLE
+    assert outcomes["20"].outcome == "added"
+    assert outcomes["40"].outcome == "left_out"
+    assert outcomes["40"].reason_code is FileReason.FILE_NOT_IN_REFERENCE
+    assert len(storage.inserted) == 1
+    assert storage.inserted[0].role == "supplement"
+    assert storage.inserted[0].source_provider_source_file_id == "20"
+    assert storage.inserted[0].source_access_group_ids == ["WB"]
+    assert storage.expected_curator_links == [("abc_literature", "AGRKB:101")]
+    assert all(name in ("show_reference", "show_referencefiles", "download_referencefile") for name, _ in client.calls)
+
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "50")
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            file_count=1,
+            ready_text_bytes=45,
+            source_provider="abc_literature",
+            source_provider_reference_id=None,
+            source_provider_reference_curie="AGRKB:101",
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+    cap_result = await _add(provider, [_chosen(20)])
+    assert _by_id(cap_result)["20"].outcome == "left_out"
+    assert _by_id(cap_result)["20"].reason_code is FileReason.PAPER_TEXT_LIMIT
+    assert _by_id(cap_result)["20"].limit_value == 50
+
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "2000000")
+    monkeypatch.setenv("DOCUMENT_MAX_FILES_PER_PAPER", "20")
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            file_count=20,
+            ready_text_bytes=100,
+            source_provider="abc_literature",
+            source_provider_reference_id=None,
+            source_provider_reference_curie="AGRKB:101",
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+    file_cap_result = await _add(provider, [_chosen(20)])
+    assert _by_id(file_cap_result)["20"].outcome == "left_out"
+    assert _by_id(file_cap_result)["20"].reason_code is FileReason.PAPER_FILE_LIMIT
+    assert _by_id(file_cap_result)["20"].limit_value == 20
+
+
+@pytest.mark.asyncio
+async def test_add_with_prebuilt_listing_for_curator_linked_paper_validates_curie_binding(
+    monkeypatch, storage,
+):
+    from src.lib.document_sources.file_listing import FileListing
+    from src.schemas.curation_workspace import CurationDocumentReferenceSource
+
+    rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB", content=GOOD["21"])]
+    _client, provider = _provider(rows, GOOD)
+    monkeypatch.setattr(
+        file_listing_service,
+        "_paper_lookup",
+        lambda *_: file_listing_service._PaperSource(
+            provider="abc_literature",
+            reference_id=None,
+            reference_curie="AGRKB:101",
+            file_ids=(),
+            provider_observations={},
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+    listing = await file_listing_service.list_files_for_paper(
+        DOCUMENT_ID, owner_user_id=7, provider=provider, context=CONTEXT,
+    )
+
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            source_provider="abc_literature",
+            source_provider_reference_id=None,
+            source_provider_reference_curie="AGRKB:101",
+            reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+        ),
+    )
+    result = await supplement_add.add_files_to_paper_with_listing(
+        DOCUMENT_ID, 7, CONTEXT, [_chosen(20)],
+        listing=listing, job_id=JOB_ID, provider=provider, weaviate_client=object(),
+        stage_checkpoint=AsyncMock(),
+    )
+    assert _by_id(result)["20"].outcome == "added"
+
+    wrong_curie_listing = FileListing(
+        provider="abc_literature",
+        reference_id="999",
+        reference_curie="AGRKB:999",
+        main_status="ready",
+        files=(),
+        not_shown_count=0,
+        duplicate_copies_count=0,
+        check_version="v",
+        existing_document_id=None,
+    )
+    with pytest.raises(file_listing_service.FileListingUnavailable) as bad_curie:
+        await supplement_add.add_files_to_paper_with_listing(
+            DOCUMENT_ID, 7, CONTEXT, [_chosen(20)],
+            listing=wrong_curie_listing, job_id=JOB_ID, provider=provider, weaviate_client=object(),
+            stage_checkpoint=AsyncMock(),
+        )
+    assert bad_curie.value.code == "paper_reference_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_add_files_to_paper_rejects_unlinked_first_snapshot_before_listing(monkeypatch, storage):
+    """If the initial paper snapshot is unlinked, reject immediately before calling list_files_for_paper
+    so a concurrent relink cannot bypass the locked expected_curator_link check."""
+    _, provider = _provider(ROWS, GOOD)
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            source_provider=None,
+            source_provider_reference_id=None,
+            source_provider_reference_curie=None,
+            reference_source=None,
+        ),
+    )
+    list_called = AsyncMock(side_effect=AssertionError("list_files_for_paper must not run for an unlinked snapshot"))
+    monkeypatch.setattr(file_listing_service, "list_files_for_paper", list_called)
+
+    with pytest.raises(file_listing_service.FileListingUnavailable) as exc:
+        await _add(provider, [_chosen(20)])
+
+    assert exc.value.code == "not_imported_from_provider"
+    list_called.assert_not_awaited()
+    assert storage.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_add_files_to_paper_reports_paper_reference_incomplete_when_provider_set_but_curie_missing(
+    monkeypatch, storage
+):
+    """Preserve paper_reference_incomplete when source_provider is present but CURIE is missing."""
+    _, provider = _provider(ROWS, GOOD)
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            source_provider="abc_literature",
+            source_provider_reference_id="101",
+            source_provider_reference_curie=None,
+            reference_source=None,
+        ),
+    )
+    list_called = AsyncMock(side_effect=AssertionError("list_files_for_paper must not run"))
+    monkeypatch.setattr(file_listing_service, "list_files_for_paper", list_called)
+
+    with pytest.raises(file_listing_service.FileListingUnavailable) as exc:
+        await _add(provider, [_chosen(20)])
+
+    assert exc.value.code == "paper_reference_incomplete"
+    list_called.assert_not_awaited()
+    assert storage.inserted == []

@@ -585,6 +585,11 @@ class CurationSessionDocumentRef(CurationDocumentRef):
         default=None,
         description="Title of the curator-linked literature reference, when linked",
     )
+    provider_supplement_count: int = Field(
+        default=0,
+        ge=0,
+        description="Count of live provider-sourced supplemental files attached to this paper",
+    )
 
 
 class CurationDateRange(CurationWorkspaceBaseModel):

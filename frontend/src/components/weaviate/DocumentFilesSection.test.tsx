@@ -1946,7 +1946,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     const first = renderSection({ providerLabel: null })
 
     await screen.findByRole('list', { name: 'Files in this paper' })
-    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from or linked to ABC.')).toBeInTheDocument()
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain(SOURCE_FILES_URL)
     expect(screen.queryByText(/Also in/)).not.toBeInTheDocument()
     first.unmount()
@@ -1960,7 +1960,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
       },
     })
     const second = renderSection({ providerLabel: null })
-    expect(await screen.findByText('Files from GA can be added only to papers imported from GA.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from GA can be added only to papers imported from or linked to GA.')).toBeInTheDocument()
     expect(screen.queryByText(/ABC/)).not.toBeInTheDocument()
     second.unmount()
 
@@ -1975,7 +1975,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     renderSection({ providerLabel: null })
     await screen.findByRole('list', { name: 'Files in this paper' })
     await waitFor(() => {
-      expect(screen.queryByText(/can be added only to papers imported from/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/can be added only to papers imported from or linked to/)).not.toBeInTheDocument()
     })
   })
 
@@ -1985,7 +1985,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     })
     renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
 
-    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from or linked to ABC.')).toBeInTheDocument()
   })
 
   it.each([
@@ -2213,6 +2213,26 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     expect(row).toHaveTextContent('Main paper')
     expect(row).toHaveTextContent('ABC Literature now has a different main file for this paper than the one in the Library')
     expect(row).not.toHaveTextContent(/Converted by/)
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  })
+
+  it('words the provider main paper as kept local upload on curator-linked papers without a checkbox', async () => {
+    const main = {
+      ...fileListingFixture.files[0],
+      in_this_paper: false,
+      tickable: false,
+      not_tickable_reason: 'main_is_uploaded_pdf',
+      converted_text_id: null,
+      converted_md5: null,
+    }
+    stubApi({ listing: { status: 200, payload: listingWith([main]) } })
+    renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+    const list = await screen.findByRole('list', { name: 'Files in ABC Literature not in this paper' })
+    const row = within(list).getByRole('listitem')
+    expect(row).toHaveTextContent('Main paper')
+    expect(row).toHaveTextContent('This paper uses your uploaded PDF as its main file')
+    expect(row).not.toHaveTextContent(/different main file/i)
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
   })
 

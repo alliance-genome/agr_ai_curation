@@ -93,6 +93,7 @@ from src.models.sql.pdf_document import (
     PDFDocument,
     PDFDocumentFile,
 )
+from src.schemas.curation_workspace import CurationDocumentReferenceSource
 
 PAPER_STATUS_COMPLETED = "completed"
 _T = TypeVar("_T")
@@ -171,6 +172,7 @@ class _PaperState:
     source_provider_reference_curie: str | None
     live_provider_file_ids: frozenset[str] = frozenset()
     removed_provider_file_ids: frozenset[str] = frozenset()
+    reference_source: CurationDocumentReferenceSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,14 +302,28 @@ async def add_files_to_paper(
     job that must commit ``completed`` in the same Postgres transaction as its ready files.
     """
 
-    from src.lib.document_sources.file_listing_service import list_files_for_paper
+    from src.lib.document_sources.file_listing_service import FileListingUnavailable, list_files_for_paper
 
     _validate_chosen_files(files)
     paper = await _prepare_paper_for_add(document_id, owner_user_id)
+    if not (paper.source_provider or "").strip():
+        raise FileListingUnavailable("not_imported_from_provider")
+    if not (paper.source_provider_reference_curie or "").strip():
+        raise FileListingUnavailable("paper_reference_incomplete")
+    if (
+        paper.reference_source is not CurationDocumentReferenceSource.CURATOR_LINK
+        and not paper.source_provider_reference_id
+    ):
+        raise FileListingUnavailable("paper_reference_incomplete")
     listing = await list_files_for_paper(
         document_id, owner_user_id=owner_user_id, provider=provider, context=request_context,
         caller_reports_download_outages=True,
     )
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        expected_curie = (paper.source_provider_reference_curie or "").strip().upper()
+        listed_curie = (listing.reference_curie or "").strip().upper()
+        if not expected_curie or listed_curie != expected_curie:
+            raise FileListingUnavailable("paper_reference_mismatch")
     return await _add_files_using_listing(
         document_id,
         owner_user_id,
@@ -344,21 +360,29 @@ def _validate_and_filter_prebuilt_listing(
 ) -> tuple[ListedFile, ...]:
     """Verify per-entry provider/reference bindings and caller authorization on a prebuilt listing."""
 
-    assert paper.source_provider_reference_id is not None
-    assert paper.source_provider_reference_curie is not None
     expected_ref_id = paper.source_provider_reference_id
     expected_ref_curie = paper.source_provider_reference_curie
+    assert expected_ref_curie is not None
+    expected_ref_curie_norm = expected_ref_curie.strip().upper()
+    if paper.reference_source is not CurationDocumentReferenceSource.CURATOR_LINK:
+        assert expected_ref_id is not None
 
     def _artifact_bound(artifact: object) -> bool:
         if not isinstance(artifact, SourceArtifact) or artifact.provider != provider_id:
             return False
         artifact_ref_id = (artifact.reference_id or "").strip() or None
         artifact_ref_curie = (artifact.reference_curie or "").strip() or None
+        if expected_ref_id is None:
+            # Curator-linked papers carry only a reference CURIE (never an internal
+            # provider reference_id), so require an explicit matching CURIE binding.
+            if artifact_ref_curie is None or artifact_ref_curie.upper() != expected_ref_curie_norm:
+                return False
+            return True
         if artifact_ref_id is None and artifact_ref_curie is None:
             return False
         if artifact_ref_id is not None and artifact_ref_id != expected_ref_id:
             return False
-        if artifact_ref_curie is not None and artifact_ref_curie != expected_ref_curie:
+        if artifact_ref_curie is not None and artifact_ref_curie.upper() != expected_ref_curie_norm:
             return False
         return True
 
@@ -442,12 +466,22 @@ async def add_files_to_paper_with_listing(
     if not token:
         raise FileListingUnavailable("document_source_curator_token_unavailable")
     paper = await _prepare_paper_for_add(document_id, owner_user_id)
-    if paper.source_provider != provider.provider_id:
+    paper_provider = (paper.source_provider or "").strip().lower()
+    if paper_provider != provider.provider_id.strip().lower():
         raise FileListingUnavailable("not_imported_from_provider")
-    if not paper.source_provider_reference_id or not paper.source_provider_reference_curie:
-        raise FileListingUnavailable("paper_reference_incomplete")
-    if listing.reference_id != paper.source_provider_reference_id:
-        raise FileListingUnavailable("paper_reference_mismatch")
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        if not paper.source_provider_reference_curie:
+            raise FileListingUnavailable("paper_reference_incomplete")
+        if (
+            (listing.reference_curie or "").strip().upper()
+            != paper.source_provider_reference_curie.strip().upper()
+        ):
+            raise FileListingUnavailable("paper_reference_mismatch")
+    else:
+        if not paper.source_provider_reference_id or not paper.source_provider_reference_curie:
+            raise FileListingUnavailable("paper_reference_incomplete")
+        if listing.reference_id != paper.source_provider_reference_id:
+            raise FileListingUnavailable("paper_reference_mismatch")
     authorized_files = _validate_and_filter_prebuilt_listing(
         listing,
         provider_id=provider.provider_id,
@@ -1171,8 +1205,16 @@ async def _write(
         ]
         copy_ids_by_file = {item.listed.provider_file_id: _listed_copy_ids(item.listed) for item in written}
         text_bytes_by_file = {item.listed.provider_file_id: item.prepared.text_bytes for item in written}
+        insert_kwargs: dict[str, Any] = {}
+        if getattr(paper, "reference_source", None) is CurationDocumentReferenceSource.CURATOR_LINK:
+            insert_kwargs["expected_curator_link"] = (
+                paper.source_provider or "",
+                paper.source_provider_reference_curie or "",
+            )
         skipped = await _finish_mutation(
-            asyncio.to_thread(_insert_rows, document_id, rows, copy_ids_by_file, text_bytes_by_file)
+            asyncio.to_thread(
+                _insert_rows, document_id, rows, copy_ids_by_file, text_bytes_by_file, **insert_kwargs,
+            )
         )
         if not isinstance(skipped, Mapping):
             raise TypeError("_insert_rows must return a mapping of skipped provider file ids")
@@ -1355,7 +1397,9 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
     from src.services.document_access import require_owned_document
 
     with SessionLocal() as session:
-        paper: PDFDocument = require_owned_document(session, document_id, owner_user_id)
+        paper: PDFDocument = require_owned_document(
+            session, document_id, owner_user_id, include_reference_link=True,
+        )
         subject = session.scalar(select(User.auth_sub).where(User.id == owner_user_id))
         if not subject:
             raise SupplementAddError("owner_without_subject")
@@ -1387,6 +1431,14 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
             for identifier in (row.source_provider_source_file_id, row.source_provider_pdf_artifact_id)
             if identifier
         )
+        from src.lib.document_sources.file_listing_service import resolve_paper_provider_reference
+
+        (
+            resolved_provider,
+            resolved_reference_id,
+            resolved_reference_curie,
+            resolved_reference_source,
+        ) = resolve_paper_provider_reference(paper)
         return _PaperState(
             owner_subject=subject,
             status=paper.status,
@@ -1394,11 +1446,12 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
             ready_text_bytes=ready_bytes,
             next_tab_order=max((row.tab_order for row in paper.files), default=-1) + 1,
             leftovers=leftovers,
-            source_provider=paper.source_provider,
-            source_provider_reference_id=paper.source_provider_reference_id,
-            source_provider_reference_curie=paper.source_provider_reference_curie,
+            source_provider=resolved_provider,
+            source_provider_reference_id=resolved_reference_id,
+            source_provider_reference_curie=resolved_reference_curie,
             live_provider_file_ids=live_provider_file_ids,
             removed_provider_file_ids=removed_provider_file_ids,
+            reference_source=resolved_reference_source,
         )
 
 
@@ -1419,19 +1472,39 @@ def _insert_rows(
     rows: list[PDFDocumentFile],
     copy_ids_by_file: Mapping[str, tuple[str, ...]] | None = None,
     text_bytes_by_file: Mapping[str, int] | None = None,
+    *,
+    expected_curator_link: tuple[str, str] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import FileRangeMissingError
+    from src.lib.document_sources.file_listing_service import FileListingUnavailable
     from src.lib.openai_agents.config import (
         get_document_max_files_per_paper,
         get_document_paper_max_text_bytes,
     )
     from src.models.sql.database import SessionLocal
+    from src.models.sql.pdf_document import DocumentReferenceLink
 
     max_files = get_document_max_files_per_paper()
     max_text_bytes = get_document_paper_max_text_bytes()
     with SessionLocal() as session, session.begin():
-        # Serialize with other writers of the paper's files (range reservation locks it too).
+        # Serialize with other writers of the paper's files and curator reference link
+        # mutations (which also lock PDFDocument FOR UPDATE).
         session.execute(select(PDFDocument.id).where(PDFDocument.id == document_id).with_for_update())
+        if expected_curator_link is not None:
+            expected_provider, expected_curie = expected_curator_link
+            current_link = session.execute(
+                select(DocumentReferenceLink).where(DocumentReferenceLink.document_id == document_id)
+            ).scalar_one_or_none()
+            if (
+                current_link is None
+                or (current_link.provider or "").strip().lower() != expected_provider.strip().lower()
+            ):
+                raise FileListingUnavailable("not_imported_from_provider")
+            if (
+                not expected_curie.strip()
+                or (current_link.reference_curie or "").strip().upper() != expected_curie.strip().upper()
+            ):
+                raise FileListingUnavailable("paper_reference_mismatch")
         existing = session.execute(
             select(
                 PDFDocumentFile.id,

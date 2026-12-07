@@ -89,6 +89,10 @@ import { resolveHydratedCandidateId } from '@/features/curation/workspace/useSes
 import DocumentReferenceControl, {
   type DocumentReferenceActions,
 } from '@/features/curation/workspace/DocumentReferenceControl'
+import {
+  paperSourceFilesQueryKey,
+  paperUploadOptionsQueryKey,
+} from '@/components/weaviate/DocumentFilesSection'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
 import WorkspaceNoticeStrip, {
   type WorkspaceNoticeItem,
@@ -757,11 +761,117 @@ function CurationWorkspacePageContent({
     await refreshWorkspace(activeCandidateId)
   }, [autosave, activeCandidateId, refreshWorkspace])
 
+  const referenceSyncSeqRef = useRef(0)
+  const appliedReferenceSyncSeqRef = useRef(0)
+  const latestSessionRef = useRef({
+    sessionId: workspace.session.session_id,
+    version: workspace.session.session_version,
+  })
+  if (latestSessionRef.current.sessionId !== workspace.session.session_id) {
+    latestSessionRef.current = {
+      sessionId: workspace.session.session_id,
+      version: workspace.session.session_version,
+    }
+    appliedReferenceSyncSeqRef.current = referenceSyncSeqRef.current
+  } else {
+    latestSessionRef.current.version = Math.max(
+      latestSessionRef.current.version,
+      workspace.session.session_version,
+    )
+  }
+
+  const isStaleReferenceSnapshot = useCallback((
+    requestSessionId: string,
+    seq: number,
+    refreshedVersion: number,
+  ): boolean => {
+    if (latestSessionRef.current.sessionId !== requestSessionId) {
+      return true
+    }
+    if (refreshedVersion < latestSessionRef.current.version) {
+      return true
+    }
+    if (refreshedVersion > latestSessionRef.current.version) {
+      return false
+    }
+    return seq < appliedReferenceSyncSeqRef.current
+  }, [])
+
+  const recordAppliedReferenceSnapshot = useCallback((seq: number, refreshedVersion: number) => {
+    if (refreshedVersion > latestSessionRef.current.version) {
+      latestSessionRef.current.version = refreshedVersion
+      appliedReferenceSyncSeqRef.current = seq
+    } else {
+      appliedReferenceSyncSeqRef.current = Math.max(appliedReferenceSyncSeqRef.current, seq)
+    }
+  }, [])
+
   const documentReferenceActions = useMemo<DocumentReferenceActions>(() => ({
     find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
     link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
     unlink: () => unlinkDocumentReference(workspace.session.session_id),
-  }), [workspace.session.session_id])
+    refreshProviderSupplementCount: async () => {
+      const requestSessionId = workspace.session.session_id
+      const seq = ++referenceSyncSeqRef.current
+      const refreshed = await fetchCurationWorkspace(requestSessionId)
+      if (isStaleReferenceSnapshot(requestSessionId, seq, refreshed.session.session_version)) {
+        return undefined
+      }
+      recordAppliedReferenceSnapshot(seq, refreshed.session.session_version)
+      const refreshedDoc = refreshed.session.document
+      const freshCount = refreshedDoc.provider_supplement_count ?? 0
+      // Merge refreshed document reference fields + supplement count and monotonic session_version
+      // so in-flight drafts are preserved while any relink/unlink made elsewhere is reflected before confirming.
+      setWorkspace((current) => {
+        if (refreshed.session.session_version < current.session.session_version) {
+          return current
+        }
+        return {
+          ...current,
+          session: {
+            ...current.session,
+            session_version: Math.max(
+              current.session.session_version,
+              refreshed.session.session_version,
+            ),
+            document: {
+              ...current.session.document,
+              pmid: refreshedDoc.pmid,
+              doi: refreshedDoc.doi,
+              citation_label: refreshedDoc.citation_label,
+              reference_curie: refreshedDoc.reference_curie,
+              reference_source: refreshedDoc.reference_source,
+              reference_title: refreshedDoc.reference_title,
+              provider_supplement_count: freshCount,
+            },
+          },
+        }
+      })
+      if (
+        (refreshedDoc.reference_curie ?? null) !== (workspaceDocument.reference_curie ?? null)
+        || (refreshedDoc.reference_source ?? null) !== (workspaceDocument.reference_source ?? null)
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ['documents'] })
+        void queryClient.invalidateQueries({ queryKey: ['document', workspaceDocument.document_id] })
+        void queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(workspaceDocument.document_id) })
+        void queryClient
+          .cancelQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+          .then(() => {
+            queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+          })
+      }
+      return freshCount
+    },
+  }), [
+    isStaleReferenceSnapshot,
+    queryClient,
+    recordAppliedReferenceSnapshot,
+    setWorkspace,
+    workspace.session.session_id,
+    workspaceDocument.document_id,
+    workspaceDocument.reference_curie,
+    workspaceDocument.reference_source,
+  ])
 
   const [referenceSyncWarning, setReferenceSyncWarning] = useState<string | null>(null)
 
@@ -779,6 +889,12 @@ function CurationWorkspacePageContent({
       queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+      queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(workspaceDocument.document_id) }),
+      queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+        }),
     ])
     const results = await Promise.allSettled([
       invalidationsPromise,
@@ -799,6 +915,14 @@ function CurationWorkspacePageContent({
     const currentDocumentId = workspaceDocument.document_id
 
     const unsubscribe = subscribeDocumentReferenceChanged((changedDocumentId) => {
+      void queryClient.invalidateQueries({ queryKey: ['documents'] })
+      void queryClient.invalidateQueries({ queryKey: ['document', changedDocumentId] })
+      void queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(changedDocumentId) })
+      void queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) })
+        })
       void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
       void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
       void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })
@@ -811,32 +935,43 @@ function CurationWorkspacePageContent({
       }
       // Fetch fresh session metadata and merge only document reference fields plus monotonic
       // session_version so pending or in-flight candidate edits and drafts are never overwritten.
+      const seq = ++referenceSyncSeqRef.current
       void fetchCurationWorkspace(currentSessionId)
         .then((refreshed) => {
           if (!active) {
             return
           }
+          if (isStaleReferenceSnapshot(currentSessionId, seq, refreshed.session.session_version)) {
+            return
+          }
+          recordAppliedReferenceSnapshot(seq, refreshed.session.session_version)
           setReferenceSyncWarning(null)
           const refreshedDoc = refreshed.session.document
-          setWorkspace((current) => ({
-            ...current,
-            session: {
-              ...current.session,
-              session_version: Math.max(
-                current.session.session_version,
-                refreshed.session.session_version,
-              ),
-              document: {
-                ...current.session.document,
-                pmid: refreshedDoc.pmid,
-                doi: refreshedDoc.doi,
-                citation_label: refreshedDoc.citation_label,
-                reference_curie: refreshedDoc.reference_curie,
-                reference_source: refreshedDoc.reference_source,
-                reference_title: refreshedDoc.reference_title,
+          setWorkspace((current) => {
+            if (refreshed.session.session_version < current.session.session_version) {
+              return current
+            }
+            return {
+              ...current,
+              session: {
+                ...current.session,
+                session_version: Math.max(
+                  current.session.session_version,
+                  refreshed.session.session_version,
+                ),
+                document: {
+                  ...current.session.document,
+                  pmid: refreshedDoc.pmid,
+                  doi: refreshedDoc.doi,
+                  citation_label: refreshedDoc.citation_label,
+                  reference_curie: refreshedDoc.reference_curie,
+                  reference_source: refreshedDoc.reference_source,
+                  reference_title: refreshedDoc.reference_title,
+                  provider_supplement_count: refreshedDoc.provider_supplement_count,
+                },
               },
-            },
-          }))
+            }
+          })
         })
         .catch((error: unknown) => {
           logger.warn('Failed to refresh document reference after cross-tab update', {
@@ -860,7 +995,9 @@ function CurationWorkspacePageContent({
       unsubscribe()
     }
   }, [
+    isStaleReferenceSnapshot,
     queryClient,
+    recordAppliedReferenceSnapshot,
     setWorkspace,
     workspace.session.session_id,
     workspaceDocument.document_id,

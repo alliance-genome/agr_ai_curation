@@ -117,6 +117,7 @@ class DocumentReferenceLinkSummary(BaseModel):
     reference_title: Optional[str] = None
     external_ids: Optional[Dict[str, str | List[str]]] = None
     linked_at: datetime
+    provider_supplement_count: int = Field(default=0, ge=0)
 
 
 class DocumentSourceIdentifierResolveRequest(BaseModel):

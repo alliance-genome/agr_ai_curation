@@ -1,5 +1,5 @@
-"""Which papers list provider files, against real rows (P6): owner only, library papers only,
-provider imports only (Q5), resolved by the stored reference CURIE."""
+"""Which papers list provider files, against real rows (P6): owner only,
+library papers only, imported or curator-linked papers for the configured provider."""
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,13 +66,16 @@ def captured(monkeypatch):
     calls = {}
 
     async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
-                     owner_user_id, expected_reference_id=None, caller_reports_download_outages=False,
-                     conversion_result=None):
+                     owner_user_id, expected_reference_id=None, expected_reference_curie=None,
+                     caller_reports_download_outages=False, conversion_result=None,
+                     main_is_local_upload=False):
         assert conversion_result is None
         calls.update(
-            lookup=lookup, files=set(files_in_paper), expected=expected_reference_id, route=route.value,
+            lookup=lookup, files=set(files_in_paper), expected=expected_reference_id,
+            expected_curie=expected_reference_curie, route=route.value,
             observations=dict(provider_observations),
             caller_reports_download_outages=caller_reports_download_outages,
+            main_is_local_upload=main_is_local_upload,
         )
         return FileListing(
             provider=PROVIDER, reference_id="55", reference_curie="MADEUP:55", main_status="ready",
@@ -95,8 +98,9 @@ async def test_an_imported_paper_is_listed_by_its_curie_with_its_file_ids(owners
     owner, _ = owners
     await _list_for(_add_paper(owner), owner)
     assert captured == {
-        "lookup": "MADEUP:55", "files": {"10", "11"}, "expected": "55", "route": "paper", "observations": {},
-        "caller_reports_download_outages": False,
+        "lookup": "MADEUP:55", "files": {"10", "11"}, "expected": "55", "expected_curie": None,
+        "route": "paper", "observations": {}, "caller_reports_download_outages": False,
+        "main_is_local_upload": False,
     }
 
 
@@ -119,12 +123,50 @@ async def test_an_unknown_paper_and_a_frozen_benchmark_paper_are_not_found(owner
 
 
 @pytest.mark.asyncio
-async def test_an_upload_linked_to_its_reference_has_no_provider_file_list(owners, captured):
+async def test_unlinked_upload_has_no_provider_file_list(owners, captured):
     owner, _ = owners
+    uploaded = _add_paper(owner, provider=None, reference_id=None, curie=None)
+    with pytest.raises(FileListingUnavailable) as raised:
+        await _list_for(uploaded, owner)
+    assert raised.value.code == "not_imported_from_provider" and captured == {}
+
+
+@pytest.mark.asyncio
+async def test_curator_linked_upload_lists_provider_files_and_stays_owner_private(owners, captured):
+    owner, other = owners
     uploaded = _add_paper(owner, provider=None, reference_id=None, curie=None)
     with SessionLocal.begin() as session:
         session.add(DocumentReferenceLink(
             document_id=uploaded, provider=PROVIDER, reference_curie="MADEUP:55",
+            linked_at=datetime.now(timezone.utc),
+        ))
+
+    # Another curator still gets 403 on a curator-linked uploaded paper.
+    with pytest.raises(HTTPException) as forbidden:
+        await _list_for(uploaded, other)
+    assert forbidden.value.status_code == 403 and captured == {}
+
+    # Owner gets the provider file list resolved by the linked CURIE.
+    await _list_for(uploaded, owner)
+    assert captured == {
+        "lookup": "MADEUP:55",
+        "files": set(),
+        "expected": None,
+        "expected_curie": "MADEUP:55",
+        "route": "paper",
+        "observations": {},
+        "caller_reports_download_outages": False,
+        "main_is_local_upload": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_curator_linked_upload_for_other_provider_is_refused(owners, captured):
+    owner, _ = owners
+    uploaded = _add_paper(owner, provider=None, reference_id=None, curie=None)
+    with SessionLocal.begin() as session:
+        session.add(DocumentReferenceLink(
+            document_id=uploaded, provider="other_provider", reference_curie="OTHER:55",
             linked_at=datetime.now(timezone.utc),
         ))
     with pytest.raises(FileListingUnavailable) as raised:
