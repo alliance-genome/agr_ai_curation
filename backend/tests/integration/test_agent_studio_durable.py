@@ -32,16 +32,7 @@ def _configure_agent_studio_chat(monkeypatch, *, scenarios, tool_result=None, st
     monkeypatch.setattr(
         api_module,
         "_get_all_opus_tools",
-        lambda _context=None: [
-            {
-                "name": "summarize_trace",
-                "description": "Summarize a trace",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"trace_id": {"type": "string"}},
-                },
-            }
-        ],
+        lambda _context=None: [api_module.GET_TRACE_SUMMARY_TOOL],
     )
     monkeypatch.setattr(api_module, "set_workflow_user_context", lambda **_kwargs: None)
     monkeypatch.setattr(api_module, "clear_workflow_user_context", lambda: None)
@@ -97,7 +88,7 @@ def test_agent_studio_chat_persists_durable_rows_and_replays_completed_turn(
                         SimpleNamespace(
                             type="tool_use",
                             id="toolu-1",
-                            name="summarize_trace",
+                            name="get_trace_summary",
                             input={"trace_id": "trace-123"},
                         )
                     ],
@@ -176,7 +167,7 @@ def test_agent_studio_chat_persists_durable_rows_and_replays_completed_turn(
         "source_trace_id": "trace-123",
         "error": None,
     }
-    assert rows[1].payload_json["tool_calls"][0]["tool_name"] == "summarize_trace"
+    assert rows[1].payload_json["tool_calls"][0]["tool_name"] == "get_trace_summary"
     assert rows[1].payload_json["tool_calls"][0]["tool_use_id"] == "toolu-1"
     assert rows[1].payload_json["tool_calls"][0]["argument_summary"] == {
         "type": "object",
