@@ -479,7 +479,7 @@ def pause_supplement_wait(
         now = datetime.now(timezone.utc)
         if job.cancel_requested:
             _finalize_cancelled(session, job, now=now)
-        elif not _expire_wait(job, now):
+        elif not _expire_wait(job, now, session=session):
             _pause_wait(job, reason)
 
 
@@ -505,6 +505,7 @@ def record_supplement_added_in_session(
     job_id: UUID | str,
     document_id: UUID | str,
     supplements: list[dict],
+    outage_counts: dict[str, int] | None = None,
 ) -> None:
     """Persist updated supplement metadata atomically inside the ready-file transaction.
 
@@ -518,7 +519,16 @@ def record_supplement_added_in_session(
     if job.cancel_requested or job.status == PdfJobStatus.CANCEL_REQUESTED.value:
         raise PDFCancellationError("Processing cancelled by user request")
     _require_current_attempt(job)
-    job.metadata_json = {**(job.metadata_json or {}), "supplements": supplements}
+    next_metadata = {**(job.metadata_json or {}), "supplements": supplements}
+    if outage_counts is not None:
+        positive_counts = {
+            str(k): int(v)
+            for k, v in outage_counts.items()
+            if isinstance(k, str) and isinstance(v, int) and v > 0
+        }
+        if positive_counts:
+            next_metadata["outage_counts"] = positive_counts
+    job.metadata_json = next_metadata
     job.updated_at = datetime.now(timezone.utc)
 
 
@@ -542,7 +552,7 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
         if job.status != PdfJobStatus.PAUSED.value or not is_supplement_add_job(job):
             raise WaitNotResumable("Only a paused supplement wait can be resumed.")
         now = datetime.now(timezone.utc)
-        if _expire_wait(job, now):
+        if _expire_wait(job, now, session=session):
             cleanup = job.metadata_json.get("spool_cleanup_pending")
             session.commit()
             if cleanup:
@@ -577,9 +587,11 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
         return claim
 
 
-def _expire_wait(job: PdfProcessingJob, now: datetime) -> bool:
+def _expire_wait(job: PdfProcessingJob, now: datetime, *, session=None) -> bool:
     if (now - _as_utc(job.created_at)).total_seconds() < get_document_supplement_wait_max_lifetime_seconds():
         return False
+    if session is not None and job.current_stage == ADDING_SUPPLEMENTS_STAGE:
+        _reconcile_interrupted_adding_entries(session, job)
     _close_open_supplement_entries(job, reason=FileReason.NOT_CONVERTED_IN_TIME.value, now=now)
     job.status = PdfJobStatus.COMPLETED.value
     job.current_stage = "completed"
@@ -601,7 +613,7 @@ def _reconcile_stale_job(
         return False
 
     waiting = _is_resumable_supplement_wait(job)
-    if waiting and not job.cancel_requested and _expire_wait(job, now):
+    if waiting and not job.cancel_requested and _expire_wait(job, now, session=session):
         return True
     if job.status == PdfJobStatus.PAUSED.value:
         return False

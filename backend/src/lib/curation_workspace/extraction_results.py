@@ -29,7 +29,9 @@ from src.lib.curation_workspace.models import (
 from src.lib.document_files.files_read import files_read_for_result, union_files_read
 from src.lib.document_files.pending_supplements import (
     PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+    READ_SUPPLEMENT_PENDING_KEYS_KEY,
     pending_supplements_for_document,
+    read_supplement_pending_keys_for_files,
     serialize_pending_supplements,
 )
 from src.lib.document_files.readable import current_pending_supplements_snapshot
@@ -1006,6 +1008,7 @@ def _build_extraction_result_record(
     # A new row is fresh output: none of its declared values may pass as legacy.
     require_recorded_resolution_states(request.payload_json, adapter_key=request.adapter_key)
     metadata = dict(request.metadata)
+    files_read = _files_read(session, request)
     if request.input_files_read is None and PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY not in metadata:
         if request.pending_supplements_at_extraction is not None:
             pending = request.pending_supplements_at_extraction
@@ -1017,6 +1020,14 @@ def _build_extraction_result_record(
                 pending = pending_supplements_for_document(session, UUID(str(request.document_id)))
         if pending:
             metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(pending)
+    if files_read and READ_SUPPLEMENT_PENDING_KEYS_KEY not in metadata:
+        read_keys = read_supplement_pending_keys_for_files(
+            session,
+            UUID(str(request.document_id)),
+            files_read,
+        )
+        if read_keys:
+            metadata[READ_SUPPLEMENT_PENDING_KEYS_KEY] = read_keys
     return CurationExtractionResultRecordModel(
         agent_revision_id=request.execution_receipt.agent_revision_id if request.execution_receipt else None,
         execution_receipt=request.execution_receipt.model_dump(mode="json") if request.execution_receipt else None,
@@ -1034,7 +1045,7 @@ def _build_extraction_result_record(
         idempotency_key=sanitize_persisted_text(request.idempotency_key),
         payload_hash=sanitize_persisted_text(request.payload_hash),
         extraction_metadata=sanitize_persisted_json_value(metadata),
-        files_read=_files_read(session, request),
+        files_read=files_read,
     )
 
 

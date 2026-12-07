@@ -630,6 +630,7 @@ const BatchPage: React.FC = () => {
 
   // Per-paper ready files & Reading selection state in Batch Setup
   const [filesByDocId, setFilesByDocId] = useState<Record<string, SetupDocumentFilesState>>({});
+  const [unconfirmedRefreshDocIds, setUnconfirmedRefreshDocIds] = useState<Set<string>>(() => new Set());
   const [selectedFileIdsByDocId, setSelectedFileIdsByDocId] = useState<Record<string, string[]>>({});
   const [clearedBySupplementsOnlyDocIds, setClearedBySupplementsOnlyDocIds] = useState<Set<string>>(() => new Set());
   const [activeReadingShortcut, setActiveReadingShortcut] = useState<BatchReadingShortcut | null>('all');
@@ -705,14 +706,26 @@ const BatchPage: React.FC = () => {
     };
   }, [invalidatePendingRecentBatchRequest]);
 
-  const loadDocumentFiles = useCallback(async (docId: string, options?: { background?: boolean }) => {
+  const loadDocumentFiles = useCallback(async (
+    docId: string,
+    options?: { background?: boolean; fromRefreshSignal?: boolean },
+  ) => {
     const background = Boolean(options?.background);
+    const fromRefreshSignal = Boolean(options?.fromRefreshSignal);
     const existingController = fileFetchControllersRef.current.get(docId);
     if (existingController) {
       if (background) {
         // Queue one trailing background refresh so an admission/completion signal
         // arriving during an in-flight GET is never lost.
         trailingBackgroundFetchDocIdsRef.current.add(docId);
+        if (fromRefreshSignal) {
+          setUnconfirmedRefreshDocIds((prev) => {
+            if (prev.has(docId)) return prev;
+            const next = new Set(prev);
+            next.add(docId);
+            return next;
+          });
+        }
         return;
       }
       trailingBackgroundFetchDocIdsRef.current.delete(docId);
@@ -751,6 +764,12 @@ const BatchPage: React.FC = () => {
           error: null,
         },
       }));
+      setUnconfirmedRefreshDocIds((prev) => {
+        if (!prev.has(docId)) return prev;
+        const next = new Set(prev);
+        next.delete(docId);
+        return next;
+      });
       const docShortcut = shortcutByDocIdRef.current[docId] ?? defaultReadingShortcutRef.current;
       const isCustomized = customizedDocIdsRef.current.has(docId);
       setSelectedFileIdsByDocId((prev) => {
@@ -786,6 +805,14 @@ const BatchPage: React.FC = () => {
         return;
       }
       console.error(`Failed to load files for document ${docId}:`, error);
+      if (fromRefreshSignal) {
+        setUnconfirmedRefreshDocIds((prev) => {
+          if (prev.has(docId)) return prev;
+          const next = new Set(prev);
+          next.add(docId);
+          return next;
+        });
+      }
       setFilesByDocId((prev) => {
         if (background && prev[docId]?.status === 'ready') {
           // Preserve loaded files and pending warnings across transient poll errors.
@@ -831,6 +858,7 @@ const BatchPage: React.FC = () => {
       customizedDocIdsRef.current.clear();
       shortcutByDocIdRef.current = {};
       defaultReadingShortcutRef.current = 'all';
+      setUnconfirmedRefreshDocIds(new Set());
       return;
     }
 
@@ -863,6 +891,19 @@ const BatchPage: React.FC = () => {
         delete shortcutByDocIdRef.current[docId];
       }
     }
+    setUnconfirmedRefreshDocIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const docId of prev) {
+        if (currentSet.has(docId)) {
+          next.add(docId);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
     for (const docId of currentIds) {
       if (!customizedDocIdsRef.current.has(docId) && !(docId in shortcutByDocIdRef.current)) {
         shortcutByDocIdRef.current[docId] = defaultReadingShortcutRef.current;
@@ -898,6 +939,19 @@ const BatchPage: React.FC = () => {
     setClearedBySupplementsOnlyDocIds((prev) => {
       const next = new Set<string>();
       let changed = false;
+      for (const docId of prev) {
+        if (currentSet.has(docId)) {
+          next.add(docId);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setUnconfirmedRefreshDocIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
       for (const docId of prev) {
         if (currentSet.has(docId)) {
           next.add(docId);
@@ -2237,7 +2291,11 @@ const BatchPage: React.FC = () => {
 
   const setupPendingDocIdsKey = batchState.status === 'setup'
     ? batchState.documents
-        .filter((doc) => (filesByDocId[doc.document_id]?.pendingSupplements.length ?? 0) > 0)
+        .filter(
+          (doc) =>
+            (filesByDocId[doc.document_id]?.pendingSupplements.length ?? 0) > 0
+            || unconfirmedRefreshDocIds.has(doc.document_id),
+        )
         .map((doc) => doc.document_id)
         .join('\0')
     : '';
@@ -2249,7 +2307,7 @@ const BatchPage: React.FC = () => {
     const setupDocIdSet = new Set(setupDocIdsKey.split('\0'));
     return onPaperFilesRefresh((signal) => {
       if (setupDocIdSet.has(signal.documentId)) {
-        void loadDocumentFiles(signal.documentId, { background: true });
+        void loadDocumentFiles(signal.documentId, { background: true, fromRefreshSignal: true });
       }
     });
   }, [batchState.status, loadDocumentFiles, setupDocIdsKey]);

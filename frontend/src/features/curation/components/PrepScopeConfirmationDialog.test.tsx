@@ -322,11 +322,11 @@ describe('PrepScopeConfirmationDialog', () => {
       discussed_adapter_keys: ['gene'],
       blocking_reasons: [],
       pending_supplements: [
-        { display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
       ],
       extraction_pending_supplements: [
-        { display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
-        { display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s2', display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
       ],
     }
 

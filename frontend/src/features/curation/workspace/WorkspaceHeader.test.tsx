@@ -174,7 +174,7 @@ describe('WorkspaceHeader', () => {
       document: {
         ...base.document,
         pending_supplements: [
-          { display_name: 'Table_S1.pdf', state: 'waiting' as const, pause_reason: null },
+          { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting' as const, pause_reason: null },
         ],
       },
     }

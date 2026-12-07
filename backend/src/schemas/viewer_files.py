@@ -44,8 +44,8 @@ class PendingSupplementRef(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pending_key: str | None = Field(
-        default=None,
+    pending_key: str = Field(
+        min_length=1,
         description="Opaque document-scoped key for lossless deduplication across status transitions",
     )
     display_name: str | None = Field(

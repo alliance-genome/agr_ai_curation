@@ -115,21 +115,80 @@ def _flow_failure_tags(
     }
 
 
+_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY = "pinned_file_ids"
+_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY = "pending_supplements"
+
+
+def _extract_execute_flow_runtime_scope_snapshot(
+    payload_json: Dict[str, Any] | List[Any] | None,
+    *,
+    flow_document_id: UUID | None,
+) -> tuple[Any | None, tuple[Any, ...] | None]:
+    """Restore durable pinned reading scope and pending-supplement snapshot on retry."""
+    if not isinstance(payload_json, dict) or flow_document_id is None:
+        return None, None
+    runtime_state = payload_json.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY)
+    if not isinstance(runtime_state, dict):
+        return None, None
+
+    restored_scope = None
+    raw_pinned = runtime_state.get(_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY)
+    if isinstance(raw_pinned, list):
+        from src.lib.document_files.readable import SelectedFilesScope
+
+        restored_scope = SelectedFilesScope(
+            str(flow_document_id),
+            frozenset(str(file_id) for file_id in raw_pinned if isinstance(file_id, str) and file_id.strip()),
+        )
+
+    restored_pending: tuple[Any, ...] | None = None
+    if _EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY in runtime_state:
+        from src.lib.document_files.pending_supplements import (
+            PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+            extract_pending_supplements_from_metadata,
+        )
+
+        raw_pending = runtime_state.get(_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY)
+        if isinstance(raw_pending, list):
+            restored_pending = tuple(
+                extract_pending_supplements_from_metadata(
+                    {PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY: raw_pending}
+                )
+            )
+    return restored_scope, restored_pending
+
+
 def _build_execute_flow_runtime_payload(
     payload_json: Dict[str, Any] | List[Any] | None,
     *,
     flow_run_id: str,
     trace_id: Optional[str],
+    pinned_file_ids: Sequence[str] | None = None,
+    pending_supplements: Sequence[Any] | None = None,
 ) -> Dict[str, Any]:
     """Merge execute-flow runtime identifiers into a durable user-turn payload."""
 
     next_payload = dict(payload_json) if isinstance(payload_json, dict) else {}
+    existing_runtime = (
+        dict(next_payload.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY))
+        if isinstance(next_payload.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY), dict)
+        else {}
+    )
     runtime_state: Dict[str, Any] = {
+        **existing_runtime,
         _EXECUTE_FLOW_RUNTIME_FLOW_RUN_ID_KEY: flow_run_id,
     }
     normalized_trace_id = str(trace_id or "").strip() or None
     if normalized_trace_id is not None:
         runtime_state[_EXECUTE_FLOW_RUNTIME_TRACE_ID_KEY] = normalized_trace_id
+    if pinned_file_ids is not None:
+        runtime_state[_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY] = sorted(str(fid) for fid in pinned_file_ids)
+    if pending_supplements is not None:
+        from src.lib.document_files.pending_supplements import serialize_pending_supplements
+
+        runtime_state[_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY] = serialize_pending_supplements(
+            pending_supplements
+        )
     next_payload[_EXECUTE_FLOW_RUNTIME_STATE_KEY] = runtime_state
     return next_payload
 
@@ -643,28 +702,55 @@ def _prepare_execute_flow_turn(
         )
     scope_pending_supplements = None
     effective_reading_scope = resolved_reading.scope
+    pinned_file_ids_for_turn: list[str] | None = None
     if flow_document_id is not None:
-        from src.lib.chat_reading_files import list_ready_paper_files
-        from src.lib.document_files.pending_supplements import pending_supplements_for_document
+        from src.lib.document_files.pending_supplements import (
+            filter_ready_pending_supplements,
+            pending_supplements_for_document,
+        )
         from src.lib.document_files.readable import ReadingScope, SelectedFilesScope
+        from src.models.sql.pdf_document import (
+            DOCUMENT_KIND_LIBRARY,
+            FILE_STATUS_READY,
+            PDFDocument,
+            PDFDocumentFile,
+        )
+        from src.models.sql.user import User
 
-        scope_pending_supplements = tuple(pending_supplements_for_document(db, flow_document_id))
+        ready_file_rows = list(
+            db.execute(
+                select(PDFDocumentFile)
+                .join(PDFDocument, PDFDocumentFile.document_id == PDFDocument.id)
+                .join(User, PDFDocument.user_id == User.id)
+                .where(
+                    PDFDocumentFile.document_id == flow_document_id,
+                    PDFDocumentFile.status == FILE_STATUS_READY,
+                    PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+                    User.auth_sub == user_id,
+                )
+                .order_by(PDFDocumentFile.tab_order.asc(), PDFDocumentFile.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        raw_pending = pending_supplements_for_document(db, flow_document_id)
+        # Exclude any supplement already present in the pinned ready set so a
+        # mid-preparation completion can never appear as both included and pending.
+        scope_pending_supplements = tuple(
+            filter_ready_pending_supplements(flow_document_id, raw_pending, ready_file_rows)
+        )
         if (
             scope_pending_supplements
             and effective_reading_scope is ReadingScope.ALL_READY_FILES
         ):
-            ready_file_ids = frozenset(
-                item.file_id
-                for item in list_ready_paper_files(
-                    db,
-                    document_id=flow_document_id,
-                    user_auth_sub=user_id,
-                )
-            )
+            ready_file_ids = frozenset(str(row.id) for row in ready_file_rows)
             effective_reading_scope = SelectedFilesScope(
                 str(flow_document_id),
                 ready_file_ids,
             )
+            pinned_file_ids_for_turn = sorted(ready_file_ids)
+        elif isinstance(effective_reading_scope, SelectedFilesScope):
+            pinned_file_ids_for_turn = sorted(effective_reading_scope.file_ids)
 
     user_turn = repository.append_message(
         session_id=session_id,
@@ -677,6 +763,8 @@ def _prepare_execute_flow_turn(
             None,
             flow_run_id=flow_run_id,
             trace_id=None,
+            pinned_file_ids=pinned_file_ids_for_turn,
+            pending_supplements=scope_pending_supplements,
         ),
     )
 
@@ -761,14 +849,20 @@ def _prepare_execute_flow_turn(
             },
         )
 
+    restored_scope, restored_pending = _extract_execute_flow_runtime_scope_snapshot(
+        user_turn.message.payload_json,
+        flow_document_id=flow_document_id,
+    )
     return PreparedExecuteFlowTurn(
         turn_id=turn_id,
         flow_run_id=stored_flow_run_id,
         effective_user_message=effective_user_message,
         replay_events=[],
         resume_trace_id=stored_trace_id,
-        reading_scope=effective_reading_scope,
-        pending_supplements=scope_pending_supplements,
+        reading_scope=restored_scope if restored_scope is not None else effective_reading_scope,
+        pending_supplements=(
+            restored_pending if restored_pending is not None else scope_pending_supplements
+        ),
     )
 
 

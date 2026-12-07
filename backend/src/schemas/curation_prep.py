@@ -440,6 +440,10 @@ class CurationPrepChatPreviewResponse(CurationPrepBaseModel):
         default_factory=list,
         description="Retired extracted records with saved history and restoration metadata",
     )
+    document_id: str | None = Field(
+        default=None,
+        description="Document ID associated with the session's extraction results",
+    )
     pending_supplements: list[PendingSupplementRef] = Field(
         default_factory=list,
         description="Supplemental files on the paper that are still pending or converting now",

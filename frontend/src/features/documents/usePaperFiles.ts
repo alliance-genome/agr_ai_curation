@@ -191,7 +191,7 @@ export function usePaperFiles(
     networkFetchSeq,
     isLoading: Boolean(normalizedDocumentId) && filesQuery.isPending,
     isFetching: Boolean(normalizedDocumentId) && filesQuery.isFetching,
-    hasFreshData: Boolean(normalizedDocumentId) && filesQuery.isFetchedAfterMount && !filesQuery.isError,
+    hasFreshData: Boolean(normalizedDocumentId) && filesQuery.isFetchedAfterMount && filesQuery.data !== undefined,
     isError: Boolean(normalizedDocumentId) && filesQuery.isError,
     error,
     refetch: () => {

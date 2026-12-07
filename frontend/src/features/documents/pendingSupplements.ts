@@ -4,6 +4,7 @@ import {
   type PendingSupplementPauseReason,
   type PendingSupplementState,
 } from '@/components/pdfViewer/viewerFiles'
+import { PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT } from '@/components/weaviate/paperFileReasonText'
 
 export const PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY = 'pending_supplements_at_extraction'
 
@@ -35,8 +36,8 @@ export function pendingSupplementStateLabel(
       return 'Queued'
     case 'paused':
       return item.pause_reason === 'auth_expired'
-        ? 'Paused (sign in to resume)'
-        : 'Paused (resume to continue)'
+        ? 'Paused — sign in and open AI Curation to continue'
+        : PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT
   }
 }
 
@@ -176,7 +177,7 @@ export function formatCurationPendingSupplementsWarning(
     const verb = pendingVerbPhrase(livePending)
     const names = formatPendingSupplementNames(livePending)
     const pauseHint = livePending.some((item) => item.state === 'paused')
-      ? ' Resume the wait in PDF Jobs to finish adding them.'
+      ? ` ${PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}.`
       : ''
     const liveMessage = `${count} ${noun} ${verb} on this paper and ${count === 1 ? 'has' : 'have'} not been read yet (${names}).${pauseHint}`
     const otherAtExtraction = distinctHistoricalPendingSupplements(livePending, extractionPending)

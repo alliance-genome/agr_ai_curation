@@ -804,6 +804,7 @@ def _session_detail(
     from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
     from src.lib.document_files.pending_supplements import (
         collect_extraction_pending_supplements,
+        collect_read_supplement_pending_keys,
         filter_pending_supplements_read_in_files,
         pending_supplements_for_documents,
     )
@@ -837,6 +838,9 @@ def _session_detail(
     extraction_pending = collect_extraction_pending_supplements(
         record.metadata for record in extraction_records
     )
+    persisted_read_keys = collect_read_supplement_pending_keys(
+        record.metadata for record in extraction_records
+    )
     all_read_files = [
         entry
         for record in extraction_records
@@ -848,6 +852,7 @@ def _session_detail(
         extraction_pending,
         all_read_files,
         document_files=getattr(doc, "files", None) if doc is not None else None,
+        extra_read_keys=persisted_read_keys,
     )
 
     return CurationReviewSession(

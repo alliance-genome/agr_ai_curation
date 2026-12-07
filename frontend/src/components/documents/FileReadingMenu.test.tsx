@@ -215,8 +215,8 @@ describe('FileReadingMenu', () => {
       <FileReadingMenu
         files={[MAIN_FILE]}
         pendingSupplements={[
-          { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
-          { display_name: 'Dataset_S2.pdf', state: 'paused', pause_reason: 'auth_expired' },
+          { pending_key: 'k-s1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+          { pending_key: 'k-s2', display_name: 'Dataset_S2.pdf', state: 'paused', pause_reason: 'auth_expired' },
         ]}
         selectedFileIds={['file-main']}
         onChange={vi.fn()}
@@ -234,6 +234,6 @@ describe('FileReadingMenu', () => {
     expect(pendingSection).toHaveTextContent('Table_S1.xlsx')
     expect(pendingSection).toHaveTextContent('Converting')
     expect(pendingSection).toHaveTextContent('Dataset_S2.pdf')
-    expect(pendingSection).toHaveTextContent('Paused (sign in to resume)')
+    expect(pendingSection).toHaveTextContent('Paused — sign in and open AI Curation to continue')
   })
 })

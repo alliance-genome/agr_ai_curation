@@ -679,8 +679,11 @@ def _build_persistence_request(
 ) -> CurationExtractionPersistenceRequest:
     from src.lib.document_files.pending_supplements import (
         PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+        READ_SUPPLEMENT_PENDING_KEYS_KEY,
         collect_extraction_pending_supplements,
+        collect_read_supplement_pending_keys,
         filter_pending_supplements_read_in_files,
+        read_supplement_pending_keys_for_files,
         serialize_pending_supplements,
     )
 
@@ -699,16 +702,26 @@ def _build_persistence_request(
     extraction_pending = collect_extraction_pending_supplements(
         record.metadata for record in extraction_results
     )
+    persisted_read_keys = collect_read_supplement_pending_keys(
+        record.metadata for record in extraction_results
+    )
     all_read_files = [
         entry
         for record in extraction_results
         for entry in (record.files_read or ())
     ]
+    combined_read_keys = sorted(
+        persisted_read_keys
+        | set(read_supplement_pending_keys_for_files(db, document_id, all_read_files))
+    )
+    if combined_read_keys:
+        prep_metadata[READ_SUPPLEMENT_PENDING_KEYS_KEY] = combined_read_keys
     extraction_pending = filter_pending_supplements_read_in_files(
         db,
         document_id,
         extraction_pending,
         all_read_files,
+        extra_read_keys=persisted_read_keys,
     )
     if extraction_pending:
         prep_metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(

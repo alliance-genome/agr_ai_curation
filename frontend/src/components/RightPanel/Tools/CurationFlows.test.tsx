@@ -170,8 +170,8 @@ describe('CurationFlows Reading context', () => {
         },
       ],
       pendingSupplements: [
-        { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
-        { display_name: 'Table_S2.pdf', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s2', display_name: 'Table_S2.pdf', state: 'waiting', pause_reason: null },
       ],
       selectedFileIds: ['f-main'],
       customized: false,

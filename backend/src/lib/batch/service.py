@@ -783,6 +783,7 @@ class BatchService:
 
         extraction_history_statuses = (
             BatchDocumentStatus.COMPLETED,
+            BatchDocumentStatus.FAILED,
             BatchDocumentStatus.REVIEW_PENDING,
             BatchDocumentStatus.REVIEW_EXHAUSTED,
             BatchDocumentStatus.INTERRUPTED,

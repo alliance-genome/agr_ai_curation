@@ -37,22 +37,26 @@ describe('pendingSupplements helpers', () => {
     expect(pendingSupplementStateLabel(WAITING_S1)).toBe('Converting')
     expect(pendingSupplementStateLabel(ADDING_S2)).toBe('Adding')
     expect(pendingSupplementStateLabel({ state: 'queued', pause_reason: null })).toBe('Queued')
-    expect(pendingSupplementStateLabel(PAUSED_AUTH)).toBe('Paused (sign in to resume)')
+    expect(pendingSupplementStateLabel(PAUSED_AUTH)).toBe(
+      'Paused — sign in and open AI Curation to continue',
+    )
     expect(
       pendingSupplementStateLabel({
         state: 'paused',
         pause_reason: 'backend_restart',
       }),
-    ).toBe('Paused (resume to continue)')
+    ).toBe('Paused — open AI Curation to continue')
   })
 
   it('lists all bounded pending supplement names without arbitrary truncation caps', () => {
     expect(formatPendingSupplementNames([WAITING_S1, ADDING_S2, PAUSED_AUTH])).toBe(
       'Table_S1.xlsx, Figure_S2.pdf, Dataset_S3.csv',
     )
-    expect(formatPendingSupplementNames([{ display_name: null, state: 'waiting', pause_reason: null }])).toBe(
-      'Unnamed file',
-    )
+    expect(
+      formatPendingSupplementNames([
+        { pending_key: 'k-unnamed', display_name: null, state: 'waiting', pause_reason: null },
+      ]),
+    ).toBe('Unnamed file')
   })
 
   it('formats Flow and Batch warnings accurately, including combined live and historical notes', () => {
@@ -90,7 +94,8 @@ describe('pendingSupplements helpers', () => {
     expect(combined).not.toContain('finished after extraction')
 
     const paused = formatCurationPendingSupplementsWarning([PAUSED_AUTH], [])
-    expect(paused).toContain('Resume the wait in PDF Jobs to finish adding them.')
+    expect(paused).toContain('Paused — open AI Curation to continue.')
+    expect(paused).not.toContain('Resume the wait in PDF Jobs')
   })
 
   it('deduplicates losslessly on pending_key, ignores keyless entries, and never drops by filename', () => {

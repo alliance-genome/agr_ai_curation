@@ -1747,12 +1747,17 @@ export function useChatController({
 
     try {
       const preview = await fetchCurationPrepPreview(propSessionId)
+      const previewDocId = preview.document_id ?? activeDocumentIdRef.current
       prepPreviewBaselineRef.current = {
-        documentId: activeDocumentIdRef.current,
+        documentId: previewDocId,
         networkFetchSeq: paperFilesNetworkFetchSeqRef.current,
       }
       setPrepPreview(preview)
-      if ((preview.pending_supplements?.length ?? 0) > 0 && activeDocumentIdRef.current) {
+      if (
+        (preview.pending_supplements?.length ?? 0) > 0
+        && previewDocId
+        && previewDocId === activeDocumentIdRef.current
+      ) {
         paperFiles.refetch()
       }
     } catch (error) {
@@ -1781,12 +1786,17 @@ export function useChatController({
     }
     setPrepDialogError(null)
     const preview = await fetchCurationPrepPreview(propSessionId)
+    const previewDocId = preview.document_id ?? activeDocumentIdRef.current
     prepPreviewBaselineRef.current = {
-      documentId: activeDocumentIdRef.current,
+      documentId: previewDocId,
       networkFetchSeq: paperFilesNetworkFetchSeqRef.current,
     }
     setPrepPreview(preview)
-    if ((preview.pending_supplements?.length ?? 0) > 0 && activeDocumentIdRef.current) {
+    if (
+      (preview.pending_supplements?.length ?? 0) > 0
+      && previewDocId
+      && previewDocId === activeDocumentIdRef.current
+    ) {
       paperFiles.refetch()
     }
   }, [paperFiles.refetch, propSessionId])
@@ -2402,11 +2412,12 @@ export function useChatController({
         pending_supplements:
           activeDocumentId
           && prepPreviewBaselineRef.current?.documentId === activeDocumentId
+          && (!prepPreview.document_id || prepPreview.document_id === activeDocumentId)
           && !paperFiles.isLoading
-          && !paperFiles.isError
+          && paperFiles.hasFreshData
           && paperFiles.networkFetchSeq > prepPreviewBaselineRef.current.networkFetchSeq
             ? paperFiles.pendingSupplements
-            : (prepPreview.pending_supplements ?? paperFiles.pendingSupplements),
+            : (prepPreview.pending_supplements ?? []),
       }
     : null
   const prepSupplementalNotice = prepPreview?.ready && hasUnsupportedEvidenceMessages

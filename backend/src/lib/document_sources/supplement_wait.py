@@ -954,6 +954,7 @@ async def _add_ready_supplements(
                     job_id=stage.job_id,
                     document_id=document_id,
                     supplements=snapshot,
+                    outage_counts=outage_counts,
                 )
 
             def _verify_insert_in_session(session: Any) -> None:
@@ -1020,7 +1021,13 @@ async def _add_ready_supplements(
                             outage_counts.get("download_unavailable_count", 0) + 1
                         )
             stage.leave_out(entry.provider_file_id, FileReason.SOURCE_UNAVAILABLE)
+            await stage.record(
+                pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
+                "Adding supplements",
+                outage_counts=outage_counts,
+            )
         else:
+            settled_outage = False
             for outcome in result.files:
                 outcome_entry = stage.entries[outcome.provider_file_id]
                 cleaned_name = _clean_display_name(outcome.display_name)
@@ -1041,12 +1048,19 @@ async def _add_ready_supplements(
                                 outage_counts["download_unavailable_count"] = (
                                     outage_counts.get("download_unavailable_count", 0) + 1
                                 )
+                                settled_outage = True
                     stage.leave_out(
                         outcome.provider_file_id,
                         outcome.reason_code,
                         measured_value=outcome.measured_value,
                         limit_value=outcome.limit_value,
                     )
+            if settled_outage:
+                await stage.record(
+                    pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
+                    "Adding supplements",
+                    outage_counts=outage_counts,
+                )
 
     if stage.ids_in(SupplementState.WAITING):
         await stage.checkpoint()

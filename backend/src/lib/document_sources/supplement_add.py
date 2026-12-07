@@ -1528,11 +1528,13 @@ def _insert_rows(
     max_files = get_document_max_files_per_paper()
     max_text_bytes = get_document_paper_max_text_bytes()
     with SessionLocal() as session, session.begin():
+        # Acquire PdfProcessingJob FOR UPDATE before PDFDocument FOR UPDATE to match
+        # the canonical lock order used by stale recovery, cancellation, and mark_files_ready.
+        if on_insert_in_session is not None:
+            on_insert_in_session(session)
         # Serialize with other writers of the paper's files and curator reference link
         # mutations (which also lock PDFDocument FOR UPDATE).
         session.execute(select(PDFDocument.id).where(PDFDocument.id == document_id).with_for_update())
-        if on_insert_in_session is not None:
-            on_insert_in_session(session)
         if expected_curator_link is not None:
             expected_provider, expected_curie = expected_curator_link
             current_link = session.execute(

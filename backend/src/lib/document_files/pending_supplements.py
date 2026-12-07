@@ -13,6 +13,7 @@ converting or adding at extraction time.
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -30,7 +31,10 @@ from src.models.sql.pdf_document import (
 from src.models.sql.pdf_processing_job import PdfJobStatus, PdfProcessingJob
 from src.schemas.viewer_files import PendingSupplementRef
 
+logger = logging.getLogger(__name__)
+
 PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY = "pending_supplements_at_extraction"
+READ_SUPPLEMENT_PENDING_KEYS_KEY = "read_supplement_pending_keys"
 
 _INSPECTED_JOB_STATUSES = (
     PdfJobStatus.PENDING.value,
@@ -204,6 +208,12 @@ def pending_supplements_for_documents(
                         pending_key = pending_key_for_local_file(job.document_id, file_id)
                     except ValueError:
                         pending_key = None
+            if not pending_key:
+                logger.warning(
+                    "Skipping supplement job entry without provider_file_id or valid file_id for document %s",
+                    job.document_id,
+                )
+                continue
             idx = len(doc_entries)
             if provider_file_id:
                 entry_index_by_provider[job.document_id][provider_file_id] = idx
@@ -298,23 +308,31 @@ def extract_pending_supplements_from_metadata(
     """Parse stored extraction-time pending supplements from metadata.
 
     Stored snapshot entries always carry a non-empty opaque ``pending_key``; older
-    extractions omit the field altogether. Entries missing ``pending_key`` or an
-    allowed state are ignored.
+    extractions omit the field altogether. Malformed entries on rows that carry the
+    snapshot key are logged explicitly so contract corruption is never silent.
     """
     if not isinstance(metadata, Mapping):
         return []
+    if PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY not in metadata:
+        return []
     raw = metadata.get(PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY)
     if not isinstance(raw, list):
+        logger.warning(
+            "Malformed %s snapshot in extraction metadata: expected list, got %s",
+            PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+            type(raw).__name__,
+        )
         return []
     parsed: list[PendingSupplementRef] = []
+    malformed_count = 0
     for entry in raw:
         if not isinstance(entry, Mapping):
+            malformed_count += 1
             continue
         pending_key = _clean_optional_str(entry.get("pending_key"))
-        if not pending_key:
-            continue
         state = entry.get("state")
-        if not isinstance(state, str) or state not in _VALID_PENDING_STATES:
+        if not pending_key or not isinstance(state, str) or state not in _VALID_PENDING_STATES:
+            malformed_count += 1
             continue
         pause_reason = _normalize_pause_reason(entry.get("pause_reason")) if state == "paused" else None
         parsed.append(
@@ -325,7 +343,88 @@ def extract_pending_supplements_from_metadata(
                 pause_reason=pause_reason,
             )
         )
+    if malformed_count:
+        logger.warning(
+            "Ignored %d malformed %s entry/entries in extraction metadata",
+            malformed_count,
+            PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+        )
     return parsed
+
+
+def collect_read_supplement_pending_keys(
+    metadatas: Iterable[Mapping[str, Any] | None],
+) -> set[str]:
+    """Collect persisted opaque pending keys for supplements read by extraction results."""
+    keys: set[str] = set()
+    for metadata in metadatas:
+        if not isinstance(metadata, Mapping):
+            continue
+        raw = metadata.get(READ_SUPPLEMENT_PENDING_KEYS_KEY)
+        if not isinstance(raw, list):
+            continue
+        for value in raw:
+            cleaned = _clean_optional_str(value)
+            if cleaned:
+                keys.add(cleaned)
+    return keys
+
+
+def read_supplement_pending_keys_for_files(
+    session: Session | None,
+    document_id: UUID | str | None,
+    files_read: Sequence[Mapping[str, Any] | Any] | None,
+    *,
+    document_files: Sequence[PDFDocumentFile] | None = None,
+) -> list[str]:
+    """Compute sorted unique opaque pending keys for every supplement in ``files_read``."""
+    if not files_read or document_id is None:
+        return []
+    try:
+        doc_uuid = document_id if isinstance(document_id, UUID) else UUID(str(document_id))
+    except ValueError:
+        return []
+
+    read_file_uuids: list[UUID] = []
+    seen_file_uuids: set[UUID] = set()
+    read_keys: set[str] = set()
+    for entry in files_read:
+        role = entry.get("role") if isinstance(entry, Mapping) else getattr(entry, "role", None)
+        if role != FILE_ROLE_SUPPLEMENT:
+            continue
+        raw_file_id = (
+            entry.get("file_id") if isinstance(entry, Mapping) else getattr(entry, "file_id", None)
+        )
+        if not raw_file_id:
+            continue
+        try:
+            file_uuid = raw_file_id if isinstance(raw_file_id, UUID) else UUID(str(raw_file_id))
+        except ValueError:
+            continue
+        if file_uuid not in seen_file_uuids:
+            seen_file_uuids.add(file_uuid)
+            read_file_uuids.append(file_uuid)
+        read_keys.add(pending_key_for_local_file(doc_uuid, file_uuid))
+
+    if not read_file_uuids:
+        return []
+
+    if document_files is not None:
+        for row in document_files:
+            row_id = getattr(row, "id", None)
+            if row_id in seen_file_uuids:
+                read_keys.update(pending_keys_for_document_file(doc_uuid, row))
+    elif session is not None:
+        rows = session.execute(
+            select(PDFDocumentFile).where(
+                PDFDocumentFile.document_id == doc_uuid,
+                PDFDocumentFile.id.in_(read_file_uuids),
+            )
+        ).scalars().all()
+        for row in rows:
+            read_keys.update(pending_keys_for_document_file(doc_uuid, row))
+
+    return sorted(read_keys)
 
 
 def collect_extraction_pending_supplements(
@@ -362,62 +461,36 @@ def filter_pending_supplements_read_in_files(
     files_read: Sequence[Mapping[str, Any] | Any] | None,
     *,
     document_files: Sequence[PDFDocumentFile] | None = None,
+    extra_read_keys: Iterable[str] | None = None,
 ) -> list[PendingSupplementRef]:
     """Remove extraction-pending entries whose exact document-scoped file was read.
 
-    Matches only by opaque ``pending_key`` derived from ``files_read`` supplement
-    ``file_id``s (and their ``PDFDocumentFile`` provider IDs when ``document_files``
-    or ``session`` is available). Never matches by ``display_name``, so reading one
-    ``Table.xlsx`` cannot hide a different ``Table.xlsx`` that remained unread.
+    Matches only by opaque ``pending_key`` derived from persisted read keys
+    (``extra_read_keys``, surviving later file removal) and ``files_read`` supplement
+    ``file_id``s (plus their ``PDFDocumentFile`` provider IDs when still present).
+    Never matches by ``display_name``, so reading one ``Table.xlsx`` cannot hide a
+    different ``Table.xlsx`` that remained unread.
     """
-    if not pending or not files_read or document_id is None:
-        return list(pending)
-    try:
-        doc_uuid = document_id if isinstance(document_id, UUID) else UUID(str(document_id))
-    except ValueError:
-        return list(pending)
-
-    read_file_uuids: list[UUID] = []
-    seen_file_uuids: set[UUID] = set()
+    if not pending:
+        return []
     read_keys: set[str] = set()
-    for entry in files_read:
-        role = entry.get("role") if isinstance(entry, Mapping) else getattr(entry, "role", None)
-        if role != FILE_ROLE_SUPPLEMENT:
-            continue
-        raw_file_id = (
-            entry.get("file_id") if isinstance(entry, Mapping) else getattr(entry, "file_id", None)
+    if extra_read_keys:
+        for key in extra_read_keys:
+            cleaned = _clean_optional_str(key)
+            if cleaned:
+                read_keys.add(cleaned)
+    read_keys.update(
+        read_supplement_pending_keys_for_files(
+            session,
+            document_id,
+            files_read,
+            document_files=document_files,
         )
-        if not raw_file_id:
-            continue
-        try:
-            file_uuid = raw_file_id if isinstance(raw_file_id, UUID) else UUID(str(raw_file_id))
-        except ValueError:
-            continue
-        if file_uuid not in seen_file_uuids:
-            seen_file_uuids.add(file_uuid)
-            read_file_uuids.append(file_uuid)
-        read_keys.add(pending_key_for_local_file(doc_uuid, file_uuid))
-
-    if not read_file_uuids:
+    )
+    if not read_keys:
         return list(pending)
-
-    if document_files is not None:
-        for row in document_files:
-            row_id = getattr(row, "id", None)
-            if row_id in seen_file_uuids:
-                read_keys.update(pending_keys_for_document_file(doc_uuid, row))
-    elif session is not None:
-        rows = session.execute(
-            select(PDFDocumentFile).where(
-                PDFDocumentFile.document_id == doc_uuid,
-                PDFDocumentFile.id.in_(read_file_uuids),
-            )
-        ).scalars().all()
-        for row in rows:
-            read_keys.update(pending_keys_for_document_file(doc_uuid, row))
-
     return [
         item
         for item in pending
-        if not item.pending_key or item.pending_key not in read_keys
+        if item.pending_key not in read_keys
     ]

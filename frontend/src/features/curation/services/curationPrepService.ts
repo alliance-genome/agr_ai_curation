@@ -28,6 +28,7 @@ export interface CurationPrepPreview {
   blocking_reasons: string[]
   pending_records?: PendingPrepRecord[]
   retired_records?: RetiredRecord[]
+  document_id?: string | null
   pending_supplements?: PendingSupplement[]
   extraction_pending_supplements?: PendingSupplement[]
 }

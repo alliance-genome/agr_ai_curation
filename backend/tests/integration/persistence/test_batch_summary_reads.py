@@ -445,7 +445,8 @@ def test_stream_snapshots_real_sql_delta_ownership_and_corruption(db, sql, monke
     db.flush()
     sql.clear()
     previous = streaming.read_snapshot(row.id, row.user_id, previous)
-    assert len(sql) == 2
+    # Batch + selectin documents + extraction-pending history projection (failed runs can retain saved extractions).
+    assert len(sql) == 3
     assert len(previous.events) == 1
     assert '"status": "failed"' in previous.events[0]
     sql.clear()

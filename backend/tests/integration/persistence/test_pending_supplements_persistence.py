@@ -855,3 +855,85 @@ def test_round2_guards_attempt_token_duplicate_names_flow_pin_and_deferred_snaps
             [{"role": FILE_ROLE_SUPPLEMENT, "file_id": str(ready_dup_id), "file_name": "Table.xlsx"}],
         )
         assert [item.pending_key for item in filtered] == [pending_dup_still.pending_key]
+
+    # 5) Removing a previously read provider file preserves read history via persisted read keys.
+    from src.lib.document_files.pending_supplements import (
+        READ_SUPPLEMENT_PENDING_KEYS_KEY,
+        collect_read_supplement_pending_keys,
+        read_supplement_pending_keys_for_files,
+    )
+
+    with SessionLocal() as db:
+        persisted_keys = read_supplement_pending_keys_for_files(
+            db,
+            paper.id,
+            [{"role": FILE_ROLE_SUPPLEMENT, "file_id": str(ready_dup_id), "file_name": "Table.xlsx"}],
+        )
+        assert pending_dup_read.pending_key in persisted_keys
+    with SessionLocal.begin() as db:
+        db.execute(delete(PDFDocumentFile).where(PDFDocumentFile.id == ready_dup_id))
+    with SessionLocal() as db:
+        assert db.get(PDFDocumentFile, ready_dup_id) is None
+        filtered_after_delete = filter_pending_supplements_read_in_files(
+            db,
+            paper.id,
+            [pending_dup_still, pending_dup_read],
+            [{"role": FILE_ROLE_SUPPLEMENT, "file_id": str(ready_dup_id), "file_name": "Table.xlsx"}],
+            extra_read_keys=collect_read_supplement_pending_keys(
+                [{READ_SUPPLEMENT_PENDING_KEYS_KEY: persisted_keys}]
+            ),
+        )
+        assert [item.pending_key for item in filtered_after_delete] == [pending_dup_still.pending_key]
+
+    # 6) Expiry reconciliation during adding_supplements marks interrupted pending row failed
+    #    before completing the expired job so capacity/re-add are never stranded.
+    expired_file_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.execute(delete(PdfProcessingJob).where(PdfProcessingJob.document_id == paper.id))
+        db.add(
+            PDFDocumentFile(
+                id=expired_file_id,
+                document_id=paper.id,
+                role=FILE_ROLE_SUPPLEMENT,
+                display_name="Expired_Add.xlsx",
+                status=FILE_STATUS_PENDING,
+                tab_order=2,
+                display_mode=DISPLAY_MODE_TEXT,
+                file_path=f"{auth_sub}/{paper.id}/{expired_file_id}.md",
+                file_hash="9" * 64,
+                file_size=80,
+                source_provider_source_file_id="pf-exp-a",
+            )
+        )
+        expired_job = PdfProcessingJob(
+            document_id=paper.id,
+            user_id=owner_id,
+            filename=paper.filename,
+            status=PdfJobStatus.RUNNING.value,
+            current_stage=job_service.ADDING_SUPPLEMENTS_STAGE,
+            progress_percentage=50,
+            message="Adding",
+            cancel_requested=False,
+            created_at=datetime.now(timezone.utc) - timedelta(days=3),
+            updated_at=datetime.now(timezone.utc) - timedelta(hours=2),
+            metadata_json={
+                job_service.JOB_KIND_KEY: job_service.SUPPLEMENT_ADD_JOB_KIND,
+                "supplements": [
+                    {"provider_file_id": "pf-exp-a", "display_name": "Expired_Add.xlsx", "state": "adding", "file_id": None},
+                    {"provider_file_id": "pf-exp-b", "display_name": "Expired_Wait.pdf", "state": "waiting", "file_id": None},
+                ],
+            },
+        )
+        db.add(expired_job)
+        db.flush()
+        reconciled_expired = job_service._reconcile_stale_job(
+            db,
+            expired_job,
+            stale_after_seconds=600,
+            now=datetime.now(timezone.utc),
+        )
+        assert reconciled_expired is True
+        assert expired_job.status == PdfJobStatus.COMPLETED.value
+        expired_row = db.get(PDFDocumentFile, expired_file_id)
+        assert expired_row is not None
+        assert expired_row.status == FILE_STATUS_FAILED
