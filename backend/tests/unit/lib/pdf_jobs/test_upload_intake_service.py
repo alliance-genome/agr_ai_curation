@@ -400,7 +400,7 @@ async def test_intake_upload_happy_path_creates_job_and_dispatches(tmp_path):
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -444,7 +444,7 @@ async def test_intake_upload_normalizes_existing_user_storage_permissions(tmp_pa
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -521,7 +521,7 @@ async def test_intake_upload_rejects_pdf_larger_than_configured_limit_before_db_
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -564,7 +564,7 @@ async def test_intake_upload_accepts_page_counts_through_default_limit(
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -657,7 +657,7 @@ async def test_intake_upload_accepts_301_pages_with_350_page_override(
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -721,9 +721,10 @@ async def test_intake_upload_duplicate_keeps_existing_and_cleans_new_artifacts(t
     dispatch = _DispatchRecorder()
     create_job_calls = []
 
-    async def _get_document(_user_sub, _document_id, *, include_chunks):
-        assert include_chunks is False
-        return {"document": {"id": _document_id}}
+    async def _document_exists(_user_sub, _document_id):
+        assert _user_sub == "user-1"
+        assert _document_id == str(existing.id)
+        return True
 
     service = UploadIntakeService(
         upload_execution_service=dispatch,
@@ -733,7 +734,7 @@ async def test_intake_upload_duplicate_keeps_existing_and_cleans_new_artifacts(t
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=_get_document,
+        document_exists_fn=_document_exists,
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **kwargs: create_job_calls.append(kwargs) or SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -790,7 +791,7 @@ async def test_intake_upload_enabled_provider_no_match_falls_back_to_local_pdf_p
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **kwargs: create_job_calls.append(kwargs) or SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -886,7 +887,7 @@ async def test_intake_upload_restricted_checksum_returns_access_denied_and_never
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **kwargs: create_job_calls.append(kwargs) or SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1026,7 +1027,7 @@ async def test_intake_checksum_matched_supplement_processes_exact_uploaded_pdf(t
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1124,7 +1125,7 @@ async def test_intake_upload_enabled_provider_ready_dispatches_markdown_import(t
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-ready"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1256,7 +1257,7 @@ async def test_intake_upload_preserves_conversion_answer_and_authoritative_null_
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=AsyncMock(return_value=None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-sync-conv"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1340,7 +1341,7 @@ async def test_intake_upload_provider_match_with_pending_conversion_does_not_dis
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-ready"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1440,7 +1441,7 @@ async def test_intake_upload_provider_source_only_ready_uses_presentation_label(
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-ready"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1527,7 +1528,7 @@ async def test_intake_upload_enabled_provider_ready_requires_curator_token(tmp_p
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-ready"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1572,9 +1573,10 @@ async def test_intake_upload_enabled_provider_duplicate_short_circuits_before_lo
     provider_calls = []
     provider = _FakeDocumentSourceProvider()
 
-    async def _get_document(_user_sub, _document_id, *, include_chunks):
-        assert include_chunks is False
-        return {"document": {"id": _document_id}}
+    async def _document_exists(_user_sub, _document_id):
+        assert _user_sub == "user-1"
+        assert _document_id == str(existing.id)
+        return True
 
     service = UploadIntakeService(
         upload_execution_service=dispatch,
@@ -1584,7 +1586,7 @@ async def test_intake_upload_enabled_provider_duplicate_short_circuits_before_lo
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=_get_document,
+        document_exists_fn=_document_exists,
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1621,8 +1623,8 @@ async def test_intake_upload_phantom_duplicate_is_deleted_and_intake_continues(t
     dispatch = _DispatchRecorder()
     cleanup_dependency_calls = []
 
-    async def _raise_not_found(*_args, **_kwargs):
-        raise ValueError("missing in weaviate")
+    async def _missing_document(*_args, **_kwargs):
+        return False
 
     create_document_calls = []
 
@@ -1637,7 +1639,7 @@ async def test_intake_upload_phantom_duplicate_is_deleted_and_intake_continues(t
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=_raise_not_found,
+        document_exists_fn=_missing_document,
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1704,7 +1706,7 @@ async def test_intake_upload_integrity_error_compensates_and_returns_duplicate_e
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1760,7 +1762,7 @@ async def test_intake_upload_file_size_constraint_error_is_not_misreported_as_li
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1802,7 +1804,7 @@ async def test_intake_upload_generic_commit_failure_rolls_back_and_cleans_up(tmp
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1845,7 +1847,7 @@ async def test_intake_upload_runtime_error_rolls_back_and_compensates_without_di
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **kwargs: create_job_calls.append(kwargs) or SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1887,7 +1889,7 @@ async def test_intake_upload_runtime_error_preserves_original_exception_when_cle
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1930,7 +1932,7 @@ async def test_intake_upload_non_integrity_persistence_error_rolls_back_and_clea
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -1978,7 +1980,7 @@ async def test_intake_upload_job_creation_failure_compensates_sql_weaviate_and_f
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("job row failed")),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2080,7 +2082,7 @@ async def test_an_upload_that_waits_for_conversion_records_whether_the_request_w
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=AsyncMock(),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=_create_job,
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2172,7 +2174,7 @@ async def test_intake_upload_job_creation_compensation_cancelled_during_chunk_wi
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=weaviate_docs.delete_document,
         create_job_fn=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("job row failed")),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2224,7 +2226,7 @@ async def test_intake_upload_job_creation_compensation_retains_owner_on_persiste
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=delete_document_mock,
         create_job_fn=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("job row failed")),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2278,7 +2280,7 @@ async def test_intake_upload_pre_commit_compensation_retains_weaviate_and_report
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=delete_document_mock,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2349,7 +2351,7 @@ async def test_intake_upload_job_creation_compensation_skips_when_competing_supp
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=delete_document_mock,
         create_job_fn=_fail_create_job,
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2430,7 +2432,7 @@ async def test_intake_upload_job_creation_compensation_retains_owner_on_incomple
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=weaviate_docs.delete_document,
         create_job_fn=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("job row failed")),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2492,7 +2494,7 @@ async def test_intake_upload_pre_commit_compensation_handles_stat_permission_err
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=AsyncMock(return_value={"success": True}),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=delete_document_mock,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2544,7 +2546,7 @@ async def test_intake_upload_committed_compensation_removes_live_renamed_sql_fil
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=AsyncMock(return_value={"success": True}),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=delete_document_mock,
         create_job_fn=_rename_and_fail_create_job,
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2605,7 +2607,7 @@ async def test_committed_compensation_cancel_during_file_removal_drains_worker_a
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=AsyncMock(return_value={"success": True}),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=_delete_document,
         create_job_fn=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("job row failed")),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -2854,7 +2856,7 @@ def test_intake_upload_compensation_reports_one_sanitized_sentry_event_when_dele
                     principal_from_claims_fn=lambda _c: SimpleNamespace(subject="user-1"),
                     provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
                     create_document_fn=AsyncMock(return_value={"success": True}),
-                    get_document_fn=AsyncMock(return_value=None),
+                    document_exists_fn=AsyncMock(return_value=False),
                     delete_document_fn=weaviate_docs.delete_document,
                     create_job_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("job row failed")),
                     tenant_name_resolver=lambda _s: "tenant-1",
@@ -3049,7 +3051,7 @@ async def test_duplicate_upload_staged_cleanup_failure_reports_sanitized_sentry_
         upload_handler_factory=lambda sp: _FixedIdHandler(sp),
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
-        get_document_fn=AsyncMock(return_value={"document": {"id": str(existing_doc.id)}}),
+        document_exists_fn=AsyncMock(return_value=True),
     )
 
     with pytest.raises(UploadIntakeDuplicateError):
@@ -3288,7 +3290,7 @@ async def test_abc_checksum_upload_populates_pmid_and_doi_matching_identifier_im
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-checksum"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -3478,7 +3480,7 @@ async def test_abc_checksum_upload_fails_cleanly_when_reference_lookup_fails(
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-never"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -3580,7 +3582,7 @@ async def test_service_reader_local_pdf_checksum_match_preserves_pmid_and_doi(tm
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=_create_document,
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-service-local"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -3688,7 +3690,7 @@ async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(
         principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         create_document_fn=lambda *_args, **_kwargs: _async_value(None),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-supp"),
         tenant_name_resolver=lambda _sub: "tenant-user-1",
@@ -3715,3 +3717,200 @@ async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(
     assert record.source_provider is None
     assert record.source_provider_reference_curie is None
     assert record.source_external_ids is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index_present", [True, False])
+async def test_upload_intake_duplicate_verification_succeeds_with_one_connection_pool(
+    tmp_path, monkeypatch, index_present,
+):
+    """Default upload duplicate verification checks Weaviate without opening a second SQL session."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from sqlalchemy.pool import QueuePool
+    from src.lib.weaviate_client import documents as weaviate_docs
+
+    pool = QueuePool(lambda: object(), pool_size=1, max_overflow=0, timeout=0.05)
+
+    class _PooledFakeSession(_FakeSession):
+        def __init__(self, *, execute_row):
+            super().__init__(execute_row=execute_row)
+            self._conn = pool.connect()
+
+        def close(self):
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            super().close()
+
+    def _pooled_get_db():
+        conn = pool.connect()
+        try:
+            yield MagicMock()
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _weaviate_session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    existing = SimpleNamespace(
+        id=uuid4(),
+        filename="existing.pdf",
+        upload_timestamp=datetime(2026, 1, 3, 13, 0, tzinfo=timezone.utc),
+    )
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=str(existing.id)) if index_present else None
+    )
+    fake_connection = MagicMock()
+    fake_connection.session.side_effect = _weaviate_session
+
+    monkeypatch.setattr(weaviate_docs, "get_db", _pooled_get_db)
+    monkeypatch.setattr(
+        weaviate_docs,
+        "get_connection",
+        lambda *, caller_reports_failure=False: (
+            fake_connection if caller_reports_failure else pytest.fail("expected caller_reports_failure=True")
+        ),
+    )
+    monkeypatch.setattr(
+        weaviate_docs,
+        "get_user_collections",
+        lambda _client, user_id: (MagicMock(), pdf_collection),
+    )
+    report_mock = MagicMock()
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    created_sessions: list[_PooledFakeSession] = []
+    cleanup_calls = []
+
+    def _session_factory():
+        sess = _PooledFakeSession(execute_row=existing)
+        created_sessions.append(sess)
+        return sess
+
+    dispatch = _DispatchRecorder()
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=_session_factory,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(storage_path=storage_path),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
+        tenant_name_resolver=lambda _sub: "tenant-user-1",
+        cleanup_document_dependencies_fn=lambda sess, doc_id: cleanup_calls.append((sess, doc_id)),
+    )
+
+    try:
+        if index_present:
+            with pytest.raises(UploadIntakeDuplicateError) as exc:
+                await service.intake_upload(
+                    background_tasks=BackgroundTasks(),
+                    file=UploadFile(filename="paper.pdf", file=BytesIO(b"%PDF-1.7")),
+                    user={"sub": "user-1"},
+                )
+            assert exc.value.detail["existing_document_id"] == str(existing.id)
+            assert cleanup_calls == []
+            assert created_sessions[0].deleted == []
+            assert dispatch.calls == []
+        else:
+            result = await service.intake_upload(
+                background_tasks=BackgroundTasks(),
+                file=UploadFile(filename="paper.pdf", file=BytesIO(b"%PDF-1.7")),
+                user={"sub": "user-1"},
+            )
+            assert result.job_id == "job-1"
+            assert cleanup_calls == [(created_sessions[0], existing.id)]
+            assert created_sessions[0].deleted == [existing]
+            assert len(dispatch.calls) == 1
+    finally:
+        pool.dispose()
+
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        str(existing.id), return_properties=[],
+    )
+    report_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_broken", [False, True])
+async def test_upload_intake_duplicate_index_outage_preserves_row_and_reports_once(
+    tmp_path, monkeypatch, caplog, reporter_broken,
+):
+    import logging
+    from unittest.mock import MagicMock
+    from src.lib.weaviate_client import documents as weaviate_docs
+
+    existing = SimpleNamespace(
+        id=uuid4(),
+        filename="private-upload.pdf",
+        upload_timestamp=datetime(2026, 1, 3, 13, 0, tzinfo=timezone.utc),
+    )
+    secret_detail = f"secret-weaviate-key {existing.id}"
+
+    def _unavailable_connection(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        raise ConnectionError(secret_detail)
+
+    monkeypatch.setattr(weaviate_docs, "get_connection", _unavailable_connection)
+    report_mock = MagicMock(
+        side_effect=RuntimeError("sentry unavailable") if reporter_broken else None
+    )
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    session = _FakeSession(execute_row=existing)
+    cleanup_calls = []
+    dispatch = _DispatchRecorder()
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: session,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(storage_path=storage_path),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="private-user"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
+        tenant_name_resolver=lambda _sub: "tenant-private-user",
+        cleanup_document_dependencies_fn=lambda sess, doc_id: cleanup_calls.append((sess, doc_id)),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(UploadIntakeDuplicateError) as exc:
+            await service.intake_upload(
+                background_tasks=BackgroundTasks(),
+                file=UploadFile(filename="paper.pdf", file=BytesIO(b"%PDF-1.7")),
+                user={"sub": "private-user"},
+            )
+
+    assert exc.value.detail["existing_document_id"] == str(existing.id)
+    assert cleanup_calls == []
+    assert session.deleted == []
+    assert dispatch.calls == []
+
+    report_mock.assert_called_once()
+    (sanitized_exc,) = report_mock.call_args.args
+    assert isinstance(sanitized_exc, RuntimeError)
+    assert str(sanitized_exc) == "Duplicate index existence check failed during document intake"
+    assert sanitized_exc.__traceback__ is not None
+    assert sanitized_exc.__cause__ is None
+    assert sanitized_exc.__context__ is None
+    assert report_mock.call_args.kwargs == {
+        "component": "pdf_jobs",
+        "operation": "duplicate_index_lookup_failed",
+        "context": {"exception_type": "ConnectionError"},
+        "fingerprint": ["duplicate_index_lookup_failed", "pdf_jobs", "ConnectionError"],
+        "include_request": False,
+    }
+    assert secret_detail not in repr(report_mock.call_args)
+    assert str(existing.id) not in repr(report_mock.call_args)
+    assert "private-upload.pdf" not in repr(report_mock.call_args)
+    assert secret_detail not in caplog.text
+    assert str(existing.id) not in caplog.text
+    assert caplog.records
+    assert all(getattr(record, "sentry_skip_event", False) is True for record in caplog.records)

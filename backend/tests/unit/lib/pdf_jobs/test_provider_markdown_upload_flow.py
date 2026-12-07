@@ -449,7 +449,7 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
         create_document_fn=lambda user_sub, document: _async_value(
             created_documents.append((user_sub, document))
         ),
-        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        document_exists_fn=lambda *_args, **_kwargs: _async_value(True),
         delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-provider-flow"),
         tenant_name_resolver=lambda _sub: "tenant-user-provider",

@@ -2128,3 +2128,66 @@ async def test_cli_delete_sql_exception_reports_sanitized_sentry_event():
     }
     assert doc_uuid not in repr(report_mock.call_args)
     assert secret_detail not in repr(report_mock.call_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("present", [True, False])
+async def test_document_exists_checks_tenant_collection_without_opening_sql_session(present):
+    doc_uuid = "00000000-0000-0000-0000-000000000997"
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=doc_uuid) if present else None
+    )
+    client = MagicMock()
+    connection = MagicMock()
+    connection.session.return_value.__enter__.return_value = client
+    connection.session.return_value.__exit__.return_value = False
+
+    def _forbid_sql():
+        raise AssertionError("document_exists must not open a SQL session")
+
+    with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection) as get_conn, \
+         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(MagicMock(), pdf_collection)) as get_cols, \
+         patch("src.lib.weaviate_client.documents.get_db", _forbid_sql):
+        result = await documents.document_exists("user-1", doc_uuid)
+
+    assert result is present
+    get_conn.assert_called_once_with(caller_reports_failure=True)
+    connection.session.assert_called_once_with(caller_reports_failure=True)
+    get_cols.assert_called_once_with(client, "user-1")
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        doc_uuid, return_properties=[],
+    )
+
+
+@pytest.mark.asyncio
+async def test_document_exists_validates_inputs_connection_and_propagates_errors(caplog):
+    import logging
+
+    doc_uuid = "00000000-0000-0000-0000-000000000998"
+
+    with pytest.raises(ValueError, match="user_id"):
+        await documents.document_exists("   ", doc_uuid)
+
+    with pytest.raises(ValueError, match="document_id"):
+        await documents.document_exists("user-1", "   ")
+
+    with pytest.raises(ValueError):
+        await documents.document_exists("user-1", "not-a-uuid")
+
+    with patch("src.lib.weaviate_client.documents.get_connection", return_value=None):
+        with pytest.raises(RuntimeError, match="No Weaviate connection"):
+            await documents.document_exists("user-1", doc_uuid)
+
+    pdf_collection = MagicMock()
+    connection = _connection_with_client(MagicMock())
+    secret_error = ConnectionError("private weaviate outage")
+    pdf_collection.query.fetch_object_by_id.side_effect = secret_error
+    with caplog.at_level(logging.ERROR), \
+         patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(MagicMock(), pdf_collection)):
+        with pytest.raises(ConnectionError) as raised:
+            await documents.document_exists("user-1", doc_uuid)
+
+    assert raised.value is secret_error
+    assert "private weaviate outage" not in caplog.text

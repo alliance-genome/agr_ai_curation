@@ -1218,7 +1218,7 @@ async def test_identifier_import_service_returns_partial_success_and_dispatches_
         provider_factory=lambda: provider,
         create_document_fn=_create_document,
         create_job_fn=_create_job,
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -1301,7 +1301,7 @@ async def test_identifier_import_reports_source_pdf_download_access_denied(tmp_p
         provider_factory=lambda: provider,
         create_document_fn=lambda *_args, **_kwargs: None,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="unused"),
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -1643,7 +1643,7 @@ async def test_identifier_resolve_cleans_phantom_provider_duplicate(tmp_path):
     existing = SimpleNamespace(id=uuid4(), filename="stale-provider.pdf")
 
     async def _missing_document(*_args, **_kwargs):
-        raise ValueError("missing from weaviate")
+        return False
 
     service = IdentifierImportService(
         upload_execution_service=_DispatchRecorder(),
@@ -1652,7 +1652,7 @@ async def test_identifier_resolve_cleans_phantom_provider_duplicate(tmp_path):
         principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         provider_factory=lambda: provider,
-        get_document_fn=_missing_document,
+        document_exists_fn=_missing_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: existing,
         cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
             (session, document_id)
@@ -1689,7 +1689,7 @@ async def test_identifier_import_cleans_phantom_provider_duplicate_before_import
     jobs = []
 
     async def _missing_document(*_args, **_kwargs):
-        raise ValueError("missing from weaviate")
+        return False
 
     async def _create_document(user_sub, document):
         created_documents.append((user_sub, document))
@@ -1708,7 +1708,7 @@ async def test_identifier_import_cleans_phantom_provider_duplicate_before_import
         provider_factory=lambda: provider,
         create_document_fn=_create_document,
         create_job_fn=_create_job,
-        get_document_fn=_missing_document,
+        document_exists_fn=_missing_document,
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: existing,
         cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
@@ -1770,7 +1770,7 @@ async def test_identifier_import_service_imports_pdf_when_markdown_is_missing(tm
         provider_factory=lambda: provider,
         create_document_fn=_create_document,
         create_job_fn=_create_job,
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -1868,7 +1868,7 @@ async def test_identifier_import_service_queues_abc_conversion_when_markdown_is_
         provider_factory=lambda: provider,
         create_document_fn=_create_document,
         create_job_fn=_create_job,
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -1949,12 +1949,12 @@ async def test_identifier_import_service_cleans_phantom_hash_duplicate():
     cleanup_calls = []
 
     async def _missing_document(*_args, **_kwargs):
-        raise ValueError("missing from weaviate")
+        return False
 
     service = IdentifierImportService(
         upload_execution_service=_DispatchRecorder(),
         session_factory=lambda: _FakeSession(sessions),
-        get_document_fn=_missing_document,
+        document_exists_fn=_missing_document,
         cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
             (session, document_id)
         ),
@@ -2099,7 +2099,7 @@ async def test_resolve_reference_401_sentry_reporting_depends_on_bearer_kind(
         provider_factory=_UnauthorizedProvider,
         create_document_fn=lambda *_args, **_kwargs: None,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="unused"),
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2219,7 +2219,7 @@ async def test_post_commit_import_compensation_cancelled_during_chunk_wipe_clean
         provider_factory=lambda: provider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=weaviate_docs.delete_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2293,7 +2293,7 @@ async def test_post_commit_import_compensation_retains_owner_on_persistent_unlin
         provider_factory=lambda: provider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document_mock,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2381,7 +2381,7 @@ async def test_post_commit_import_compensation_retains_owner_on_incomplete_wipe(
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=weaviate_docs.delete_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2459,7 +2459,7 @@ async def test_pre_commit_import_compensation_retains_weaviate_and_reports_on_pe
         provider_factory=_FakeProvider,
         create_document_fn=_create_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document_mock,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2555,7 +2555,7 @@ async def test_post_commit_import_compensation_fails_undispatched_job_and_holds_
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-undispatched-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=_delete_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2619,7 +2619,7 @@ async def test_rejected_undispatched_job_write_reports_abort_and_retains_owner(
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=create_job,
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2717,7 +2717,7 @@ async def test_post_commit_import_compensation_skips_when_competing_supplement_a
         provider_factory=_FakeProvider,
         create_document_fn=_create_document,
         create_job_fn=_fail_create_job,
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document_mock,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2804,7 +2804,7 @@ async def test_post_commit_import_compensation_drains_undispatched_job_failure_o
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-cancel-before-lock"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=AsyncMock(),
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2874,7 +2874,7 @@ async def test_pre_commit_import_compensation_handles_stat_permission_error(monk
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document_mock,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -2939,7 +2939,7 @@ async def test_post_commit_import_compensation_removes_live_renamed_sql_file_sna
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=delete_document_mock,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -3031,7 +3031,7 @@ async def test_post_commit_import_compensation_reports_one_sanitized_sentry_even
         provider_factory=_FakeProvider,
         create_document_fn=_create_document,
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=weaviate_docs.delete_document,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -3187,7 +3187,7 @@ async def test_duplicate_identifier_import_staged_cleanup_failure_reports_saniti
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         provider_factory=_FakeProvider,
         create_document_fn=AsyncMock(return_value={"success": True}),
-        get_document_fn=AsyncMock(return_value={"document": {"id": str(existing_doc.id)}}),
+        document_exists_fn=AsyncMock(return_value=True),
         find_existing_source_document_fn=lambda *_a, **_kw: None,
         import_batch_limit_provider=lambda: 10,
     )
@@ -3332,7 +3332,7 @@ async def test_import_identifiers_preserves_committed_result_and_background_task
         provider_factory=lambda: next(providers),
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=AsyncMock(return_value={"success": True}),
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -3580,7 +3580,7 @@ async def test_per_item_provider_close_failure_reports_sanitized_event_without_d
         provider_factory=lambda: next(providers),
         create_document_fn=AsyncMock(return_value={"success": True}),
         create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
-        get_document_fn=AsyncMock(return_value=None),
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=AsyncMock(return_value={"success": True}),
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -3822,7 +3822,7 @@ async def test_overlapping_aliases_keep_first_document_and_job(tmp_path, monkeyp
         provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
         provider_factory=Mock(side_effect=providers),
         create_document_fn=AsyncMock(),
-        get_document_fn=AsyncMock(return_value={"present": True}),
+        document_exists_fn=AsyncMock(return_value=True),
         create_job_fn=create_job,
         find_existing_source_document_fn=lambda *args, **kwargs: committed() if match == "source" else None,
     )
@@ -3903,3 +3903,219 @@ async def test_concurrent_preparation_reports_only_discarded_server_errors(monke
         }
     assert "private" not in repr(capture.call_args_list)
     assert "private" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index_present", [True, False])
+async def test_identifier_duplicate_verification_succeeds_with_one_connection_pool(
+    tmp_path, monkeypatch, index_present,
+):
+    """Default duplicate verification checks Weaviate directly without a nested SQL checkout."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from sqlalchemy.pool import QueuePool
+    from src.lib.weaviate_client import documents as weaviate_docs
+
+    pool = QueuePool(lambda: object(), pool_size=1, max_overflow=0, timeout=0.05)
+
+    class _PooledFakeSession(_FakeSession):
+        def __init__(self, tracker):
+            super().__init__(tracker)
+            self._conn = pool.connect()
+
+        def close(self):
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            super().close()
+
+    def _pooled_get_db():
+        conn = pool.connect()
+        try:
+            yield MagicMock()
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _weaviate_session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    existing = SimpleNamespace(id=uuid4(), filename="indexed-paper.pdf")
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=str(existing.id)) if index_present else None
+    )
+    fake_connection = MagicMock()
+    fake_connection.session.side_effect = _weaviate_session
+
+    monkeypatch.setattr(weaviate_docs, "get_db", _pooled_get_db)
+    monkeypatch.setattr(
+        weaviate_docs,
+        "get_connection",
+        lambda *, caller_reports_failure=False: (
+            fake_connection if caller_reports_failure else pytest.fail("expected caller_reports_failure=True")
+        ),
+    )
+    monkeypatch.setattr(
+        weaviate_docs,
+        "get_user_collections",
+        lambda _client, user_id: (MagicMock(), pdf_collection),
+    )
+    report_mock = MagicMock()
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    sessions = []
+    cleanup_calls = []
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _PooledFakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: _FakeProvider(),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: existing,
+        cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
+            (session, document_id)
+        ),
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    try:
+        result = await service.resolve_identifiers(
+            identifiers="123",
+            user={"sub": "user-1"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                provider_groups=("FBStaff",),
+                authorized_group_ids=("FB",),
+                curator_token="curator-token",
+            ),
+        )
+    finally:
+        pool.dispose()
+
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        str(existing.id), return_properties=[],
+    )
+    report_mock.assert_not_called()
+    if index_present:
+        assert result.results[0].status == "duplicate"
+        assert result.results[0].existing_document_id == str(existing.id)
+        assert cleanup_calls == []
+        assert all(existing not in session.deleted for session in sessions)
+    else:
+        assert result.results[0].status == "resolved"
+        assert result.duplicate_count == 0
+        assert len(cleanup_calls) == 1 and cleanup_calls[0][1] == existing.id
+        assert any(existing in session.deleted for session in sessions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_broken", [False, True])
+async def test_identifier_duplicate_index_outage_preserves_row_and_reports_once(
+    tmp_path, monkeypatch, caplog, reporter_broken,
+):
+    import logging
+    from unittest.mock import MagicMock
+    from src.lib.weaviate_client import documents as weaviate_docs
+
+    existing = SimpleNamespace(id=uuid4(), filename="private-paper-title.pdf")
+    secret_detail = f"secret-weaviate-token {existing.id}"
+
+    def _unavailable_connection(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        raise ConnectionError(secret_detail)
+
+    monkeypatch.setattr(weaviate_docs, "get_connection", _unavailable_connection)
+    report_mock = MagicMock(
+        side_effect=RuntimeError("sentry transport down") if reporter_broken else None
+    )
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    sessions = []
+    cleanup_calls = []
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: _FakeProvider(),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: existing,
+        cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
+            (session, document_id)
+        ),
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await service.resolve_identifiers(
+            identifiers="123",
+            user={"sub": "private-curator"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                provider_groups=("FBStaff",),
+                authorized_group_ids=("FB",),
+                curator_token="private-curator-token",
+            ),
+        )
+
+    assert result.results[0].status == "duplicate"
+    assert result.results[0].existing_document_id == str(existing.id)
+    assert cleanup_calls == []
+    assert all(existing not in session.deleted for session in sessions)
+
+    report_mock.assert_called_once()
+    (sanitized_exc,) = report_mock.call_args.args
+    assert isinstance(sanitized_exc, RuntimeError)
+    assert str(sanitized_exc) == "Duplicate index existence check failed during document intake"
+    assert sanitized_exc.__traceback__ is not None
+    assert sanitized_exc.__cause__ is None
+    assert sanitized_exc.__context__ is None
+    assert report_mock.call_args.kwargs == {
+        "component": "document_sources",
+        "operation": "duplicate_index_lookup_failed",
+        "context": {"exception_type": "ConnectionError"},
+        "fingerprint": ["duplicate_index_lookup_failed", "document_sources", "ConnectionError"],
+        "include_request": False,
+    }
+    assert secret_detail not in repr(report_mock.call_args)
+    assert str(existing.id) not in repr(report_mock.call_args)
+    assert "private-paper-title.pdf" not in repr(report_mock.call_args)
+    assert secret_detail not in caplog.text
+    assert str(existing.id) not in caplog.text
+    assert caplog.records
+    assert all(getattr(record, "sentry_skip_event", False) is True for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_identifier_duplicate_non_bool_existence_preserves_row_and_reports_type_error(
+    monkeypatch,
+):
+    from unittest.mock import MagicMock
+
+    report_mock = MagicMock()
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    sessions = []
+    cleanup_calls = []
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession(sessions),
+        document_exists_fn=AsyncMock(return_value=None),
+        cleanup_document_dependencies_fn=lambda session, document_id: cleanup_calls.append(
+            (session, document_id)
+        ),
+    )
+    session = _FakeSession(sessions)
+    existing = SimpleNamespace(id=uuid4())
+
+    result = await service._resolve_phantom_duplicate(session, existing, user_sub="user-1")
+
+    assert result is existing
+    assert cleanup_calls == []
+    assert session.deleted == []
+    report_mock.assert_called_once()
+    assert report_mock.call_args.kwargs["context"] == {"exception_type": "TypeError"}
+    assert report_mock.call_args.kwargs["include_request"] is False

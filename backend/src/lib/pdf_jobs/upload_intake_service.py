@@ -35,6 +35,7 @@ from src.lib.document_cleanup import (
     report_compensation_abort,
     report_compensation_file_cleanup_failure,
     report_sql_cleanup_failure,
+    resolve_phantom_duplicate,
     run_thread_drained,
 )
 from src.lib.document_files.paper_lock import (
@@ -101,7 +102,7 @@ from src.lib.storage_permissions import ensure_writable_directory
 from src.lib.weaviate_client.documents import (
     create_document,
     delete_document,
-    get_document,
+    document_exists,
 )
 from src.lib.weaviate_helpers import get_tenant_name
 from src.models.sql.database import SessionLocal
@@ -288,7 +289,7 @@ class UploadIntakeService:
         principal_from_claims_fn: Callable[[dict[str, Any]], Any] = principal_from_claims,
         provision_user_fn: Callable[[Any], Awaitable[ProvisionedUser]] = provision_user_async,
         create_document_fn: Callable[[str, Any], Any] = create_document,
-        get_document_fn: Callable[..., Any] = get_document,
+        document_exists_fn: Callable[[str, str], Awaitable[bool]] = document_exists,
         delete_document_fn: Callable[..., Awaitable[dict[str, Any]]] = delete_document,
         create_job_fn: Callable[..., Any] = pdf_job_service.create_job,
         tenant_name_resolver: Callable[[str], str] = get_tenant_name,
@@ -311,7 +312,7 @@ class UploadIntakeService:
         self._principal_from_claims = principal_from_claims_fn
         self._provision_user = provision_user_fn
         self._create_document = create_document_fn
-        self._get_document = get_document_fn
+        self._document_exists = document_exists_fn
         self._delete_document = delete_document_fn
         self._create_job = create_job_fn
         self._tenant_name_resolver = tenant_name_resolver
@@ -1123,32 +1124,14 @@ class UploadIntakeService:
         existing: ViewerPDFDocument,
         user_sub: str,
     ) -> ViewerPDFDocument | None:
-        try:
-            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id), include_chunks=False)
-            if existing_weaviate_doc:
-                return existing
-
-            logger.warning(
-                "Phantom document detected (hash match in PG, missing in Weaviate): %s. Cleaning up old record.",
-                existing.id,
-            )
-            self._cleanup_document_dependencies(session, existing.id)
-            session.delete(existing)
-            session.commit()
-            return None
-        except ValueError as not_found_err:
-            logger.warning(
-                "Phantom document detected (ValueError - not in Weaviate): %s. Cleaning up: %s",
-                existing.id,
-                not_found_err,
-            )
-            self._cleanup_document_dependencies(session, existing.id)
-            session.delete(existing)
-            session.commit()
-            return None
-        except Exception as check_err:
-            logger.error("Error checking phantom status: %s", check_err)
-            return existing
+        return await resolve_phantom_duplicate(
+            session=session,
+            existing=existing,
+            user_sub=user_sub,
+            document_exists=self._document_exists,
+            cleanup_document_dependencies=self._cleanup_document_dependencies,
+            component="pdf_jobs",
+        )
 
     async def _compensate_persistence_failure(
         self,
