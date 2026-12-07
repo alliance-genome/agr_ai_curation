@@ -92,8 +92,6 @@ def test_a_folder_link_that_leaves_the_owners_folder_refuses(storage):
 
 def test_zero_removable_paths_still_rejects_symlinked_owner_directory(tmp_path):
     """Owner-directory symlink validation must run even when a paper has 0 removable file paths."""
-    from fastapi import HTTPException
-    from src.api import documents as documents_api
     from src.lib.document_files.service import (
         remove_paper_stored_files,
         require_removable_paper_paths,
@@ -120,22 +118,11 @@ def test_zero_removable_paths_still_rejects_symlinked_owner_directory(tmp_path):
             document_id=doc_id,
         )
 
-    with pytest.raises(HTTPException) as exc_info:
-        documents_api._require_removable_paths(empty_cleanup, base_storage, OWNER)
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.detail == (
-        "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
-    )
-
-    with pytest.raises(StoredPathOutsideOwnerStorage):
-        documents_api._remove_empty_paper_folders(base_storage, OWNER, doc_id)
-
     assert outside_supp.is_dir()
 
 
 def test_empty_folder_pruning_never_follows_symlinked_paper_dir_into_supplement_pdf(tmp_path):
     """A symlinked paper_dir must never prune an empty supplement_pdf subfolder in its target."""
-    from src.api import documents as documents_api
     from src.lib.document_files.service import remove_paper_stored_files
 
     base_storage = tmp_path / "storage"
@@ -156,7 +143,6 @@ def test_empty_folder_pruning_never_follows_symlinked_paper_dir_into_supplement_
         user_sub=OWNER,
         document_id=doc_id,
     )
-    documents_api._remove_empty_paper_folders(base_storage, OWNER, doc_id)
 
     assert paper_link.is_symlink()
     assert target_supp.is_dir()

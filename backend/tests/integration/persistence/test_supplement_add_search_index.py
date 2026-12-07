@@ -966,7 +966,7 @@ async def test_cancelling_a_delete_during_chunk_wipe_keeps_the_lock_and_finishes
     wipe_entered = threading.Event()
     allow_wipe_finish = threading.Event()
     real_get_user_collections = weaviate_docs.get_user_collections
-    real_remove_empty = documents_api._remove_empty_paper_folders
+    real_remove_files = documents_api.remove_paper_stored_files
     real_delete_parent = documents_api.delete_paper_object
     real_cleanup_deps = documents_api.cleanup_document_curation_dependencies
     stages: list[tuple[str, bool]] = []
@@ -1002,9 +1002,14 @@ async def test_cancelling_a_delete_during_chunk_wipe_keeps_the_lock_and_finishes
         chunk_collection, pdf_collection = real_get_user_collections(client, user_id)
         return _GatedCollection(chunk_collection), pdf_collection
 
-    def observed_remove_empty(base_storage, user_sub, document_id):
+    def observed_remove_files(cleanup_values, *, base_storage, user_sub, document_id):
         stages.append(("file_cleanup", _lock_is_held()))
-        return real_remove_empty(base_storage, user_sub, document_id)
+        return real_remove_files(
+            cleanup_values,
+            base_storage=base_storage,
+            user_sub=user_sub,
+            document_id=document_id,
+        )
 
     async def observed_delete_parent(user_sub, document_id, *, allow_missing=False):
         stages.append(("parent_delete", await asyncio.to_thread(_lock_is_held)))
@@ -1015,7 +1020,7 @@ async def test_cancelling_a_delete_during_chunk_wipe_keeps_the_lock_and_finishes
         return real_cleanup_deps(session, document_id)
 
     monkeypatch.setattr(weaviate_docs, "get_user_collections", gated_collections)
-    monkeypatch.setattr(documents_api, "_remove_empty_paper_folders", observed_remove_empty)
+    monkeypatch.setattr(documents_api, "remove_paper_stored_files", observed_remove_files)
     monkeypatch.setattr(documents_api, "delete_paper_object", observed_delete_parent)
     monkeypatch.setattr(documents_api, "cleanup_document_curation_dependencies", observed_cleanup_deps)
 

@@ -12,12 +12,11 @@ import base64
 import json
 import logging
 import os
-import shutil
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path as FilePath
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 from fastapi import (
@@ -108,10 +107,14 @@ from ..models.api_schemas import (
 )
 from ..models.document import EmbeddingStatus, ProcessingStatus
 from ..models.sql.database import SessionLocal, get_db
-from ..lib.document_files.service import remove_stored_files
+from ..lib.document_files.service import (
+    paper_cleanup_snapshot,
+    remove_paper_stored_files,
+    require_removable_paper_paths,
+)
+from ..lib.document_files.storage_paths import StoredPathOutsideOwnerStorage
 from ..models.sql.pdf_document import (
     DISPLAY_MODE_TEXT,
-    FILE_ROLE_SUPPLEMENT,
     PDFDocument as ViewerPDFDocument,
     PDFDocumentFile,
 )
@@ -774,132 +777,12 @@ async def _update_owned_document_metadata(
     raise sanitized_failure
 
 
-def _document_cleanup_snapshot(document: ViewerPDFDocument) -> dict[str, Any]:
-    """Stored artifact paths of every file of a paper, taken before its rows are deleted."""
-    return {
-        "id": document.id,
-        "files": [
-            {
-                "role": file_row.role,
-                "display_mode": file_row.display_mode,
-                "file_path": file_row.file_path,
-                "pdfx_json_path": file_row.pdfx_json_path,
-                "processed_json_path": file_row.processed_json_path,
-                "source_markdown_path": file_row.source_markdown_path,
-            }
-            for file_row in document.files
-        ],
-    }
-
-
-def _removed_paths(file_values: dict[str, Any]) -> tuple[str, ...]:
-    """The stored paths a paper delete removes for one file row.
-
-    A text file's ``file_path`` is a provider placeholder, never removed.
-    """
-
-    keys = ("pdfx_json_path", "processed_json_path", "source_markdown_path") + (
-        () if file_values["display_mode"] == DISPLAY_MODE_TEXT else ("file_path",)
-    )
-    return tuple(file_values[key] for key in keys if file_values[key])
-
-
 _PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL = (
     "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
 )
-
-
-def _require_removable_paths(cleanup_values: dict[str, Any], base_storage: FilePath, user_sub: str) -> None:
-    """Refuse (403) when owner storage or any path a paper delete would remove lies outside the curator's storage."""
-    from ..lib.document_files.storage_paths import StoredPathOutsideOwnerStorage, owner_storage_path
-
-    try:
-        owner_storage_path(base_storage / user_sub, base_storage, user_sub)
-    except StoredPathOutsideOwnerStorage as exc:
-        logger.warning("Owner storage validation failed for %s", user_sub)
-        raise HTTPException(status_code=403, detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL) from exc
-
-    for file_values in cleanup_values["files"]:
-        for relative in _removed_paths(file_values):
-            path = _removable_path(base_storage, relative, user_sub)
-            # A stored path names a file; a real folder there only comes from a corrupted
-            # row, and the delete must not start (it would fail half-way).
-            if path.is_dir() and not path.is_symlink():
-                logger.warning("A stored path names a folder, not a file: %s for %s", relative, user_sub)
-                raise HTTPException(status_code=403, detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL)
-
-
-def _removable_path(base_storage: FilePath, relative: str, user_sub: str) -> FilePath:
-    """The path a delete may remove for one stored path (else 403).
-
-    The one rule (``storage_paths.owner_storage_entry``): the path's folder, resolved,
-    lies inside the curator's storage, and the path's own name is not followed, so a
-    link is removed as a link and its target is never touched.
-    """
-
-    from src.lib.document_files.storage_paths import StoredPathOutsideOwnerStorage, owner_storage_entry
-
-    try:
-        return owner_storage_entry(base_storage / relative, base_storage, user_sub)
-    except StoredPathOutsideOwnerStorage as exc:
-        logger.warning("Path traversal attempt detected: %s sits outside user storage for %s", relative, user_sub)
-        raise HTTPException(status_code=403, detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL) from exc
-
-
-def _delete_user_document_directory_or_file_if_present(
-    *,
-    base_storage: FilePath,
-    relative_path: str | None,
-    user_sub: str,
-    document_id: str,
-) -> None:
-    """Delete a main file's stored PDF: its paper folder only when the path proves it.
-
-    The one rule for what a paper delete may remove (ALL-1460, P7c2): the folder
-    ``{user}/{document_id}/`` is removed only when the stored path, resolved inside
-    the user's storage, lies under exactly that folder and the folder is not a link.
-    Any other layout (a file directly under the user's folder, a file in a shared
-    subfolder) loses only the file itself; a link loses only the link, never its
-    target. A path outside the user's storage is refused (403) before the delete
-    starts (``_require_removable_paths``).
-    """
-    if not relative_path:
-        return
-    from ..lib.document_files.storage_paths import owner_storage_path
-
-    file_path = _removable_path(base_storage, relative_path, user_sub)
-    user_storage_root = owner_storage_path(base_storage / user_sub, base_storage, user_sub)
-    paper_dir = user_storage_root / document_id
-    owns_folder = (
-        file_path.relative_to(user_storage_root).parts[:1] == (document_id,)
-        and len(file_path.relative_to(user_storage_root).parts) >= 2
-        and not paper_dir.is_symlink()
-        and paper_dir.resolve() == paper_dir
-    )
-    if owns_folder and paper_dir.is_dir():
-        shutil.rmtree(paper_dir)
-        logger.info("Deleted filesystem artifacts for document %s", document_id)
-        return
-    if file_path.is_symlink() or file_path.exists():
-        file_path.unlink()
-        logger.info("Deleted PDF file for document %s", document_id)
-
-
-def _remove_empty_paper_folders(base_storage: FilePath, user_sub: str, document_id: str) -> None:
-    """Remove ``{user}/{paper}/supplement_pdf/`` and then ``{user}/{paper}/`` when they are empty.
-
-    Only empty folders, with ``rmdir``: never a folder that still holds anything, and never
-    through a symlinked owner or paper directory.
-    """
-    from ..lib.document_files.storage_paths import owner_storage_path
-
-    user_storage_root = owner_storage_path(base_storage / user_sub, base_storage, user_sub)
-    paper_dir = user_storage_root / document_id
-    if paper_dir.is_symlink() or paper_dir.resolve() != paper_dir:
-        return
-    for folder in (paper_dir / "supplement_pdf", paper_dir):
-        if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
-            folder.rmdir()
+_PAPER_DELETE_POST_WIPE_STORED_FILE_REFUSAL_DETAIL = (
+    "This paper could not be deleted: one of its stored files needs an administrator."
+)
 
 
 def _pipeline_payload_from_job(job: Any) -> dict[str, Any] | None:
@@ -1830,6 +1713,17 @@ async def delete_document_endpoint(
             step=step,
         )
 
+    def raise_storage_refusal(exc: StoredPathOutsideOwnerStorage, *, detail: str) -> NoReturn:
+        logger.warning(
+            "Stored file path validation refused paper delete (document_id_hash=%s)",
+            hash_sentry_identifier(canonical_document_id),
+            extra={"sentry_skip_event": True},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=detail,
+        ) from exc
+
     try:
         # T031: Verify ownership from PostgreSQL FIRST (FR-014)
         # Returns 404 if not found, 403 if not owned by user
@@ -1952,7 +1846,7 @@ async def delete_document_endpoint(
                 snapshot_session = bound_session if bound_session is not None else SessionLocal()
                 try:
                     doc_to_cleanup = require_owned_document(snapshot_session, pg_doc.id, pg_doc.user_id)
-                    return _document_cleanup_snapshot(doc_to_cleanup)
+                    return paper_cleanup_snapshot(doc_to_cleanup)
                 except Exception:
                     snapshot_session.rollback()
                     raise
@@ -1963,9 +1857,15 @@ async def delete_document_endpoint(
             # Every path this delete would remove must stay inside the curator's storage,
             # checked before anything is deleted (pieces, index object, rows, files): one
             # outside refuses the whole delete (403) and the paper stays as it was.
-            await asyncio.to_thread(
-                _require_removable_paths, cleanup_snapshot, FilePath(get_pdf_storage_path()), str(user["sub"]),
-            )
+            try:
+                await asyncio.to_thread(
+                    require_removable_paper_paths,
+                    cleanup_snapshot,
+                    FilePath(get_pdf_storage_path()),
+                    str(user["sub"]),
+                )
+            except StoredPathOutsideOwnerStorage as exc:
+                raise_storage_refusal(exc, detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL)
 
             failure_step = "chunk_wipe"
             failure_already_reported = False
@@ -1982,33 +1882,22 @@ async def delete_document_endpoint(
                         doc_to_clean = require_owned_document(
                             file_session, pg_doc.id, pg_doc.user_id, for_update=True,
                         )
-                        cleanup_values = _document_cleanup_snapshot(doc_to_clean)
+                        cleanup_values = paper_cleanup_snapshot(doc_to_clean)
                         base_storage = FilePath(get_pdf_storage_path())
                         user_sub = str(user["sub"])
-                        _require_removable_paths(cleanup_values, base_storage, user_sub)
-                        single_files: list[str] = []
-                        for file_values in cleanup_values["files"]:
-                            # A main stored PDF may take its paper folder with it (only
-                            # when the path proves the folder is this paper's). Every
-                            # other stored path, whatever the row's status, is removed
-                            # one file at a time by the one shared helper, which never
-                            # removes a folder and never follows a link (ALL-1460).
-                            if (file_values["role"] != FILE_ROLE_SUPPLEMENT
-                                    and file_values["display_mode"] != DISPLAY_MODE_TEXT):
-                                _delete_user_document_directory_or_file_if_present(
-                                    base_storage=base_storage,
-                                    relative_path=file_values["file_path"],
-                                    user_sub=user_sub,
-                                    document_id=canonical_document_id,
-                                )
-                                single_files.extend(
-                                    path for path in _removed_paths(file_values)
-                                    if path != file_values["file_path"]
-                                )
-                            else:
-                                single_files.extend(_removed_paths(file_values))
-                        remove_stored_files(single_files, owner_subject=user_sub)
-                        _remove_empty_paper_folders(base_storage, user_sub, canonical_document_id)
+                        try:
+                            require_removable_paper_paths(cleanup_values, base_storage, user_sub)
+                        except StoredPathOutsideOwnerStorage as exc:
+                            raise_storage_refusal(
+                                exc,
+                                detail=_PAPER_DELETE_POST_WIPE_STORED_FILE_REFUSAL_DETAIL,
+                            )
+                        remove_paper_stored_files(
+                            cleanup_values,
+                            base_storage=base_storage,
+                            user_sub=user_sub,
+                            document_id=canonical_document_id,
+                        )
                     except Exception:
                         file_session.rollback()
                         raise
