@@ -42,6 +42,7 @@ from .extraction_timeline_helpers import (
 from ..utils.token_budget import create_lightweight_tool_call_summary
 from ..utils.group_context import group_context_from_metadata
 from ..utils.trace_output import is_trace_output_cacheable
+from .trace_search import parse_optional_datetime, search_provider
 from .auth import get_auth_dependency
 from .domain_envelope_responses import domain_envelope_response_views
 
@@ -351,19 +352,6 @@ def _session_timestamp_bounds(traces: List[Dict[str, Any]]) -> Tuple[Optional[st
     return timestamps[0], timestamps[-1]
 
 
-def _parse_optional_datetime(value: Optional[str], param_name: str) -> Optional[datetime]:
-    if not value:
-        return None
-    normalized = value.replace("Z", "+00:00")
-    try:
-        return datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid {param_name}; expected ISO 8601 timestamp",
-        ) from exc
-
-
 def _extract_langfuse_trace(trace_id: str, source: TraceSource) -> Dict[str, Any]:
     try:
         extractor = TraceExtractor(source=_effective_source(source))
@@ -500,8 +488,9 @@ async def search_traces(
         to_timestamp=to_timestamp,
     )
 
-    try:
-        extractor = TraceExtractor(source=_effective_source(source))
+    from_dt = parse_optional_datetime(from_timestamp, "from_timestamp")
+    to_dt = parse_optional_datetime(to_timestamp, "to_timestamp")
+    with search_provider(source, effective_source=_effective_source(source)) as extractor:
         listing = extractor.list_traces(
             session_id=session_id,
             user_id=user_id,
@@ -509,20 +498,10 @@ async def search_traces(
             document_id=document_id,
             run_id=run_id,
             extraction_id=extraction_id,
-            from_timestamp=_parse_optional_datetime(from_timestamp, "from_timestamp"),
-            to_timestamp=_parse_optional_datetime(to_timestamp, "to_timestamp"),
+            from_timestamp=from_dt,
+            to_timestamp=to_dt,
             limit=limit,
         )
-    except ValueError as exc:
-        report_failure("search", source=source)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        report_failure("search", source=source)
-        logger.exception("Error searching Langfuse traces from %s", source)
-        raise HTTPException(
-            status_code=502,
-            detail=f"Unable to search Langfuse traces ({source}): {str(exc)}",
-        ) from exc
 
     warnings = []
     if listing.get("scan_truncated"):

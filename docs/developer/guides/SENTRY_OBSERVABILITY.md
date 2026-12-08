@@ -1569,6 +1569,12 @@ Focused tests use an in-memory SDK transport to verify event serialization and
 privacy without contacting Sentry. Deployment acceptance still requires verifying
 ingestion against the configured TraceReview project and deployed release.
 
+Both trace search APIs return HTTP 400 for malformed timestamps before contacting
+Langfuse or reporting to Sentry. An upstream search failure returns HTTP 502
+and triggers one metadata-only `search` report when Sentry is enabled. Provider
+configuration failures retain HTTP 503. All three responses omit the submitted
+values and underlying exception text.
+
 TraceReview score-provider errors propagate as unavailable extraction results;
 only a successful empty score response produces a zero score count. Exact-trace
 APIs return 404 for `TraceNotFoundError` and 503 for provider failures. Score
