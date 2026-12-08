@@ -1389,6 +1389,15 @@ curator identifiers and paper content. The finalizer stops the run with a typed
 refusal. Chat exposes a fixed membership-specific message, and the chat, flow
 and batch failure handlers leave capture to the package.
 
+### Submission transport
+
+The curation workspace reports an unexpected transport exception under
+`curation_workspace` as `submission_transport_failure`. The `phase` tag
+distinguishes `submit` from `reconcile`. The event omits request data and
+uses a fixed message. The companion warning records only the phase and skips
+log promotion. The attempt stays pending even if reporting fails. Adapters
+own reporting for outages they classify and return as results.
+
 ### ABC topic-tag direct submission
 
 The Alliance adapter reports `abc_direct_submission` under `topic_entity_tag`

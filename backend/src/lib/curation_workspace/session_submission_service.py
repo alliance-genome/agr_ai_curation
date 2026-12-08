@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.lib.http_errors import raise_sanitized_http_exception
+from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.openai_agents.config import get_submission_attempt_retention_days
 from src.lib.curation_workspace.export_adapters import build_default_export_adapter_registry
 from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
@@ -123,7 +124,6 @@ from src.schemas.domain_pack_metadata import (
 )
 
 logger = logging.getLogger(__name__)
-SUBMISSION_TRANSPORT_FAILURE_MESSAGE = "Submission failed unexpectedly. Please try again."
 
 _BLOCKING_EXPORT_STATUSES = {"blocked", "not_supported", "unsupported"}
 _NON_EXPORTABLE_FLAGS = ("exportable", "submit", "submittable")
@@ -2044,18 +2044,19 @@ def _build_submission_execute_payload(
         )
 
 
-def _coerce_failed_submission_result(
-    *,
-    adapter: SubmissionTransportAdapter,
-    error: Exception,
-) -> SubmissionTransportResult:
-    if isinstance(error, SubmissionTransportError):
-        return error.to_result()
-
-    return normalize_submission_transport_result(
-        status=CurationSubmissionStatus.FAILED,
-        response_message=SUBMISSION_TRANSPORT_FAILURE_MESSAGE,
-    )
+def _report_submission_transport_failure(phase: Literal["submit", "reconcile"]) -> None:
+    logger.warning("Unexpected submission transport failure during %s.", phase, extra={"sentry_skip_event": True})
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error("Unexpected submission transport failure."),
+            component="curation_workspace",
+            operation="submission_transport_failure",
+            tags={"phase": phase},
+            fingerprint=("submission_transport_failure", phase),
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Could not report submission transport failure.", extra={"sentry_skip_event": True})
 
 
 def _submission_attempt_marks_session_submitted(status_value: CurationSubmissionStatus) -> bool:
@@ -2475,23 +2476,16 @@ def _execute_direct_submission_attempt(
                         auth_context=auth_context,
                     )
                 )
-        except Exception as exc:
-            logger.exception(
-                "Submission transport adapter '%s' failed for session '%s' and target '%s'",
-                transport_adapter.transport_key,
-                str(session_row.id),
-                target_key,
-            )
-            result = (
-                _coerce_failed_submission_result(adapter=transport_adapter, error=exc)
-                if isinstance(exc, SubmissionTransportError)
-                else normalize_submission_transport_result(
-                    status=CurationSubmissionStatus.PENDING,
-                    response_message=(
-                        "The downstream submission outcome is unknown; retry will reconcile "
-                        "this attempt without issuing a new mutation."
-                    ),
-                )
+        except SubmissionTransportError as exc:
+            result = exc.to_result()
+        except Exception:
+            _report_submission_transport_failure("reconcile" if reconcile_only else "submit")
+            result = normalize_submission_transport_result(
+                status=CurationSubmissionStatus.PENDING,
+                response_message=(
+                    "The downstream submission outcome is unknown; retry will reconcile "
+                    "this attempt without issuing a new mutation."
+                ),
             )
 
         # A concurrent duplicate may have reconciled and finalized while this

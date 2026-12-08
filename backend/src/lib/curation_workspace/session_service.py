@@ -42,7 +42,6 @@ from src.lib.curation_workspace.session_serializers import (
     build_evidence_record,
 )
 from src.lib.curation_workspace.session_submission_service import (
-    SUBMISSION_TRANSPORT_FAILURE_MESSAGE,
     _build_submission_execute_payload,
     _resolve_submission_transport_adapter,
     _submission_adapter_registry,
@@ -68,7 +67,6 @@ from src.lib.curation_workspace.session_validation_service import (
 )
 
 __all__ = [
-    "SUBMISSION_TRANSPORT_FAILURE_MESSAGE",
     "CurationDraftFieldSchema",
     "SessionActionLogModel",
     "_build_submission_execute_payload",
