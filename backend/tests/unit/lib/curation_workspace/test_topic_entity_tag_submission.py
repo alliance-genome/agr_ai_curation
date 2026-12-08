@@ -7,11 +7,14 @@ import logging
 from pathlib import Path
 import sys
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import sentry_sdk
 from fastapi import HTTPException
+from sentry_sdk.transport import Transport
 from sqlalchemy import select
 
 from src.lib.curation_workspace import session_submission_service as submission_module
@@ -30,6 +33,7 @@ from src.lib.openai_agents.config import (
     get_abc_topic_tag_submission_enabled,
     get_abc_topic_tag_submission_timeout_seconds,
 )
+from src.lib.observability.sentry import before_send
 from src.models.sql.pdf_document import PDFDocument
 from src.schemas.curation_workspace import (
     CurationCandidateStatus,
@@ -59,6 +63,7 @@ from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (  # noqa: E4
     abc_topic_tag_submission_base_url,
     abc_topic_tag_submission_enabled,
     abc_topic_tag_submission_timeout_seconds,
+    submission as abc_submission,
 )
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag.export import (  # noqa: E402
     TopicTagExportAdapter,
@@ -131,6 +136,31 @@ def _mock_adapter(handler) -> TopicTagAbcSubmissionAdapter:
             follow_redirects=False,
         )
     )
+
+
+@pytest.fixture
+def runtime_capture(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr(abc_submission, "report_runtime_exception", capture)
+    return capture
+
+
+@pytest.fixture
+def sentry_events(monkeypatch):
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "false")
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="http://public@example.invalid/1", transport=MemoryTransport,
+        before_send=before_send, default_integrations=False,
+    ) as client, sentry_sdk.new_scope() as scope:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"url": ABC_BASE_URL}})
+        yield events
 
 
 def _abc_validate_response_body(
@@ -341,7 +371,7 @@ def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
         assert any("base url" in err.lower() for err in invalid_readiness.validation_errors)
 
 
-def test_preflight_blocks_when_curator_token_missing(monkeypatch):
+def test_preflight_blocks_when_curator_token_missing(monkeypatch, runtime_capture):
     _enable_abc_env(monkeypatch)
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
 
@@ -352,6 +382,7 @@ def test_preflight_blocks_when_curator_token_missing(monkeypatch):
 
     assert readiness.ready is False
     assert any("sign in" in err.lower() for err in readiness.validation_errors)
+    runtime_capture.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -421,6 +452,10 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
         (401, {"detail": "Expired"}, "ABC rejected your Alliance login session; please sign in again."),
         (403, {"detail": "Forbidden"}, "ABC rejected your Alliance login session; please sign in again."),
         (
+            422, {"detail": "Invalid reference"},
+            f"Could not verify ABC corpus membership for {REFERENCE_CURIE} (HTTP 422). Please try again.",
+        ),
+        (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": False}]},
             "This paper is marked outside the WB corpus in ABC. Move it into the WB corpus in ABC before submitting a topic tag.",
@@ -463,7 +498,7 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
     ],
 )
 def test_preflight_corpus_check_blocks_and_fails_closed(
-    monkeypatch, status_code, body, expected_message
+    monkeypatch, runtime_capture, status_code, body, expected_message
 ):
     _enable_abc_env(monkeypatch)
     seen_requests: list[httpx.Request] = []
@@ -484,10 +519,15 @@ def test_preflight_corpus_check_blocks_and_fails_closed(
     assert seen_requests[0].method == "GET"
     assert seen_requests[0].url.path == f"/reference/{REFERENCE_CURIE}"
     assert seen_requests[0].headers["authorization"] == f"Bearer {SECRET_TOKEN}"
+    if status_code != 503:
+        runtime_capture.assert_not_called()
+    else:
+        runtime_capture.assert_called_once()
 
 
-def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch):
+def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch, runtime_capture):
     _enable_abc_env(monkeypatch)
+    runtime_capture.side_effect = RuntimeError("capture unavailable")
 
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)
@@ -508,6 +548,8 @@ def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch):
     )
     assert connect_readiness.ready is False
     assert "could not reach abc" in connect_readiness.validation_errors[0].lower()
+    assert connect_readiness.submission_state["corpus_check_status"] == "transport_error"
+    assert runtime_capture.call_count == 2
 
 
 def test_preflight_passes_when_reference_is_in_mod_corpus(monkeypatch):
@@ -573,7 +615,7 @@ def test_direct_submit_bypasses_no_preflight_guard_when_called_directly(monkeypa
     ],
 )
 def test_submit_sends_canonical_payload_and_maps_accepted_outcomes(
-    monkeypatch, http_status, outcome, note_input, expect_note_key
+    monkeypatch, runtime_capture, http_status, outcome, note_input, expect_note_key
 ):
     _enable_abc_env(monkeypatch)
     captured_posts: list[dict[str, Any]] = []
@@ -634,8 +676,10 @@ def test_submit_sends_canonical_payload_and_maps_accepted_outcomes(
         assert forbidden not in sent
 
     assert result.status is CurationSubmissionStatus.ACCEPTED
+    runtime_capture.assert_not_called()
     assert result.external_reference == "5234602"
     assert "5234602" in (result.response_message or "")
+    assert result.submission_state is not None
     assert result.submission_state["outcome"] == outcome
     assert result.submission_state["topic_entity_tag_id"] == 5234602
     assert result.submission_state["data_context"] == "ATP:0000335"
@@ -684,10 +728,16 @@ def test_submit_sends_canonical_payload_and_maps_accepted_outcomes(
             CurationSubmissionStatus.PENDING,
             "HTTP 503",
         ),
+        (
+            201,
+            {"tag": {"note": "Private upstream note"}},
+            CurationSubmissionStatus.PENDING,
+            "did not include topic_entity_tag_id",
+        ),
     ],
 )
 def test_submit_maps_abc_error_statuses_cleanly(
-    monkeypatch, http_status, body, expected_status, expected_snippet
+    monkeypatch, runtime_capture, http_status, body, expected_status, expected_snippet
 ):
     _enable_abc_env(monkeypatch)
 
@@ -708,6 +758,94 @@ def test_submit_maps_abc_error_statuses_cleanly(
     assert result.status is expected_status
     assert expected_snippet in (result.response_message or "")
     assert SECRET_TOKEN not in repr(result)
+    if expected_status is not CurationSubmissionStatus.PENDING:
+        runtime_capture.assert_not_called()
+    else:
+        runtime_capture.assert_called_once()
+        reason = "missing_tag_id" if http_status == 201 else "upstream_http_error"
+        assert runtime_capture.call_args.kwargs["tags"] == {"phase": "write", "failure_type": reason}
+
+
+@pytest.mark.parametrize("phase", ["preflight", "write"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (httpx.ReadTimeout, "timeout"),
+        (httpx.ConnectError, "transport_error"),
+        (httpx.Response(503, text="private upstream message"), "upstream_http_error"),
+        (httpx.Response(429, text="private upstream message"), "upstream_http_error"),
+        (httpx.Response(200, text="private non-JSON body"), "invalid_json"),
+        (httpx.Response(200, json=["private response data"]), "invalid_body"),
+    ],
+)
+def test_abc_outage_reports_one_sanitized_event(monkeypatch, sentry_events, phase, failure, reason):
+    _enable_abc_env(monkeypatch)
+
+    def handler(request):
+        if phase == "write" and request.method == "GET":
+            return httpx.Response(
+                200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]}
+            )
+        if isinstance(failure, type):
+            raise failure("private transport details", request=request)
+        return failure
+
+    adapter = _mock_adapter(handler)
+    payload = _canonical_payload(tags=[
+        {"topic": "ATP:0000041", "mod_abbreviation": "WB", "negated": False, "note": "private note"}
+    ])
+    if phase == "preflight":
+        readiness = adapter.check_readiness(payload=payload, auth_context=_wb_auth_context())
+        assert readiness.ready is False
+    else:
+        result = adapter.submit(
+            payload=payload, auth_context=_wb_auth_context(), idempotency_key="private-key"
+        )
+        assert result.status is CurationSubmissionStatus.PENDING
+        assert result.submission_state is not None
+        assert result.submission_state["reconcile_reason"] == reason
+
+    _assert_one_sanitized_event(sentry_events, phase, reason)
+
+
+@pytest.mark.parametrize("status_code", [202, 204])
+def test_unexpected_write_acknowledgment_reports_one_sanitized_event(
+    monkeypatch, sentry_events, status_code
+):
+    _enable_abc_env(monkeypatch)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]}
+            )
+        return httpx.Response(status_code)
+
+    result = _mock_adapter(handler).submit(
+        payload=_canonical_payload(), auth_context=_wb_auth_context(), idempotency_key="private-key"
+    )
+    assert result.status is CurationSubmissionStatus.PENDING
+    assert result.submission_state is not None
+    assert result.submission_state["http_status"] == status_code
+    _assert_one_sanitized_event(sentry_events, "write", "unexpected_success_status")
+
+
+def _assert_one_sanitized_event(events, phase, reason):
+    (event,) = events
+    assert event["tags"]["phase"] == phase
+    assert event["tags"]["failure_type"] == reason
+    assert event["fingerprint"] == ["abc_direct_submission", phase, reason]
+    (error,) = event["exception"]["values"]
+    assert error["value"] == "ABC topic entity tag submission operation failed."
+    assert "request" not in event
+    serialized = json.dumps(event)
+    for private_value in (
+        REFERENCE_CURIE, SECRET_TOKEN, ABC_BASE_URL, "private-key", "candidate-1", "session-1",
+        "private note", "Confirmed expression in body wall muscle.", "ATP:0000041",
+        "private transport details", "private upstream message", "private non-JSON body",
+        "private response data",
+    ):
+        assert private_value not in serialized
 
 
 def test_submit_scrubs_secret_token_even_if_abc_echoes_it_in_error_detail(monkeypatch):
@@ -834,10 +972,12 @@ def test_execute_submission_blocks_before_persisting_when_preflight_fails(
     assert db_session.scalars(select(SubmissionModel)).all() == []
 
 
-def test_retry_after_timeout_preserves_intervening_abc_edit(
-    db_session, monkeypatch, caplog
+@pytest.mark.parametrize("write_status", [None, 202, 204], ids=["timeout", "202", "204"])
+def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
+    db_session, monkeypatch, caplog, runtime_capture, write_status
 ):
     _enable_abc_env(monkeypatch)
+    runtime_capture.side_effect = RuntimeError("capture unavailable")
     seeded = _seed_topic_tag_session(db_session, note="Initial note", negated=False)
     abc_tag: dict[str, Any] = {}
     write_count = 0
@@ -853,7 +993,9 @@ def test_retry_after_timeout_preserves_intervening_abc_edit(
             write_count += 1
             abc_tag.update(json.loads(request.content))
             if write_count == 1:
-                raise httpx.ReadTimeout("ABC timed out after writing", request=request)
+                if write_status is None:
+                    raise httpx.ReadTimeout("ABC timed out after writing", request=request)
+                return httpx.Response(write_status)
             return httpx.Response(
                 200,
                 json=_abc_validate_response_body(
@@ -905,7 +1047,7 @@ def test_retry_after_timeout_preserves_intervening_abc_edit(
             first.submission.submission_id,
             CurationSubmissionRetryRequest(
                 submission_id=first.submission.submission_id,
-                reason="Reconcile timed-out ABC write",
+                reason="Reconcile uncertain ABC write",
             ),
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),
@@ -920,6 +1062,7 @@ def test_retry_after_timeout_preserves_intervening_abc_edit(
     assert retried.submission.completed_at is None
     assert retried.submission.external_reference is None
     assert "no duplicate mutation was sent" in retried.submission.response_message
+    runtime_capture.assert_called_once()
 
     session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
     assert session_row is not None

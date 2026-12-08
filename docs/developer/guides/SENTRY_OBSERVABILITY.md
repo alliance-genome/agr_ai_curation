@@ -1379,6 +1379,16 @@ curator identifiers and paper content. The finalizer stops the run with a typed
 refusal. Chat exposes a fixed membership-specific message, and the chat, flow
 and batch failure handlers leave capture to the package.
 
+### ABC topic-tag direct submission
+
+The Alliance adapter reports `abc_direct_submission` under `topic_entity_tag`
+when an ABC corpus check encounters an outage or a direct write has an
+uncertain outcome. The `phase` tag identifies `preflight` or `write`, and
+`failure_type` records a fixed transport, HTTP or response-format reason.
+Events omit request data and upstream details. Corpus, credential and ordinary
+validation refusals stay quiet. After an uncertain write, the attempt stays
+pending for the curator to verify in ABC, even if reporting fails.
+
 ## Sensitive Database Wrappers
 
 Some exception types should not be logged or captured directly. SQLAlchemy
