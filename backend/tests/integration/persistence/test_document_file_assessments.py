@@ -123,7 +123,7 @@ def test_sheet_summary_migration_is_forward_only_and_preserves_data(file_id):
 
     cfg = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["b7e3a91c4d2e"]
+    assert scripts.get_heads() == ["a9c4e7f2b1d0"]
 
     partial = FileAssessment(
         refused=False,
