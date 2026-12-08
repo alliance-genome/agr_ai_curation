@@ -388,6 +388,8 @@ ENV
 # must still resolve the dev-only DSN and its service-env capture settings.
 env \
   -u ADMIN_EMAILS \
+  -u LANGFUSE_HOST_PORT \
+  -u NEXTAUTH_URL \
   AGR_DEV_ENV_FILE="${development_env_file}" \
   SENTRY_DSN='https://prod-public-key@prod-ingest.example.internal/4' \
   SENTRY_ENVIRONMENT=production \
@@ -400,7 +402,8 @@ env \
   -f "${repo_root}/docker-compose.yml" \
   config --format json >"${development_rendered_file}"
 # The host capacity must win over the service env file's value of 3.
-env "${host_overrides[@]}" AGR_PACKAGE_ENV_BOOTSTRAP_MODE=prebuilt MAX_PARALLEL_VALIDATORS=2 AGR_DEV_ENV_FILE="${env_file}" docker compose --env-file "${env_file}" \
+env "${host_overrides[@]}" LANGFUSE_HOST_PORT=3031 NEXTAUTH_URL=malformed-test-value \
+  AGR_PACKAGE_ENV_BOOTSTRAP_MODE=prebuilt MAX_PARALLEL_VALIDATORS=2 AGR_DEV_ENV_FILE="${env_file}" docker compose --env-file "${env_file}" \
   -f "${repo_root}/docker-compose.yml" config --format json >"${development_override_file}"
 # AGR_DEV_ENV_FILE must preserve ADMIN_EMAILS even when --env-file omits it and
 # ADMIN_EMAILS is unset in the shell.
@@ -421,6 +424,13 @@ config = json.load(open(sys.argv[1], encoding="utf-8"))
 services = config["services"]
 backend_env = services["backend"]["environment"]
 override_services = json.load(open(sys.argv[2], encoding="utf-8"))["services"]
+for rendered_services, host_port in ((services, "3000"), (override_services, "3031")):
+    assert any(
+        port["target"] == 3000 and port["published"] == host_port
+        for port in rendered_services["langfuse"]["ports"]
+    )
+    for name in ("langfuse", "langfuse-worker"):
+        assert rendered_services[name]["environment"]["NEXTAUTH_URL"] == f"http://localhost:{host_port}", name
 envfile_only_services = json.load(open(sys.argv[3], encoding="utf-8"))["services"]
 envfile_only_backend_env = envfile_only_services["backend"]["environment"]
 assert envfile_only_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "false"
