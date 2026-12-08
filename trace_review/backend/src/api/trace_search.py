@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 def parse_optional_datetime(value: str | None, param_name: str) -> datetime | None:
-    if not value:
+    if value is None:
         return None
     normalized = value.replace("Z", "+00:00")
     try:

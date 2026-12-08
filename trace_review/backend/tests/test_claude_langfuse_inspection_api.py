@@ -102,13 +102,32 @@ def _trace_data():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", ["from_timestamp", "to_timestamp"])
-async def test_search_invalid_timestamp_is_quiet(bound):
+@pytest.mark.parametrize("value", ["private-invalid-date", ""])
+async def test_search_invalid_timestamp_is_quiet(bound, value):
     with patch("src.api.trace_search.TraceExtractor") as extractor, patch("src.observability._client") as reporter:
+        extractor.return_value.list_traces.side_effect = RuntimeError("private-provider-response")
         async with _claude_http_client("private-user") as client:
-            response = await client.get("/api/claude/traces/search", params={bound: "private-invalid-date"})
+            response = await client.get(
+                "/api/claude/traces/search", params={"session_id": "private-session", bound: value},
+            )
 
     assert response.status_code == 400
     assert response.json() == {"detail": f"Invalid {bound}; expected ISO 8601 timestamp"}
+    extractor.assert_not_called()
+    reporter.capture_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["from_timestamp", "to_timestamp"])
+async def test_search_oversized_timestamp_is_quiet(bound):
+    limit = claude.TRACE_SEARCH_FILTER_MAX_CHARS
+    oversized = "private-date".ljust(limit + 1, "x")
+    with patch("src.api.trace_search.TraceExtractor") as extractor, patch("src.observability._client") as reporter:
+        async with _claude_http_client("private-user") as client:
+            response = await client.get("/api/claude/traces/search", params={bound: oversized})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": f"TraceReview search filters exceed the {limit}-character limit: {bound}"}
     extractor.assert_not_called()
     reporter.capture_event.assert_not_called()
 

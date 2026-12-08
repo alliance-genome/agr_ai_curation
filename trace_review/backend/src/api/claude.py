@@ -1839,8 +1839,13 @@ async def search_traces(
     document_id: Optional[str] = Query(default=None, max_length=TRACE_SEARCH_FILTER_MAX_CHARS, description="Trace metadata.document_id filter"),
     run_id: Optional[str] = Query(default=None, max_length=TRACE_SEARCH_FILTER_MAX_CHARS, description="Trace metadata.run_id filter"),
     extraction_id: Optional[str] = Query(default=None, max_length=TRACE_SEARCH_FILTER_MAX_CHARS, description="Trace metadata.extraction_id filter"),
-    from_timestamp: Optional[str] = Query(default=None, max_length=TRACE_SEARCH_FILTER_MAX_CHARS, description="ISO timestamp lower bound"),
-    to_timestamp: Optional[str] = Query(default=None, max_length=TRACE_SEARCH_FILTER_MAX_CHARS, description="ISO timestamp upper bound"),
+    # _ensure_search_scope enforces this limit without echoing timestamps in validation errors.
+    from_timestamp: Optional[str] = Query(
+        default=None, description="ISO timestamp lower bound", json_schema_extra={"maxLength": TRACE_SEARCH_FILTER_MAX_CHARS},
+    ),
+    to_timestamp: Optional[str] = Query(
+        default=None, description="ISO timestamp upper bound", json_schema_extra={"maxLength": TRACE_SEARCH_FILTER_MAX_CHARS},
+    ),
     offset: Annotated[int, Query(ge=0, description="Stable result offset from next_call")] = 0,
     limit: int = Query(
         default=TRACE_SEARCH_DEFAULT_LIMIT,

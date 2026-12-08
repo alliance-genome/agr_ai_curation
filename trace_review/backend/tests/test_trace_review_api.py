@@ -4,9 +4,10 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 
-from src.api import traces
+from src.api import auth, traces
 from src.models.requests import AnalyzeTraceRequest
 from src.services.cache_manager import CacheManager
 
@@ -62,14 +63,19 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.observability._client")
     @patch("src.api.trace_search.TraceExtractor")
     async def test_search_invalid_timestamp_is_quiet(self, extractor_cls, reporter):
-        for bound in ("from_timestamp", "to_timestamp"):
-            with self.subTest(bound=bound):
-                dates = {"from_timestamp": None, "to_timestamp": None}
-                dates[bound] = "private-invalid-date"
-                with self.assertRaises(HTTPException) as raised:
-                    await traces.search_traces(source="local", session_id="private-session", **dates)
-                self.assertEqual(raised.exception.status_code, 400)
-                self.assertEqual(raised.exception.detail, f"Invalid {bound}; expected ISO 8601 timestamp")
+        app = FastAPI()
+        app.include_router(traces.router, prefix="/api/traces")
+        app.dependency_overrides[auth._get_user_from_cookie_impl] = lambda: {"sub": "private-user"}
+        extractor_cls.return_value.list_traces.side_effect = RuntimeError("private-provider-response")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for bound in ("from_timestamp", "to_timestamp"):
+                for value in ("private-invalid-date", ""):
+                    with self.subTest(bound=bound, value=value):
+                        response = await client.get(
+                            "/api/traces/search", params={"session_id": "private-session", bound: value},
+                        )
+                        self.assertEqual(response.status_code, 400)
+                        self.assertEqual(response.json(), {"detail": f"Invalid {bound}; expected ISO 8601 timestamp"})
         extractor_cls.assert_not_called()
         reporter.capture_event.assert_not_called()
 
