@@ -121,6 +121,10 @@ from src.lib.document_sources.supplement_add import (
     _undo,
     _write_job_terminal_state,
 )
+from src.lib.document_sources.supplement_wait import (
+    UnclassifiableConversionAnswer,
+    conversion_answer_is_final,
+)
 from src.lib.exceptions import PDFCancellationError
 from src.lib.observability.background_tasks import add_observed_background_task
 from src.lib.observability.cost_context import costed_document_processing
@@ -2445,6 +2449,14 @@ async def run_provider_uploaded_supplement_job(
                 await sleep(min(poll_seconds, remaining))
                 continue
             confirming = False
+            try:
+                final = conversion_answer_is_final(conversion_answer.status)
+            except UnclassifiableConversionAnswer:
+                await fail_with_reason(
+                    FileReason.PROVIDER_ANSWER_UNKNOWN,
+                    "The upstream document source returned an unknown conversion status for this supplement.",
+                )
+                return
             file_statuses = provider.conversion_file_statuses(conversion_answer)
             if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:
                 await fail_with_reason(
@@ -2452,7 +2464,7 @@ async def run_provider_uploaded_supplement_job(
                     "The upstream document source could not convert this supplement.",
                 )
                 return
-            if conversion_answer.status.is_final:
+            if final:
                 await fail_with_reason(
                     FileReason.PROVIDER_NOT_CONVERTED,
                     "No converted text is available for this supplement.",

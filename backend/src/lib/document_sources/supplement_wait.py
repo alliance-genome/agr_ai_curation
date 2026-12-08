@@ -75,6 +75,17 @@ class UnclassifiableConversionAnswer(ValueError):
     """The answer's overall status is neither running nor final."""
 
 
+def conversion_answer_is_final(status: SourceConversionStatus) -> bool:
+    """Return False only for a running conversion and reject an unknown answer."""
+    if status is SourceConversionStatus.RUNNING:
+        return False
+    if status.is_final:
+        return True
+    raise UnclassifiableConversionAnswer(
+        f"Conversion answer status {status.value!r} is neither running nor final"
+    )
+
+
 def classify_conversion_answer(
     answer: SourceConversionResult,
     file_statuses: Mapping[str, SourceConversionFileStatus],
@@ -92,14 +103,7 @@ def classify_conversion_answer(
     - ``provider_not_converted``: the answer is final and the file has neither.
     """
 
-    if answer.status is SourceConversionStatus.RUNNING:
-        final = False
-    elif answer.status.is_final:
-        final = True
-    else:
-        raise UnclassifiableConversionAnswer(
-            f"Conversion answer status {answer.status.value!r} is neither running nor final"
-        )
+    final = conversion_answer_is_final(answer.status)
     converted = {
         listed.provider_file_id
         for listed in listing.files
