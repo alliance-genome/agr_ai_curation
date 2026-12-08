@@ -1317,57 +1317,10 @@ def _step_evidence_count(
 
 
 def _validation_records_from_step_metadata(step: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    records: list[Mapping[str, Any]] = []
-
-    direct_findings = step.get("validation_findings")
-    if isinstance(direct_findings, list):
-        records.extend(finding for finding in direct_findings if isinstance(finding, Mapping))
-
-    validation_results = step.get("validation_group_results")
-    if not isinstance(validation_results, Mapping):
-        return records
-
-    groups = validation_results.get("groups")
-    if not isinstance(groups, list):
-        return records
-
-    for index, group in enumerate(groups, start=1):
-        if not isinstance(group, Mapping):
-            continue
-        record = dict(group)
-        stable_id = (
-            group.get("finding_id")
-            or group.get("request_id")
-            or group.get("group_id")
-            or group.get("validator_binding_id")
-            or group.get("binding_id")
-            or index
-        )
-        record.setdefault("finding_id", stable_id)
-        record.setdefault("status", group.get("status") or group.get("outcome") or "")
-        record.setdefault(
-            "message",
-            group.get("curator_message")
-            or group.get("message")
-            or group.get("error")
-            or group.get("reason")
-            or "",
-        )
-        record.setdefault(
-            "severity",
-            group.get("severity") or ("error" if record.get("status") == "error" else "info"),
-        )
-        record.setdefault(
-            "validator",
-            group.get("validator")
-            or group.get("validator_binding_id")
-            or group.get("binding_id")
-            or group.get("validator_id")
-            or "",
-        )
-        records.append(record)
-
-    return records
+    findings = step.get("validation_findings")
+    if not isinstance(findings, list):
+        return []
+    return [finding for finding in findings if isinstance(finding, Mapping)]
 
 
 def _has_mixed_canonical_and_extractor_objects(payload: Mapping[str, Any]) -> bool:

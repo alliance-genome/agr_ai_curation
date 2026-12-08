@@ -2489,7 +2489,6 @@ class TestGetAllAgentToolsStepOrderRuntime:
             "TP53",
             evidence_records=[evidence_record],
         )
-        validation_candidates = []
 
         def _make_streaming_tool(agent, tool_name, tool_description, specialist_name, **_kwargs):
             @function_tool(name_override=tool_name, description_override=tool_description)
@@ -2510,10 +2509,6 @@ class TestGetAllAgentToolsStepOrderRuntime:
                 return "Validated domain envelope result for gene."
 
             return _tool
-
-        async def _fake_validation_groups(**kwargs):
-            validation_candidates.append(kwargs["candidate"])
-            return {"validation_group_results": {"groups": []}}
 
         mock_streaming.side_effect = _make_streaming_tool
 
@@ -2537,7 +2532,6 @@ class TestGetAllAgentToolsStepOrderRuntime:
             clear_collected_events()
 
         assert result == "Validated domain envelope result for gene."
-        assert validation_candidates == []  # No second validation pipeline.
         completed_step = execution_state["completed_steps"][0]
         assert completed_step["candidate"].payload_json["items"][0]["label"] == "TP53"
         assert completed_step["evidence_count"] == 1
@@ -7507,7 +7501,7 @@ class TestExecuteFlowTermination:
 
 
     @pytest.mark.asyncio
-    async def test_execute_flow_emits_validator_lookup_audit_events(self, monkeypatch):
+    async def test_execute_flow_forwards_streamed_lookup_events_once_with_validation_findings(self, monkeypatch):
         flow = _make_flow([
             _task_input_node(),
             _agent_node("n1", "gene-expression", step_goal="Extract genes"),
@@ -7521,34 +7515,20 @@ class TestExecuteFlowTermination:
             adapter_key="gene_expression",
             payload=payload,
         )
-        completed_step["validation_group_results"] = {
-            "source_envelope_id": "env-1",
-            "source_envelope_revision": 3,
-            "materialized_envelope_revision": 4,
-            "groups": [
-                {
-                    "group_id": "gene-expression-relation",
-                    "state": "automatic",
-                    "validator_binding_id": "relation_vocabulary_validation",
-                    "status": "resolved",
-                    "request_id": "request-1",
-                    "lookup_attempts": [
-                        {
-                            "provider": "agr_curation_query",
-                            "method": "controlled_vocabulary_term",
-                            "query": {
-                                "vocabulary": "Expression Relation",
-                                "term_name": "is_expressed_in",
-                            },
-                            "result_count": 1,
-                            "outcome": "success",
-                            "message": None,
-                        }
-                    ],
-                    "missing_expected_fields": [],
-                }
-            ],
-        }
+        completed_step["validation_findings"] = [
+            {
+                "finding_id": "finding-1",
+                "status": "resolved",
+                "message": "Runtime validator resolved the gene.",
+            }
+        ]
+        streamed_lookups = [
+            {
+                "type": event_type,
+                "details": {"toolName": "domain_validator_lookup", "isSpecialistInternal": True},
+            }
+            for event_type in ("TOOL_START", "TOOL_COMPLETE")
+        ]
 
         supervisor = MagicMock(name="Flow Supervisor")
         supervisor._flow_unavailable_steps = []
@@ -7573,6 +7553,8 @@ class TestExecuteFlowTermination:
 
         async def _fake_run_agent_streamed(**_kwargs):
             yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-1"}}
+            for event in streamed_lookups:
+                yield event
             yield {
                 "type": "TOOL_COMPLETE",
                 "details": {"toolName": "ask_gene_expression_specialist"},
@@ -7600,22 +7582,7 @@ class TestExecuteFlowTermination:
             if (event.get("details") or {}).get("toolName") == "domain_validator_lookup"
         ]
 
-        assert [event["type"] for event in lookup_events] == [
-            "TOOL_START",
-            "TOOL_COMPLETE",
-        ]
-        assert lookup_events[0]["details"]["validatorBindingId"] == (
-            "relation_vocabulary_validation"
-        )
-        assert lookup_events[0]["details"]["source"] == "flow_validation_group"
-        assert lookup_events[0]["details"]["toolArgs"] == {
-            "provider": "agr_curation_query",
-            "method": "controlled_vocabulary_term",
-            "vocabulary": "Expression Relation",
-            "term_name": "is_expressed_in",
-        }
-        assert lookup_events[1]["details"]["outcome"] == "success"
-        assert lookup_events[1]["details"]["resultCount"] == 1
+        assert lookup_events == streamed_lookups
 
     @pytest.mark.asyncio
     async def test_flow_step_evidence_event_caps_preview_but_preserves_raw_count(self, monkeypatch):
@@ -9089,32 +9056,6 @@ def test_output_role_lookup_reports_unavailable_before_category(monkeypatch, una
     assert "unavailable to this user" in str(error.value)
     assert "not an extraction" not in str(error.value)
     assert "not an output formatter" not in str(error.value)
-
-
-@pytest.mark.parametrize("status,outcome,headline,success", [
-    # Trace 1b937f7b: the search returned 20 candidates and the validator resolved one.
-    ("resolved", "ambiguous", "resolved", True),
-    ("resolved", "conflict", "resolved", True),
-    ("unresolved", "ambiguous", "review required", True),
-    ("incomplete", "success", "review required", True),
-    ("unresolved", "error", "error", False),
-    # A flow validation group can arrive without a status; its details keep "unknown".
-    (None, "ambiguous", "complete", True),
-])
-def test_flow_validator_lookup_line_reports_the_validator_status_not_the_search_outcome(
-        status, outcome, headline, success):
-    executor = _executor_module()
-    step = {"agent_name": "Allele Validation", "validation_group_results": {"groups": [{
-        "validator_binding_id": "alliance_allele_lookup", "status": status,
-        "lookup_attempts": [{"provider": "agr_curation_query", "method": "search_alleles",
-                             "query": {"allele_symbol": "w"}, "result_count": 20, "outcome": outcome,
-                             "message": "lookup failed" if outcome == "error" else None}]}]}}
-    _, complete = executor._build_flow_validator_lookup_audit_events(step)
-    details = complete["details"]
-    assert details["friendlyName"] == f"Allele Validation: Validator Lookup {headline} (alliance_allele_lookup)"
-    # The search step's own outcome and candidate count stay as event detail only.
-    assert (details["outcome"], details["resultCount"], details["success"]) == (outcome, 20, success)
-    assert details["validatorResultStatus"] == (status or "unknown")
 
 
 @pytest.mark.asyncio

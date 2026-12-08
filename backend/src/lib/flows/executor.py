@@ -153,7 +153,6 @@ from src.lib.openai_agents.extraction_manifest import (
 )
 from src.lib.openai_agents.langfuse_client import clear_pending_configs
 from src.lib.openai_agents.agents.supervisor_agent import _create_streaming_tool
-from src.lib.openai_agents.streaming_tools import _validator_lookup_verdict
 from src.lib.document_context import DocumentContext
 from src.schemas.curation_workspace import (
     CurationExtractionPersistenceRequest,
@@ -1787,97 +1786,6 @@ def _apply_persisted_result_counts_to_handoff_audits(
             continue
         flow_step_key = _flow_candidate_persistence_key(candidate)
         audit["persistedResultCount"] = persisted_by_key.get(flow_step_key, 0)
-
-
-def _build_flow_validator_lookup_audit_events(
-    completed_step: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Return synthetic lookup events for automatic flow validator groups."""
-
-    validation_results = completed_step.get("validation_group_results")
-    if not isinstance(validation_results, Mapping):
-        return []
-    groups = validation_results.get("groups")
-    if not isinstance(groups, list):
-        return []
-
-    events: list[dict[str, Any]] = []
-    agent_name = str(
-        completed_step.get("agent_name")
-        or completed_step.get("agent_id")
-        or "Flow validation"
-    )
-    for group in groups:
-        if not isinstance(group, Mapping):
-            continue
-        binding_id = str(group.get("validator_binding_id") or "").strip()
-        lookup_attempts = group.get("lookup_attempts")
-        if not binding_id or not isinstance(lookup_attempts, list):
-            continue
-        status = str(group.get("status") or "").strip() or "unknown"
-        for index, attempt in enumerate(lookup_attempts, start=1):
-            if not isinstance(attempt, Mapping):
-                continue
-            provider = str(attempt.get("provider") or "validator").strip()
-            method = str(attempt.get("method") or "validator_lookup").strip()
-            raw_query = attempt.get("query")
-            query = dict(raw_query) if isinstance(raw_query, Mapping) else {}
-            outcome = str(attempt.get("outcome") or "unknown").strip()
-            try:
-                result_count = int(attempt.get("result_count") or 0)
-            except (TypeError, ValueError):
-                result_count = 0
-            friendly_provider = provider or "validator"
-            friendly_method = method or "validator_lookup"
-            tool_args = {
-                "provider": friendly_provider,
-                "method": friendly_method,
-                **dict(query),
-            }
-            events.append(
-                {
-                    "type": "TOOL_START",
-                    "timestamp": _now_iso(),
-                    "details": {
-                        "agent": agent_name,
-                        "friendlyName": (
-                            f"{agent_name}: Validator Lookup "
-                            f"({binding_id}, {friendly_provider}.{friendly_method})"
-                        ),
-                        "isSpecialistInternal": True,
-                        "lookupIndex": index,
-                        "toolArgs": tool_args,
-                        "toolName": "domain_validator_lookup",
-                        "validatorBindingId": binding_id,
-                        "validatorResultStatus": status,
-                        "source": "flow_validation_group",
-                    },
-                }
-            )
-            events.append(
-                {
-                    "type": "TOOL_COMPLETE",
-                    "timestamp": _now_iso(),
-                    "details": {
-                        "error": attempt.get("message") if outcome == "error" else None,
-                        # The validator's final status, never the search step's outcome.
-                        "friendlyName": (
-                            f"{agent_name}: Validator Lookup "
-                            f"{_validator_lookup_verdict(outcome, {status: 1})} ({binding_id})"
-                        ),
-                        "isSpecialistInternal": True,
-                        "lookupIndex": index,
-                        "outcome": outcome,
-                        "resultCount": result_count,
-                        "success": outcome != "error",
-                        "toolName": "domain_validator_lookup",
-                        "validatorBindingId": binding_id,
-                        "validatorResultStatus": status,
-                        "source": "flow_validation_group",
-                    },
-                }
-            )
-    return events
 
 
 def _build_completed_step_adapter_keys(
@@ -4947,16 +4855,12 @@ async def _execute_flow_impl(
                 continue
 
             flow_step_evidence_event: Optional[dict[str, Any]] = None
-            flow_validator_audit_events: list[dict[str, Any]] = []
             if event_type == "TOOL_COMPLETE":
                 details = event.get("details", {}) or {}
                 tool_name = str(details.get("toolName") or "").strip()
                 completed_step = _find_completed_step_by_tool_name(completed_steps, tool_name)
                 if completed_step is not None:
                     consumed_tool_completions.add(tool_name)
-                    flow_validator_audit_events = (
-                        _build_flow_validator_lookup_audit_events(completed_step)
-                    )
                     step_evidence_records = list(completed_step.get("evidence_records") or [])
                     step_evidence_preview = _build_step_evidence_preview(step_evidence_records)
                     flow_step_evidence_event = {
@@ -5012,11 +4916,8 @@ async def _execute_flow_impl(
                 )
                 if terminal_output_ready:
                     yield event
-                    for flow_validator_audit_event in flow_validator_audit_events:
-                        yield flow_validator_audit_event
                     if flow_step_evidence_event is not None:
                         yield flow_step_evidence_event
-                    flow_validator_audit_events = []
                     flow_step_evidence_event = None
                     continue
             if event_type == "SPECIALIST_ERROR":
@@ -5117,8 +5018,6 @@ async def _execute_flow_impl(
                 # lifecycle order. Do not expose the supervisor's trailing drain events.
                 continue
             yield event
-            for flow_validator_audit_event in flow_validator_audit_events:
-                yield flow_validator_audit_event
             if flow_step_evidence_event is not None:
                 yield flow_step_evidence_event
 

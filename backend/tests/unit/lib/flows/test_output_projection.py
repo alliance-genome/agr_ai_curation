@@ -1837,16 +1837,14 @@ def test_step_level_evidence_and_validation_metadata_are_projectable_without_pay
             "source": "runtime",
         }
     ]
-    step["validation_group_results"] = {
-        "groups": [
-            {
-                "group_id": "identity",
-                "validator_binding_id": "gene_identity",
-                "status": "resolved",
-                "curator_message": "Runtime validator resolved the gene.",
-            }
-        ]
-    }
+    step["validation_findings"] = [
+        {
+            "finding_id": "identity",
+            "status": "resolved",
+            "message": "Runtime validator resolved the gene.",
+            "details": {"validation_result": {"validator_binding_id": "gene_identity"}},
+        }
+    ]
     bundle = build_flow_output_artifact_bundle(
         completed_steps=[step],
         flow_name="Projection Flow",
