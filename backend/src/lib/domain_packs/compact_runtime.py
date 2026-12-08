@@ -241,10 +241,21 @@ class CompactValidatorRuntime:
             page_extras=refs_for_page,
         )
 
-    def assemble(self, raw_decision: Mapping[str, Any]) -> DomainValidatorResultBase:
-        request_id = raw_decision.get("request_id")
-        if not isinstance(request_id, str) or request_id not in self.contracts:
-            raise ValueError("Unknown validator decision request")
+    def assemble(
+        self,
+        raw_decision: Mapping[str, Any],
+        *,
+        inject_single_request_id: bool = True,
+    ) -> DomainValidatorResultBase:
+        if not isinstance(raw_decision, Mapping):
+            raise ValueError("Validator decision must be an object")
+        if inject_single_request_id and len(self.contracts) == 1:
+            request_id = next(iter(self.contracts))
+            raw_decision = {**raw_decision, "request_id": request_id}
+        else:
+            request_id = raw_decision.get("request_id")
+            if not isinstance(request_id, str) or request_id not in self.contracts:
+                raise ValueError("Unknown validator decision request")
         decision = self.contracts[request_id].decision_schema.model_validate(raw_decision)
         return self.workspace.assemble(decision)
 
@@ -255,7 +266,10 @@ class CompactValidatorRuntime:
                 or set(identifiers) != set(self.contracts)):
             raise ValueError("Finalize exactly one decision for every validator request")
         # Do not publish accepted state until every decision passes assembly.
-        assembled = {decision["request_id"]: self.assemble(decision) for decision in raw_decisions}
+        assembled = {
+            decision["request_id"]: self.assemble(decision, inject_single_request_id=False)
+            for decision in raw_decisions
+        }
         return tuple(assembled[request_id] for request_id in self.contracts)
 
 
@@ -309,6 +323,10 @@ def prepare_compact_tools(agent, runtime):
     agent.output_type = None
 
 
+def _single_request_finalization(runtime, *, batch: bool) -> bool:
+    return not batch and len(runtime.contracts) == 1
+
+
 def compact_finalization_schema(tool, runtime, *, batch=False):
     decision_type = next(iter(runtime.contracts.values())).decision_schema
     fields: dict[str, Any] = {
@@ -316,14 +334,26 @@ def compact_finalization_schema(tool, runtime, *, batch=False):
     }
     model = create_model("CompactValidatorFinalizationInput", **fields)
     if hasattr(tool, "params_json_schema"):
-        tool.params_json_schema = model.model_json_schema()
+        schema = model.model_json_schema()
+        if _single_request_finalization(runtime, batch=batch):
+            target = schema["properties"]["result"]
+            if "$ref" in target and target["$ref"].startswith("#/$defs/"):
+                target = schema["$defs"][target["$ref"][len("#/$defs/"):]]
+            target.get("properties", {}).pop("request_id", None)
+            if "required" in target:
+                target["required"] = [name for name in target["required"] if name != "request_id"]
+        tool.params_json_schema = schema
     return tool
 
 
 def compact_repair_instructions(runtime, *, batch=False) -> tuple[str, ...]:
     """Describe the actual decision schema, never the assembled result schema."""
+    single = _single_request_finalization(runtime, batch=batch)
     permitted = {
-        request_id: list(contract.decision_schema.model_fields)
+        request_id: [
+            name for name in contract.decision_schema.model_fields
+            if not (single and name == "request_id")
+        ]
         for request_id, contract in runtime.contracts.items()
     }
     return (

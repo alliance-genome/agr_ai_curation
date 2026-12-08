@@ -814,3 +814,58 @@ def test_a_condition_component_outcome_follows_the_shared_classification(outcome
 
     attempts = [SimpleNamespace(method="lookup", outcome=outcome) for outcome in outcomes]
     assert _component_outcome(SimpleNamespace(request_id="request-1"), attempts) == expected
+
+
+def test_experimental_condition_single_auto_injects_request_id_and_batch_requires_exact_match(schemas):
+    from types import SimpleNamespace
+    from agr_ai_curation_alliance.compact_conditions import condition_decision_contract
+    from src.lib.domain_packs.compact_runtime import CompactValidatorRuntime, compact_finalization_schema
+    from src.schemas.domain_validator import DomainValidationRequest
+
+    first_id = "c" * 64
+    second_id = "d" * 64
+    typo_id = "c" * 63 + "e"
+    first_request = DomainValidationRequest(
+        request_id=first_id, validator_binding_id="experimental_condition_validation",
+        validator_agent={"package_id": "agr.alliance", "agent_id": "experimental_condition_validation"},
+        target={"domain_pack_id": "agr.alliance"},
+        selected_inputs={"condition_free_text": "25 C"},
+    )
+    second_request = first_request.model_copy(update={"request_id": second_id, "selected_inputs": {"condition_free_text": "30 C"}})
+
+    first_contract = condition_decision_contract(first_request, schemas["ExperimentalConditionValidationResult"])
+    second_contract = condition_decision_contract(second_request, schemas["ExperimentalConditionValidationResult"])
+
+    # Single-request Experimental Condition: schema omits request_id; omitted/exact/mismatched all assemble to canonical ID.
+    single_runtime = CompactValidatorRuntime([first_contract], adapter=lambda *args: None)
+    single_tool = compact_finalization_schema(SimpleNamespace(params_json_schema={}), single_runtime, batch=False)
+    single_def = single_tool.params_json_schema["$defs"]["ConditionDecision"]
+    assert "request_id" not in single_def["properties"]
+    assert "request_id" not in single_def["required"]
+
+    base_decision = {
+        "status": "unresolved",
+        "explanation": "Only free text is present.",
+        "components": [{"component_type": "free_text", "status": "not_checked", "explanation": "Supplemental context."}],
+    }
+    for extra in ({}, {"request_id": first_id}, {"request_id": typo_id}):
+        assembled = single_runtime.assemble({**base_decision, **extra})
+        assert assembled.request_id == first_id
+
+    # Multi-request batched Experimental Condition: schema requires request_id; mismatched/omitted fail; exact succeeds.
+    batch_runtime = CompactValidatorRuntime([first_contract, second_contract], adapter=lambda *args: None)
+    batch_tool = compact_finalization_schema(SimpleNamespace(params_json_schema={}), batch_runtime, batch=True)
+    batch_def = batch_tool.params_json_schema["$defs"]["ConditionDecision"]
+    assert "request_id" in batch_def["properties"]
+    assert "request_id" in batch_def["required"]
+
+    with pytest.raises(ValueError, match="exactly one"):
+        batch_runtime.assemble_batch([base_decision, {**base_decision, "request_id": second_id}])
+    with pytest.raises(ValueError, match="exactly one"):
+        batch_runtime.assemble_batch([{**base_decision, "request_id": typo_id}, {**base_decision, "request_id": second_id}])
+
+    results = batch_runtime.assemble_batch([
+        {**base_decision, "request_id": second_id},
+        {**base_decision, "request_id": first_id},
+    ])
+    assert [item.request_id for item in results] == [first_id, second_id]

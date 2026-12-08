@@ -2780,7 +2780,10 @@ def _build_structured_specialist_finalization_tool(
             state=finalization_state,
             feedback=feedback,
         )
-        return _structured_specialist_finalization_tool_payload(feedback)
+        payload = _structured_specialist_finalization_tool_payload(feedback)
+        if compact_runtime is not None and len(compact_runtime.contracts) == 1:
+            payload["request_id"] = next(iter(compact_runtime.contracts))
+        return payload
 
     if compact_runtime is not None:
         from src.lib.domain_packs.compact_runtime import compact_finalization_schema
