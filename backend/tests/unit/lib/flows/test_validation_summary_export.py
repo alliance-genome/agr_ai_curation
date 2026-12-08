@@ -113,7 +113,6 @@ def test_sidecar_checkpoint_reaches_json_without_rewriting_extraction(status):
     artifact_bundle = build_flow_output_artifact_bundle(completed_steps=[{
         "step": 1, "node_id": "extract", "agent_id": "allele_extractor",
         "candidate": candidate, "validated_candidate": checkpoint_candidate,
-        "validation_group_results": {"source_envelope_id": "env-1", "materialized_envelope_revision": 2},
     }], flow_name="Checkpoint export", output_format="json")
     json_plan = plan().model_copy(update={"format": "json", "missing_value": None})
     projection = apply_projection_plan(artifact_bundle, json_plan)
