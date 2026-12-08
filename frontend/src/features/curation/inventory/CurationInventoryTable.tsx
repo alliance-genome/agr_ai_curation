@@ -480,9 +480,10 @@ export default function CurationInventoryTable({
     <SessionTableRow
       key={`${options?.nested ? `nested-${session.session_id}` : session.session_id}`}
       nested={options?.nested}
-      onRowClick={(sessionId) => onRowClick(
-        sessionId,
-        options?.flowRunId ? { flowRunId: options.flowRunId } : undefined,
+      onRowClick={(sessionId) => (
+        options?.flowRunId
+          ? onRowClick(sessionId, { flowRunId: options.flowRunId })
+          : onRowClick(sessionId)
       )}
       session={session}
     />
