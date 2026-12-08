@@ -54,9 +54,13 @@ from agr_ai_curation_alliance.literature.client import (
 
 from agr_ai_curation_alliance.document_sources import ABC_LITERATURE_PROVIDER_ID
 
+# Spreadsheet extensions whose converted Markdown is organized into ``## ``
+# worksheets checked individually (KANBAN-2294).
+_SPREADSHEET_SUPPLEMENT_EXTENSIONS = frozenset({"xlsx", "xlsm"})
+
 # Supplement extensions ABC converts to Markdown in-process
 # (``pdf2md_utils.OFFICE_SUPPLEMENT_FORMATS``, SCRUM-6589).
-_OFFICE_SUPPLEMENT_EXTENSIONS = frozenset({"xlsx", "xlsm", "docx", "docm"})
+_OFFICE_SUPPLEMENT_EXTENSIONS = _SPREADSHEET_SUPPLEMENT_EXTENSIONS | frozenset({"docx", "docm"})
 
 # Converted text classes whose ``show_all`` row carries ``source``, the original
 # it was made from (``referencefile_crud._find_source_for_derived``). Such a row
@@ -371,6 +375,12 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
 
         extension = str(original.metadata.get("file_extension") or "").strip().lower()
         return extension in _OFFICE_SUPPLEMENT_EXTENSIONS
+
+    def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+        """ABC's spreadsheet converter emits one ``## `` section per worksheet."""
+
+        extension = str(original.metadata.get("file_extension") or "").strip().lower()
+        return extension in _SPREADSHEET_SUPPLEMENT_EXTENSIONS
 
     def validate_markdown(self, markdown: str) -> list[str]:
         """Validate ABC-converted Markdown with ``agr_abc_document_parsers``.

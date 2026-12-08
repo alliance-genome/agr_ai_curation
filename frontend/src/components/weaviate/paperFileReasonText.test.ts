@@ -28,6 +28,7 @@ import {
   LISTING_REFUSAL_TEXT,
   NOT_TICKABLE_REASON_TEXT,
   OBSERVATION_TEXT,
+  OMITTED_SHEET_REASON_TEXT,
   PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT,
   QUEUED_AFTER_MAIN_READY_TEXT,
   RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT,
@@ -54,7 +55,10 @@ import {
   importWithSupplementsButtonText,
   listingRefusalText,
   notShownText,
+  omittedSheetDetailLine,
+  omittedSheetsSummaryNote,
   paperFileLimitRefusalText,
+  viewerOmittedSheetsHeading,
   quotedInReviewSessionsText,
   removeFileAriaLabel,
   removeFileDialogTitle,
@@ -697,5 +701,55 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
     expect(LIBRARY_DOWNLOAD_TEXT.openFilesInDetailsButton).toBe('Open Files in Details')
     expect(supplementalFilesDownloadNoticeText(1)).toBe('This paper also has 1 supplemental file.')
     expect(supplementalFilesDownloadNoticeText(3)).toBe('This paper also has 3 supplemental files.')
+  })
+
+  it('formats curator-plain omitted worksheet summaries and per-sheet detail lines', () => {
+    for (const reason of CHECK_REASON_CODES) {
+      expect(OMITTED_SHEET_REASON_TEXT[reason].length).toBeGreaterThan(0)
+    }
+
+    expect(omittedSheetsSummaryNote(null)).toBeNull()
+    expect(omittedSheetsSummaryNote({ total_sheets: 3, kept_sheets: 3, omitted_sheets: [] })).toBeNull()
+    expect(viewerOmittedSheetsHeading({ total_sheets: 3, kept_sheets: 3, omitted_sheets: [] })).toBeNull()
+
+    const singleOmitted = {
+      total_sheets: 5,
+      kept_sheets: 4,
+      omitted_sheets: [
+        {
+          index: 3,
+          name: 'Raw_Counts',
+          reason: 'table_row_too_wide' as const,
+          measured_value: 9200,
+          limit_value: 7691,
+        },
+      ],
+    }
+    expect(omittedSheetsSummaryNote(singleOmitted)).toBe('1 of 5 sheets skipped (row too wide)')
+    expect(omittedSheetDetailLine(singleOmitted.omitted_sheets[0], 5)).toBe(
+      'Sheet 3 of 5 (Raw_Counts) not included: row too wide',
+    )
+    expect(viewerOmittedSheetsHeading(singleOmitted)).toBe(
+      '4 of 5 sheets included — 1 of 5 sheets skipped (row too wide)',
+    )
+
+    const multiOmitted = {
+      total_sheets: 4,
+      kept_sheets: 1,
+      omitted_sheets: [
+        { index: 2, name: 'Huge_Tab', reason: 'too_large' as const, measured_value: 1500000, limit_value: 1000000 },
+        { index: 3, name: null, reason: 'too_large' as const, measured_value: 1200000, limit_value: 1000000 },
+        { index: 4, name: 'Bad_Sep', reason: 'table_stray_separator' as const, measured_value: null, limit_value: null },
+      ],
+    }
+    expect(omittedSheetsSummaryNote(multiOmitted)).toBe(
+      '3 of 4 sheets skipped (too large, unsupported table layout)',
+    )
+    expect(omittedSheetDetailLine(multiOmitted.omitted_sheets[1], 4)).toBe(
+      'Sheet 3 of 4 not included: too large',
+    )
+    expect(viewerOmittedSheetsHeading(multiOmitted)).toBe(
+      '1 of 4 sheets included — 3 of 4 sheets skipped (too large, unsupported table layout)',
+    )
   })
 })

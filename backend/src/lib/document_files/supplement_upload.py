@@ -61,7 +61,10 @@ from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import (
     FileAssessment,
     FileProfile,
+    OmittedSheet,
+    SheetAssessmentSummary,
     assess_converted_file,
+    filter_workbook_markdown,
     normalize_md5,
 )
 from src.lib.document_sources.file_listing import (
@@ -129,7 +132,6 @@ from src.lib.exceptions import PDFCancellationError
 from src.lib.observability.background_tasks import add_observed_background_task
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.openai_agents.config import (
-    get_document_file_max_converted_text_bytes,
     get_document_file_max_pdf_bytes,
     get_document_max_files_per_paper,
     get_document_paper_max_text_bytes,
@@ -1105,15 +1107,63 @@ def _load_viewer_file_ref(document_id: UUID, owner_user_id: int, file_id: UUID) 
     raise DocumentFileError(f"Committed file {file_id} not found on document {document_id}")
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedLocalMarkdown:
+    file_id: UUID
+    prepared: Any
+    warnings: tuple[str, ...]
+    markdown: str
+    markdown_sha256: str
+    markdown_size: int
+    sheet_summary: SheetAssessmentSummary | None = None
+
+
+def _merge_local_sheet_summary(
+    converted: ConvertedSupplementMarkdown,
+    assessment: FileAssessment,
+) -> SheetAssessmentSummary | None:
+    """Combine sheets skipped early during conversion with sheets omitted during R1–R7 assessment."""
+    if not converted.pre_omitted_sheets:
+        return assessment.sheet_summary
+    assert converted.total_sheets is not None
+    assessment_summary = assessment.sheet_summary
+    remapped_omitted: list[OmittedSheet] = []
+    if assessment_summary is not None:
+        kept_sheets = assessment_summary.kept_sheets
+        for item in assessment_summary.omitted_sheets:
+            mapped_index = converted.sheet_index_map[item.index - 1]
+            remapped_omitted.append(OmittedSheet(
+                index=mapped_index,
+                name=item.name,
+                reason=item.reason,
+                measured_value=item.measured_value,
+                limit_value=item.limit_value,
+            ))
+    else:
+        kept_sheets = len(converted.sheet_index_map)
+    combined = sorted(
+        [*converted.pre_omitted_sheets, *remapped_omitted],
+        key=lambda sheet: sheet.index,
+    )
+    return SheetAssessmentSummary(
+        total_sheets=converted.total_sheets,
+        kept_sheets=kept_sheets,
+        omitted_sheets=tuple(combined),
+    )
+
+
 async def _prepare_local_markdown_supplement(
     *,
     document_id: UUID,
     name: ValidatedSupplementName,
     converted: ConvertedSupplementMarkdown,
-) -> tuple[UUID, Any, tuple[str, ...]]:
-    """Run R1-R7 assessment, element extraction, page stripping, and chunk preparation."""
+) -> _PreparedLocalMarkdown:
+    """Run R1-R7 assessment, per-worksheet filtering, element extraction, page stripping, and chunk preparation."""
     limits = current_file_check_limits()
-    profile = FileProfile(single_title_required=converted.single_title_required)
+    profile = FileProfile(
+        single_title_required=converted.single_title_required,
+        per_worksheet_checks=converted.per_worksheet_checks,
+    )
     assessment = assess_converted_file(converted.markdown_bytes, profile, limits)
     if assessment.refused:
         assert assessment.reason is not None
@@ -1125,6 +1175,15 @@ async def _prepare_local_markdown_supplement(
             limit_value=assessment.limit_value,
         )
 
+    filtered_markdown = filter_workbook_markdown(converted.markdown, assessment)
+    filtered_bytes = filtered_markdown.encode("utf-8")
+    filtered_sha256 = (
+        converted.sha256
+        if filtered_markdown == converted.markdown
+        else hashlib.sha256(filtered_bytes).hexdigest()
+    )
+    sheet_summary = _merge_local_sheet_summary(converted, assessment)
+
     warnings: list[str] = []
     if assessment.few_characters_count is not None:
         warnings.append("few_characters")
@@ -1132,7 +1191,7 @@ async def _prepare_local_markdown_supplement(
     file_id = uuid.uuid4()
     elements = await run_text_cleanup(
         markdown_to_pipeline_elements,
-        converted.markdown,
+        filtered_markdown,
         log_id=str(file_id),
     )
     elements = strip_element_page_numbers(elements)
@@ -1158,7 +1217,15 @@ async def _prepare_local_markdown_supplement(
             "empty_content",
             "Uploaded supplement produced no indexable chunks.",
         )
-    return file_id, prepared, tuple(warnings)
+    return _PreparedLocalMarkdown(
+        file_id=file_id,
+        prepared=prepared,
+        warnings=tuple(warnings),
+        markdown=filtered_markdown,
+        markdown_sha256=filtered_sha256,
+        markdown_size=len(filtered_bytes),
+        sheet_summary=sheet_summary,
+    )
 
 
 async def _commit_text_supplement_sync(
@@ -1172,7 +1239,7 @@ async def _commit_text_supplement_sync(
     raw_content_md5: str | None,
     weaviate_client: Any,
     reserved_job: PdfJobResponse | None = None,
-    pre_prepared: tuple[UUID, Any, tuple[str, ...]] | None = None,
+    pre_prepared: _PreparedLocalMarkdown | None = None,
 ) -> tuple[ViewerFileRef, tuple[str, ...]]:
     """Assess, chunk, store, and commit a locally converted non-PDF supplement synchronously.
 
@@ -1190,13 +1257,16 @@ async def _commit_text_supplement_sync(
 
     try:
         if pre_prepared is not None:
-            file_id, prepared, warnings = pre_prepared
+            prepared_local = pre_prepared
         else:
-            file_id, prepared, warnings = await _prepare_local_markdown_supplement(
+            prepared_local = await _prepare_local_markdown_supplement(
                 document_id=document_id,
                 name=name,
                 converted=converted,
             )
+        file_id = prepared_local.file_id
+        prepared = prepared_local.prepared
+        warnings = prepared_local.warnings
 
         markdown_path = f"{owner_subject}/source_markdown/{file_id}.md"
         processed_path = f"{owner_subject}/processed_json/{file_id}.json"
@@ -1211,8 +1281,8 @@ async def _commit_text_supplement_sync(
             tab_order=0,
             display_mode=DISPLAY_MODE_TEXT,
             file_path=markdown_path,
-            file_hash=_scoped_file_hash(owner_user_id, converted.sha256),
-            file_size=len(converted.markdown_bytes),
+            file_hash=_scoped_file_hash(owner_user_id, prepared_local.markdown_sha256),
+            file_size=prepared_local.markdown_size,
             page_count=None,
             processed_json_path=processed_path,
             source_markdown_path=markdown_path,
@@ -1236,6 +1306,11 @@ async def _commit_text_supplement_sync(
             source_access_group_ids=(
                 list(provider_upload.artifact.access_policy.group_ids)
                 if provider_upload is not None
+                else None
+            ),
+            sheet_summary=(
+                prepared_local.sheet_summary.to_dict()
+                if prepared_local.sheet_summary is not None
                 else None
             ),
         )
@@ -1294,7 +1369,7 @@ async def _commit_text_supplement_sync(
 
         saved_md = await _finish_mutation(
             _save_source_markdown(
-                markdown=converted.markdown,
+                markdown=prepared_local.markdown,
                 file_id=file_id,
                 user_id=owner_subject,
             )
@@ -1644,7 +1719,7 @@ async def upload_manual_supplement(
 
         provider_id = provider.provider_id
         provider_converts_pre = bool(will_convert_fn(name.extension))
-        pre_prepared: tuple[UUID, Any, tuple[str, ...]] | None = None
+        pre_prepared: _PreparedLocalMarkdown | None = None
         if not provider_converts_pre:
             if converted_md is None:
                 raise ManualSupplementUploadError(
@@ -1660,7 +1735,7 @@ async def upload_manual_supplement(
                 converted=converted_md,
             )
             max_paper_text_bytes = get_document_paper_max_text_bytes()
-            projected_text_bytes = snapshot.ready_text_bytes + pre_prepared[1].text_bytes
+            projected_text_bytes = snapshot.ready_text_bytes + pre_prepared.prepared.text_bytes
             if projected_text_bytes > max_paper_text_bytes:
                 raise ManualSupplementUploadError(
                     422,
@@ -1681,7 +1756,7 @@ async def upload_manual_supplement(
             provider=provider_id,
             expected_reference_curie=provider_options.reference_curie,
             expected_reference_provider=provider_id,
-            additional_text_bytes=pre_prepared[1].text_bytes if pre_prepared is not None else None,
+            additional_text_bytes=pre_prepared.prepared.text_bytes if pre_prepared is not None else None,
         )
 
         try:
@@ -2499,10 +2574,14 @@ async def run_provider_uploaded_supplement_job(
             )
             return
 
-        download_cap = get_document_file_max_converted_text_bytes()
         limits = current_file_check_limits()
         single_title_required = provider.converted_text_has_single_title(source_artifact)
-        profile = FileProfile(single_title_required=single_title_required)
+        per_worksheet_checks = provider.converted_text_uses_per_worksheet_checks(source_artifact)
+        profile = FileProfile(
+            single_title_required=single_title_required,
+            per_worksheet_checks=per_worksheet_checks,
+        )
+        download_cap = limits.download_cap_for(profile)
 
         def _assess(content_bytes: bytes):
             if hashlib.md5(content_bytes).hexdigest() != expected_converted_md5:
@@ -2559,7 +2638,15 @@ async def run_provider_uploaded_supplement_job(
             )
             return
 
-        markdown_text = converted_bytes.decode("utf-8")
+        raw_markdown_text = converted_bytes.decode("utf-8")
+        markdown_text = filter_workbook_markdown(raw_markdown_text, assessment)
+        stored_markdown_bytes = markdown_text.encode("utf-8")
+        stored_markdown_sha256 = (
+            markdown_sha256
+            if markdown_text == raw_markdown_text
+            else hashlib.sha256(stored_markdown_bytes).hexdigest()
+        )
+        sheet_summary = assessment.sheet_summary
         page_provenance_raw: bytes | None = None
         if (
             request.spooled_pdf_path is not None
@@ -2643,8 +2730,8 @@ async def run_provider_uploaded_supplement_job(
             stored_fields = {
                 "display_mode": DISPLAY_MODE_TEXT,
                 "file_path": markdown_path,
-                "file_hash": _scoped_file_hash(request.owner_user_id, markdown_sha256),
-                "file_size": len(converted_bytes),
+                "file_hash": _scoped_file_hash(request.owner_user_id, stored_markdown_sha256),
+                "file_size": len(stored_markdown_bytes),
                 "page_count": None,
                 "source_provider_pdf_artifact_id": None,
             }
@@ -2672,6 +2759,7 @@ async def run_provider_uploaded_supplement_job(
             source_imported_at=datetime.now(timezone.utc),
             source_access_scope=source_artifact.access_policy.scope.value,
             source_access_group_ids=list(source_artifact.access_policy.group_ids),
+            sheet_summary=sheet_summary.to_dict() if sheet_summary is not None else None,
         )
         write_started = True
         await _finish_mutation(

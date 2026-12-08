@@ -55,7 +55,9 @@ from src.lib.document_sources.supplement_plan import ChosenSupplement, Supplemen
 from src.lib.document_sources.file_assessment import (
     FileCheckLimits,
     FileProfile,
+    SheetAssessmentSummary,
     assess_converted_file,
+    filter_workbook_markdown,
     normalize_md5,
 )
 from src.lib.document_sources.file_listing import (
@@ -201,6 +203,14 @@ class _SpooledPdf:
     page_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class _CheckedText:
+    markdown: str
+    raw_sha256: str
+    stored_sha256: str
+    sheet_summary: SheetAssessmentSummary | None = None
+
+
 @dataclass(slots=True)
 class _Accepted:
     listed: ListedFile
@@ -211,6 +221,8 @@ class _Accepted:
     prepared: Any  # ingestion.PreparedFile
     file_id: UUID
     pdf: _SpooledPdf | None = None
+    stored_sha256: str | None = None
+    sheet_summary: SheetAssessmentSummary | None = None
 
 
 Checkpoint = Callable[[str], Awaitable[None]]
@@ -537,7 +549,6 @@ async def _add_files_using_listing(
     on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     from src.lib.openai_agents.config import (
-        get_document_file_max_converted_text_bytes,
         get_document_max_files_per_paper,
         get_document_paper_max_text_bytes,
     )
@@ -561,7 +572,6 @@ async def _add_files_using_listing(
 
     max_files = get_document_max_files_per_paper()
     max_text_bytes = get_document_paper_max_text_bytes()
-    download_cap = get_document_file_max_converted_text_bytes()
     limits = current_file_check_limits()
     token = (request_context.curator_token or "").strip()
 
@@ -573,7 +583,7 @@ async def _add_files_using_listing(
             ordered, listed_by_id, outcomes, accepted,
             document_id=document_id, owner_user_id=owner_user_id, paper=paper, provider=provider,
             token=token, limits=limits, max_files=max_files, max_text_bytes=max_text_bytes,
-            download_cap=download_cap, weaviate_client=weaviate_client, stage_checkpoint=stage_checkpoint,
+            weaviate_client=weaviate_client, stage_checkpoint=stage_checkpoint,
             commit_state=commit,
             complete_job_id=complete_job_id,
             caller_reports_download_outages=caller_reports_download_outages,
@@ -601,10 +611,9 @@ async def _check_and_write(
     paper: _PaperState,
     provider: DocumentSourceProvider,
     token: str,
-    limits: Any,
+    limits: FileCheckLimits,
     max_files: int,
     max_text_bytes: int,
-    download_cap: int,
     weaviate_client: Any,
     stage_checkpoint: Checkpoint,
     commit_state: SupplementAddCommit,
@@ -658,12 +667,15 @@ async def _check_and_write(
                 continue
 
             checked = await _download_and_check(
-                provider, listed, token=token, download_cap=download_cap, limits=limits,
+                provider, listed, token=token, limits=limits,
             )
             if isinstance(checked, FileOutcome):
                 outcomes[file_id] = left_out(checked.reason_code, checked.measured_value, checked.limit_value)
                 continue
-            markdown, sha256 = checked
+            markdown = checked.markdown
+            sha256 = checked.raw_sha256
+            stored_sha256 = checked.stored_sha256
+            sheet_summary = checked.sheet_summary
 
             pdf = None
             if listed.source_artifact.artifact_format is SourceArtifactFormat.PDF:
@@ -727,6 +739,8 @@ async def _check_and_write(
                 prepared=prepared,
                 file_id=uuid.uuid4(),
                 pdf=pdf,
+                stored_sha256=stored_sha256,
+                sheet_summary=sheet_summary,
             ))
     finally:
         if provenance_outage_count:
@@ -857,16 +871,19 @@ async def _download_and_check(
     listed: ListedFile,
     *,
     token: str,
-    download_cap: int,
     limits: FileCheckLimits,
-) -> tuple[str, str] | FileOutcome:
+) -> _CheckedText | FileOutcome:
     """Download the converted text with the curator's login and run the stored or new checks."""
 
     from src.lib.document_sources.file_listing_service import _stores
 
     converted = listed.converted_artifact
     assert converted is not None
-    profile = FileProfile(single_title_required=listed.single_title_required)
+    profile = FileProfile(
+        single_title_required=listed.single_title_required,
+        per_worksheet_checks=listed.per_worksheet_checks,
+    )
+    download_cap = limits.download_cap_for(profile)
     load, save = _stores(provider.provider_id)
     md5 = normalize_md5(converted.md5sum)
     if not md5:
@@ -907,7 +924,7 @@ async def _download_and_check(
     assert outcome.result is not None
     if isinstance(outcome.result, FileOutcome):
         return outcome.result
-    content, sha256, assessment = outcome.result
+    content, raw_sha256, assessment = outcome.result
     if stored is None:
         await asyncio.to_thread(save, converted.artifact_id, md5, version, assessment)
     if assessment.refused:
@@ -916,7 +933,19 @@ async def _download_and_check(
             measured_value=assessment.measured_value, limit_value=assessment.limit_value,
         )
     # R2 passed, so the bytes are valid UTF-8.
-    return content.decode("utf-8"), sha256
+    raw_markdown = content.decode("utf-8")
+    filtered_markdown = filter_workbook_markdown(raw_markdown, assessment)
+    stored_sha256 = (
+        raw_sha256
+        if filtered_markdown == raw_markdown
+        else hashlib.sha256(filtered_markdown.encode("utf-8")).hexdigest()
+    )
+    return _CheckedText(
+        markdown=filtered_markdown,
+        raw_sha256=raw_sha256,
+        stored_sha256=stored_sha256,
+        sheet_summary=assessment.sheet_summary,
+    )
 
 
 async def _download_page_provenance(
@@ -1401,9 +1430,10 @@ def _new_row(
             "page_count": item.pdf.page_count, "source_provider_pdf_artifact_id": original.artifact_id,
         }
     else:
+        content_sha256 = item.stored_sha256 or item.sha256
         stored = {
             "display_mode": DISPLAY_MODE_TEXT, "file_path": markdown_path,
-            "file_hash": _scoped_file_hash(owner_user_id, item.sha256),
+            "file_hash": _scoped_file_hash(owner_user_id, content_sha256),
             "file_size": len(item.markdown.encode("utf-8")), "page_count": None,
         }
     return PDFDocumentFile(
@@ -1427,6 +1457,7 @@ def _new_row(
         source_imported_at=datetime.now(timezone.utc),
         source_access_scope=original.access_policy.scope.value,
         source_access_group_ids=list(original.access_policy.group_ids),
+        sheet_summary=item.sheet_summary.to_dict() if item.sheet_summary is not None else None,
     )
 
 

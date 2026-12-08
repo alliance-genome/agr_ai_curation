@@ -285,6 +285,10 @@ class _FakeProvider:
         del original
         return False
 
+    def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+        del original
+        return False
+
 
 class _FakeConversionProvider(_FakeProvider):
     def __init__(

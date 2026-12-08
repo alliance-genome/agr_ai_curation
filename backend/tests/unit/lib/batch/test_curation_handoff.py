@@ -99,7 +99,7 @@ async def test_prepare_batch_curation_sessions_reuses_existing_ids_without_calli
         batch_id=batch_id,
         target_documents=[(batch_doc_id, doc_id)],
         runner_user_id="auth-sub-1",
-        active_groups=("WB",),
+        active_groups=("GROUP_A",),
         flow_name="Gene Flow",
         single_document_request=True,
         session_factory=factory,
@@ -157,7 +157,7 @@ async def test_prepare_batch_curation_sessions_creates_multi_adapter_and_persist
         batch_id=batch_id,
         target_documents=[(batch_doc_id, doc_id)],
         runner_user_id="auth-sub-1",
-        active_groups=("FB", "WB"),
+        active_groups=("GROUP_A", "GROUP_B"),
         flow_name="Multi Flow",
         single_document_request=False,
         session_factory=factory,
@@ -166,7 +166,7 @@ async def test_prepare_batch_curation_sessions_creates_multi_adapter_and_persist
     handoff_mock.assert_awaited_once()
     call_kwargs = handoff_mock.call_args.kwargs
     assert [r.adapter_key for r in call_kwargs["extraction_results"]] == ["gene", "allele"]
-    assert call_kwargs["active_groups"] == ("FB", "WB")
+    assert call_kwargs["active_groups"] == ("GROUP_A", "GROUP_B")
     assert call_kwargs["flow_run_id"] == str(batch_id)
     assert call_kwargs["manage_transaction"] is False
     assert batch_doc.review_session_ids == [session_gene, session_allele]

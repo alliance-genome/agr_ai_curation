@@ -579,7 +579,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert captured_commit[0]["provider_upload"].artifact.artifact_id == "77002"
     assert captured_commit[0]["reserved_job"] is not None
     assert captured_commit[0]["pre_prepared"] is not None
-    assert started_jobs[-1]["additional_text_bytes"] == captured_commit[0]["pre_prepared"][1].text_bytes
+    assert started_jobs[-1]["additional_text_bytes"] == captured_commit[0]["pre_prepared"].prepared.text_bytes
 
     # 5. Raw non-convertible file exceeding paper_text_limit is refused BEFORE calling provider!
     monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "1005")
@@ -685,6 +685,9 @@ def provider_upload(monkeypatch, tmp_path):
 
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
+
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
 
         def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
             return ()
@@ -967,6 +970,9 @@ async def test_run_provider_uploaded_supplement_job_rejects_converted_md5_mismat
 
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
+
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
 
         def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
             return ()
@@ -1356,6 +1362,9 @@ async def test_run_provider_uploaded_supplement_job_routes_markdown_invalid_refu
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
 
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
+
         def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
             return {}
 
@@ -1474,6 +1483,9 @@ async def test_run_provider_uploaded_supplement_job_routes_validator_unavailable
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
 
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
+
         def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
             return {}
 
@@ -1527,3 +1539,248 @@ async def test_run_provider_uploaded_supplement_job_routes_validator_unavailable
     assert report_calls[0]["component"] == "document_files"
     assert report_calls[0]["operation"] == "manual_provider_supplement_failed"
     assert report_calls[0]["context"]["exception_type"] == "DocumentSourceMarkdownValidatorUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_local_markdown_prepare_merges_pre_omitted_and_assessed_sheets_and_refuses_zero_kept(
+    monkeypatch,
+) -> None:
+    from src.lib.document_files.supplement_converter import ConvertedSupplementMarkdown, ValidatedSupplementName
+    from src.lib.document_sources.file_assessment import FileCheckLimits, OmittedSheet
+    from src.lib.document_sources.file_reasons import FileReason
+
+    monkeypatch.setattr(
+        upload_mod,
+        "current_file_check_limits",
+        lambda: FileCheckLimits(
+            max_bytes=500,
+            few_characters_below=10,
+            row_token_limit=60,
+            count_tokens=len,
+            token_encoding="test",
+            spreadsheet_max_download_bytes=5000,
+        ),
+    )
+
+    # Sheet 1 passes, Sheet 2 was pre-omitted during conversion (too_large), Sheet 3 fails assessment (wide row).
+    md = (
+        "# Workbook\n\n"
+        "## Summary\n\n| gene | score |\n| --- | --- |\n| g1 | 10 |\n\n"
+        "## Wide_Sheet\n\n| gene | notes |\n| --- | --- |\n| g2 | " + ("w" * 80) + " |\n"
+    )
+    converted = ConvertedSupplementMarkdown(
+        markdown=md,
+        markdown_bytes=md.encode("utf-8"),
+        sha256=hashlib.sha256(md.encode("utf-8")).hexdigest(),
+        single_title_required=True,
+        per_worksheet_checks=True,
+        total_sheets=3,
+        sheet_index_map=(1, 3),
+        pre_omitted_sheets=(
+            OmittedSheet(index=2, name="Huge_Sheet", reason=FileReason.TOO_LARGE, measured_value=900, limit_value=500),
+        ),
+    )
+    name = ValidatedSupplementName(
+        filename="Table_S9.xlsx",
+        stem="Table_S9",
+        extension="xlsx",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    prepared_local = await upload_mod._prepare_local_markdown_supplement(
+        document_id=uuid4(),
+        name=name,
+        converted=converted,
+    )
+    assert "## Summary" in prepared_local.markdown
+    assert "## Wide_Sheet" not in prepared_local.markdown
+    assert prepared_local.sheet_summary is not None
+    assert prepared_local.sheet_summary.total_sheets == 3
+    assert prepared_local.sheet_summary.kept_sheets == 1
+    assert [(s.index, s.name, s.reason) for s in prepared_local.sheet_summary.omitted_sheets] == [
+        (2, "Huge_Sheet", FileReason.TOO_LARGE),
+        (3, "Wide_Sheet", FileReason.TABLE_ROW_TOO_WIDE),
+    ]
+
+    # When all remaining converted sheets also fail assessment -> HTTP 422 refusal.
+    only_wide = "# Workbook\n\n## Wide_Sheet\n\n| gene | notes |\n| --- | --- |\n| g2 | " + ("w" * 80) + " |\n"
+    all_bad_converted = ConvertedSupplementMarkdown(
+        markdown=only_wide,
+        markdown_bytes=only_wide.encode("utf-8"),
+        sha256=hashlib.sha256(only_wide.encode("utf-8")).hexdigest(),
+        single_title_required=True,
+        per_worksheet_checks=True,
+        total_sheets=2,
+        sheet_index_map=(2,),
+        pre_omitted_sheets=(
+            OmittedSheet(index=1, name="Huge_Sheet", reason=FileReason.TOO_LARGE, measured_value=900, limit_value=500),
+        ),
+    )
+    with pytest.raises(upload_mod.ManualSupplementUploadError) as exc_info:
+        await upload_mod._prepare_local_markdown_supplement(
+            document_id=uuid4(),
+            name=name,
+            converted=all_bad_converted,
+        )
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "table_row_too_wide"
+
+
+@pytest.mark.asyncio
+async def test_provider_uploaded_xlsx_uses_workbook_download_cap_filters_sheets_and_persists_summary(
+    monkeypatch, tmp_path
+) -> None:
+    from src.lib.document_sources.file_assessment import FileCheckLimits
+
+    doc_id = uuid4()
+    file_id = uuid4()
+    job_id = uuid4()
+    good_sheet = "## Summary\n\n| gene | score |\n| --- | --- |\n| g1 | 42 |\n\n"
+    wide_sheet = "## Wide_Tab\n\n| gene | notes |\n| --- | --- |\n| g2 | " + ("w" * 90) + " |\n"
+    converted_md = ("# Workbook\n\n" + good_sheet + wide_sheet).encode("utf-8")
+    converted_md5 = hashlib.md5(converted_md).hexdigest()
+
+    source_artifact = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="88031",
+        role=SourceArtifactRole.SOURCE_SUPPLEMENT,
+        artifact_format=SourceArtifactFormat.UNKNOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="REF:101",
+        display_name="Table_S8.xlsx",
+        md5sum="e" * 32,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_extension": "xlsx"},
+    )
+    converted_artifact = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="88032",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="REF:101",
+        parent_artifact_id="88031",
+        md5sum=converted_md5,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
+    )
+    seen_max_bytes: list[int | None] = []
+
+    class _PartialWorkbookProvider:
+        provider_id = "abc_literature"
+
+        async def request_conversion(self, _ref, *, wait=False, request_bearer_token=None) -> SourceConversionResult:
+            return SourceConversionResult(provider="abc_literature", status=SourceConversionStatus.CONVERTED)
+
+        async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
+            return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
+
+        async def check_conversion_status(self, _ref, *, request_bearer_token=None) -> SourceConversionResult:
+            return SourceConversionResult(provider="abc_literature", status=SourceConversionStatus.CONVERTED)
+
+        async def list_artifacts(self, _ref, *, request_bearer_token=None) -> list[SourceArtifact]:
+            return [source_artifact, converted_artifact]
+
+        def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
+            return artifact.role is SourceArtifactRole.CONVERTED_TEXT
+
+        def supplement_text_artifact_sort_key(self, _artifact: SourceArtifact) -> tuple[int, ...]:
+            return (0,)
+
+        def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
+            return True
+
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
+
+        def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
+            return {}
+
+        async def download_artifact(
+            self, _artifact_id: str, *, request_bearer_token: str | None = None, max_bytes: int | None = None
+        ) -> bytes:
+            seen_max_bytes.append(max_bytes)
+            return converted_md
+
+        def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+            return ()
+
+        async def aclose(self) -> None:
+            return None
+
+    inserted_rows: list[Any] = []
+    saved_markdowns: list[str] = []
+    failures: list[Any] = []
+
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *_a, **_kw: _noop_checkpoint)
+    monkeypatch.setattr(upload_mod, "_cleanup_failed_supplement_leftovers", AsyncMock())
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_failed", lambda **kwargs: failures.append(kwargs))
+    monkeypatch.setattr(
+        upload_mod,
+        "current_file_check_limits",
+        lambda: FileCheckLimits(
+            max_bytes=500,
+            few_characters_below=10,
+            row_token_limit=60,
+            count_tokens=len,
+            token_encoding="test",
+            spreadsheet_max_download_bytes=5_000_000,
+        ),
+    )
+    monkeypatch.setattr(upload_mod, "_insert_supplement_row_atomic", lambda *, row, **_kw: inserted_rows.append(row))
+
+    async def _fake_save_md(*, markdown: str, file_id: UUID, user_id: str) -> str:
+        saved_markdowns.append(markdown)
+        return f"{user_id}/source_markdown/{file_id}.md"
+
+    async def _fake_save_json(*, elements: Any, file_id: UUID, user_id: str) -> str:
+        return f"{user_id}/processed_json/{file_id}.json"
+
+    monkeypatch.setattr(upload_mod, "_save_source_markdown", _fake_save_md)
+    monkeypatch.setattr(upload_mod, "_save_processed_json", _fake_save_json)
+    monkeypatch.setattr(upload_mod, "_store_supplement_pieces_safe", AsyncMock())
+    monkeypatch.setattr(upload_mod, "mark_files_ready", lambda *_a, **_kw: None)
+    monkeypatch.setattr(upload_mod, "_after_add", AsyncMock())
+    monkeypatch.setattr(upload_mod.pdf_job_service, "update_progress", lambda **_kw: None)
+
+    await upload_mod.run_provider_uploaded_supplement_job(
+        upload_mod.ProviderUploadedSupplementJobRequest(
+            job_id=job_id,
+            document_id=doc_id,
+            file_id=file_id,
+            user_id="user-sub-7",
+            owner_user_id=7,
+            display_name="Table_S8.xlsx",
+            file_extension="xlsx",
+            reference_curie="REF:101",
+            provider_file_id="88031",
+            uploaded_md5="e" * 32,
+            context=DocumentSourceRequestContext(
+                ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+            ),
+        ),
+        provider_factory=_PartialWorkbookProvider,
+        weaviate_client_factory=lambda: object(),
+    )
+
+    assert failures == []
+    assert seen_max_bytes == [5_000_000]
+    assert len(saved_markdowns) == 1
+    assert "## Summary" in saved_markdowns[0]
+    assert "## Wide_Tab" not in saved_markdowns[0]
+    assert len(inserted_rows) == 1
+    row = inserted_rows[0]
+    assert row.source_converted_artifact_sha256 == hashlib.sha256(converted_md).hexdigest()
+    assert row.sheet_summary == {
+        "total_sheets": 2,
+        "kept_sheets": 1,
+        "omitted_sheets": [
+            {
+                "index": 2,
+                "name": "Wide_Tab",
+                "reason": "table_row_too_wide",
+                "measured_value": len("| g2 | " + ("w" * 90) + " |"),
+                "limit_value": 60,
+            }
+        ],
+    }

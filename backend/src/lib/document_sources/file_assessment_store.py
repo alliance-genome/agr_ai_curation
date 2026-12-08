@@ -11,7 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from src.lib.document_sources.file_assessment import FileAssessment, normalize_md5
+from src.lib.document_sources.file_assessment import (
+    FileAssessment,
+    SheetAssessmentSummary,
+    normalize_md5,
+)
 from src.lib.document_sources.file_reasons import CHECK_REASONS, reason_in_group
 from src.models.sql.document_file_assessment import (
     ASSESSMENT_RESULT_OK,
@@ -45,6 +49,10 @@ def stored_assessment(
         measured_value=row.measured_value,
         limit_value=row.limit_value,
         few_characters_count=row.few_characters_count,
+        sheet_summary=(
+            SheetAssessmentSummary.from_dict(row.sheet_summary)
+            if row.sheet_summary is not None else None
+        ),
     )
 
 
@@ -78,6 +86,10 @@ def store_assessment(
             measured_value=assessment.measured_value,
             limit_value=assessment.limit_value,
             few_characters_count=assessment.few_characters_count,
+            sheet_summary=(
+                assessment.sheet_summary.to_dict()
+                if assessment.sheet_summary is not None else None
+            ),
         )
         .on_conflict_do_nothing(constraint="uq_document_file_assessments_identity")
     )

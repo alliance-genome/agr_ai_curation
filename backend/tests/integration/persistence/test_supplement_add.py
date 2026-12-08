@@ -506,6 +506,9 @@ async def test_failed_leftover_is_excluded_from_listing_membership_and_replaced_
         def converted_text_has_single_title(self, original: SourceArtifact) -> bool:
             return True
 
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
+
         def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
             return artifact.role is SourceArtifactRole.CONVERTED_TEXT and artifact.parent_artifact_id != "10"
 
@@ -639,6 +642,9 @@ async def test_prebuilt_add_matches_duplicate_copy_against_live_and_removed_rows
 
         def converted_text_has_single_title(self, original: SourceArtifact) -> bool:
             return True
+
+        def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+            return str(original.metadata.get("file_extension") or "").strip().lower() in {"xlsx", "xlsm"}
 
         def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
             return artifact.role is SourceArtifactRole.CONVERTED_TEXT and artifact.parent_artifact_id != "10"
@@ -1546,3 +1552,126 @@ async def test_failed_rollback_marks_only_own_pending_row_failed_and_retry_recov
     ]
     assert (storage / f"{subject}/source_markdown/{outcome_a.file_id}.md").is_file()
     assert len(index.stored) >= 2
+
+
+@pytest.mark.asyncio
+async def test_partly_rescued_workbook_filters_omitted_sheet_respects_kept_paper_budget_and_persists_summary(
+    monkeypatch, paper,
+):
+    from src.lib.pdf_viewer.files import viewer_file_refs
+
+    document_id, owner_id, _subject, storage_root = paper
+    monkeypatch.setattr(
+        supplement_add,
+        "current_file_check_limits",
+        lambda: FileCheckLimits(
+            max_bytes=240,
+            few_characters_below=10,
+            row_token_limit=200,
+            count_tokens=len,
+            token_encoding="made-up-encoding",
+            spreadsheet_max_download_bytes=5000,
+        ),
+    )
+    # Main file in fixture has 1000 ready bytes; keep budget at 1500 so raw workbook (~700 B)
+    # would exceed 1500 while kept sheets (~140 B) fit cleanly inside DOCUMENT_PAPER_MAX_TEXT_BYTES!
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "1500")
+    _Index().install(monkeypatch)
+
+    good_sheet = "## Summary\n\n| strain | score |\n| --- | --- |\n| s1 | 42 |\n\n"
+    oversized_sheet = "## Huge_Raw\n\n| strain | data |\n| --- | --- |\n| s2 | " + ("z" * 520) + " |\n"
+    workbook_bytes = ("# Supplement S9\n\n" + good_sheet + oversized_sheet).encode("utf-8")
+    assert len(workbook_bytes) > 500
+
+    original = SourceArtifact(
+        provider="abc_literature", artifact_id="90",
+        role=SourceArtifactRole.SOURCE_SUPPLEMENT, artifact_format=SourceArtifactFormat.UNKNOWN,
+        status=SourceArtifactStatus.AVAILABLE, reference_id="101", reference_curie="AGRKB:101",
+        display_name="Made_up_S90", md5sum="md5-90",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("group-a",)),
+        metadata={"file_class": "supplement", "file_extension": "xlsx"},
+    )
+    converted = SourceArtifact(
+        provider="abc_literature", artifact_id="91",
+        role=SourceArtifactRole.CONVERTED_TEXT, artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE, reference_id="101", reference_curie="AGRKB:101",
+        display_name="Made_up_S91", parent_artifact_id="90",
+        md5sum=hashlib.md5(workbook_bytes).hexdigest(),
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("group-a",)),
+        metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
+    )
+    listed = ListedFile(
+        provider_file_id=original.artifact_id, converted_text_id=converted.artifact_id,
+        display_name=original.display_name, file_role="supplement", status=ListedFileStatus.READY,
+        check=ListedFileCheck(ListedFileCheckStatus.NOT_CHECKED), in_this_paper=False,
+        md5=original.md5sum, converted_md5=converted.md5sum, artifact_format="unknown",
+        category=SupplementFileCategory.CONVERTIBLE, single_title_required=True, tickable=True,
+        not_tickable_reason=None, last_provider_observation=None, source_artifact=original,
+        converted_artifact=converted, per_worksheet_checks=True,
+    )
+
+    seen_max_bytes: list[int] = []
+
+    class _TrackingProvider(_Provider):
+        provider_id = "abc_literature"
+
+        async def download_artifact(self, artifact_id, *, request_bearer_token, max_bytes):
+            seen_max_bytes.append(max_bytes)
+            return await super().download_artifact(
+                artifact_id, request_bearer_token=request_bearer_token, max_bytes=max_bytes,
+            )
+
+    chosen = supplement_add.ChosenFile("90", original.md5sum, converted.md5sum)
+    job = supplement_add.start_supplement_add(document_id, owner_id, [chosen])
+    listing = FileListing(
+        provider="abc_literature",
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        main_status="ready",
+        files=(listed,),
+        not_shown_count=0,
+        duplicate_copies_count=0,
+        check_version="made-up",
+        existing_document_id=None,
+    )
+    result = await supplement_add.add_files_to_paper_with_listing(
+        document_id, owner_id, CONTEXT, [chosen],
+        listing=listing, job_id=UUID(job.job_id),
+        provider=_TrackingProvider({"91": workbook_bytes}),
+        weaviate_client=object(), stage_checkpoint=AsyncMock(),
+    )
+
+    assert seen_max_bytes == [5000]
+    (outcome,) = result.files
+    assert outcome.outcome == "added" and outcome.file_id is not None
+
+    with SessionLocal() as session:
+        doc = session.get(PDFDocument, document_id)
+        assert doc is not None
+        row = session.get(PDFDocumentFile, outcome.file_id)
+        assert row is not None
+        assert row.status == "ready"
+        assert row.source_converted_artifact_sha256 == hashlib.sha256(workbook_bytes).hexdigest()
+        assert row.sheet_summary == {
+            "total_sheets": 2,
+            "kept_sheets": 1,
+            "omitted_sheets": [
+                {
+                    "index": 2,
+                    "name": "Huge_Raw",
+                    "reason": "too_large",
+                    "measured_value": len(oversized_sheet.encode("utf-8")),
+                    "limit_value": 240,
+                }
+            ],
+        }
+        stored_md = (storage_root / row.source_markdown_path).read_text(encoding="utf-8")
+        assert "## Summary" in stored_md
+        assert "## Huge_Raw" not in stored_md
+        assert row.file_size == len(stored_md.encode("utf-8"))
+        refs = viewer_file_refs(doc)
+        added_ref = next(ref for ref in refs if ref.file_id == outcome.file_id)
+        assert added_ref.sheet_summary is not None
+        assert added_ref.sheet_summary.total_sheets == 2
+        assert added_ref.sheet_summary.kept_sheets == 1
+        assert added_ref.sheet_summary.omitted_sheets[0].name == "Huge_Raw"

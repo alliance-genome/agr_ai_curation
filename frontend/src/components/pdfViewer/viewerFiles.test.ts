@@ -121,6 +121,63 @@ describe('parseViewerFilesPayload', () => {
 
     expect(() => parseViewerFilesPayload(shuffled)).toThrow(ViewerFilesContractError)
   })
+
+  it('parses optional sheet_summary on viewer files and rejects malformed summaries', () => {
+    const withSummary = {
+      ...FOUR_FILES_PAYLOAD,
+      files: [
+        FOUR_FILES_PAYLOAD.files[0],
+        {
+          ...FOUR_FILES_PAYLOAD.files[1],
+          sheet_summary: {
+            total_sheets: 4,
+            kept_sheets: 3,
+            omitted_sheets: [
+              {
+                index: 2,
+                name: 'Raw_Counts',
+                reason: 'too_large',
+                measured_value: 1_500_000,
+                limit_value: 1_000_000,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    const parsed = parseViewerFilesPayload(withSummary)
+    expect(parsed.files[0]?.sheet_summary).toBeUndefined()
+    expect(parsed.files[1]?.sheet_summary).toEqual({
+      total_sheets: 4,
+      kept_sheets: 3,
+      omitted_sheets: [
+        {
+          index: 2,
+          name: 'Raw_Counts',
+          reason: 'too_large',
+          measured_value: 1_500_000,
+          limit_value: 1_000_000,
+        },
+      ],
+    })
+
+    const badSummary = {
+      ...FOUR_FILES_PAYLOAD,
+      files: [
+        {
+          ...FOUR_FILES_PAYLOAD.files[1],
+          sheet_summary: {
+            total_sheets: 2,
+            kept_sheets: 2,
+            omitted_sheets: [
+              { index: 2, name: 'Bad', reason: 'too_large', measured_value: 100, limit_value: 50 },
+            ],
+          },
+        },
+      ],
+    }
+    expect(() => parseViewerFilesPayload(badSummary)).toThrow(ViewerFilesContractError)
+  })
 })
 
 describe('viewerTabFiles and defaultActiveFileId', () => {

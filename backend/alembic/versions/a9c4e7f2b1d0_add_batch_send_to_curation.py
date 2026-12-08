@@ -1,7 +1,7 @@
 """Add send_to_curation boolean column to batches.
 
 Revision ID: a9c4e7f2b1d0
-Revises: f1296a1b2c3d
+Revises: b7e3a91c4d2e
 """
 
 from alembic import op
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 
 
 revision = "a9c4e7f2b1d0"
-down_revision = "f1296a1b2c3d"
+down_revision = "b7e3a91c4d2e"
 branch_labels = None
 depends_on = None
 

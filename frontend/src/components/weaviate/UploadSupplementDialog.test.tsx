@@ -899,4 +899,74 @@ describe('UploadSupplementDialog', () => {
       { saveToProvider: 'false', groupId: null },
     ]);
   });
+
+  it('displays omitted-sheet banner when an uploaded spreadsheet skips failing worksheets', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === UPLOAD_OPTIONS_URL) {
+          return jsonResponse(makeUploadOptions({
+            provider_upload: {
+              supported: false,
+              available: false,
+              provider: null,
+              provider_short_label: null,
+              provider_display_label: null,
+              reference_curie: null,
+              reference_source: null,
+              eligible_groups: [],
+              default_group: null,
+              default_checked: false,
+              unavailable_reason: 'no_reference_link',
+            },
+          }));
+        }
+        if (url === UPLOAD_URL && init?.method === 'POST') {
+          return jsonResponse(
+            {
+              status: 'ready',
+              conversion_source: 'local_markdown',
+              saved_to_provider: false,
+              provider: null,
+              provider_file_id: null,
+              warnings: [],
+              file: {
+                ...makeReadyViewerFile('Table_S5.xlsx'),
+                sheet_summary: {
+                  total_sheets: 5,
+                  kept_sheets: 4,
+                  omitted_sheets: [
+                    {
+                      index: 3,
+                      name: 'Raw_Counts',
+                      reason: 'table_row_too_wide',
+                      measured_value: 9200,
+                      limit_value: 7691,
+                    },
+                  ],
+                },
+              },
+            },
+            201,
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    renderDialog();
+    await screen.findByText('Drop a supplemental file here or choose from your computer');
+    chooseFile(
+      new File(['fake-xlsx'], 'Table_S5.xlsx', {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
+
+    expect(await screen.findByText('"Table_S5.xlsx" was added to this paper.')).toBeInTheDocument();
+    expect(screen.getByTestId('omitted-sheets-banner')).toBeInTheDocument();
+    expect(screen.getByText('4 of 5 sheets included — 1 of 5 sheets skipped (row too wide)')).toBeInTheDocument();
+    expect(screen.getByText('Sheet 3 of 5 (Raw_Counts) not included: row too wide')).toBeInTheDocument();
+  });
 });

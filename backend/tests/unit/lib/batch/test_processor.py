@@ -1713,7 +1713,9 @@ def test_recovery_replays_pending_opt_in_handoff_before_completing_batch(monkeyp
 
     @contextmanager
     def _fake_db_session():
-        yield Mock()
+        fake_db = Mock()
+        fake_db.get.return_value = batch
+        yield fake_db
 
     monkeypatch.setattr(processor, "_run_opt_in_handoff_for_completed_document", _fake_opt_in_replay)
     monkeypatch.setattr(processor, "BatchService", _FakeBatchService)

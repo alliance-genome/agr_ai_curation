@@ -1100,7 +1100,7 @@ async def test_create_batch_curation_sessions_authorizes_validates_and_maps_remo
         get_flow_name=lambda _fid: "Gene Extraction",
     )
     monkeypatch.setattr(batch_api, "BatchService", lambda _db: service)
-    monkeypatch.setattr(batch_api, "get_groups_from_provider_groups", lambda groups: ["WB"] if groups else [])
+    monkeypatch.setattr(batch_api, "get_groups_from_provider_groups", lambda groups: ["GROUP_A"] if groups else [])
 
     # 404 for unknown/unowned batch
     with pytest.raises(HTTPException) as not_found:
@@ -1139,7 +1139,7 @@ async def test_create_batch_curation_sessions_authorizes_validates_and_maps_remo
         (doc2.id, doc2.document_id),
     ]
     assert prepare_mock.await_args.kwargs["single_document_request"] is False
-    assert prepare_mock.await_args.kwargs["active_groups"] == ("WB",)
+    assert prepare_mock.await_args.kwargs["active_groups"] == ("GROUP_A",)
 
     # Single-document ResultQuotesRemovedFile returns HTTP 409
     monkeypatch.setattr(

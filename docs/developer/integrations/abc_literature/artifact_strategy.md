@@ -194,17 +194,23 @@ numbers, never wording (`src/lib/document_sources/file_listing.py`).
 - Checks R1 to R7 (`file_assessment.py`) run on the downloaded converted text of each `ready`
   supplement not checked before: at most `DOCUMENT_FILE_DOWNLOAD_CONCURRENCY` downloads at once
   across the backend process (default 4), shared with imports; never past
-  `DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES`; at most `DOCUMENT_FILE_LISTING_CHECK_LIMIT` files
+  `DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES` (default 1 MB) for non-spreadsheet supplements or
+  `DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES` (default 5 MB) for spreadsheets (`xlsx`, `xlsm`),
+  which are split into `## ` worksheets and checked per worksheet against
+  `DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES` (accepting the workbook whenever at least one
+  worksheet passes, keeping passing sheets on import, and recording omitted sheets in
+  `sheet_summary`); at most `DOCUMENT_FILE_LISTING_CHECK_LIMIT` files
   per listing (default 20, the per-paper file limit), the rest `check_limit_reached`. Each file
   is checked and released before its download slot is freed. A converted text without an MD5 is
   not downloaded (`text_without_checksum`). If the downloaded bytes differ from the listed MD5,
   the file is `not_checked` and a later listing can retry. A download stopped by the provider
   (`too_large`, `text_unavailable`, `text_missing`, `text_access_denied`) is reported for that
   listing only. The cache stores results for checksum-verified bytes. There is no per-user rate
-  limit. R7 (one top-level title) applies to converted Word and Excel files. R3 is a note only
-  (`DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW`). Results are stored in `document_file_assessments`
-  by the converted text's provider file id, MD5 and a check version that includes every
-  threshold, the token encoding, and the provider's single-title rule. Access checks precede reuse.
+  limit. R7 (one top-level title) applies file-wide to converted Word and Excel files. R3 is a
+  note only (`DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW`). Results are stored in
+  `document_file_assessments` by the converted text's provider file id, MD5 and a check version
+  that includes every threshold, the token encoding, the provider's single-title rule, and
+  whether per-worksheet checks apply. Access checks precede reuse.
   A refusal found while listing sends no Sentry event. The listing does not clean or parse text.
 - Each entry is named by the original's provider file id (an import writes it to
   `source_provider_source_file_id`; "in this paper" matches it). It carries the original's MD5

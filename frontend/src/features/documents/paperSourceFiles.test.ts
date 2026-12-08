@@ -175,4 +175,93 @@ describe('paperSourceFiles', () => {
       main_status: '',
     })).toThrow(PaperSourceFilesContractError)
   })
+
+  it('parses per-worksheet sheet_summary and degrades unknown omitted-sheet reasons safely', () => {
+    const withSummary = {
+      ...fileListingFixture,
+      files: [
+        {
+          ...fileListingFixture.files[1],
+          check: {
+            ...fileListingFixture.files[1].check,
+            sheet_summary: {
+              total_sheets: 5,
+              kept_sheets: 4,
+              omitted_sheets: [
+                {
+                  index: 3,
+                  name: 'Raw_Counts',
+                  reason: 'table_row_too_wide',
+                  measured_value: 9200,
+                  limit_value: 7691,
+                },
+              ],
+            },
+          },
+        },
+      ],
+    }
+    const parsed = parsePaperSourceListing(withSummary)
+    const file = recognized(parsed.files[0])
+    expect(file.check.sheet_summary).toEqual({
+      total_sheets: 5,
+      kept_sheets: 4,
+      omitted_sheets: [
+        {
+          index: 3,
+          name: 'Raw_Counts',
+          reason: 'table_row_too_wide',
+          measured_value: 9200,
+          limit_value: 7691,
+        },
+      ],
+    })
+
+    const unknownReason = {
+      ...fileListingFixture,
+      files: [
+        {
+          ...fileListingFixture.files[1],
+          check: {
+            ...fileListingFixture.files[1].check,
+            sheet_summary: {
+              total_sheets: 2,
+              kept_sheets: 1,
+              omitted_sheets: [
+                {
+                  index: 2,
+                  name: 'FutureTab',
+                  reason: 'future_sheet_code',
+                  measured_value: null,
+                  limit_value: null,
+                },
+              ],
+            },
+          },
+        },
+      ],
+    }
+    const degraded = parsePaperSourceListing(unknownReason)
+    expect(degraded.files[0].recognized).toBe(false)
+
+    const badMath = {
+      ...fileListingFixture,
+      files: [
+        {
+          ...fileListingFixture.files[1],
+          check: {
+            ...fileListingFixture.files[1].check,
+            sheet_summary: {
+              total_sheets: 3,
+              kept_sheets: 3,
+              omitted_sheets: [
+                { index: 2, name: 'Tab2', reason: 'too_large', measured_value: 100, limit_value: 50 },
+              ],
+            },
+          },
+        },
+      ],
+    }
+    expect(() => parsePaperSourceListing(badMath)).toThrow(PaperSourceFilesContractError)
+  })
 })
