@@ -30,7 +30,6 @@ from src.lib.observability.runtime import report_runtime_exception, sanitized_ru
 from auth_runtime.browser import (
     REFRESH_COOKIE_NAME,
     authenticate_callback,
-    clear_session_cookies,
     create_pkce,
     decrypt_refresh_token,
     set_oauth_cookies,
@@ -98,7 +97,8 @@ def _get_provider_or_503() -> AuthProvider:
                 except Exception as exc:
                     _provider = None
                     _provider_failed = True
-                    logger.error("Failed to initialize auth provider: %s", exc)
+                    logger.error("Failed to initialize auth provider", extra={"sentry_skip_event": True})
+                    _capture_auth_failure("auth_configuration", exc, include_request=False)
 
     if _provider is None:
         raise HTTPException(status_code=503, detail="Authentication not configured")
@@ -117,13 +117,17 @@ def _report_auth_failure(operation: str, exc: Exception) -> None:
         operational = False
     else:
         operational = not isinstance(exc, (InvalidTokenError, ValueError))
-    if not operational:
-        return
+    if operational:
+        _capture_auth_failure(operation, exc, include_request=True)
+
+
+def _capture_auth_failure(operation: str, exc: Exception, *, include_request: bool) -> None:
     try:
         report_runtime_exception(
             sanitized_runtime_error("Authentication provider operation failed"),
             component="authentication", operation=operation, level="error",
             context={"error_type": type(exc).__name__},
+            include_request=include_request,
         )
     except Exception:
         pass  # Reporting cannot change the authentication response.
@@ -408,11 +412,6 @@ def _build_app_root_url(request: Request) -> str:
     return str(request.base_url).rstrip("/") + "/"
 
 
-def _clear_logout_cookies(response: Response) -> None:
-    """Delete auth session and refresh cookies on the outgoing response."""
-    clear_session_cookies(response, secure=get_secure_cookies())
-
-
 async def _revoke_refresh_cookie_best_effort(request: Request, provider: AuthProvider) -> None:
     refresh_token = decrypt_refresh_token(request.cookies.get(REFRESH_COOKIE_NAME))
     if not refresh_token:
@@ -429,6 +428,7 @@ async def logout(
     request: Request,
 ) -> JSONResponse:
     """Logout endpoint - revokes refresh token, clears auth cookies, returns provider logout URL."""
+    request.state._clear_auth_session = True
     provider = _get_provider_or_503()
     await _revoke_refresh_cookie_best_effort(request, provider)
     redirect_uri = _build_logout_redirect_uri(request, provider)
@@ -438,20 +438,19 @@ async def logout(
         _report_auth_failure("auth_logout", exc)
         logger.warning("Provider logout URL lookup failed during logout: %s", type(exc).__name__)
         logout_url = None
-    logout_response = JSONResponse(
+    return JSONResponse(
         content={
             "status": "logged_out",
             "message": "User session terminated successfully",
             "logout_url": logout_url,
         }
     )
-    _clear_logout_cookies(logout_response)
-    return logout_response
 
 
 @router.get("/logout/redirect")
 async def logout_redirect(request: Request) -> RedirectResponse:
     """Logout endpoint for browser navigation flows that must process Set-Cookie."""
+    request.state._clear_auth_session = True
     provider = _get_provider_or_503()
     await _revoke_refresh_cookie_best_effort(request, provider)
     redirect_uri = _build_logout_redirect_uri(request, provider)
@@ -468,9 +467,7 @@ async def logout_redirect(request: Request) -> RedirectResponse:
         # browser still handles cookie deletion on a first-party navigation.
         redirect_target = app_root_url
 
-    redirect_response = RedirectResponse(url=redirect_target, status_code=302)
-    _clear_logout_cookies(redirect_response)
-    return redirect_response
+    return RedirectResponse(url=redirect_target, status_code=302)
 
 
 class _AuthCompat:

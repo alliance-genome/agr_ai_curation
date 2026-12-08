@@ -556,7 +556,10 @@ The view exposes compact JSONB metadata only: context IDs, prompt hashes/lengths
 - `GET /api/users/me` – returns the auto-provisioned PostgreSQL record (`id`, `auth_sub`, `email`, `display_name`, timestamps). Triggers provisioning if the user does not exist.
 - `GET /api/auth/login` – redirects to Cognito Hosted UI. Requires browser interaction.
 - `GET /api/auth/callback` – exchanges the authorization code and sets the `auth_token` session cookie. Users with only the retired `cognito_token` cookie must sign in again.
-- `POST /api/auth/logout` – clears cookies + performs Cognito global logout.
+- `POST /api/auth/logout` returns JSON with the provider logout URL, or `null` if unavailable.
+- `GET /api/auth/logout/redirect` redirects the browser to the provider logout URL or the application root.
+
+Both logout routes attempt to revoke the refresh token and expire the `auth_token` and `auth_refresh` browser cookies. If provider initialization fails, both routes return HTTP 503 and still expire both cookies.
 
 When `DEV_MODE=true` the dependency injects:
 ```json

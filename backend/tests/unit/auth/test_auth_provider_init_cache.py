@@ -45,4 +45,6 @@ def test_get_provider_or_503_caches_init_failure(monkeypatch, caplog):
     assert second_exc.value.status_code == 503
     assert first_exc.value.detail == "Authentication not configured"
     assert second_exc.value.detail == "Authentication not configured"
-    assert "missing AUTH_PROVIDER" in caplog.text
+    auth_messages = [record.getMessage() for record in caplog.records if record.name == auth_api.logger.name]
+    assert auth_messages == ["Failed to initialize auth provider"]
+    assert "missing AUTH_PROVIDER" not in caplog.text
