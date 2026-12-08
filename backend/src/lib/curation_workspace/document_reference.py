@@ -33,7 +33,9 @@ from src.lib.document_sources.identifier_import import normalize_source_identifi
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceError,
+    DocumentSourceLoginExpired,
     DocumentSourceReferenceNotFound,
+    ProviderBearerKind,
 )
 from src.lib.document_sources.provenance import sanitize_external_ids
 from src.lib.document_sources.registry import get_configured_document_source_provider
@@ -295,6 +297,15 @@ async def find_document_reference(
         return _failure(CurationDocumentReferenceStatus.NOT_FOUND, _NOT_FOUND_MESSAGE)
     except DocumentSourceAccessDenied:
         return _failure(CurationDocumentReferenceStatus.ACCESS_DENIED, _ACCESS_DENIED_MESSAGE)
+    except DocumentSourceLoginExpired as exc:
+        if context.bearer_kind is ProviderBearerKind.CURATOR:
+            return _failure(CurationDocumentReferenceStatus.TOKEN_UNAVAILABLE, _TOKEN_UNAVAILABLE_MESSAGE)
+        _report_reference_failure(
+            "Document-source reference lookup service bearer was rejected",
+            operation="reference_lookup_service_bearer_rejected",
+            exception_type=type(exc).__name__,
+        )
+        return _failure(CurationDocumentReferenceStatus.SOURCE_UNAVAILABLE, _SOURCE_UNAVAILABLE_MESSAGE)
     except DocumentSourceError as exc:
         _report_reference_failure(
             "Document-source reference lookup failed",

@@ -13,6 +13,7 @@ from sentry_sdk.transport import Transport
 from sqlalchemy import select
 
 from src.api import curation_workspace as api
+from src.api import documents
 from src.lib.curation_workspace import document_reference as service
 from src.lib.curation_workspace.models import CurationActionLogEntry, CurationReviewSession
 from src.lib.curation_workspace.session_queries import get_session_detail
@@ -22,12 +23,14 @@ from src.lib.packages.document_source_provider_models import DevelopmentReaderUn
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceError,
+    DocumentSourceLoginExpired,
     DocumentSourceReferenceNotFound,
     NormalizedSourceIdentifier,
+    ProviderBearerKind,
     SourceReference,
 )
 from src.models.sql.database import SessionLocal
-from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
+from src.models.sql.pdf_document import DocumentReferenceAuditLog, DocumentReferenceLink, PDFDocument
 from src.schemas.curation_workspace import (
     CurationActionType,
     CurationDocumentReferenceRequest,
@@ -79,10 +82,11 @@ def _found() -> SourceReference:
 def wired(monkeypatch):
     state = SimpleNamespace(
         provider=FakeProvider(_found()), token="curator-token", reports=[], capture_fails=False,
+        bearer_kind=ProviderBearerKind.CURATOR,
     )
 
     async def context(*, request, user_claims):
-        return SimpleNamespace(curator_token=state.token)
+        return SimpleNamespace(curator_token=state.token, bearer_kind=state.bearer_kind)
 
     def report(exc, **kwargs):
         state.reports.append((exc, kwargs))
@@ -241,6 +245,60 @@ async def test_each_failure_has_its_own_outcome_and_saves_nothing(
     assert bool(wired.reports) is reported
     assert _document(scope).linked_reference_curie is None
     assert _log_entries(session_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [documents.find_document_reference_endpoint, documents.link_document_reference_endpoint],
+    ids=["find", "link"],
+)
+@pytest.mark.parametrize("bearer_kind", [ProviderBearerKind.CURATOR, ProviderBearerKind.SERVICE])
+async def test_documents_reference_rejected_bearer(
+    scope, migrated, wired, monkeypatch, endpoint, bearer_kind
+):
+    session_id = _session(scope.document_id)
+    monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: True)
+    wired.bearer_kind = bearer_kind
+    wired.token = "fake-private-bearer"
+    wired.provider.outcome = DocumentSourceLoginExpired("fake-private-provider-detail")
+
+    result = await endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
+        request=None,
+        document_id=str(scope.document_id),
+        user=CLAIMS,
+    )
+
+    assert wired.provider.tokens == [wired.token]
+    assert wired.provider.closed
+    assert _document(scope).linked_reference_curie is None
+    with SessionLocal() as db:
+        audit_ids = select(DocumentReferenceAuditLog.id).where(
+            DocumentReferenceAuditLog.document_id == scope.document_id
+        )
+        assert db.scalar(audit_ids) is None
+    assert _log_entries(session_id) == []
+    if bearer_kind is ProviderBearerKind.CURATOR:
+        assert result.status is CurationDocumentReferenceStatus.TOKEN_UNAVAILABLE
+        assert "Sign in again" in result.message
+        assert wired.reports == []
+    else:
+        assert result.status is CurationDocumentReferenceStatus.SOURCE_UNAVAILABLE
+        assert result.message == "The literature source is unavailable. Try again later."
+        (error, metadata), = wired.reports
+        assert type(error) is RuntimeError
+        assert str(error) == "Document-source reference lookup service bearer was rejected"
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert metadata == {
+            "component": "document_reference",
+            "operation": "reference_lookup_service_bearer_rejected",
+            "level": "error",
+            "tags": None,
+            "context": {"exception_type": "DocumentSourceLoginExpired"},
+            "include_request": False,
+        }
 
 
 @pytest.mark.asyncio
