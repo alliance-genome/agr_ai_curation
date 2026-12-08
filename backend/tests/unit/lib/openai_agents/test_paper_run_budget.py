@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -414,7 +414,68 @@ async def test_measured_stream_response_dedup_and_minimal_snapshot_buckets():
         assert budget.spent_usd == Decimal("3.000")
 
 
-def test_missing_pricing_snapshot_logs_single_warning_and_keeps_wall_clock(caplog):
+def test_unpriced_nonzero_usage_reports_once_per_paper_outside_lock(monkeypatch):
+    reports = []
+
+    def capture(exc, **kwargs):
+        reports.append((exc, kwargs, budget._lock.locked()))
+        return True
+
+    monkeypatch.setattr(budget_module, "report_runtime_exception", capture)
+    for _ in range(2):
+        reports.clear()
+        budget = PaperRunBudget(
+            max_wall_seconds=None,
+            max_cost_usd=Decimal("10"),
+            pricing_snapshot=_synthetic_pricing_snapshot(),
+            run_kind="private-paper-kind",
+        )
+        cases = (
+            (TokenUsage(), 0),
+            (TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0), 0),
+            (TokenUsage(cache_write_tokens=4), 1),
+            (TokenUsage(total_tokens=10), 1),
+        )
+        for idx, (usage, expected_reports) in enumerate(cases):
+            budget.record_usage(
+                request_id=f"private-request-{idx}",
+                provider="private-provider",
+                model="private-model",
+                token_usage=usage,
+            )
+            assert len(reports) == expected_reports
+        assert budget.spent_usd == 0
+
+        exc, kwargs, lock_held = reports[0]
+        assert not lock_held
+        assert kwargs["include_request"] is False
+        assert kwargs["operation"] == "paper_run_budget_unpriced_usage"
+        assert kwargs["tags"]["failure_category"] == "paper_run_budget_unpriced_usage"
+        assert exc.__cause__ is None and exc.__context__ is None
+        assert "private-" not in repr((exc, kwargs))
+
+
+def test_disabled_usd_budget_skips_unpriced_usage_alert(monkeypatch):
+    report = Mock()
+    monkeypatch.setattr(budget_module, "report_runtime_exception", report)
+    budget = PaperRunBudget(
+        max_wall_seconds=None,
+        max_cost_usd=None,
+        pricing_snapshot=_synthetic_pricing_snapshot(),
+        run_kind="chat",
+    )
+    budget.record_usage(
+        request_id="unpriced",
+        provider="openai",
+        model="unpriced",
+        token_usage=TokenUsage(input_tokens=10),
+    )
+    report.assert_not_called()
+
+
+def test_missing_pricing_snapshot_logs_single_warning_and_keeps_wall_clock(caplog, monkeypatch):
+    report = Mock()
+    monkeypatch.setattr(budget_module, "report_runtime_exception", report)
     now = [0.0]
     with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.paper_run_budget"):
         budget = PaperRunBudget(
@@ -437,6 +498,7 @@ def test_missing_pricing_snapshot_logs_single_warning_and_keeps_wall_clock(caplo
         rec for rec in caplog.records if "USD cost estimation unavailable" in rec.getMessage()
     ]
     assert len(warnings) == 1
+    report.assert_not_called()
     assert not budget.is_exceeded
 
     now[0] = 6.0
@@ -1271,6 +1333,8 @@ async def test_configured_pricing_snapshot_load_failure_raises_and_nonzero_unpri
         run_kind="chat",
         pricing_snapshot=minimal_snapshot,
     )
+    report = Mock(side_effect=RuntimeError("private-reporter-error"))
+    monkeypatch.setattr(budget_module, "report_runtime_exception", report)
     with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.paper_run_budget"):
         budget.record_usage(
             request_id="req-reasoning-1",
@@ -1287,6 +1351,9 @@ async def test_configured_pricing_snapshot_load_failure_raises_and_nonzero_unpri
         )
     assert budget.spent_usd == Decimal("0")
     assert "req-reasoning-1" not in budget._recorded_request_ids
+    report.assert_called_once()
+    assert "private-reporter-error" not in caplog.text
+    budget.check_before_admit()
 
     # If the same request_id later arrives with a priceable usage shape (or snapshot),
     # it is still charged once because the unpriced attempt did not poison dedup.
@@ -1310,6 +1377,7 @@ async def test_configured_pricing_snapshot_load_failure_raises_and_nonzero_unpri
     )
     assert budget.spent_usd == Decimal("2.000")
     assert "req-reasoning-1" in budget._recorded_request_ids
+    report.assert_called_once()
 
 
 def test_end_to_end_flow_and_batch_preserve_saved_file_and_review_session_on_budget_stop(

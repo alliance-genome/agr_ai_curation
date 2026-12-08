@@ -19,7 +19,7 @@ import time
 from typing import Any, Literal, ParamSpec, TypeVar
 
 from src.lib.cost_ledger.facts import TokenUsage
-from src.lib.observability.runtime import report_runtime_exception
+from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +356,7 @@ class PaperRunBudget:
         self._unpriced_calls: int = 0
         self._recorded_request_ids: set[str] = set()
         self._warned_missing_pricing: bool = False
+        self._unpriced_usage_reported = False
         self._exceeded: PaperRunBudgetExceededError | None = None
         self._sentry_reported: bool = False
         self._task_refcounts: dict[asyncio.Task[Any], int] = {}
@@ -831,11 +832,12 @@ class PaperRunBudget:
                 parsed_cost = None
 
         trip_args: tuple[float, float, float] | None = None
+        report_unpriced_usage = False
         with self._lock:
+            if request_id is not None and request_id in self._recorded_request_ids:
+                return
             if parsed_cost is not None:
                 if request_id is not None:
-                    if request_id in self._recorded_request_ids:
-                        return
                     self._recorded_request_ids.add(request_id)
                 self._model_calls_recorded += 1
                 self._spent_usd += parsed_cost
@@ -846,9 +848,32 @@ class PaperRunBudget:
                     provider=provider,
                     model=model,
                 )
+                if not self._unpriced_usage_reported and any((
+                    token_usage.input_tokens,
+                    token_usage.output_tokens,
+                    token_usage.total_tokens,
+                    token_usage.cache_read_tokens,
+                    token_usage.cache_write_tokens,
+                    token_usage.reasoning_tokens,
+                )):
+                    self._unpriced_usage_reported = True
+                    report_unpriced_usage = True
             if self._exceeded is None and self._spent_usd >= max_cost:
                 elapsed = self.elapsed_seconds
                 trip_args = (float(max_cost), float(self._spent_usd), elapsed)
+
+        if report_unpriced_usage:
+            try:
+                report_runtime_exception(
+                    sanitized_runtime_error("Configured paper budget could not price reported token usage."),
+                    component="paper_run_budget",
+                    operation="paper_run_budget_unpriced_usage",
+                    tags={"failure_category": "paper_run_budget_unpriced_usage"},
+                    fingerprint=["paper_run_budget_unpriced_usage"],
+                    include_request=False,
+                )
+            except Exception:
+                logger.warning("Failed to report unpriced paper budget usage", extra={"sentry_skip_event": True})
 
         if trip_args is not None:
             limit_val, observed_val, elapsed_val = trip_args
