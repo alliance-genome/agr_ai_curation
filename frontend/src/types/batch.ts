@@ -22,6 +22,40 @@ export interface BatchDocumentInput {
 export interface BatchCreateRequest {
   flow_id: string;
   documents: BatchDocumentInput[];
+  send_to_curation?: boolean;
+}
+
+export interface BatchValidationResponse {
+  valid: boolean;
+  errors: string[];
+  error_codes?: string[];
+  has_file_output?: boolean;
+  has_curation_handoff?: boolean;
+}
+
+export interface BatchCurationSessionsRequest {
+  document_ids?: string[];
+}
+
+export interface BatchDocumentCurationSessionResult {
+  batch_document_id: string;
+  document_id: string;
+  status: 'created' | 'reused' | 'skipped' | 'failed';
+  review_session_ids: string[];
+  adapter_keys: string[];
+  reason?: string | null;
+  error_code?: string | null;
+}
+
+export interface BatchCurationSessionsResponse {
+  batch_id: string;
+  flow_run_id: string;
+  prepared_session_ids: string[];
+  created_count: number;
+  reused_count: number;
+  skipped_count: number;
+  failed_count: number;
+  documents: BatchDocumentCurationSessionResult[];
 }
 
 export interface BatchFileRead {
@@ -107,6 +141,7 @@ export interface BatchSummary {
   review_pending_documents: number;
   review_exhausted_documents: number;
   interrupted_documents: number;
+  send_to_curation?: boolean;
   created_at: string;
   started_at: string | null;
   completed_at: string | null;

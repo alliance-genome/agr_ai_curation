@@ -1,4 +1,5 @@
 import { useDeferredValue, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 
 import type {
   CurationSavedView,
@@ -132,7 +133,12 @@ function hasActiveFilters(filters: CurationSessionFilters, searchInput: string):
 }
 
 export function useCurationInventory() {
-  const [baseFilters, setBaseFilters] = useState<CurationSessionFilters>(EMPTY_FILTERS)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const urlFlowRunId = searchParams.get('flow_run_id')?.trim() || null
+  const [baseFilters, setBaseFilters] = useState<CurationSessionFilters>(() => ({
+    ...EMPTY_FILTERS,
+    flow_run_id: urlFlowRunId,
+  }))
   const [savedViewId, setSavedViewId] = useState<string | null>(null)
   const [searchInput, setSearchInput] = useState('')
   const deferredSearchInput = useDeferredValue(searchInput)
@@ -141,6 +147,40 @@ export function useCurationInventory() {
   const [sortBy, setSortBy] = useState<CurationSessionSortField>(DEFAULT_SORT_BY)
   const [sortDirection, setSortDirection] = useState<CurationSortDirection>(DEFAULT_SORT_DIRECTION)
   const [knownAdapterOptions, setKnownAdapterOptions] = useState<InventoryFilterOption[]>([])
+  const [knownFlowRunLabels, setKnownFlowRunLabels] = useState<Record<string, string>>({})
+
+  useEffect(() => {
+    setBaseFilters((currentFilters) => {
+      if ((currentFilters.flow_run_id ?? null) === urlFlowRunId) {
+        return currentFilters
+      }
+      return {
+        ...currentFilters,
+        flow_run_id: urlFlowRunId,
+      }
+    })
+    setPage(1)
+  }, [urlFlowRunId])
+
+  const syncFlowRunSearchParam = (nextFlowRunId: string | null) => {
+    const normalized = nextFlowRunId?.trim() || null
+    const current = searchParams.get('flow_run_id')?.trim() || null
+    if (current === normalized) {
+      return
+    }
+    setSearchParams(
+      (previousParams) => {
+        const nextParams = new URLSearchParams(previousParams)
+        if (normalized) {
+          nextParams.set('flow_run_id', normalized)
+        } else {
+          nextParams.delete('flow_run_id')
+        }
+        return nextParams
+      },
+      { replace: true },
+    )
+  }
 
   const search = deferredSearchInput.trim()
   const filters: CurationSessionFilters = {
@@ -159,6 +199,7 @@ export function useCurationInventory() {
     sort_direction: sortDirection,
     page,
     page_size: pageSize,
+    ...(filters.flow_run_id ? { group_by_flow_run: true } : {}),
   })
 
   const statsQuery = useCurationSessionStats({
@@ -174,8 +215,34 @@ export function useCurationInventory() {
     setKnownAdapterOptions((currentOptions) => mergeOptions(currentOptions, buildAdapterOptions(sessions)))
   }, [listQuery.data?.sessions])
 
+  useEffect(() => {
+    const groups = listQuery.data?.flow_run_groups ?? []
+    if (groups.length === 0) {
+      return
+    }
+    setKnownFlowRunLabels((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const group of groups) {
+        if (group.flow_run_id && group.display_label && next[group.flow_run_id] !== group.display_label) {
+          next[group.flow_run_id] = group.display_label
+          changed = true
+        }
+      }
+      return changed ? next : current
+    })
+  }, [listQuery.data?.flow_run_groups])
+
   const statuses = baseFilters.statuses ?? []
   const adapterKeys = baseFilters.adapter_keys ?? []
+  const flowRunId = baseFilters.flow_run_id ?? null
+  const flowRunLabel = flowRunId
+    ? (
+        listQuery.data?.flow_run_groups?.find((group) => group.flow_run_id === flowRunId)?.display_label
+        ?? knownFlowRunLabels[flowRunId]
+        ?? flowRunId
+      )
+    : null
   const adapterOptions = ensureSelectedOptions(knownAdapterOptions, adapterKeys)
   const pageInfo = listQuery.data?.page_info
 
@@ -215,11 +282,25 @@ export function useCurationInventory() {
     }))
   }
 
+  function setFlowRunId(nextFlowRunId: string | null) {
+    const normalized = nextFlowRunId?.trim() || null
+    applyManualFilterChange((currentFilters) => ({
+      ...currentFilters,
+      flow_run_id: normalized,
+    }))
+    syncFlowRunSearchParam(normalized)
+  }
+
+  function clearFlowRunId() {
+    setFlowRunId(null)
+  }
+
   function clearAllFilters() {
     setPage(1)
     setSavedViewId(null)
     setBaseFilters(EMPTY_FILTERS)
     setSearchInput('')
+    syncFlowRunSearchParam(null)
   }
 
   function clearSavedViewSelection() {
@@ -266,11 +347,14 @@ export function useCurationInventory() {
     setSearchInput(nextFilters.search ?? '')
     setSortBy(savedView.sort_by)
     setSortDirection(savedView.sort_direction)
+    syncFlowRunSearchParam(nextFilters.flow_run_id ?? null)
   }
 
   return {
     statuses,
     adapterKeys,
+    flowRunId,
+    flowRunLabel,
     searchInput,
     page,
     pageSize,
@@ -287,6 +371,8 @@ export function useCurationInventory() {
     clearStatuses,
     setAdapterKeys,
     clearAdapterKeys,
+    setFlowRunId,
+    clearFlowRunId,
     clearAllFilters,
     clearSavedViewSelection,
     applySavedView,

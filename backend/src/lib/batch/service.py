@@ -222,6 +222,7 @@ class BatchService:
         flow_id: UUID,
         documents: Sequence[BatchDocumentInput],
         active_group_ids: List[str],
+        send_to_curation: bool = False,
     ) -> Batch:
         """Create a new batch with per-document file selections and SKIPPED rows.
 
@@ -230,6 +231,7 @@ class BatchService:
             flow_id: Flow to execute
             documents: Ordered per-document inputs with explicit selected_file_ids
             active_group_ids: Authenticated internal-group snapshot for delayed execution
+            send_to_curation: Whether completed documents should also run curation handoff
 
         Returns:
             Created batch with documents
@@ -242,8 +244,8 @@ class BatchService:
         skipped_count = sum(1 for _doc_id, selected, _names in prepared if not selected)
 
         logger.info(
-            "Creating batch: user_id=%s, flow_id=%s, doc_count=%d, skipped_count=%d",
-            user_id, flow_id, len(prepared), skipped_count
+            "Creating batch: user_id=%s, flow_id=%s, doc_count=%d, skipped_count=%d, send_to_curation=%s",
+            user_id, flow_id, len(prepared), skipped_count, bool(send_to_curation)
         )
 
         # Create batch record
@@ -256,6 +258,7 @@ class BatchService:
             failed_documents=0,
             skipped_documents=skipped_count,
             active_group_ids=list(active_group_ids),
+            send_to_curation=bool(send_to_curation),
         )
         self.db.add(batch)
         self.db.flush()  # Get batch.id for foreign key
@@ -697,6 +700,7 @@ class BatchService:
             review_pending_documents=batch.review_pending_documents,
             review_exhausted_documents=batch.review_exhausted_documents,
             interrupted_documents=batch.interrupted_documents,
+            send_to_curation=getattr(batch, "send_to_curation", False) is True,
             created_at=batch.created_at,
             started_at=batch.started_at,
             completed_at=batch.completed_at,
@@ -840,4 +844,15 @@ class BatchService:
             metadata[batch_doc_id]["extraction_pending_supplements"] = (
                 serialize_pending_supplements(collect_extraction_pending_supplements(metas))
             )
+        for document in completed:
+            entry = metadata[document.id]
+            if not entry["adapter_keys"] and entry["extraction_result_refs"]:
+                entry["adapter_keys"] = list(
+                    dict.fromkeys(
+                        str(ref["adapter_key"]).strip()
+                        for ref in entry["extraction_result_refs"]
+                        if isinstance(ref.get("adapter_key"), str)
+                        and str(ref["adapter_key"]).strip()
+                    )
+                )
         return metadata

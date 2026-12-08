@@ -3468,4 +3468,48 @@ describe('CurationWorkspacePage', () => {
     expect(acceptedReceipt).toHaveTextContent('Submitted')
     expect(acceptedReceipt).toHaveTextContent('#778899')
   })
+
+  it('hydrates batch queue stepper and back link from ?flow_run_id after reload without location state', async () => {
+    const workspace = buildWorkspace()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    const originalFetch = global.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), 'http://localhost')
+        if (url.pathname === '/api/curation-workspace/sessions/next') {
+          expect(url.searchParams.get('flow_run_id')).toBe('batch-reload-5')
+          const direction = url.searchParams.get('direction')
+          return new Response(
+            JSON.stringify({
+              session: direction === 'next' ? { ...workspace.session, session_id: 'session-2' } : null,
+              queue_context: {
+                filters: { flow_run_id: 'batch-reload-5' },
+                sort_by: 'prepared_at',
+                sort_direction: 'desc',
+                position: direction === 'next' ? 2 : 1,
+                total_sessions: 3,
+                previous_session_id: direction === 'next' ? 'session-1' : null,
+                next_session_id: direction === 'next' ? 'session-3' : 'session-2',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return originalFetch(input)
+      }),
+    )
+
+    try {
+      renderPage('/curation/session-1?flow_run_id=batch-reload-5')
+
+      expect(await screen.findByTestId('workspace-queue-stepper')).toHaveTextContent('1 / 3')
+      expect(screen.getByRole('link', { name: 'Back to inventory' })).toHaveAttribute(
+        'href',
+        '/curation?flow_run_id=batch-reload-5',
+      )
+    } finally {
+      vi.stubGlobal('fetch', originalFetch)
+    }
+  })
 })

@@ -21,12 +21,14 @@ from starlette.concurrency import run_in_threadpool
 from .auth import get_auth_dependency
 from ..lib.http_errors import raise_sanitized_http_exception
 from ..lib.observability.runtime import sanitized_runtime_error
+from ..lib.batch.curation_handoff import prepare_batch_curation_sessions
 from ..lib.batch.service import BatchService, BatchValidationError
 from ..lib.batch.download import prepare_batch_zip
 from ..lib.batch.summaries import BatchFilter, BatchQueryError, terminal_summaries, lookup_summaries
 from ..lib.batch.validation import validate_flow_for_batch
 from ..lib.batch.processor import start_batch_processing_thread
 from ..lib.batch.streaming import BatchProgressResponse, verify_batch_owner
+from ..lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
 from ..models.sql import get_db, CurationFlow
 from ..lib.group_rules import get_groups_from_provider_groups
 from ..lib.agent_studio.agent_service import inaccessible_flow_agent_keys
@@ -34,6 +36,8 @@ from ..lib.flows.execution_revisions import flow_execution_revision_findings, re
 from ..schemas.flows import FlowDefinition
 from ..schemas.batch import (
     BatchCreateRequest,
+    BatchCurationSessionsRequest,
+    BatchCurationSessionsResponse,
     BatchResponse,
     BatchListResponse,
     BatchValidationResponse,
@@ -129,6 +133,7 @@ async def create_batch(
             flow_id=request.flow_id,
             documents=request.documents,
             active_group_ids=active_group_ids,
+            send_to_curation=request.send_to_curation,
         )
     except BatchValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -269,6 +274,67 @@ async def delete_batch(
         status_code=501,
         detail="Batch deletion not yet implemented. Batches cannot currently be removed."
     )
+
+
+@router.post("/{batch_id}/curation-sessions", response_model=BatchCurationSessionsResponse)
+async def create_batch_curation_sessions(
+    batch_id: UUID,
+    request: BatchCurationSessionsRequest | None = None,
+    user: Dict[str, Any] = get_auth_dependency(),
+    db: Session = Depends(get_db),
+) -> BatchCurationSessionsResponse:
+    """Idempotently prepare Review & Curate sessions for completed batch documents."""
+    principal = principal_from_claims(user)
+    db_user = await provision_user_async(principal)
+    runner_user_id = str(getattr(db_user, "auth_sub", None) or principal.subject or "").strip()
+    if not runner_user_id:
+        raise HTTPException(status_code=401, detail="Authenticated user identifier is required")
+
+    service = BatchService(db)
+    batch = service.get_batch(batch_id, db_user.id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    requested_ids = request.document_ids if request is not None else None
+    batch_docs_by_doc_id = {doc.document_id: doc for doc in batch.documents}
+    single_document_request = False
+    if requested_ids is not None:
+        unique_requested_ids = list(dict.fromkeys(requested_ids))
+        missing = [str(doc_id) for doc_id in unique_requested_ids if doc_id not in batch_docs_by_doc_id]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Documents do not belong to this batch: {', '.join(missing)}",
+            )
+        requested_set = set(unique_requested_ids)
+        target_docs = [doc for doc in batch.documents if doc.document_id in requested_set]
+        single_document_request = len(unique_requested_ids) == 1
+    else:
+        target_docs = list(batch.documents)
+
+    active_group_ids = tuple(
+        get_groups_from_provider_groups(user.get("cognito:groups", []))
+    )
+    flow_name = service.get_flow_name(batch.flow_id)
+    target_batch_id = batch.id
+    target_doc_pairs = [(doc.id, doc.document_id) for doc in target_docs]
+
+    # Release the lookup DB session before running per-paper handoff transactions.
+    close_db = getattr(db, "close", None)
+    if callable(close_db):
+        close_db()
+
+    try:
+        return await prepare_batch_curation_sessions(
+            batch_id=target_batch_id,
+            target_documents=target_doc_pairs,
+            runner_user_id=runner_user_id,
+            active_groups=active_group_ids,
+            flow_name=flow_name,
+            single_document_request=single_document_request,
+        )
+    except ResultQuotesRemovedFile as refused:
+        raise HTTPException(status_code=409, detail={"error": refused.code}) from None
 
 
 @router.get("/{batch_id}/download-zip")

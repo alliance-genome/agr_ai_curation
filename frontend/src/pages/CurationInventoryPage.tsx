@@ -13,7 +13,7 @@ import {
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 import { useCallback, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 
 import { tactileButtonSx } from '@/components/common/buttonStyles'
 import {
@@ -32,8 +32,23 @@ export default function CurationInventoryPage() {
   const theme = useTheme()
   const isDark = theme.palette.mode === 'dark'
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const inventory = useCurationInventory()
-  const [viewMode, setViewMode] = useState<InventoryViewMode>('sessions')
+  const viewMode: InventoryViewMode = searchParams.get('view') === 'flow_runs' ? 'flow_runs' : 'sessions'
+  const setViewMode = useCallback((nextMode: InventoryViewMode) => {
+    setSearchParams(
+      (previousParams) => {
+        const nextParams = new URLSearchParams(previousParams)
+        if (nextMode === 'flow_runs') {
+          nextParams.set('view', 'flow_runs')
+        } else {
+          nextParams.delete('view')
+        }
+        return nextParams
+      },
+      { replace: true },
+    )
+  }, [setSearchParams])
   const [queueNotice, setQueueNotice] = useState<QueueNavigationNotice | null>(null)
   const [savedViewError, setSavedViewError] = useState<string | null>(null)
 
@@ -261,9 +276,12 @@ export default function CurationInventoryPage() {
         <CurationInventoryFilterBar
           adapterKeys={inventory.adapterKeys}
           adapterOptions={inventory.adapterOptions}
+          flowRunId={inventory.flowRunId}
+          flowRunLabel={inventory.flowRunLabel}
           hasActiveFilters={inventory.hasActiveFilters}
           isRefreshing={inventory.listQuery.isFetching || inventory.statsQuery.isFetching}
           onClearAllFilters={inventory.clearAllFilters}
+          onClearFlowRun={inventory.clearFlowRunId}
           onClearStatuses={inventory.clearStatuses}
           onSearchChange={inventory.handleSearchChange}
           onSelectAdapterKey={handleSelectAdapterKey}
@@ -322,9 +340,22 @@ export default function CurationInventoryPage() {
               void inventory.listQuery.refetch()
               void inventory.statsQuery.refetch()
             }}
-            onRowClick={(sessionId) => {
-              navigate(`/curation/${sessionId}`, {
-                state: buildCurationQueueNavigationState(queueRequest),
+            onRowClick={(sessionId, options) => {
+              const scopedFlowRunId = options?.flowRunId ?? inventory.filters.flow_run_id ?? null
+              const effectiveQueueRequest = options?.flowRunId
+                ? {
+                    ...queueRequest,
+                    filters: {
+                      ...queueRequest.filters,
+                      flow_run_id: options.flowRunId,
+                    },
+                  }
+                : queueRequest
+              const targetPath = scopedFlowRunId
+                ? `/curation/${sessionId}?flow_run_id=${encodeURIComponent(scopedFlowRunId)}`
+                : `/curation/${sessionId}`
+              navigate(targetPath, {
+                state: buildCurationQueueNavigationState(effectiveQueueRequest),
               })
             }}
             onSortChange={inventory.handleSortChange}

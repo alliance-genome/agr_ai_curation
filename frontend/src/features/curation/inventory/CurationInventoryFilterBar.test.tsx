@@ -140,4 +140,22 @@ describe('CurationInventoryFilterBar', () => {
     expect(searchInput).toHaveAttribute('placeholder', 'Search papers or sessions')
     expect(searchInput.getAttribute('placeholder')).not.toMatch(/PMID|AGRKB/i)
   })
+
+  it('renders an active batch filter chip and clears it when dismissed', async () => {
+    const user = userEvent.setup()
+    const onClearFlowRun = vi.fn()
+
+    renderFilterBar({
+      flowRunId: 'batch-42',
+      flowRunLabel: 'Gene Flow · Dec 8, 2026',
+      onClearFlowRun,
+      hasActiveFilters: true,
+    })
+
+    expect(screen.getByTestId('active-batch-filter-chip')).toHaveTextContent(
+      'Batch: Gene Flow · Dec 8, 2026',
+    )
+    await user.click(screen.getByRole('button', { name: 'Clear batch filter' }))
+    expect(onClearFlowRun).toHaveBeenCalledTimes(1)
+  })
 })

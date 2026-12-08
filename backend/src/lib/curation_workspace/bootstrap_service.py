@@ -174,6 +174,7 @@ async def run_flow_curation_handoff(
     conversation_summary: str | None,
     curation_layout: Any = None,
     db: Session,
+    manage_transaction: bool = True,
 ) -> FlowCurationHandoffResult:
     """Run curation prep and bootstrap one runner-owned session per adapter."""
 
@@ -213,6 +214,7 @@ async def run_flow_curation_handoff(
                 db=db,
                 adapter_keys=adapter_keys,
                 trace_id=trace_id,
+                manage_transaction=manage_transaction,
             )
         except Exception as exc:
             if sentry_span is not None:
@@ -415,6 +417,7 @@ async def _run_flow_curation_handoff_impl(
     db: Session,
     adapter_keys: Sequence[str],
     trace_id: str | None,
+    manage_transaction: bool = True,
 ) -> FlowCurationHandoffResult:
     try:
         if not adapter_keys:
@@ -504,7 +507,10 @@ async def _run_flow_curation_handoff_impl(
                             curation_layout=curation_layout,
                             extraction_results=matched_group.records,
                         )
-            db.commit()
+            if manage_transaction:
+                db.commit()
+            else:
+                db.flush()
             return FlowCurationHandoffResult(
                 review_session_ids=reusable_session_ids,
                 adapter_keys=list(adapter_keys),
@@ -582,6 +588,7 @@ async def _run_flow_curation_handoff_impl(
             return bootstrap_response.session.session_id
 
         review_session_ids: list[str] = []
+        prepared_adapter_keys: list[str] = []
         has_split_adapter = len(prep_groups) > len(adapter_keys)
         if has_split_adapter:
             empty_group_errors: list[ValueError] = []
@@ -599,26 +606,43 @@ async def _run_flow_curation_handoff_impl(
                     prep_extraction_result_id=prep_id,
                 )
                 review_session_ids.append(session_id)
+                if group.adapter_key not in prepared_adapter_keys:
+                    prepared_adapter_keys.append(group.adapter_key)
             if not review_session_ids and empty_group_errors:
                 raise empty_group_errors[0]
         else:
-            prep_ids: list[str | None] = []
+            empty_group_errors = []
+            prepared_groups: list[tuple[_HandoffPrepGroup, str | None]] = []
             for group in prep_groups:
-                prep_ids.append(await _prep_group(group))
-            for group, prep_id in zip(prep_groups, prep_ids):
+                try:
+                    prep_id = await _prep_group(group)
+                except ValueError as exc:
+                    if _is_empty_prep_group_error(exc):
+                        empty_group_errors.append(exc)
+                        continue
+                    raise
+                prepared_groups.append((group, prep_id))
+            if not prepared_groups and empty_group_errors:
+                raise empty_group_errors[0]
+            for group, prep_id in prepared_groups:
                 session_id = await _bootstrap_group(
                     group,
                     prep_extraction_result_id=prep_id,
                 )
                 review_session_ids.append(session_id)
+                if group.adapter_key not in prepared_adapter_keys:
+                    prepared_adapter_keys.append(group.adapter_key)
 
-        db.commit()
+        if manage_transaction:
+            db.commit()
+        else:
+            db.flush()
         return FlowCurationHandoffResult(
             review_session_ids=review_session_ids,
-            adapter_keys=list(adapter_keys),
+            adapter_keys=prepared_adapter_keys or list(adapter_keys),
         )
     except Exception:
-        if db.in_transaction():
+        if manage_transaction and db.in_transaction():
             db.rollback()
         raise
 

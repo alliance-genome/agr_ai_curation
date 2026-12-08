@@ -45,12 +45,13 @@ function SessionDestination() {
   return (
     <>
       <div>Workspace route for {params.sessionId}</div>
+      <div data-testid="location-search">{location.search}</div>
       <div data-testid="location-state">{JSON.stringify(location.state)}</div>
     </>
   )
 }
 
-function renderPage(mode: ThemeMode = 'dark') {
+function renderPage(mode: ThemeMode = 'dark', initialEntry = '/curation') {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -63,7 +64,7 @@ function renderPage(mode: ThemeMode = 'dark') {
   return render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider theme={createAppTheme(mode)}>
-        <MemoryRouter initialEntries={['/curation']}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
             <Route path="/curation" element={<CurationInventoryPage />} />
             <Route path="/curation/:sessionId" element={<SessionDestination />} />
@@ -527,4 +528,108 @@ describe('CurationInventoryPage', () => {
       expect(screen.queryByLabelText('Refreshing queue')).not.toBeInTheDocument()
     })
   }, 15000) // Full-suite refetch timing on slower CI/dev hosts can exceed the default 5s despite the behavior being correct.
+
+  it('hydrates ?flow_run_id from URL, renders friendly batch chip, and preserves flow_run_id on session navigation', async () => {
+    const user = userEvent.setup()
+    const batchId = 'batch-url-99'
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse({
+            ...listResponse,
+            flow_run_groups: [{
+              flow_run_id: batchId,
+              display_label: 'Gene Extraction · Dec 8, 2026',
+              session_count: 1,
+              reviewed_count: 0,
+              pending_count: 1,
+              submitted_count: 0,
+              last_activity_at: '2026-12-08T12:00:00Z',
+            }],
+          })
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', `/curation?flow_run_id=${batchId}`)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-batch-filter-chip')).toHaveTextContent(
+        'Batch: Gene Extraction · Dec 8, 2026',
+      )
+    })
+    const sessionCalls = vi.mocked(global.fetch).mock.calls
+      .map(([input]) => String(input))
+      .filter((url) => url.startsWith('/api/curation-workspace/sessions?'))
+    expect(sessionCalls.some((url) => url.includes(`flow_run_id=${batchId}`) && url.includes('group_by_flow_run=true'))).toBe(true)
+
+    await user.click(await screen.findByText('Alpha paper'))
+    expect(await screen.findByText('Workspace route for session-1')).toBeInTheDocument()
+    expect(screen.getByTestId('location-search')).toHaveTextContent(`?flow_run_id=${batchId}`)
+    expect(screen.getByTestId('location-state')).toHaveTextContent(`"flow_run_id":"${batchId}"`)
+  })
+
+  it('scopes BatchGroupRow nested clicks to the clicked flow run in URL and queue state', async () => {
+    const user = userEvent.setup()
+    const batchId = 'batch-grouped-7'
+    const flowRunList: CurationFlowRunListResponse = {
+      flow_runs: [{
+        flow_run_id: batchId,
+        display_label: 'Allele Flow · Dec 8, 2026',
+        session_count: 1,
+        reviewed_count: 0,
+        pending_count: 1,
+        submitted_count: 0,
+        last_activity_at: '2026-12-08T12:00:00Z',
+      }],
+      applied_filters: {},
+    }
+    const flowRunSessions: CurationFlowRunSessionsResponse = {
+      flow_run: flowRunList.flow_runs[0],
+      sessions: listResponse.sessions,
+      page_info: listResponse.page_info,
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse(listResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/flow-runs?') || url === '/api/curation-workspace/flow-runs') {
+          return jsonResponse(flowRunList)
+        }
+        if (url.startsWith(`/api/curation-workspace/flow-runs/${batchId}/sessions`)) {
+          return jsonResponse(flowRunSessions)
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', '/curation?view=flow_runs')
+
+    await user.click(await screen.findByText('Flow run Allele Flow · Dec 8, 2026'))
+    await user.click(await screen.findByText('Alpha paper'))
+
+    expect(await screen.findByText('Workspace route for session-1')).toBeInTheDocument()
+    expect(screen.getByTestId('location-search')).toHaveTextContent(`?flow_run_id=${batchId}`)
+    expect(screen.getByTestId('location-state')).toHaveTextContent(`"flow_run_id":"${batchId}"`)
+  })
 })

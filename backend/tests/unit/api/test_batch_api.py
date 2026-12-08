@@ -1052,3 +1052,107 @@ def test_batch_document_response_keeps_each_files_set_aside_counts():
         {"included": 0, "left_out": 1}, {"included": 1, "left_out": 0, "included_keys": ["extract|r|object_id:x"]},
     ]
     assert response["review_details"] == {"set_aside": summary}
+
+
+@pytest.mark.asyncio
+async def test_create_batch_passes_send_to_curation_flag(monkeypatch):
+    _mock_auth(monkeypatch, user_id=42)
+    flow_id = uuid4()
+    batch_id = uuid4()
+    flow = SimpleNamespace(id=flow_id, user_id=42, is_active=True, name="Files Flow", flow_definition={"nodes": []})
+    flow_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: flow))
+    db = SimpleNamespace(query=lambda _model: flow_query)
+
+    monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
+    monkeypatch.setattr(batch_api, "get_groups_from_provider_groups", lambda _groups: [])
+    monkeypatch.setattr(batch_api, "flow_execution_revision_findings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(batch_api, "inaccessible_flow_agent_keys", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(batch_api, "start_batch_processing_thread", lambda _bid: None)
+
+    captured = {}
+    service = SimpleNamespace(
+        create_batch=lambda **kwargs: captured.update(kwargs) or SimpleNamespace(id=batch_id),
+        batch_to_response=lambda _batch, flow_name=None: _make_batch_response(batch_id=batch_id, flow_id=flow_id),
+    )
+    monkeypatch.setattr(batch_api, "BatchService", lambda _db: service)
+
+    await batch_api.create_batch(
+        BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()], send_to_curation=True),
+        {"sub": "user-sub"},
+        db,
+    )
+
+    assert captured["send_to_curation"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_batch_curation_sessions_authorizes_validates_and_maps_removed_file(monkeypatch):
+    from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
+    from src.schemas.batch import BatchCurationSessionsRequest, BatchCurationSessionsResponse
+
+    _mock_auth(monkeypatch, user_id=42)
+    batch_id = uuid4()
+    doc1 = SimpleNamespace(id=uuid4(), document_id=uuid4(), position=0)
+    doc2 = SimpleNamespace(id=uuid4(), document_id=uuid4(), position=1)
+    batch = SimpleNamespace(id=batch_id, flow_id=uuid4(), documents=[doc1, doc2])
+    service = SimpleNamespace(
+        get_batch=lambda bid, uid: batch if bid == batch_id and uid == 42 else None,
+        get_flow_name=lambda _fid: "Gene Extraction",
+    )
+    monkeypatch.setattr(batch_api, "BatchService", lambda _db: service)
+    monkeypatch.setattr(batch_api, "get_groups_from_provider_groups", lambda groups: ["WB"] if groups else [])
+
+    # 404 for unknown/unowned batch
+    with pytest.raises(HTTPException) as not_found:
+        await batch_api.create_batch_curation_sessions(uuid4(), None, {"sub": "user-sub"}, object())
+    assert not_found.value.status_code == 404
+
+    # 400 when document_ids includes a paper not in this batch
+    with pytest.raises(HTTPException) as bad_doc:
+        await batch_api.create_batch_curation_sessions(
+            batch_id,
+            BatchCurationSessionsRequest(document_ids=[uuid4()]),
+            {"sub": "user-sub"},
+            object(),
+        )
+    assert bad_doc.value.status_code == 400
+
+    # Whole-batch call forwards documents in batch order
+    prepare_mock = AsyncMock(
+        return_value=BatchCurationSessionsResponse(
+            batch_id=batch_id,
+            flow_run_id=str(batch_id),
+            prepared_session_ids=["sess-1"],
+            created_count=1,
+        )
+    )
+    monkeypatch.setattr(batch_api, "prepare_batch_curation_sessions", prepare_mock)
+    result = await batch_api.create_batch_curation_sessions(
+        batch_id,
+        None,
+        {"sub": "user-sub", "cognito:groups": ["wb-curators"]},
+        object(),
+    )
+    assert result.created_count == 1
+    assert prepare_mock.await_args.kwargs["target_documents"] == [
+        (doc1.id, doc1.document_id),
+        (doc2.id, doc2.document_id),
+    ]
+    assert prepare_mock.await_args.kwargs["single_document_request"] is False
+    assert prepare_mock.await_args.kwargs["active_groups"] == ("WB",)
+
+    # Single-document ResultQuotesRemovedFile returns HTTP 409
+    monkeypatch.setattr(
+        batch_api,
+        "prepare_batch_curation_sessions",
+        AsyncMock(side_effect=ResultQuotesRemovedFile()),
+    )
+    with pytest.raises(HTTPException) as conflict:
+        await batch_api.create_batch_curation_sessions(
+            batch_id,
+            BatchCurationSessionsRequest(document_ids=[doc1.document_id]),
+            {"sub": "user-sub"},
+            object(),
+        )
+    assert conflict.value.status_code == 409
+    assert conflict.value.detail == {"error": "result_quotes_removed_file"}

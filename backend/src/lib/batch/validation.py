@@ -28,6 +28,30 @@ def has_batch_capability(agent_id: str, capability: str) -> bool:
     return capability in agent.get("batch_capabilities", [])
 
 
+def flow_has_curation_handoff(flow_definition: dict) -> bool:
+    """Return True when the flow already includes a curation handoff step."""
+    if not isinstance(flow_definition, dict):
+        return False
+    try:
+        projection = project_executable_flow_graph(flow_definition)
+        candidate_agent_ids = [
+            agent_id
+            for node_id in projection.ordered_executable_node_ids
+            if (agent_id := get_node_agent_id(flow_definition, node_id))
+        ]
+    except ExecutableFlowTopologyError:
+        candidate_agent_ids = [
+            agent_id
+            for node in flow_definition.get("nodes", [])
+            if isinstance(node, dict)
+            and (agent_id := node.get("data", {}).get("agent_id"))
+        ]
+    return any(
+        has_batch_capability(agent_id, "curation_handoff")
+        for agent_id in candidate_agent_ids
+    )
+
+
 def validate_flow_for_batch(
     flow_definition: dict, *, entries_by_node: Mapping[str, Mapping[str, Any] | None] | None = None,
     active_group_ids: list[str] | None = None,
@@ -92,11 +116,28 @@ def validate_flow_for_batch(
         for node_id in projection.terminal_node_ids
         if (agent_id := get_node_agent_id(flow_definition, node_id))
     ]
-    has_batch_output = any(
+    executable_agent_ids = [
+        agent_id
+        for node_id in projection.ordered_executable_node_ids
+        if (agent_id := get_node_agent_id(flow_definition, node_id))
+    ]
+    has_terminal_file_output = any(
         has_batch_capability(agent_id, "file_output")
-        or has_batch_capability(agent_id, "curation_handoff")
         for agent_id in terminal_agent_ids
     )
+    has_file_output = has_terminal_file_output or any(
+        has_batch_capability(agent_id, "file_output")
+        for agent_id in executable_agent_ids
+    )
+    has_terminal_curation_handoff = any(
+        has_batch_capability(agent_id, "curation_handoff")
+        for agent_id in terminal_agent_ids
+    )
+    has_curation_handoff = has_terminal_curation_handoff or any(
+        has_batch_capability(agent_id, "curation_handoff")
+        for agent_id in executable_agent_ids
+    )
+    has_batch_output = has_terminal_file_output or has_terminal_curation_handoff
     if not has_batch_output:
         if any(
             has_batch_capability(agent_id, "chat_output")
@@ -111,4 +152,10 @@ def validate_flow_for_batch(
                 "or the Curation Handoff agent"
             )
 
-    return BatchValidationResponse(valid=len(errors) == 0, errors=errors, error_codes=error_codes)
+    return BatchValidationResponse(
+        valid=len(errors) == 0,
+        errors=errors,
+        error_codes=error_codes,
+        has_file_output=has_file_output,
+        has_curation_handoff=has_curation_handoff,
+    )

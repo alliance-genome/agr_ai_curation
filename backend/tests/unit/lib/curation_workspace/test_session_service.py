@@ -52,6 +52,8 @@ from src.lib.domain_packs.loader import load_domain_pack_metadata
 from src.lib.domain_packs.registry import LoadedDomainPack
 from src.lib.domain_packs.validation_findings import append_validation_findings_to_envelope
 from src.models.sql.validation_history import ValidationBody, ValidationCheckpoint
+from src.models.sql.batch import Batch as BatchModel
+from src.models.sql.curation_flow import CurationFlow as CurationFlowModel
 from src.models.sql.database import Base
 from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.models.sql.pdf_document import PDFDocumentFile
@@ -147,6 +149,8 @@ TEST_TABLES = [
     SubmissionModel.__table__,
     ValidationSnapshotModel.__table__,
     SessionActionLogModel.__table__,
+    CurationFlowModel.__table__,
+    BatchModel.__table__,
 ]
 
 
@@ -6440,3 +6444,148 @@ def test_new_review_bundle_projects_envelope_and_candidate_copies(db_session, tm
     assert exported["object"]["payload"]["evidence_records"] == expected
     assert candidate.domain_envelope.envelope_json["metadata"]["evidence_records"] == sources
     assert _intent_fingerprint(db_session, session, candidate, context) == fingerprint
+
+
+def test_flow_run_summaries_enrich_batch_display_label_and_preserve_non_batch_fallback(db_session):
+    from src.models.sql.batch import BatchStatus
+
+    now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+    owner_user = User(
+        auth_sub=SESSION_OWNER,
+        email="curator@example.org",
+        display_name="Curator",
+        created_at=now,
+        is_active=True,
+    )
+    db_session.add(owner_user)
+    db_session.flush()
+
+    flow = CurationFlowModel(
+        id=uuid4(),
+        user_id=owner_user.id,
+        name="Gene Expression Extraction",
+        flow_definition={"nodes": [], "edges": []},
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    batch = BatchModel(
+        id=uuid4(),
+        user_id=owner_user.id,
+        flow_id=flow.id,
+        status=BatchStatus.COMPLETED,
+        total_documents=1,
+        completed_documents=1,
+        failed_documents=0,
+        skipped_documents=0,
+        review_pending_documents=0,
+        review_exhausted_documents=0,
+        interrupted_documents=0,
+        active_group_ids=[],
+        send_to_curation=False,
+        created_at=now,
+    )
+    doc = _create_document(db_session)
+    db_session.add_all([flow, batch])
+    db_session.flush()
+
+    batch_session = ReviewSessionModel(
+        id=uuid4(),
+        document_id=doc.id,
+        adapter_key=REFERENCE_ADAPTER_KEY,
+        status=CurationSessionStatus.NEW,
+        flow_run_id=str(batch.id),
+        created_by_id=SESSION_OWNER,
+        prepared_at=datetime(2026, 12, 8, 15, 5, tzinfo=timezone.utc),
+        created_at=now,
+        updated_at=now,
+    )
+    chat_session = ReviewSessionModel(
+        id=uuid4(),
+        document_id=doc.id,
+        adapter_key=REFERENCE_ADAPTER_KEY,
+        status=CurationSessionStatus.NEW,
+        flow_run_id="chat-flow-run-42",
+        created_by_id=SESSION_OWNER,
+        prepared_at=datetime(2026, 12, 8, 14, 5, tzinfo=timezone.utc),
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add_all([batch_session, chat_session])
+    db_session.commit()
+
+    flow_runs_response = query_module.list_flow_runs(
+        db_session,
+        CurationFlowRunListRequest(),
+        current_user_id=SESSION_OWNER,
+    )
+    labels = {item.flow_run_id: item.display_label for item in flow_runs_response.flow_runs}
+    assert labels[str(batch.id)] == "Gene Expression Extraction · Dec 8, 2026"
+    assert labels["chat-flow-run-42"] == "chat-flow-run-42"
+
+    single_run_response = query_module.list_flow_run_sessions(
+        db_session,
+        CurationFlowRunSessionsRequest(flow_run_id=str(batch.id)),
+        current_user_id=SESSION_OWNER,
+    )
+    assert single_run_response.flow_run.display_label == "Gene Expression Extraction · Dec 8, 2026"
+
+    # Cross-user defense in depth: a batch owned by another user does not leak its flow name.
+    other_user = User(
+        auth_sub="other-curator-sub",
+        email="other@example.org",
+        display_name="Other",
+        created_at=now,
+        is_active=True,
+    )
+    db_session.add(other_user)
+    db_session.flush()
+    other_flow = CurationFlowModel(
+        id=uuid4(),
+        user_id=other_user.id,
+        name="Private Secret Flow",
+        flow_definition={"nodes": [], "edges": []},
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    other_batch = BatchModel(
+        id=uuid4(),
+        user_id=other_user.id,
+        flow_id=other_flow.id,
+        status=BatchStatus.COMPLETED,
+        total_documents=1,
+        completed_documents=1,
+        failed_documents=0,
+        skipped_documents=0,
+        review_pending_documents=0,
+        review_exhausted_documents=0,
+        interrupted_documents=0,
+        active_group_ids=[],
+        send_to_curation=False,
+        created_at=now,
+    )
+    db_session.add_all([other_flow, other_batch])
+    db_session.flush()
+    db_session.add(
+        ReviewSessionModel(
+            id=uuid4(),
+            document_id=doc.id,
+            adapter_key=REFERENCE_ADAPTER_KEY,
+            status=CurationSessionStatus.NEW,
+            flow_run_id=str(other_batch.id),
+            created_by_id=SESSION_OWNER,
+            prepared_at=datetime(2026, 12, 8, 13, 5, tzinfo=timezone.utc),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    refreshed = query_module.list_flow_runs(
+        db_session,
+        CurationFlowRunListRequest(),
+        current_user_id=SESSION_OWNER,
+    )
+    refreshed_labels = {item.flow_run_id: item.display_label for item in refreshed.flow_runs}
+    assert refreshed_labels[str(other_batch.id)] == str(other_batch.id)

@@ -62,7 +62,7 @@ interface CurationInventoryTableProps {
   isRefreshing: boolean
   errorMessage?: string
   onSortChange: (field: CurationSessionSortField) => void
-  onRowClick: (sessionId: string) => void
+  onRowClick: (sessionId: string, options?: { flowRunId?: string }) => void
   onPageChange: (page: number) => void
   onPageSizeChange: (pageSize: number) => void
   onRetry: () => void
@@ -475,12 +475,15 @@ export default function CurationInventoryTable({
 
   const renderSessionRow = (
     session: CurationSessionSummary,
-    options?: { nested?: boolean }
+    options?: { nested?: boolean; flowRunId?: string }
   ) => (
     <SessionTableRow
       key={`${options?.nested ? `nested-${session.session_id}` : session.session_id}`}
       nested={options?.nested}
-      onRowClick={onRowClick}
+      onRowClick={(sessionId) => onRowClick(
+        sessionId,
+        options?.flowRunId ? { flowRunId: options.flowRunId } : undefined,
+      )}
       session={session}
     />
   )
@@ -657,7 +660,10 @@ export default function CurationInventoryTable({
                     flowRun={flowRun}
                     key={flowRun.flow_run_id}
                     pageSize={pageInfo?.page_size ?? 25}
-                    renderSessionRow={renderSessionRow}
+                    renderSessionRow={(session, options) => renderSessionRow(session, {
+                      ...options,
+                      flowRunId: flowRun.flow_run_id,
+                    })}
                   />
                 ))
               )

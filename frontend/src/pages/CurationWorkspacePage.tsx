@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link as RouterLink, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link as RouterLink, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import FileDownloadOutlinedIcon from '@mui/icons-material/FileDownloadOutlined'
 import KeyboardArrowDownRoundedIcon from '@mui/icons-material/KeyboardArrowDownRounded'
@@ -44,6 +44,7 @@ import {
 import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
 import RevalidationControls from '@/features/curation/grid/RevalidationControls'
 import {
+  buildCurationQueueNavigationState,
   readCurationQueueNavigationState,
 } from '@/features/curation/services/curationQueueNavigationService'
 import {
@@ -312,9 +313,11 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 
 function CurationWorkspacePageContent({
   queueNavigationState,
+  backHref,
   loadingWorkspace,
 }: {
   loadingWorkspace: boolean
+  backHref: string
   queueNavigationState: ReturnType<typeof readCurationQueueNavigationState>
 }) {
   const theme = useTheme()
@@ -1460,6 +1463,7 @@ function CurationWorkspacePageContent({
       <WorkspaceShell
         headerSlot={(
           <WorkspaceHeader
+            backHref={backHref}
             isPdfVisible={isPdfVisible}
             livePendingSupplements={livePendingSupplements}
             onShowPdf={showPdf}
@@ -2038,6 +2042,7 @@ function CurationWorkspacePageContent({
 function CurationWorkspacePage() {
   const location = useLocation()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const queryClient = useQueryClient()
   const { sessionId, candidateId } = useParams<{
     sessionId: string
@@ -2046,7 +2051,40 @@ function CurationWorkspacePage() {
   const workspaceSessionId = typeof sessionId === 'string' && sessionId.length > 0
     ? sessionId
     : null
-  const queueNavigationState = readCurationQueueNavigationState(location.state)
+  const urlFlowRunId = searchParams.get('flow_run_id')?.trim() || null
+  const locationQueueState = readCurationQueueNavigationState(location.state)
+  const queueNavigationState = useMemo(() => {
+    if (locationQueueState) {
+      if (urlFlowRunId && !locationQueueState.queueRequest.filters?.flow_run_id) {
+        return buildCurationQueueNavigationState(
+          {
+            ...locationQueueState.queueRequest,
+            filters: {
+              ...locationQueueState.queueRequest.filters,
+              flow_run_id: urlFlowRunId,
+            },
+          },
+          locationQueueState.queueContext,
+        )
+      }
+      return locationQueueState
+    }
+    if (urlFlowRunId) {
+      return buildCurationQueueNavigationState({
+        filters: { flow_run_id: urlFlowRunId },
+        sort_by: 'prepared_at',
+        sort_direction: 'desc',
+      })
+    }
+    return null
+  }, [locationQueueState, urlFlowRunId])
+  const activeQueueFlowRunId =
+    queueNavigationState?.queueRequest.filters?.flow_run_id?.trim()
+    || urlFlowRunId
+    || null
+  const backHref = activeQueueFlowRunId
+    ? `/curation?flow_run_id=${encodeURIComponent(activeQueueFlowRunId)}`
+    : '/curation'
 
   const workspaceQuery = useQuery({
     queryKey: ['curation-workspace', workspaceSessionId],
@@ -2078,17 +2116,15 @@ function CurationWorkspacePage() {
         return
       }
 
-      navigate(
-        nextCandidateId
-          ? `/curation/${sessionId}/${nextCandidateId}`
-          : `/curation/${sessionId}`,
-        {
-          replace: options?.replace ?? false,
-          state: location.state,
-        },
-      )
+      const basePath = nextCandidateId
+        ? `/curation/${sessionId}/${nextCandidateId}`
+        : `/curation/${sessionId}`
+      navigate(`${basePath}${location.search}`, {
+        replace: options?.replace ?? false,
+        state: location.state,
+      })
     },
-    [location.state, navigate, sessionId],
+    [location.search, location.state, navigate, sessionId],
   )
 
   const activeCandidate = useMemo(
@@ -2217,6 +2253,7 @@ function CurationWorkspacePage() {
       <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId ?? null}>
         <CurationWorkspacePageContent
           key={workspace.session.session_id}
+          backHref={backHref}
           queueNavigationState={queueNavigationState}
           loadingWorkspace={workspaceQuery.isFetching}
         />

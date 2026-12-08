@@ -679,3 +679,41 @@ class TestBatchToResponseMocked:
 
         mock_titles.assert_called_once()
         assert result.documents[0].document_title == "My Document"
+
+    def test_get_documents_handoff_metadata_populates_adapter_keys_from_extraction_refs_when_no_sessions(self):
+        mock_db = Mock()
+        service = BatchService(mock_db)
+        batch = SimpleNamespace(id=uuid4())
+        doc = SimpleNamespace(
+            id=uuid4(),
+            document_id=uuid4(),
+            status=BatchDocumentStatus.COMPLETED,
+            review_session_ids=None,
+        )
+        extraction_row_1 = SimpleNamespace(
+            id=uuid4(),
+            document_id=doc.document_id,
+            adapter_key="gene",
+            agent_key="gene_extractor",
+            candidate_count=3,
+            trace_id="trace-1",
+            origin_session_id="origin-1",
+            extraction_metadata=None,
+        )
+        extraction_row_2 = SimpleNamespace(
+            id=uuid4(),
+            document_id=doc.document_id,
+            adapter_key="allele",
+            agent_key="allele_extractor",
+            candidate_count=1,
+            trace_id="trace-1",
+            origin_session_id="origin-1",
+            extraction_metadata=None,
+        )
+        mock_db.execute.return_value.all.return_value = [extraction_row_1, extraction_row_2]
+
+        metadata = service.get_documents_handoff_metadata(batch, [doc])
+
+        assert metadata[doc.id]["adapter_keys"] == ["gene", "allele"]
+        assert len(metadata[doc.id]["extraction_result_refs"]) == 2
+        assert metadata[doc.id]["extraction_result_refs"][0]["candidate_count"] == 3
