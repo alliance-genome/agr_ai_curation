@@ -1533,9 +1533,9 @@ initialization failures stop TraceReview startup with a sanitized error.
 Only explicit score, search, extraction, analysis, session, configured
 feedback-service, and operational authentication failures create events. Auth
 failures use fixed `auth_configuration`, `auth_validation`, `auth_login`,
-`auth_callback`, and `auth_logout` categories, without identifiers or exception
-content. Expected credential, session, and OAuth state/verifier rejections (4xx)
-remain quiet. Session exports aggregate failures into
+`auth_callback`, `auth_callback_invalid_client`, and `auth_logout` categories,
+without identifiers or exception content. Expected credential, session, and OAuth
+state/verifier rejections (4xx) remain quiet. Session exports aggregate failures into
 one event with category counts and a hashed session ID. Ordinary missing traces,
 feedback 4xx responses, absent optional feedback configuration, and health probes
 remain quiet. A listed trace that disappears during a session export is counted
@@ -1569,6 +1569,6 @@ with nonzero usage that the snapshot cannot price triggers a request-free
 until it can be priced. The run continues with wall-clock protection, even if
 alert delivery fails. Omitting either setting disables this alert.
 
-Authentication login/callback boundaries explicitly report provider outages and malformed protocol responses. OIDC discovery HTTP failures, including upstream 4xx responses, are classified at the configured-issuer boundary as provider response errors and reported through the sanitized authentication facade. Discovery does not exchange user credentials. Expected invalid tokens, state mismatches, and rejected authorization grants remain quiet. Login retains its 503 response and callback retains its 400 response, including when reporting fails. Durable trace-file writes and benchmark reader-progress writes report sanitized failures while preserving best-effort diagnostics/progress; reporting itself must not interrupt work. Events contain fixed messages and exception types, never provider payloads, SQL, paths, or credentials.
+Authentication login/callback boundaries explicitly report provider outages and malformed protocol responses. OIDC discovery HTTP failures, including upstream 4xx responses, are classified at the configured-issuer boundary as provider response errors and reported through the sanitized authentication facade. Discovery does not exchange user credentials. During authorization-code exchange, both apps report a structured `invalid_client` rejection once and keep `invalid_grant` quiet. Token-endpoint rate limits and server failures still alert. The main app records the failure category in `runtime_exception.type` so it survives content redaction. It omits callback request metadata to keep the authorization code out of the event. Expected invalid tokens and state mismatches remain quiet. Code-exchange failures retain HTTP 400 in the main app and HTTP 503 in TraceReview, including when reporting fails. Main login retains its 503 response. Durable trace-file writes and benchmark reader-progress writes report sanitized failures while preserving best-effort diagnostics/progress; reporting itself must not interrupt work. Events contain fixed messages and exception types, never provider payloads, SQL, paths, or credentials.
 
 Application execution IDs used for file storage are canonical 32-character lowercase hex IDs, including when Langfuse is absent. File export does not depend on telemetry being configured. Saved-flow execution resolves the requested document filename through owner-authorized persistent metadata, independently of active-document UI state.

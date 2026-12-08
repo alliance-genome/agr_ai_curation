@@ -4,21 +4,11 @@ import asyncio
 import base64
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
 
 from auth_runtime import oidc as oidc_module
 from auth_runtime.oidc import OIDCAuthProvider
-
-
-class _FakeResponse:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._payload
 
 
 def test_discover_fetches_and_caches(monkeypatch):
@@ -35,7 +25,10 @@ def test_discover_fetches_and_caches(monkeypatch):
         calls["count"] += 1
         assert ".well-known/openid-configuration" in url
         assert timeout == provider.timeout_seconds
-        return _FakeResponse({"issuer": "https://issuer.example.org", "jwks_uri": "https://issuer.example.org/jwks"})
+        return httpx.Response(
+            200, json={"issuer": "https://issuer.example.org", "jwks_uri": "https://issuer.example.org/jwks"},
+            request=httpx.Request("GET", url),
+        )
 
     monkeypatch.setattr(oidc_module.httpx, "get", _fake_get)
     first = provider._discover()
@@ -167,7 +160,10 @@ async def test_handle_callback_with_client_secret_sends_basic_auth(monkeypatch):
             sent["url"] = url
             sent["data"] = data
             sent["headers"] = headers
-            return _FakeResponse({"id_token": "id-token", "access_token": "access-token", "expires_in": 60})
+            return httpx.Response(
+                200, json={"id_token": "id-token", "access_token": "access-token", "expires_in": 60},
+                request=httpx.Request("POST", url),
+            )
 
     monkeypatch.setattr(
         provider,
@@ -208,7 +204,10 @@ async def test_handle_callback_without_client_secret_includes_client_id(monkeypa
             sent["url"] = url
             sent["data"] = data
             sent["headers"] = headers
-            return _FakeResponse({"id_token": "id-token"})
+            return httpx.Response(
+                200, json={"id_token": "id-token"},
+                request=httpx.Request("POST", url),
+            )
 
     monkeypatch.setattr(
         provider,
@@ -243,7 +242,10 @@ async def test_handle_callback_requires_id_token(monkeypatch):
             return False
 
         async def post(self, url, data, headers):
-            return _FakeResponse({"access_token": "access-token"})
+            return httpx.Response(
+                200, json={"access_token": "access-token"},
+                request=httpx.Request("POST", url),
+            )
 
     monkeypatch.setattr(
         provider,
@@ -308,7 +310,6 @@ def test_extract_principal_and_provider_name():
 
 @pytest.mark.parametrize("content", [b"not-json", b"[]", b"null"])
 def test_provider_response_shape_is_operational_failure(content):
-    import httpx
     from auth_runtime.oidc import _response_object, OIDCProviderResponseError
     with pytest.raises(OIDCProviderResponseError):
         _response_object(httpx.Response(200, content=content))

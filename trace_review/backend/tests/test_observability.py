@@ -73,7 +73,7 @@ def test_http_dsn_requires_explicit_opt_in(monkeypatch):
 
 @pytest.mark.parametrize("operation", [
     "scores", "auth_configuration", "auth_validation", "auth_login",
-    "auth_callback", "auth_logout",
+    "auth_callback", "auth_callback_invalid_client", "auth_logout",
 ])
 def test_real_sdk_event_excludes_ambient_content(monkeypatch, operation):
     envelopes = []
@@ -257,6 +257,57 @@ async def test_auth_outages_report_once_without_sensitive_context(
     assert "private-" not in json.dumps(event)
     assert "exception" not in event
     assert "request" not in event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,error,operation", [
+    (401, "invalid_client", "auth_callback_invalid_client"),
+    (400, "invalid_grant", None),
+    (429, "invalid_grant", "auth_callback"),
+    (503, "invalid_grant", "auth_callback"),
+])
+@pytest.mark.parametrize("reporter_failure", [None, "capture", "facade"])
+async def test_callback_token_endpoint_rejection(
+    monkeypatch, reporter, caplog, status, error, operation, reporter_failure,
+):
+    import httpx
+    from auth_runtime.oidc import OIDCAuthProvider
+
+    provider = OIDCAuthProvider({
+        "issuer_url": "https://issuer.example.org", "client_id": "client",
+        "client_secret": "private-secret",
+    })
+    provider._discovery = {"token_endpoint": "https://issuer.example.org/token"}
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, json={
+        "error": error, "error_description": "private-body", "access_token": "private-token",
+    }))
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr("auth_runtime.oidc.httpx.AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(auth, "_configured_provider", Mock(return_value=provider))
+    if reporter_failure == "capture":
+        reporter.capture_event.side_effect = RuntimeError("private-reporting-outage")
+    report = Mock(
+        wraps=auth.report_failure,
+        side_effect=RuntimeError("private-facade") if reporter_failure == "facade" else None,
+    )
+    monkeypatch.setattr(auth, "report_failure", report)
+
+    request = SimpleNamespace(cookies={"oauth_state": "s", "oauth_code_verifier": "private-verifier"})
+    with pytest.raises(HTTPException) as caught:
+        await auth.callback(request, Response(), "private-code", "s")
+    assert (caught.value.status_code, caught.value.detail) == (503, "Authentication callback failed")
+    assert "private-" not in caplog.text
+    if operation is None:
+        report.assert_not_called()
+        reporter.capture_event.assert_not_called()
+    else:
+        report.assert_called_once_with(operation)
+    if operation and reporter_failure != "facade":
+        reporter.capture_event.assert_called_once()
+        event = reporter.capture_event.call_args.args[0]
+        assert event["tags"]["operation"] == operation
+        assert event["contexts"]["trace_review"] == {}
+        assert "private-" not in json.dumps(event)
 
 
 @pytest.mark.asyncio

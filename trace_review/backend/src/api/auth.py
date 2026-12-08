@@ -20,6 +20,7 @@ from auth_runtime.browser import (
     validate_or_refresh_browser_session,
 )
 from auth_runtime.factory import create_auth_provider
+from auth_runtime.oidc import OIDCClientAuthenticationError, OIDCInvalidGrantError
 from jwt.exceptions import (
     InvalidTokenError,
     PyJWKClientConnectionError,
@@ -182,8 +183,16 @@ async def callback(
         raise HTTPException(
             status_code=401, detail="Invalid authentication token"
         ) from None
-    except Exception:
-        report_failure("auth_callback")
+    except Exception as exc:
+        if not isinstance(exc, OIDCInvalidGrantError):
+            operation = (
+                "auth_callback_invalid_client" if isinstance(exc, OIDCClientAuthenticationError)
+                else "auth_callback"
+            )
+            try:
+                report_failure(operation)
+            except Exception:
+                logger.warning("TraceReview callback failure could not be reported")
         raise HTTPException(
             status_code=503, detail="Authentication callback failed"
         ) from None

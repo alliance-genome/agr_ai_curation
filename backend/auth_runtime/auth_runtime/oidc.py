@@ -23,6 +23,14 @@ class OIDCProviderResponseError(ValueError):
     """An identity provider returned an unusable protocol response."""
 
 
+class OIDCClientAuthenticationError(OIDCProviderResponseError):
+    """The token endpoint rejected the configured OAuth client."""
+
+
+class OIDCInvalidGrantError(ValueError):
+    """The token endpoint rejected the authorization code."""
+
+
 class OIDCRefreshRejectedError(ValueError):
     """The identity provider permanently rejected a refresh token (e.g., invalid_grant)."""
 
@@ -35,6 +43,19 @@ def _response_object(response: httpx.Response) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise OIDCProviderResponseError("Invalid OIDC response object")
     return payload
+
+
+def _code_exchange_payload(response: httpx.Response) -> Dict[str, Any]:
+    if response.status_code in (400, 401):
+        error = _response_object(response).get("error")
+        if error == "invalid_client":
+            raise OIDCClientAuthenticationError("OIDC client authentication failed")
+        if error == "invalid_grant":
+            raise OIDCInvalidGrantError("OIDC authorization code rejected")
+    if response.status_code == 429 or response.is_server_error:
+        raise OIDCProviderResponseError("OIDC token endpoint unavailable")
+    response.raise_for_status()
+    return _response_object(response)
 
 
 class OIDCAuthProvider(AuthProvider):
@@ -185,8 +206,7 @@ class OIDCAuthProvider(AuthProvider):
                 data=data,
                 headers=headers,
             )
-        response.raise_for_status()
-        payload = _response_object(response)
+        payload = _code_exchange_payload(response)
 
         id_token = payload.get("id_token")
         if not isinstance(id_token, str) or not id_token:
