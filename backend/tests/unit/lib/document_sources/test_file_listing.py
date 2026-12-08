@@ -1449,3 +1449,104 @@ async def test_page_provenance_files_are_excluded_from_user_listing_and_attached
         conversion_result=null_conversion,
     )
     assert _by_id(listing_with_null)["50"].page_provenance_artifact is None
+
+
+@pytest.mark.asyncio
+async def test_file_listing_preserves_original_abc_file_size_and_omits_missing_without_extra_downloads():
+    main_row = _abc_show_all_main_pdf(10, "WB")
+    main_row["file_size"] = 2_400_000
+
+    ready_orig, ready_conv = _pair(20, "WB", md5="dup-md5-a")
+    ready_orig["file_size"] = None
+    ready_conv["file_size"] = 999_999  # Listing must report the original file's size, never converted text size.
+
+    dup_orig, dup_conv = _pair(22, "WB", md5="dup-md5-a")
+    dup_orig["file_size"] = 12_000
+
+    # Reverse duplicate asymmetry: representative 24 has a size, imported copy 26 has None.
+    rep_with_size, rep_with_size_conv = _pair(24, "WB", md5="dup-md5-b")
+    rep_with_size["file_size"] = 15_000
+    imported_without_size, imported_without_size_conv = _pair(26, "WB", md5="dup-md5-b")
+    imported_without_size["file_size"] = None
+
+    zero_orig = _abc_show_all_row(
+        30, "WB", file_class="supplement", file_extension="docx", display_name="Zero_S30",
+    )
+    zero_orig["file_size"] = 0
+
+    missing_orig = _abc_show_all_row(
+        40, "WB", file_class="htp_supplement", file_extension="tsv", display_name="NoSize_S40",
+    )
+    missing_orig["file_size"] = None
+
+    invalid_orig = _abc_show_all_row(
+        50, "WB", file_class="supplement", file_extension="zip", display_name="BadSize_S50",
+    )
+    invalid_orig["file_size"] = True
+
+    rows = [
+        main_row,
+        ready_orig, ready_conv,
+        dup_orig, dup_conv,
+        rep_with_size, rep_with_size_conv,
+        imported_without_size, imported_without_size_conv,
+        zero_orig,
+        missing_orig,
+        invalid_orig,
+    ]
+    client = _Client({"21": GOOD_TABLE, "25": GOOD_TABLE})
+    client.show_reference_payload = _abc_reference_record()
+    client.show_referencefiles_payload = rows  # type: ignore[assignment]
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:101", request_bearer_token="curator-token")
+    store = _Store()
+    main_local_id = str(uuid4())
+    supp_local_id = str(uuid4())
+    supp_null_local_id = str(uuid4())
+    listing = await list_reference_files(
+        provider=provider,
+        reference=reference,
+        authorized_group_ids=("WB",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        request_bearer_token="curator-token",
+        files_in_paper=("10", "22", "26"),
+        paper_file_ids_by_provider_id={"10": main_local_id, "22": supp_local_id, "26": supp_null_local_id},
+        limits=_limits(),
+        check_limit=20,
+        load_stored=store.load,
+        save_assessment=store.save,
+        route=ListingRoute.PAPER,
+        provider_observations={},
+        find_paper_in_library=None,
+    )
+
+    files = _by_id(listing)
+    assert files["10"].size_bytes == 2_400_000
+    assert files["10"].paper_file_id == main_local_id
+    # Copy 22 (in paper) pairs its own size (12_000) with its own paper_file_id, even when copy 20 has None.
+    assert files["20"].size_bytes == 12_000
+    assert files["20"].in_this_paper is True
+    assert files["20"].paper_file_id == supp_local_id
+    # Copy 26 (in paper) keeps its own None size instead of borrowing representative 24's 15_000.
+    assert files["24"].size_bytes is None
+    assert files["24"].in_this_paper is True
+    assert files["24"].paper_file_id == supp_null_local_id
+    assert files["30"].size_bytes == 0
+    assert files["30"].paper_file_id is None
+    assert files["40"].size_bytes is None
+    assert files["50"].size_bytes is None
+
+    payload_by_id = {item["provider_file_id"]: item for item in listing_to_payload(listing)["files"]}
+    assert payload_by_id["10"]["size_bytes"] == 2_400_000
+    assert payload_by_id["10"]["paper_file_id"] == main_local_id
+    assert payload_by_id["20"]["size_bytes"] == 12_000
+    assert payload_by_id["20"]["paper_file_id"] == supp_local_id
+    assert payload_by_id["24"]["size_bytes"] is None
+    assert payload_by_id["24"]["paper_file_id"] == supp_null_local_id
+    assert payload_by_id["30"]["size_bytes"] == 0
+    assert payload_by_id["30"]["paper_file_id"] is None
+    assert payload_by_id["40"]["size_bytes"] is None
+    assert payload_by_id["50"]["size_bytes"] is None
+    # Only the ready converted texts (21, 25) were downloaded for structural checks; never originals for size.
+    downloads = sorted(kwargs["artifact_id"] for name, kwargs in client.calls if name == "download_referencefile")
+    assert downloads == ["21", "25"]

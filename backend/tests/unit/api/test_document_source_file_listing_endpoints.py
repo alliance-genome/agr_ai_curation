@@ -750,3 +750,179 @@ async def test_no_curator_token_means_no_listing():
             owner_user_id=7,
         )
     assert raised.value.code == "document_source_curator_token_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_both_listing_endpoints_serialize_size_bytes(monkeypatch, wired):
+    from src.lib.document_sources.file_listing import (
+        ListedFile,
+        ListedFileCheck,
+        ListedFileCheckStatus,
+        ListedFileStatus,
+    )
+    from src.lib.document_sources.models import SourceArtifact, SourceArtifactFormat, SourceArtifactRole
+
+    def _listed(
+        file_id: str,
+        role: str | None,
+        size_bytes: int | None,
+        *,
+        in_this_paper: bool = False,
+        paper_file_id: str | None = None,
+    ) -> ListedFile:
+        artifact = SourceArtifact(
+            provider="made_up_provider",
+            artifact_id=file_id,
+            role=SourceArtifactRole.SOURCE_PDF if role == "main" else SourceArtifactRole.SOURCE_SUPPLEMENT,
+            artifact_format=SourceArtifactFormat.PDF if role == "main" else SourceArtifactFormat.UNKNOWN,
+            reference_id="1",
+            reference_curie="MADEUP:1",
+            display_name=f"File_{file_id}",
+            size_bytes=size_bytes,
+        )
+        return ListedFile(
+            provider_file_id=file_id,
+            converted_text_id=None,
+            display_name=artifact.display_name,
+            file_role=role,
+            status=ListedFileStatus.READY if role else ListedFileStatus.NO_CONVERTED_TEXT,
+            check=ListedFileCheck(ListedFileCheckStatus.NOT_CHECKED),
+            in_this_paper=in_this_paper,
+            md5=None,
+            converted_md5=None,
+            artifact_format=artifact.artifact_format.value,
+            category=None,
+            single_title_required=False,
+            tickable=False,
+            not_tickable_reason=None,
+            last_provider_observation=None,
+            source_artifact=artifact,
+            converted_artifact=None,
+            size_bytes=size_bytes,
+            paper_file_id=paper_file_id,
+        )
+
+    local_main_id = str(uuid4())
+    listing = FileListing(
+        provider="made_up_provider",
+        reference_id="1",
+        reference_curie="MADEUP:1",
+        main_status="ready",
+        files=(
+            _listed("10", "main", 2_400_000, in_this_paper=True, paper_file_id=local_main_id),
+            _listed("20", "supplement", 0),
+            _listed("30", None, None),
+        ),
+        not_shown_count=0,
+        duplicate_copies_count=0,
+        check_version="1-x",
+        existing_document_id=None,
+    )
+
+    async def fake_identifier_list(*_args, **_kwargs):
+        return listing
+
+    async def fake_paper_list(*_args, **_kwargs):
+        return listing
+
+    monkeypatch.setattr(file_listing_service, "list_files_for_identifier", fake_identifier_list)
+    monkeypatch.setattr(file_listing_service, "list_files_for_paper", fake_paper_list)
+
+    identifier_payload = await documents.list_document_source_files_by_identifier(
+        _request(), identifier="MADEUP:1", user={"sub": "curator"},
+    )
+    paper_payload = await documents.list_document_source_files_for_paper(
+        _request(), document_id=str(uuid4()), user={"sub": "curator"},
+    )
+
+    for payload in (identifier_payload, paper_payload):
+        assert [
+            (item["provider_file_id"], item["size_bytes"], item["paper_file_id"])
+            for item in payload["files"]
+        ] == [
+            ("10", 2_400_000, local_main_id),
+            ("20", 0, None),
+            ("30", None, None),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_paper_lookup_maps_live_provider_ids_to_local_file_ids(monkeypatch):
+    from src.models.sql.pdf_document import FILE_STATUS_FAILED, FILE_STATUS_READY, FILE_STATUS_REMOVED
+
+    live_main_id = uuid4()
+    live_supp_id = uuid4()
+    removed_id = uuid4()
+    failed_id = uuid4()
+    fake_paper = SimpleNamespace(
+        source_provider="made_up_provider",
+        source_provider_reference_id="1",
+        source_provider_reference_curie="MADEUP:1",
+        reference_link=None,
+        files=[
+            SimpleNamespace(
+                id=live_main_id,
+                status=FILE_STATUS_READY,
+                source_provider_source_file_id="10",
+                source_provider_pdf_artifact_id="10",
+            ),
+            SimpleNamespace(
+                id=live_supp_id,
+                status=FILE_STATUS_READY,
+                source_provider_source_file_id="20",
+                source_provider_pdf_artifact_id=None,
+            ),
+            SimpleNamespace(
+                id=removed_id,
+                status=FILE_STATUS_REMOVED,
+                source_provider_source_file_id="30",
+                source_provider_pdf_artifact_id=None,
+            ),
+            SimpleNamespace(
+                id=failed_id,
+                status=FILE_STATUS_FAILED,
+                source_provider_source_file_id="40",
+                source_provider_pdf_artifact_id=None,
+            ),
+        ],
+    )
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(scalars=lambda: ())
+
+    monkeypatch.setattr(file_listing_service, "SessionLocal", lambda: _Session())
+    monkeypatch.setattr(
+        "src.services.document_access.require_owned_document",
+        lambda *_args, **_kwargs: fake_paper,
+    )
+
+    paper_source = file_listing_service._paper_lookup(uuid4(), 7)
+    assert paper_source.file_ids == ("10", "10", "20")
+    assert paper_source.paper_file_ids_by_provider_id == {
+        "10": str(live_main_id),
+        "20": str(live_supp_id),
+    }
+
+    captured: dict[str, object] = {}
+
+    async def fake_list(*_args, **kwargs):
+        captured["paper_file_ids_by_provider_id"] = kwargs.get("paper_file_ids_by_provider_id")
+        return EMPTY
+
+    monkeypatch.setattr(file_listing_service, "_paper_lookup", lambda *_: paper_source)
+    monkeypatch.setattr(file_listing_service, "_list", fake_list)
+
+    await file_listing_service.list_files_for_paper(
+        uuid4(), owner_user_id=7, provider=_Provider(), context=_context(),
+    )
+    assert captured["paper_file_ids_by_provider_id"] == {
+        "10": str(live_main_id),
+        "20": str(live_supp_id),
+    }

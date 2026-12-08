@@ -1301,6 +1301,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             parent_artifact_id=parent_artifact_id,
             access_policy=access_policy,
             metadata=metadata,
+            size_bytes=_non_negative_int_or_none(payload.get("file_size")),
         )
 
 
@@ -1923,6 +1924,12 @@ def _string_or_none(value: object) -> str | None:
     if isinstance(value, int):
         return str(value)
     return None
+
+
+def _non_negative_int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
 
 
 def _compact_metadata(

@@ -48,6 +48,7 @@ import {
   fileRemovalRefusalText,
   filesCountAriaLabel,
   formatByteLimit,
+  formatListedFileSize,
   formatSupplementWaitEndTime,
   paperFileDownloadLabel,
   paperFileDownloadTooltip,
@@ -225,11 +226,13 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
           provider_file_id: 'supp-unconverted',
           display_name: 'S3.pdf',
           file_role: 'supplement',
+          size_bytes: null,
           md5: 'a'.repeat(32),
           converted_md5: null,
           category: 'convertible',
           status: 'no_converted_text',
           in_this_paper: false,
+          paper_file_id: null,
           tickable: true,
           not_tickable_reason: null,
           last_provider_observation: null,
@@ -751,5 +754,25 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
     expect(viewerOmittedSheetsHeading(multiOmitted)).toBe(
       '1 of 4 sheets included — 3 of 4 sheets skipped (too large, unsupported table layout)',
     )
+  })
+
+  it('formats provider-reported file sizes in decimal SI units matching formatByteLimit and returns null when absent or invalid', () => {
+    expect(formatListedFileSize(null)).toBeNull()
+    expect(formatListedFileSize(undefined)).toBeNull()
+    expect(formatListedFileSize(-1)).toBeNull()
+    expect(formatListedFileSize(1.5)).toBeNull()
+    expect(formatListedFileSize(Number.NaN)).toBeNull()
+
+    expect(formatListedFileSize(0)).toBe('0 B')
+    expect(formatListedFileSize(850)).toBe('850 B')
+    expect(formatListedFileSize(999)).toBe('999 B')
+    expect(formatListedFileSize(1_000)).toBe('1 KB')
+    expect(formatListedFileSize(1_500)).toBe('1.5 KB')
+    expect(formatListedFileSize(12_000)).toBe('12 KB')
+    expect(formatListedFileSize(2_400_000)).toBe('2.4 MB')
+    expect(formatListedFileSize(20_500_000)).toBe('20.5 MB')
+    expect(formatListedFileSize(999_950)).toBe('1 MB')
+    expect(formatListedFileSize(145_000_000)).toBe('145 MB')
+    expect(formatListedFileSize(2_000_000_000)).toBe('2 GB')
   })
 })

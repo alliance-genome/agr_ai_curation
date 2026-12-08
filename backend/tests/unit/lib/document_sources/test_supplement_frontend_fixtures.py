@@ -99,6 +99,7 @@ def _artifact(
     display_name: str,
     md5sum: str | None = None,
     parent_artifact_id: str | None = None,
+    size_bytes: int | None = None,
 ) -> SourceArtifact:
     return SourceArtifact(
         provider="literature_archive",
@@ -112,6 +113,7 @@ def _artifact(
         md5sum=md5sum,
         parent_artifact_id=parent_artifact_id,
         access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("DEMO",)),
+        size_bytes=size_bytes,
     )
 
 
@@ -147,6 +149,7 @@ def _build_file_listing_fixture() -> dict[str, Any]:
         artifact_format=SourceArtifactFormat.PDF,
         display_name="Made_up_main",
         md5sum="main-md5",
+        size_bytes=2_400_000,
     )
     main_conv = _artifact(
         "11",
@@ -162,6 +165,7 @@ def _build_file_listing_fixture() -> dict[str, Any]:
         artifact_format=SourceArtifactFormat.UNKNOWN,
         display_name="Made_up_S20",
         md5sum="original-md5-20",
+        size_bytes=12_000,
     )
     ready_conv = _artifact(
         "21",
@@ -236,6 +240,8 @@ def _build_file_listing_fixture() -> dict[str, Any]:
                 last_provider_observation=None,
                 source_artifact=main_src,
                 converted_artifact=main_conv,
+                size_bytes=main_src.size_bytes,
+                paper_file_id=str(MAIN_FILE_UUID),
             ),
             ListedFile(
                 provider_file_id="20",
@@ -258,6 +264,7 @@ def _build_file_listing_fixture() -> dict[str, Any]:
                 last_provider_observation=None,
                 source_artifact=ready_src,
                 converted_artifact=ready_conv,
+                size_bytes=ready_src.size_bytes,
             ),
             ListedFile(
                 provider_file_id="30",

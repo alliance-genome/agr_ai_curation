@@ -79,6 +79,7 @@ import {
   duplicateCopiesText,
   fewCharactersNote,
   fileNoLongerChoosableText,
+  formatListedFileSize,
   importWithSupplementsButtonText,
   listingRefusalText,
   notShownText,
@@ -426,20 +427,33 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
 
   const renderListedFileRow = (file: IdentifierSourceListedFile) => {
     const fileName = file.display_name || UNNAMED_FILE_LABEL;
+    const formattedSize = formatListedFileSize(file.size_bytes);
     const isMainFile = file.recognized && file.file_role === 'main';
 
     if (isMainFile) {
       return (
         <Box component="li" key={file.provider_file_id} sx={{ py: 0.5, listStyle: 'none' }}>
-          <FormControlLabel
-            control={<Checkbox size="small" checked disabled />}
-            label={(
-              <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
-                {fileName}
+          <Box sx={{ display: 'flex', alignItems: 'center', columnGap: 1, rowGap: 0.25, flexWrap: 'wrap' }}>
+            <FormControlLabel
+              control={<Checkbox size="small" checked disabled />}
+              label={(
+                <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                  {fileName}
+                </Typography>
+              )}
+              sx={{ m: 0, alignItems: 'center' }}
+            />
+            {formattedSize !== null ? (
+              <Typography
+                component="span"
+                variant="caption"
+                color="text.secondary"
+                sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+              >
+                {formattedSize}
               </Typography>
-            )}
-            sx={{ m: 0, alignItems: 'center' }}
-          />
+            ) : null}
+          </Box>
           <Typography variant="body2" color="text.secondary" sx={{ pl: 4 }}>
             {ADD_LITERATURE_TEXT.mainPaperAlwaysImported}
           </Typography>
@@ -465,23 +479,35 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
 
       return (
         <Box component="li" key={file.provider_file_id} sx={{ py: 0.5, listStyle: 'none' }}>
-          <FormControlLabel
-            control={(
-              <Checkbox
-                size="small"
-                checked={isSelected}
-                disabled={disabled}
-                onChange={() => onToggleFile(identifier, file)}
-                slotProps={descriptionId ? { input: { 'aria-describedby': descriptionId } } : undefined}
-              />
-            )}
-            label={(
-              <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
-                {fileName}
+          <Box sx={{ display: 'flex', alignItems: 'center', columnGap: 1, rowGap: 0.25, flexWrap: 'wrap' }}>
+            <FormControlLabel
+              control={(
+                <Checkbox
+                  size="small"
+                  checked={isSelected}
+                  disabled={disabled}
+                  onChange={() => onToggleFile(identifier, file)}
+                  slotProps={descriptionId ? { input: { 'aria-describedby': descriptionId } } : undefined}
+                />
+              )}
+              label={(
+                <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                  {fileName}
+                </Typography>
+              )}
+              sx={{ m: 0, alignItems: 'center' }}
+            />
+            {formattedSize !== null ? (
+              <Typography
+                component="span"
+                variant="caption"
+                color="text.secondary"
+                sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+              >
+                {formattedSize}
               </Typography>
-            )}
-            sx={{ m: 0, alignItems: 'center' }}
-          />
+            ) : null}
+          </Box>
           <Typography id={descriptionId} variant="body2" color="text.secondary" sx={{ pl: 4 }}>
             {description}
           </Typography>
@@ -502,9 +528,21 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
 
     return (
       <Box component="li" key={file.provider_file_id} sx={{ py: 0.5, pl: 4, listStyle: 'none' }}>
-        <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
-          {fileName}
-        </Typography>
+        <Box sx={{ display: 'flex', alignItems: 'baseline', columnGap: 1, rowGap: 0.25, flexWrap: 'wrap' }}>
+          <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+            {fileName}
+          </Typography>
+          {formattedSize !== null ? (
+            <Typography
+              component="span"
+              variant="caption"
+              color="text.secondary"
+              sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              {formattedSize}
+            </Typography>
+          ) : null}
+        </Box>
         <Typography variant="body2" color="text.secondary">
           {sourceFileStatusText(file, displayProvider)}
         </Typography>

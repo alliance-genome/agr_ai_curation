@@ -97,6 +97,7 @@ import {
   fewCharactersNote,
   fileRemovalHttpErrorText,
   fileRemovalRefusalText,
+  formatListedFileSize,
   listingRefusalText,
   notShownText,
   paperFileDownloadLabel,
@@ -404,6 +405,8 @@ const ROLE_TEXT: Record<ViewerFile['role'], string> = {
   supplement: 'Supplement',
 }
 
+const EMPTY_FILE_SIZES_BY_ID: ReadonlyMap<string, number> = new Map()
+
 const STATE_TEXT: Record<ViewerFile['status'], string> = {
   ready: 'Ready',
   pending: 'Being added',
@@ -557,6 +560,7 @@ function fallbackDownloadFilename(file: ViewerFile): string {
 
 function PaperFileRow({
   file,
+  sizeBytes,
   showRemove,
   removeDisabled,
   downloading,
@@ -564,6 +568,7 @@ function PaperFileRow({
   onRequestRemove,
 }: {
   file: ViewerFile
+  sizeBytes: number | null
   showRemove: boolean
   removeDisabled: boolean
   downloading: boolean
@@ -571,6 +576,7 @@ function PaperFileRow({
   onRequestRemove: (file: ViewerFile) => void
 }) {
   const displayName = fileDisplayLabel(file)
+  const formattedSize = formatListedFileSize(sizeBytes)
   const downloadableMode =
     file.status === 'ready'
     && file.download_url !== null
@@ -607,6 +613,16 @@ function PaperFileRow({
           >
             {displayName}
           </Typography>
+          {formattedSize !== null ? (
+            <Typography
+              component="span"
+              variant="caption"
+              color="text.secondary"
+              sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              {formattedSize}
+            </Typography>
+          ) : null}
           <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 0.75 }}>
             <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
             <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
@@ -775,6 +791,7 @@ function SourceFileRow({
   onToggleSelect: (providerFileId: string) => void
 }) {
   const fileName = file.display_name || UNNAMED_FILE_LABEL
+  const formattedSize = formatListedFileSize(file.size_bytes)
   const observation = file.recognized ? file.last_provider_observation : null
   const fewCharacters = file.recognized ? file.check.few_characters_count : null
   const omittedSheetSummary = file.recognized && file.check.status === 'passed'
@@ -796,6 +813,16 @@ function SourceFileRow({
         <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
           {fileName}
         </Typography>
+        {formattedSize !== null ? (
+          <Typography
+            component="span"
+            variant="caption"
+            color="text.secondary"
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
+            {formattedSize}
+          </Typography>
+        ) : null}
         {file.recognized && file.file_role === 'main' ? (
           <Chip size="small" variant="outlined" label={ROLE_TEXT.main} />
         ) : null}
@@ -1454,6 +1481,7 @@ function ProviderFilesPart({
   isRemovalBusy,
   onAddBusyChange,
   onUploadBlockedChange,
+  onSourceFileSizesChange,
   acceptedUploadJob,
   refreshPaperSurfaces,
   removalResetSeq,
@@ -1469,6 +1497,7 @@ function ProviderFilesPart({
   isRemovalBusy: boolean
   onAddBusyChange: (busy: boolean) => void
   onUploadBlockedChange: (blocked: boolean) => void
+  onSourceFileSizesChange: (targetDocumentId: string, sizesByFileId: ReadonlyMap<string, number>) => void
   acceptedUploadJob: PdfProcessingJob | null
   refreshPaperSurfaces: (
     targetDocumentId: string,
@@ -1952,6 +1981,18 @@ function ProviderFilesPart({
   }, [open, documentId, trackedJobId, isTrackedJobActive, isTrackedJobPaused, effectivePollDelayMs, pollRetryCount])
 
   const listingResult = listingQuery.data
+  const sourceSizesByPaperFileId = useMemo(() => {
+    if (listingResult?.kind !== 'listing') {
+      return EMPTY_FILE_SIZES_BY_ID
+    }
+    const sizes = new Map<string, number>()
+    for (const file of listingResult.listing.files) {
+      if (file.in_this_paper && file.paper_file_id && file.size_bytes !== null) {
+        sizes.set(file.paper_file_id, file.size_bytes)
+      }
+    }
+    return sizes.size > 0 ? sizes : EMPTY_FILE_SIZES_BY_ID
+  }, [listingResult])
   const others = useMemo(
     () => (listingResult?.kind === 'listing' ? listingResult.listing.files.filter((file) => !file.in_this_paper) : []),
     [listingResult],
@@ -2008,10 +2049,15 @@ function ProviderFilesPart({
     onUploadBlockedChange(providerUploadBlocked)
   }, [providerUploadBlocked, onUploadBlockedChange])
 
+  useEffect(() => {
+    onSourceFileSizesChange(documentId, open ? sourceSizesByPaperFileId : EMPTY_FILE_SIZES_BY_ID)
+  }, [documentId, onSourceFileSizesChange, open, sourceSizesByPaperFileId])
+
   useEffect(() => () => {
     onAddBusyChange(true)
     onUploadBlockedChange(false)
-  }, [onAddBusyChange, onUploadBlockedChange])
+    onSourceFileSizesChange(documentId, EMPTY_FILE_SIZES_BY_ID)
+  }, [documentId, onAddBusyChange, onSourceFileSizesChange, onUploadBlockedChange])
 
   const showTickboxes =
     isPaperCompleted
@@ -2600,6 +2646,10 @@ export default function DocumentFilesSection({
 
   const [providerPaperBusy, setProviderPaperBusy] = useState(true)
   const [providerUploadBlocked, setProviderUploadBlocked] = useState(false)
+  const [sourceFileSizesState, setSourceFileSizesState] = useState<{
+    documentId: string
+    sizesByFileId: ReadonlyMap<string, number>
+  }>(() => ({ documentId, sizesByFileId: EMPTY_FILE_SIZES_BY_ID }))
   const [nonProviderPaperBusy, setNonProviderPaperBusy] = useState(true)
   const [nonProviderActiveJob, setNonProviderActiveJob] = useState<PdfProcessingJob | null>(null)
   const [manualUploadJobBusy, setManualUploadJobBusy] = useState(false)
@@ -2664,7 +2714,13 @@ export default function DocumentFilesSection({
     if (providerLabel) {
       setManualUploadJobBusy(false)
       setNonProviderTrackerLatchedDocId(null)
+      setSourceFileSizesState((current) => (
+        current.documentId === documentId
+          ? current
+          : { documentId, sizesByFileId: EMPTY_FILE_SIZES_BY_ID }
+      ))
     } else {
+      setSourceFileSizesState({ documentId, sizesByFileId: EMPTY_FILE_SIZES_BY_ID })
       setNonProviderTrackerLatchedDocId((current) =>
         current === documentId || getRetainedAddJobId(documentId) !== null ? documentId : null,
       )
@@ -2899,6 +2955,16 @@ export default function DocumentFilesSection({
     })
   }, [])
 
+  const handleSourceFileSizesChange = useCallback(
+    (targetDocumentId: string, sizesByFileId: ReadonlyMap<string, number>) => {
+      if (targetDocumentId !== activeDocumentIdRef.current) {
+        return
+      }
+      setSourceFileSizesState({ documentId: targetDocumentId, sizesByFileId })
+    },
+    [],
+  )
+
   const handleSupplementUploaded = useCallback(
     (response: SupplementUploadResponse) => {
       const targetDocumentId = documentId
@@ -2959,6 +3025,10 @@ export default function DocumentFilesSection({
     [refreshPaperSurfaces],
   )
 
+  const activeSourceFileSizes =
+    open && providerLabel && sourceFileSizesState.documentId === documentId
+      ? sourceFileSizesState.sizesByFileId
+      : EMPTY_FILE_SIZES_BY_ID
   const activeNonProviderJob =
     open && nonProviderActiveJob?.document_id === documentId ? nonProviderActiveJob : null
   const activeAcceptedUploadJob =
@@ -3375,6 +3445,7 @@ export default function DocumentFilesSection({
               <PaperFileRow
                 key={file.file_id}
                 file={file}
+                sizeBytes={activeSourceFileSizes.get(file.file_id) ?? null}
                 showRemove={canShowRemoveForFile(file, paperFiles)}
                 removeDisabled={removeDisabled}
                 downloading={downloadingFileIds.has(file.file_id)}
@@ -3428,6 +3499,7 @@ export default function DocumentFilesSection({
             isRemovalBusy={isRemovalBusy}
             onAddBusyChange={setProviderPaperBusy}
             onUploadBlockedChange={setProviderUploadBlocked}
+            onSourceFileSizesChange={handleSourceFileSizesChange}
             acceptedUploadJob={activeAcceptedUploadJob}
             refreshPaperSurfaces={refreshPaperSurfaces}
             removalResetSeq={removalResetSeq}

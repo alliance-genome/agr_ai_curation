@@ -66,12 +66,14 @@ def captured(monkeypatch):
     calls = {}
 
     async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
-                     owner_user_id, expected_reference_id=None, expected_reference_curie=None,
-                     caller_reports_download_outages=False, conversion_result=None,
-                     main_is_local_upload=False):
+                     owner_user_id, paper_file_ids_by_provider_id=None, expected_reference_id=None,
+                     expected_reference_curie=None, caller_reports_download_outages=False,
+                     conversion_result=None, main_is_local_upload=False):
         assert conversion_result is None
         calls.update(
-            lookup=lookup, files=set(files_in_paper), expected=expected_reference_id,
+            lookup=lookup, files=set(files_in_paper),
+            paper_file_ids=dict(paper_file_ids_by_provider_id or {}),
+            expected=expected_reference_id,
             expected_curie=expected_reference_curie, route=route.value,
             observations=dict(provider_observations),
             caller_reports_download_outages=caller_reports_download_outages,
@@ -96,9 +98,17 @@ async def _list_for(document_id, owner_id):
 @pytest.mark.asyncio
 async def test_an_imported_paper_is_listed_by_its_curie_with_its_file_ids(owners, captured):
     owner, _ = owners
-    await _list_for(_add_paper(owner), owner)
+    paper_id = _add_paper(owner)
+    with SessionLocal() as session:
+        from src.models.sql.pdf_document import PDFDocument
+        paper = session.get(PDFDocument, paper_id)
+        assert paper is not None
+        local_main_file_id = str(paper.files[0].id)
+    await _list_for(paper_id, owner)
     assert captured == {
-        "lookup": "MADEUP:55", "files": {"10", "11"}, "expected": "55", "expected_curie": None,
+        "lookup": "MADEUP:55", "files": {"10", "11"},
+        "paper_file_ids": {"10": local_main_file_id, "11": local_main_file_id},
+        "expected": "55", "expected_curie": None,
         "route": "paper", "observations": {}, "caller_reports_download_outages": False,
         "main_is_local_upload": False,
     }
@@ -151,6 +161,7 @@ async def test_curator_linked_upload_lists_provider_files_and_stays_owner_privat
     assert captured == {
         "lookup": "MADEUP:55",
         "files": set(),
+        "paper_file_ids": {},
         "expected": None,
         "expected_curie": "MADEUP:55",
         "route": "paper",

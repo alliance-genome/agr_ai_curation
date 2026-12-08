@@ -262,6 +262,7 @@ class SourceArtifact:
     parent_artifact_id: str | None = None
     access_policy: SourceAccessPolicy = field(default_factory=SourceAccessPolicy)
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    size_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

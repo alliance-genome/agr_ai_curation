@@ -45,7 +45,14 @@ describe('paperSourceFiles', () => {
     const changed = { ...PAPER_LISTING, files: [{ ...PAPER_LISTING.files[4], not_tickable_reason: 'something_new' }] }
 
     expect(parsePaperSourceListing(changed).files).toEqual([
-      { recognized: false, provider_file_id: '50', display_name: 'Made_up_S50', in_this_paper: false },
+      {
+        recognized: false,
+        provider_file_id: '50',
+        display_name: 'Made_up_S50',
+        size_bytes: null,
+        in_this_paper: false,
+        paper_file_id: null,
+      },
     ])
   })
 
@@ -263,5 +270,50 @@ describe('paperSourceFiles', () => {
       ],
     }
     expect(() => parsePaperSourceListing(badMath)).toThrow(PaperSourceFilesContractError)
+  })
+
+  it('parses size_bytes and paper_file_id on recognized and unrecognized rows and rejects invalid values', () => {
+    const parsed = parsePaperSourceListing(fileListingFixture)
+    expect(recognized(parsed.files[0]).size_bytes).toBe(2_400_000)
+    expect(recognized(parsed.files[0]).paper_file_id).toBe('22222222-2222-2222-2222-222222222221')
+    expect(recognized(parsed.files[1]).size_bytes).toBe(12_000)
+    expect(recognized(parsed.files[1]).paper_file_id).toBeNull()
+    expect(recognized(parsed.files[2]).size_bytes).toBeNull()
+
+    const zeroAndOmitted = parseIdentifierSourceListing({
+      ...fileListingFixture,
+      files: [
+        { ...fileListingFixture.files[1], size_bytes: 0 },
+        (() => {
+          const withoutSize: Record<string, unknown> = { ...fileListingFixture.files[2] }
+          delete withoutSize.size_bytes
+          delete withoutSize.paper_file_id
+          return withoutSize
+        })(),
+        { ...fileListingFixture.files[4], size_bytes: 850, not_tickable_reason: 'future_reason' },
+      ],
+    })
+    expect(recognized(zeroAndOmitted.files[0]).size_bytes).toBe(0)
+    expect(recognized(zeroAndOmitted.files[1]).size_bytes).toBeNull()
+    expect(recognized(zeroAndOmitted.files[1]).paper_file_id).toBeNull()
+    expect(zeroAndOmitted.files[2]).toEqual({
+      recognized: false,
+      provider_file_id: '50',
+      display_name: 'Made_up_S50',
+      size_bytes: 850,
+      in_this_paper: false,
+      paper_file_id: null,
+    })
+
+    for (const invalid of [-1, 1.5, '1024', true]) {
+      expect(() => parsePaperSourceListing({
+        ...fileListingFixture,
+        files: [{ ...fileListingFixture.files[1], size_bytes: invalid }],
+      })).toThrow(PaperSourceFilesContractError)
+    }
+    expect(() => parsePaperSourceListing({
+      ...fileListingFixture,
+      files: [{ ...fileListingFixture.files[0], paper_file_id: 42 }],
+    })).toThrow(PaperSourceFilesContractError)
   })
 })

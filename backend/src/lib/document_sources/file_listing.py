@@ -179,6 +179,10 @@ class ListedFile:
     page_provenance_artifact: SourceArtifact | None = None
     # The provider's profile: converted text is split into ``## `` worksheets checked individually.
     per_worksheet_checks: bool = False
+    # Provider-reported original file size in bytes; ``None`` when the provider did not report one.
+    size_bytes: int | None = None
+    # Local ``pdf_document_files.id`` when this entry matches a live file in the paper (per-paper listing only).
+    paper_file_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +500,7 @@ async def list_reference_files(
     bearer_kind: ProviderBearerKind,
     request_bearer_token: str,
     files_in_paper: Iterable[str] = (),
+    paper_file_ids_by_provider_id: Mapping[str, str] | None = None,
     limits: FileCheckLimits,
     check_limit: int,
     load_stored: Callable[[str, str, str], FileAssessment | None],
@@ -537,7 +542,8 @@ async def list_reference_files(
     if find_paper_in_library is not None and route is not ListingRoute.IDENTIFIER:
         raise FileListingError("Only the identifier listing checks the curator's Library")
     groups = tuple(authorized_group_ids)
-    in_paper = set(files_in_paper)
+    paper_file_ids = dict(paper_file_ids_by_provider_id or {})
+    in_paper = set(files_in_paper) | set(paper_file_ids)
     if artifacts is None:
         resolved_artifacts = await provider.list_artifacts(reference, request_bearer_token=request_bearer_token)
     else:
@@ -588,6 +594,8 @@ async def list_reference_files(
             source_artifact=source,
             converted_artifact=converted,
             copy_provider_file_ids=(source.artifact_id,),
+            size_bytes=source.size_bytes,
+            paper_file_id=paper_file_ids.get(source.artifact_id) if main_in_paper else None,
         ))
 
     openable, not_shown = visible_supplement_candidates(
@@ -737,8 +745,10 @@ async def list_reference_files(
             status = ListedFileStatus.NO_CONVERTED_TEXT
         else:
             status = ListedFileStatus.READY
-        copy_ids = (original.artifact_id, *(copy.artifact_id for copy in candidate.duplicates))
-        in_this_paper = any(file_id in in_paper for file_id in copy_ids)
+        copies = (original, *candidate.duplicates)
+        copy_ids = tuple(copy.artifact_id for copy in copies)
+        matched_copy = next((copy for copy in copies if copy.artifact_id in paper_file_ids), None)
+        in_this_paper = matched_copy is not None or any(file_id in in_paper for file_id in copy_ids)
         check = checks.get(original.artifact_id, ListedFileCheck(ListedFileCheckStatus.NOT_CHECKED))
         not_tickable = paper_reason or _not_tickable_reason(
             status=status, check=check, in_this_paper=in_this_paper, unconverted_tickable=unconverted_tickable,
@@ -771,6 +781,8 @@ async def list_reference_files(
             copy_provider_file_ids=copy_ids,
             page_provenance_artifact=candidate.page_provenance,
             per_worksheet_checks=candidate.profile.per_worksheet_checks,
+            size_bytes=(matched_copy if matched_copy is not None else original).size_bytes,
+            paper_file_id=paper_file_ids[matched_copy.artifact_id] if matched_copy is not None else None,
         ))
 
     return FileListing(
@@ -995,12 +1007,14 @@ def listing_to_payload(listing: FileListing) -> dict[str, Any]:
                 "converted_text_id": item.converted_text_id,
                 "display_name": item.display_name,
                 "file_role": item.file_role,
+                "size_bytes": item.size_bytes,
                 "md5": item.md5,
                 "converted_md5": item.converted_md5,
                 "format": item.artifact_format,
                 "category": item.category.value if item.category else None,
                 "status": item.status.value,
                 "in_this_paper": item.in_this_paper,
+                "paper_file_id": item.paper_file_id,
                 "tickable": item.tickable,
                 "not_tickable_reason": item.not_tickable_reason.value if item.not_tickable_reason else None,
                 "last_provider_observation": (
