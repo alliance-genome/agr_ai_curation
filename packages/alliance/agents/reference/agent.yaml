@@ -107,9 +107,9 @@ structured_finalization:
       - "resolved_objects[].title"
 
 model_config:
-  model: "${AGENT_REFERENCE_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_REFERENCE_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_REFERENCE_REASONING:-medium}"
 
 requires_document: false
 required_params: []

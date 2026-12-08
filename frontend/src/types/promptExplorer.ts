@@ -189,6 +189,7 @@ export interface AgentTemplate {
   icon: string
   category?: string
   model_id: string
+  model_reasoning?: string | null
   tool_ids: string[]
   allowed_group_ids: string[]
   output_schema_key?: string

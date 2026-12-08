@@ -5,9 +5,8 @@ from pathlib import Path
 import pytest
 
 from src.lib.config.agent_loader import load_agent_definitions, reset_cache
-from src.lib.config.models_loader import get_default_model, get_model, load_models
+from src.lib.config.models_loader import get_default_model, get_model, is_model_selectable, load_models, resolve_model_id
 from src.lib.openai_agents.config import PromptCacheIdentity, build_model_settings
-from src.lib.config.models_loader import resolve_model_id
 
 ROOT = Path(__file__).resolve().parents[5]
 # ALL-1248: the seven packaged extractors run on Sol/medium. Since the November 2026 speed and cost
@@ -63,14 +62,47 @@ def test_packaged_extractors_use_sol_medium_without_env_override(package_agents)
         _assert_effective(agent.model_config, 'gpt-6.2-sol', 'medium', agent_id)
 
 
-def test_output_agents_use_sol_low_and_validators_use_sol_medium(package_agents):
+# Built-in validators using gpt-6.1-terra at high reasoning effort.
+HIGH_REASONING_VALIDATORS = {'experimental_condition'}
+
+
+def test_output_agents_use_sol_low_and_validators_use_terra(package_agents):
     for folder in FORMATTERS:
         _assert_effective(package_agents[folder].model_config, 'gpt-6.2-sol', 'low', folder)
     for folder in GO_ANNOTATIONS_ENV_AGENTS:
         assert resolve_model_id(package_agents[folder].model_config.model) == 'gpt-6.2-astra', folder
     for folder, agent in package_agents.items():
         if folder not in EXTRACTORS.keys() | FORMATTERS | GO_ANNOTATIONS_ENV_AGENTS:
+            expected_reasoning = 'high' if folder in HIGH_REASONING_VALIDATORS else 'medium'
+            _assert_effective(agent.model_config, 'gpt-6.1-terra', expected_reasoning, folder)
+
+
+def test_all_builtin_validators_default_to_terra_without_env_override(monkeypatch):
+    _clear_model_env(monkeypatch)
+    reset_cache()
+    try:
+        agents = load_agent_definitions(ROOT / 'packages/alliance/agents', force_reload=True)
+        validators = {a.folder_name: a for a in agents.values() if a.category == 'Validation'}
+        assert len(validators) == 13
+        assert GO_ANNOTATIONS_ENV_AGENTS <= validators.keys()
+        assert HIGH_REASONING_VALIDATORS <= validators.keys()
+        for folder, agent in validators.items():
+            expected_reasoning = 'high' if folder in HIGH_REASONING_VALIDATORS else 'medium'
+            _assert_effective(agent.model_config, 'gpt-6.1-terra', expected_reasoning, folder)
+    finally:
+        reset_cache()
+
+
+def test_core_curation_and_review_agents_stay_on_sol_medium(monkeypatch):
+    _clear_model_env(monkeypatch)
+    reset_cache()
+    try:
+        agents = load_agent_definitions(ROOT / 'packages/core/agents', force_reload=True)
+        for folder in ('curation_prep', 'curation_handoff', 'validation_reviewer'):
+            agent = next(a for a in agents.values() if a.folder_name == folder)
             _assert_effective(agent.model_config, 'gpt-6.2-sol', 'medium', folder)
+    finally:
+        reset_cache()
 
 
 def test_supervisor_uses_sol_low(monkeypatch):
@@ -96,16 +128,40 @@ def test_extractor_model_env_override_still_applies(monkeypatch):
         reset_cache()
 
 
-def test_catalog_defaults_new_agents_to_sol_medium_and_keeps_astra_selectable():
+def test_validator_reasoning_env_overrides_apply(monkeypatch):
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv('AGENT_EXPERIMENTAL_CONDITION_REASONING', 'low')
+    monkeypatch.setenv('AGENT_GENE_REASONING', 'high')
+    reset_cache()
+    try:
+        agents = load_agent_definitions(ROOT / 'packages/alliance/agents', force_reload=True)
+        by_folder = {a.folder_name: a for a in agents.values()}
+        _assert_effective(by_folder['experimental_condition'].model_config, 'gpt-6.1-terra', 'low', 'experimental_condition')
+        _assert_effective(by_folder['gene'].model_config, 'gpt-6.1-terra', 'high', 'gene')
+    finally:
+        reset_cache()
+
+
+def test_catalog_defaults_new_agents_to_sol_medium_and_keeps_terra_hidden():
     load_models(force_reload=True)
     astra = get_model('gpt-6.2-astra')
     sol = get_model('gpt-6.2-sol')
+    terra = get_model('gpt-6.1-terra')
     assert get_default_model().model_id == 'gpt-6.2-sol'
     assert sol.default and sol.curator_visible and sol.default_reasoning == 'medium'
     assert not astra.default and astra.curator_visible and astra.default_reasoning == 'low'
+    assert terra is not None
+    assert not terra.default and not terra.curator_visible and not is_model_selectable(terra)
+    assert terra.provider == 'openai' and terra.default_reasoning == 'medium'
+    assert terra.reasoning_options == ['low', 'medium', 'high']
+    assert not terra.supports_temperature and terra.supports_tool_search
     settings = build_model_settings(sol.model_id, reasoning_effort='medium',
                                     prompt_cache=PromptCacheIdentity('new_agent', 'static'))
     assert settings.reasoning.effort == 'medium'
+    terra_settings = build_model_settings(terra.model_id, reasoning_effort='high',
+                                          prompt_cache=PromptCacheIdentity('validator', 'static'))
+    assert terra_settings.temperature is None
+    assert terra_settings.reasoning.effort == 'high'
 
 
 def test_retired_sol_and_terra_models_are_not_in_the_catalog():

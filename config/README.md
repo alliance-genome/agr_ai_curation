@@ -266,7 +266,7 @@ Notes:
 - Installed packages may export model defaults first; this file is merged afterward and wins on `model_id` collisions.
 - Override entries replace the full model definition for the same `model_id`.
 - Unknown provider references are startup validation errors.
-- `curator_visible: false` keeps runtime compatibility models hidden from Agent Workshop.
+- `curator_visible: false` keeps internal or validator-only models (such as `gpt-6.1-terra`) hidden from Agent Workshop.
 - `supports_tool_search: true` (default `false`) marks a model that can use hosted tool search; its provider must declare `supports.tool_search`.
 - `replaces: [<model id>, ...]` lists older versions this entry replaces (ALL-1708). A saved agent,
   pinned revision or environment value that names a replaced id keeps that id and runs on this

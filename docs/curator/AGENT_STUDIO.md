@@ -97,7 +97,7 @@ Review these settings, manually or with AI Chat:
 | **Sharing** | Who can see the agent and which groups may run it |
 | **Output** | Whether to produce structured extraction, and which structure to use |
 
-New extraction drafts default to **Sol with medium reasoning**; Astra remains available if you select it. Studio AI Chat uses Astra with medium reasoning; validator agents also use Sol. When a newer version of Sol or Astra replaces the current one, your saved agents and flows run on it automatically with the same reasoning level; you do not need to re-save anything, and the model picker shows the current version. Read **Model guidance** or choose **Ask AI Chat which model fits** if you want to change the model.
+New extraction drafts default to **Sol with medium reasoning**; Astra remains available if you select it. Studio AI Chat uses Astra with medium reasoning; built-in validation agents use **Terra** (`medium` reasoning by default; `high` for Experimental Condition Validation), while saved custom agents keep their chosen Sol or Astra model. When a newer version of Sol or Astra replaces the current one, your saved agents and flows run on it automatically with the same reasoning level; you do not need to re-save anything, and the model picker shows the current version. Read **Model guidance** or choose **Ask AI Chat which model fits** if you want to change the model.
 
 **Visibility** and **Available to groups** serve different purposes: sharing controls discovery, while groups restrict execution. A restricted template or clone source may let you narrow group access without widening it.
 

@@ -19,6 +19,7 @@ def test_approved_benchmark_models_load_from_canonical_registry(tmp_path):
     assert [(model_id, models[model_id].provider) for model_id in models] == [
         ("gpt-6.2-astra", "openai"),
         ("gpt-6.2-sol", "openai"),
+        ("gpt-6.1-terra", "openai"),
         ("deepseek/deepseek-v4-pro-0813", "openrouter"),
         ("google/gemini-3.7-flash", "openrouter"),
         ("qwen/qwen3.8-27b", "openrouter"),

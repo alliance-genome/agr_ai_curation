@@ -2240,4 +2240,40 @@ describe('PromptWorkshop', () => {
     expect(serviceMocks.updateCustomAgent).not.toHaveBeenCalled()
   })
 
+  it('maps a hidden-model validator template to the curator default while preserving template reasoning on save', async () => {
+    serviceMocks.fetchAgentTemplates.mockResolvedValue({
+      templates: [
+        {
+          agent_id: 'gene',
+          name: 'Gene Specialist',
+          description: 'Gene validation',
+          icon: '🧬',
+          category: 'Validation',
+          model_id: 'gpt-6.1-terra',
+          model_reasoning: 'high',
+          tool_ids: ['search_document'],
+          allowed_group_ids: [],
+          output_schema_key: undefined,
+        },
+      ],
+      group_options: [],
+    })
+    serviceMocks.createCustomAgent.mockResolvedValue(
+      buildCustomAgent({ id: 'saved-terra-copy', name: 'Gene Specialist (Custom)', model_id: 'gpt-6.1-sol', model_reasoning: 'high' })
+    )
+    render(<PromptWorkshop catalog={buildCatalog()} initialParentAgentId="gene" />)
+    await waitForHeaderName('Gene Specialist (Custom)')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    const dialog = await screen.findByRole('dialog', { name: /Save new agent/ })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(serviceMocks.createCustomAgent).toHaveBeenCalledTimes(1))
+    expect(serviceMocks.createCustomAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template_source: 'gene',
+        model_id: 'gpt-6.1-sol',
+        model_reasoning: 'high',
+      })
+    )
+  })
+
 })

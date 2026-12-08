@@ -114,9 +114,9 @@ structured_finalization:
 # MODEL CONFIGURATION
 # -----------------------------------------------------------------------------
 model_config:
-  model: "${AGENT_GENE_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_GENE_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_GENE_REASONING:-medium}"
 
 # -----------------------------------------------------------------------------
 # EXECUTION REQUIREMENTS

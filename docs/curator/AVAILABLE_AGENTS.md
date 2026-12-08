@@ -16,7 +16,7 @@ Use **Agent Studio → Agents** to inspect the agents available to you, includin
 
 Extractors read the paper and preserve evidence. Supported attached validators resolve biological identifiers or terms afterward. Inspect the output fields before choosing an extractor: a prompt cannot add undeclared fields to a packaged format. Use [Custom data extraction](CUSTOM_OUTPUT_STRUCTURES.md) when your task needs a different set of details.
 
-New extraction drafts use **Sol with medium reasoning** by default; Astra remains available if you select it. When a newer version of Sol or Astra replaces the current one, your saved agents and flows run on it automatically with the same reasoning level; you do not need to re-save anything, and the model picker shows the current version. Studio AI Chat uses Astra with medium reasoning, while validation agents use Sol.
+New extraction drafts use **Sol with medium reasoning** by default; Astra remains available if you select it. When a newer version of Sol or Astra replaces the current one, your saved agents and flows run on it automatically with the same reasoning level; you do not need to re-save anything, and the model picker shows the current version. Studio AI Chat uses Astra with medium reasoning, while built-in validation agents use **Terra** (`medium` reasoning by default; `high` for Experimental Condition Validation) and saved custom agents keep their chosen Sol or Astra model.
 
 RGD curators also have group-restricted [GO and disease paper-review recipes](RGD_GO_DISEASE_PAPER_REVIEW.md). Use the recipe guide for those tasks.
 

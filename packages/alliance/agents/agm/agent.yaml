@@ -88,9 +88,9 @@ structured_finalization:
       - agm_candidates[].data_provider
 
 model_config:
-  model: "${AGENT_AGM_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_AGM_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_AGM_REASONING:-medium}"
 
 requires_document: false
 required_params: []

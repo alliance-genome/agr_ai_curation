@@ -219,6 +219,7 @@ class AgentTemplateItem(BaseModel):
     icon: str
     category: Optional[str] = None
     model_id: str
+    model_reasoning: Optional[str] = None
     tool_ids: List[str]
     allowed_group_ids: List[str] = Field(default_factory=list)
     output_schema_key: Optional[str] = None

@@ -619,6 +619,45 @@ def _validate_model_id(model_id: str) -> str:
     return resolve_model_id(normalized)
 
 
+def _resolve_inherited_system_model(
+    raw_model_id: Optional[str],
+    raw_reasoning: Optional[str],
+) -> tuple[str, Optional[str]]:
+    """Map non-curator-visible system template models (e.g. validator-only models)
+    to the curator-selectable catalog default when cloning or copying into Agent Workshop.
+    Explicit curator model selections still go straight through ``_validate_model_id``.
+    """
+    normalized = str(raw_model_id or "").strip()
+    if not normalized:
+        return "", raw_reasoning
+    model_def = get_model(normalized)
+    if model_def is None or bool(getattr(model_def, "curator_visible", True)):
+        return normalized, raw_reasoning
+
+    from src.lib.config.models_loader import (
+        get_default_model,
+        is_model_selectable,
+    )
+
+    # Fall back only to the curator-selectable catalog default so disabling the
+    # default provider fails cleanly instead of silently switching providers.
+    fallback = get_default_model()
+    if fallback is None or not is_model_selectable(fallback):
+        return normalized, raw_reasoning
+
+    resolved_reasoning = raw_reasoning
+    if not bool(getattr(fallback, "supports_reasoning", True)):
+        resolved_reasoning = None
+    elif raw_reasoning is not None and str(raw_reasoning).strip():
+        normalized_reasoning = str(raw_reasoning).strip().lower()
+        options = getattr(fallback, "reasoning_options", None) or []
+        if normalized_reasoning not in options:
+            resolved_reasoning = getattr(fallback, "default_reasoning", None)
+        else:
+            resolved_reasoning = normalized_reasoning
+    return fallback.model_id, resolved_reasoning
+
+
 def _agent_validation_sources(
     db: Session,
     *,
@@ -1154,7 +1193,15 @@ def create_custom_agent(
     ).to_dict()
     custom_uuid = uuid.uuid4()
 
-    effective_model_id = _validate_model_id(model_id or parent_defaults["model_id"] or "")
+    if selected_template_key and not str(model_id or "").strip():
+        inherited_model_id, inherited_reasoning = _resolve_inherited_system_model(
+            parent_defaults["model_id"],
+            parent_defaults["model_reasoning"],
+        )
+        effective_model_id = _validate_model_id(inherited_model_id)
+    else:
+        inherited_reasoning = parent_defaults["model_reasoning"]
+        effective_model_id = _validate_model_id(model_id or parent_defaults["model_id"] or "")
 
     parent_tool_ids = list(parent_defaults["tool_ids"] or [])
     effective_output_schema_key = _normalize_output_schema_key(
@@ -1208,7 +1255,7 @@ def create_custom_agent(
     effective_model_reasoning = (
         model_reasoning
         if model_reasoning_provided or model_reasoning is not None
-        else parent_defaults["model_reasoning"]
+        else inherited_reasoning
     )
     effective_category = (
         category if category is not None else parent_defaults["category"]
@@ -1585,6 +1632,10 @@ def clone_visible_agent_for_user(
         source_allowed_group_ids if allowed_group_ids is None else allowed_group_ids,
         source_name=f"source agent '{source_key}'",
     )
+    clone_model_id, clone_model_reasoning = _resolve_inherited_system_model(
+        source_agent.model_id,
+        source_agent.model_reasoning,
+    )
     return create_custom_agent(
         db=db,
         user_id=user_id,
@@ -1595,12 +1646,13 @@ def clone_visible_agent_for_user(
         description=source_agent.description,
         icon=source_agent.icon,
         include_group_rules=bool(source_agent.group_rules_enabled),
-        model_id=source_agent.model_id,
+        model_id=clone_model_id,
         tool_ids=list(source_agent.tool_ids or []),
         output_schema_key=source_agent.output_schema_key,
         category=source_agent.category,
         model_temperature=source_agent.model_temperature,
-        model_reasoning=source_agent.model_reasoning,
+        model_reasoning=clone_model_reasoning,
+        model_reasoning_provided=True,
         allowed_group_ids=clone_allowed_group_ids,
         inherited_allowed_group_ids=source_allowed_group_ids,
         inherited_group_tool_policy=dict(

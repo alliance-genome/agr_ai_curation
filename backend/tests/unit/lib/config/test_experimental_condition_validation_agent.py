@@ -69,6 +69,8 @@ def test_experimental_condition_agent_bundle_loads_with_component_tool_grants(
     monkeypatch,
 ):
     monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_PACKAGES_DIR))
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_MODEL", raising=False)
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_REASONING", raising=False)
 
     agents = agent_loader.load_agent_definitions(force_reload=True)
     schemas = schema_discovery.discover_agent_schemas(force_reload=True)
@@ -76,6 +78,8 @@ def test_experimental_condition_agent_bundle_loads_with_component_tool_grants(
     agent = agents["experimental_condition_validation"]
     assert agent.folder_name == "experimental_condition"
     assert agent.category == "Validation"
+    assert agent.model_config.model == "gpt-6.1-terra"
+    assert agent.model_config.reasoning == "high"
     # Condition chemicals (ChEBI) are validated as ontology terms via
     # agr_curation_query get_ontology_term, not the broken chebi_api_call REST path,
     # so chebi_api_call is no longer granted to this validator.
@@ -143,6 +147,8 @@ def test_experimental_condition_schema_accepts_resolved_chemical_condition(
     monkeypatch,
 ):
     monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_PACKAGES_DIR))
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_MODEL", raising=False)
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_REASONING", raising=False)
     schema_discovery.discover_agent_schemas(force_reload=True)
     schema = schema_discovery.get_schema_for_agent("experimental_condition")
 
@@ -226,6 +232,8 @@ def test_experimental_condition_batch_envelope_accepts_status_without_condition_
     monkeypatch,
 ):
     monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_PACKAGES_DIR))
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_MODEL", raising=False)
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_REASONING", raising=False)
     schema_discovery.discover_agent_schemas(force_reload=True)
     schema = schema_discovery.get_schema_for_agent("experimental_condition")
 
@@ -243,6 +251,8 @@ def test_experimental_condition_schema_preserves_ambiguous_disease_condition(
     monkeypatch,
 ):
     monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_PACKAGES_DIR))
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_MODEL", raising=False)
+    monkeypatch.delenv("AGENT_EXPERIMENTAL_CONDITION_REASONING", raising=False)
     schema_discovery.discover_agent_schemas(force_reload=True)
     schema = schema_discovery.get_schema_for_agent("experimental_condition")
 
