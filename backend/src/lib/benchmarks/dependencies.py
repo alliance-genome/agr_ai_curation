@@ -43,6 +43,7 @@ def execution_settings() -> dict[str, Any]:
 
     names = (
         "benchmark_environment_id", "benchmark_worker_concurrency", "benchmark_cell_timeout_seconds",
+        "benchmark_max_invocations_per_cell",
         "extraction_fanout_min_items", "extraction_fanout_items_per_writer", "extraction_fanout_max_writers",
         "extraction_fanout_max_plan_reminders", "extraction_fanout_max_finalize_corrections",
         "extraction_fanout_writer_reruns", "extraction_fanout_writer_store_responses",

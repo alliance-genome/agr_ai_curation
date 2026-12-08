@@ -104,5 +104,7 @@ latency, tokens, authoritative billed cost when supplied, routing attempt,
 status, and content-free failure type/code detail. Observation of a different
 actual provider/model is telemetry only and never authorizes provider fallback.
 `BENCHMARK_MAX_INVOCATIONS_PER_CELL` (default `100`) bounds records per cell and
-fails before an excess call. `BENCHMARK_MAX_FAILURE_DETAIL_CHARS` (default
-`8192`) bounds each sanitized failure detail.
+fails before an excess call. The receipt captures this limit at planning time.
+Changing it requires a new experiment revision before dispatch.
+`BENCHMARK_MAX_FAILURE_DETAIL_CHARS` (default `8192`) bounds each sanitized
+failure detail.
