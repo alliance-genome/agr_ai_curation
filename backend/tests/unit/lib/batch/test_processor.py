@@ -7,7 +7,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 

@@ -81,14 +81,27 @@ def _persist_document_handoff_outcome(
             return
         _set_curation_handoff_detail(doc, outcome)
         paper_db.commit()
-    except Exception:
+    except Exception as exc:
         if paper_db.in_transaction():
             paper_db.rollback()
         logger.warning(
-            "Could not persist Review & Curate handoff outcome: batch_id=%s, batch_doc_id=%s",
+            "Could not persist Review & Curate handoff outcome (%s): batch_id=%s, batch_doc_id=%s",
+            type(exc).__name__,
             batch_id,
             batch_doc_id,
             extra={"sentry_skip_event": True},
+        )
+        report_runtime_exception(
+            sanitized_runtime_error(
+                f"Batch Review & Curate outcome persistence failed ({type(exc).__name__})"
+            ),
+            component="batch",
+            operation="curation_handoff_outcome_persist_failed",
+            context={
+                "batch_id": str(batch_id),
+                "batch_doc_id": str(batch_doc_id),
+            },
+            include_request=False,
         )
 
 

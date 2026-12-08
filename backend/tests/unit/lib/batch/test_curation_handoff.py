@@ -469,3 +469,64 @@ def test_prepare_batch_curation_sessions_sync_skips_empty_prep_cleanly(monkeypat
     assert response.failed_count == 0
     assert response.prepared_session_ids == []
     assert response.documents[0].reason == module.NO_EXTRACTED_RECORDS_REASON
+
+
+@pytest.mark.asyncio
+async def test_persist_document_handoff_outcome_reports_sanitized_sentry_error_on_commit_failure(
+    monkeypatch,
+    caplog,
+):
+    batch_id = uuid4()
+    doc_id = uuid4()
+    bd_id = uuid4()
+    batch_doc = SimpleNamespace(
+        id=bd_id,
+        batch_id=batch_id,
+        document_id=doc_id,
+        status=BatchDocumentStatus.COMPLETED,
+        review_session_ids=None,
+    )
+    factory, sessions = _make_session_factory({bd_id: batch_doc})
+
+    def _failing_commit_factory():
+        db = factory()
+        db.commit.side_effect = RuntimeError("SENSITIVE_COMMIT_SECRET_77777")
+        return db
+
+    reported: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(module, "list_extraction_results", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    response = await module.prepare_batch_curation_sessions(
+        batch_id=batch_id,
+        target_documents=[(bd_id, doc_id)],
+        runner_user_id="auth-sub-1",
+        active_groups=(),
+        flow_name="Files Flow",
+        single_document_request=False,
+        session_factory=_failing_commit_factory,
+    )
+
+    # Best-effort outcome persistence failure does not raise or alter the skipped result.
+    assert response.skipped_count == 1
+    assert response.failed_count == 0
+    assert response.documents[0].status == "skipped"
+    assert response.documents[0].reason == module.NO_EXTRACTED_RECORDS_REASON
+    assert len(reported) == 1
+    reported_exc, reported_kwargs = reported[0]
+    assert reported_kwargs["component"] == "batch"
+    assert reported_kwargs["operation"] == "curation_handoff_outcome_persist_failed"
+    assert reported_kwargs["include_request"] is False
+    assert reported_kwargs["context"] == {
+        "batch_id": str(batch_id),
+        "batch_doc_id": str(bd_id),
+    }
+    assert "SENSITIVE_COMMIT_SECRET_77777" not in str(reported_exc)
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "SENSITIVE_COMMIT_SECRET_77777" not in caplog.text
+    assert len(sessions) == 1
