@@ -126,7 +126,7 @@ def _capture_auth_failure(operation: str, exc: Exception, *, include_request: bo
         report_runtime_exception(
             sanitized_runtime_error("Authentication provider operation failed"),
             component="authentication", operation=operation, level="error",
-            context={"error_type": type(exc).__name__},
+            context={"type": type(exc).__name__},
             include_request=include_request,
         )
     except Exception:

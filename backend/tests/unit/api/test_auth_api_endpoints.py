@@ -104,7 +104,7 @@ def test_logout_cached_provider_failure(logout_client, monkeypatch, caplog, meth
     assert reported.__cause__ is None and reported.__context__ is None
     assert report.call_args.kwargs == {
         "component": "authentication", "operation": "auth_configuration", "level": "error",
-        "context": {"error_type": "ValueError"}, "include_request": False,
+        "context": {"type": "ValueError"}, "include_request": False,
     }
     assert "sensitive-" not in caplog.text
     auth_logs = [record for record in caplog.records if record.name == auth_api.logger.name]
@@ -553,11 +553,33 @@ async def test_discovery_http_failure_reporting_preserves_response(
     assert reported.__context__ is None
     assert report.call_args.kwargs == {
         "component": "authentication", "operation": operation, "level": "error",
-        "context": {"error_type": "OIDCProviderResponseError"}, "include_request": operation == "login",
+        "context": {"type": "OIDCProviderResponseError"}, "include_request": operation == "login",
     }
     assert "sensitive" not in str(report.call_args)
     assert "sensitive" not in caplog.text
     assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+
+
+@pytest.fixture
+def callback_sentry_events(monkeypatch):
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+    from src.lib.observability.sentry import before_send
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1", transport=MemoryTransport, before_send=before_send,
+        default_integrations=False, include_local_variables=False,
+    ) as client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"query_string": "code=private-code"}})
+        yield events
 
 
 @pytest.mark.asyncio
@@ -570,7 +592,7 @@ async def test_discovery_http_failure_reporting_preserves_response(
 ])
 @pytest.mark.parametrize("report_fails", [False, True])
 async def test_callback_token_endpoint_rejection(
-    monkeypatch, caplog, status, error, category, report_fails,
+    monkeypatch, caplog, callback_sentry_events, status, error, category, report_fails,
 ):
     import httpx
     from auth_runtime.oidc import OIDCAuthProvider
@@ -587,7 +609,10 @@ async def test_callback_token_endpoint_rejection(
     client = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr("auth_runtime.oidc.httpx.AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: provider)
-    report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
+    report = Mock(
+        wraps=auth_api.report_runtime_exception,
+        side_effect=RuntimeError("private-reporter") if report_fails else None,
+    )
     monkeypatch.setattr(auth_api, "report_runtime_exception", report)
 
     with pytest.raises(HTTPException) as caught:
@@ -597,6 +622,15 @@ async def test_callback_token_endpoint_rejection(
         )
     assert (caught.value.status_code, caught.value.detail) == (400, "Authentication callback failed")
     assert "private-" not in caplog.text
+    if category is None or report_fails:
+        assert callback_sentry_events == []
+    else:
+        event, = callback_sentry_events
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "authentication", "operation": "callback", "type": category,
+        }
+        assert "request" not in event
+        assert "private-" not in repr(event)
     if category is None:
         report.assert_not_called()
     else:
@@ -606,7 +640,7 @@ async def test_callback_token_endpoint_rejection(
         assert reported.__cause__ is reported.__context__ is None
         assert report.call_args.kwargs == {
             "component": "authentication", "operation": "callback", "level": "error",
-            "context": {"error_type": category}, "include_request": False,
+            "context": {"type": category}, "include_request": False,
         }
 
 
@@ -643,7 +677,7 @@ async def test_malformed_token_response_is_reported_at_callback(monkeypatch, id_
         )
     assert caught.value.status_code == 400
     assert report.call_count == 1
-    assert report.call_args.kwargs["context"]["error_type"] == "OIDCProviderResponseError"
+    assert report.call_args.kwargs["context"]["type"] == "OIDCProviderResponseError"
 
 
 def test_logout_reports_provider_failures_without_leaking_tokens_and_clears_cookies(monkeypatch, logout_client):
