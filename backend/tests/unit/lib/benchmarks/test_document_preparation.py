@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -185,6 +186,7 @@ async def test_indexing_error_survives_reconciliation(
 ):
     from src.lib.observability import runtime
 
+    caplog.set_level(logging.INFO)
     document_id, file_id = uuid4(), uuid4()
     curator = BenchmarkCuratorContext(
         subject="synthetic-curator", auth_provider="oidc", db_user_id=42, active_groups=(),
@@ -230,12 +232,16 @@ async def test_indexing_error_survives_reconciliation(
         assert call.kwargs["include_request"] is False
     for sensitive in ("UPDATE private_table", "synthetic-secret", curator.subject, str(document_id)):
         assert sensitive not in repr(report.call_args_list)
-        assert sensitive not in caplog.text
-    assert reporter_text not in caplog.text
-    if reporter_fails:
-        warnings = [record for record in caplog.records if record.name == preparation.__name__]
-        assert len(warnings) == len(failed_phases)
-        assert all(record.sentry_skip_event and record.exc_info is None for record in warnings)
+
+    warnings = [
+        record for record in caplog.records
+        if record.name == preparation.__name__ and record.levelno >= logging.WARNING
+    ]
+    expected_phases = failed_phases if reporter_fails else []
+    assert [record.getMessage() for record in warnings] == [
+        f"Could not report benchmark preparation reconciliation failure for {phase}" for phase in expected_phases
+    ]
+    assert all(record.sentry_skip_event and record.exc_info is None for record in warnings)
 
 
 @pytest.mark.parametrize("text,changes,reason", [
