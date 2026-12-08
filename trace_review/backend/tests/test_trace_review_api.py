@@ -4,6 +4,8 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from fastapi import HTTPException
+
 from src.api import traces
 from src.models.requests import AnalyzeTraceRequest
 from src.services.cache_manager import CacheManager
@@ -24,7 +26,6 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         reporter.capture_event.side_effect = RuntimeError("reporter down")
         for operation in ("export", "session"):
             reporter.reset_mock()
-            from fastapi import HTTPException
             expected = HTTPException if operation == "export" else OSError
             with self.assertRaises(expected) as raised:
                 if operation == "export":
@@ -59,26 +60,67 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-", str(event))
 
     @patch("src.observability._client")
+    @patch("src.api.trace_search.TraceExtractor")
+    async def test_search_invalid_timestamp_is_quiet(self, extractor_cls, reporter):
+        for bound in ("from_timestamp", "to_timestamp"):
+            with self.subTest(bound=bound):
+                dates = {"from_timestamp": None, "to_timestamp": None}
+                dates[bound] = "private-invalid-date"
+                with self.assertRaises(HTTPException) as raised:
+                    await traces.search_traces(source="local", session_id="private-session", **dates)
+                self.assertEqual(raised.exception.status_code, 400)
+                self.assertEqual(raised.exception.detail, f"Invalid {bound}; expected ISO 8601 timestamp")
+        extractor_cls.assert_not_called()
+        reporter.capture_event.assert_not_called()
+
+    @patch("src.api.trace_search.TraceExtractor")
+    async def test_search_provider_failure_is_redacted(self, extractor_cls):
+        extractor_cls.return_value.list_traces.side_effect = ValueError("private-provider-response")
+        for state in ("available", "disabled", "raises"):
+            reporter = None if state == "disabled" else Mock()
+            if state == "raises":
+                reporter.capture_event.side_effect = RuntimeError("private-reporter-error")
+            with self.subTest(state=state), patch("src.observability._client", reporter):
+                with self.assertRaises(HTTPException) as raised:
+                    await traces.search_traces(
+                        source="remote", session_id="private-session", from_timestamp=None, to_timestamp=None,
+                    )
+                self.assertEqual(raised.exception.status_code, 502)
+                self.assertEqual(raised.exception.detail, "Unable to search Langfuse traces.")
+                if reporter is not None:
+                    reporter.capture_event.assert_called_once()
+                    event = reporter.capture_event.call_args.args[0]
+                    self.assertEqual(event["tags"]["operation"], "search")
+                    self.assertEqual(event["tags"]["source"], "remote")
+                    self.assertNotIn("private-", str(event))
+
+    @patch("src.observability._client")
+    @patch("src.api.trace_search.TraceExtractor")
+    async def test_search_configuration_failure_is_redacted(self, extractor_cls, reporter):
+        extractor_cls.side_effect = ValueError("private-config")
+        with self.assertRaises(HTTPException) as raised:
+            await traces.search_traces(
+                source="remote", session_id="private-session", from_timestamp=None, to_timestamp=None,
+            )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertNotIn("private-", raised.exception.detail)
+        reporter.capture_event.assert_called_once()
+
+    @patch("src.observability._client")
     @patch("src.api.traces.TraceExtractor")
-    async def test_search_and_session_listing_failures_capture(self, extractor_cls, reporter):
-        from fastapi import HTTPException
+    async def test_session_listing_failures_capture(self, extractor_cls, reporter):
         for failure, status in ((ValueError("private-config"), 503), (RuntimeError("private-response"), 502)):
             extractor_cls.side_effect = failure
-            for operation in ("search", "session_listing"):
-                reporter.reset_mock()
-                with self.assertRaises(HTTPException) as raised:
-                    if operation == "search":
-                        await traces.search_traces(source="remote", session_id="private-session")
-                    else:
-                        await traces.export_session("private-session", self._make_request(), source="remote")
-                self.assertEqual(raised.exception.status_code, status)
-                reporter.capture_event.assert_called_once()
-                self.assertNotIn("private-", str(reporter.capture_event.call_args))
+            reporter.reset_mock()
+            with self.assertRaises(HTTPException) as raised:
+                await traces.export_session("private-session", self._make_request(), source="remote")
+            self.assertEqual(raised.exception.status_code, status)
+            reporter.capture_event.assert_called_once()
+            self.assertNotIn("private-", str(reporter.capture_event.call_args))
 
     @patch("src.observability._client")
     @patch("src.api.traces.TraceExtractor")
     async def test_provider_extraction_and_analysis_failures_capture(self, extractor_cls, reporter):
-        from fastapi import HTTPException
         extractor = extractor_cls.return_value
         extractor.extract_complete_trace.side_effect = RuntimeError("private-response")
         with self.assertRaises(HTTPException) as raised:
@@ -97,7 +139,6 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.observability._client")
     @patch("src.api.traces.TraceExtractor")
     def test_direct_extraction_reports_provider_failure_but_not_missing_trace(self, extractor_cls, reporter):
-        from fastapi import HTTPException
         from src.services.trace_extractor import TraceNotFoundError
         for failure, captures in ((RuntimeError("private-response"), 1), (TraceNotFoundError("missing"), 0)):
             reporter.reset_mock()
@@ -109,7 +150,6 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("src.observability._client")
     async def test_score_outage_captured_once_through_api_and_session(self, reporter):
-        from fastapi import HTTPException
         from src.services.trace_extractor import TraceExtractor
         extractor = object.__new__(TraceExtractor)
         extractor.source = "remote"
@@ -149,7 +189,6 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("src.api.traces.TraceExtractor")
     async def test_missing_trace_is_404_for_analyze_and_export(self, extractor_cls):
-        from fastapi import HTTPException
         from src.services.trace_extractor import TraceNotFoundError
         extractor_cls.return_value.extract_complete_trace.side_effect = TraceNotFoundError("missing")
         for operation in ("analyze", "export"):
@@ -705,7 +744,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(context.exception.args[0], missing_key)
                 extractor.extract_complete_trace.assert_not_called()
 
-    @patch("src.api.traces.TraceExtractor")
+    @patch("src.api.trace_search.TraceExtractor")
     async def test_search_traces_by_document_id_uses_langfuse_listing(
         self,
         extractor_cls: Mock,

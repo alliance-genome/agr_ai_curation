@@ -101,7 +101,44 @@ def _trace_data():
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@pytest.mark.parametrize("bound", ["from_timestamp", "to_timestamp"])
+async def test_search_invalid_timestamp_is_quiet(bound):
+    with patch("src.api.trace_search.TraceExtractor") as extractor, patch("src.observability._client") as reporter:
+        async with _claude_http_client("private-user") as client:
+            response = await client.get("/api/claude/traces/search", params={bound: "private-invalid-date"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": f"Invalid {bound}; expected ISO 8601 timestamp"}
+    extractor.assert_not_called()
+    reporter.capture_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_state", ["available", "disabled", "raises"])
+async def test_search_provider_failure_is_redacted(reporter_state, caplog):
+    reporter = None if reporter_state == "disabled" else Mock()
+    if reporter_state == "raises":
+        reporter.capture_event.side_effect = RuntimeError("private-reporter-error")
+    with patch("src.api.trace_search.TraceExtractor") as extractor, patch("src.observability._client", reporter):
+        extractor.return_value.list_traces.side_effect = RuntimeError("private-provider-response")
+        async with _claude_http_client("private-user") as client:
+            response = await client.get(
+                "/api/claude/traces/search", params={"source": "local", "session_id": "private-session"},
+            )
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Unable to search Langfuse traces."}
+    assert "private-" not in caplog.text
+    if reporter is not None:
+        reporter.capture_event.assert_called_once()
+        event = reporter.capture_event.call_args.args[0]
+        assert event["tags"]["operation"] == "search"
+        assert event["tags"]["source"] == "local"
+        assert "private-" not in str(event)
+
+
+@pytest.mark.asyncio
+@patch("src.api.trace_search.TraceExtractor")
 async def test_claude_search_traces_requires_scope_and_returns_references(extractor_cls: Mock):
     with pytest.raises(HTTPException) as exc_info:
         await claude.search_traces(
@@ -164,7 +201,7 @@ async def test_claude_search_traces_requires_scope_and_returns_references(extrac
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@patch("src.api.trace_search.TraceExtractor")
 async def test_search_traces_partial_window_pagination_terminates(extractor_cls: Mock):
     records = _large_search_references(2)
 
@@ -545,7 +582,7 @@ def _search_listing(records: list[dict], kwargs: dict) -> dict:
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@patch("src.api.trace_search.TraceExtractor")
 @pytest.mark.parametrize("record_count", [25, 100])
 async def test_search_traces_fits_full_envelopes_and_replays_every_filter(
     extractor_cls: Mock,
@@ -604,7 +641,7 @@ async def test_search_traces_fits_full_envelopes_and_replays_every_filter(
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@patch("src.api.trace_search.TraceExtractor")
 async def test_search_traces_rejects_filter_that_cannot_fit_provider_wrapper(extractor_cls: Mock):
     with pytest.raises(claude.HTTPException) as exc_info:
         await claude.search_traces(
@@ -628,7 +665,7 @@ async def test_search_traces_rejects_filter_that_cannot_fit_provider_wrapper(ext
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@patch("src.api.trace_search.TraceExtractor")
 async def test_search_traces_rejects_encoded_filters_without_chunk_headroom(extractor_cls: Mock):
     encoded_filter = "😀" * claude.TRACE_SEARCH_FILTER_MAX_CHARS
     extractor_cls.return_value.list_traces.side_effect = lambda **kwargs: _search_listing([], kwargs)
@@ -642,7 +679,7 @@ async def test_search_traces_rejects_encoded_filters_without_chunk_headroom(extr
 
 
 @pytest.mark.asyncio
-@patch("src.api.claude.TraceExtractor")
+@patch("src.api.trace_search.TraceExtractor")
 async def test_search_traces_oversized_reference_reconstructs_with_forward_progress(extractor_cls: Mock):
     records = _large_search_references(1, oversized=True)
     extractor_cls.return_value.list_traces.side_effect = (

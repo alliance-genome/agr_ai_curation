@@ -17,7 +17,6 @@ import json
 import hashlib
 import logging
 import math
-from datetime import datetime
 from typing import Annotated, Awaitable, Callable, Dict, Any, Optional, List, Mapping, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Path
 from pydantic import create_model
@@ -80,6 +79,7 @@ from ..models.responses import (
 )
 from ..utils.trace_output import is_trace_output_cacheable
 from ..utils.group_context import group_context_from_metadata
+from .trace_search import parse_optional_datetime, search_provider
 from .auth import get_auth_dependency
 from .domain_envelope_responses import domain_envelope_response_views
 
@@ -1414,19 +1414,6 @@ def _search_response_data(
     return build_chunk(len(serialized))
 
 
-def _parse_optional_datetime(value: Optional[str], param_name: str) -> Optional[datetime]:
-    if not value:
-        return None
-    normalized = value.replace("Z", "+00:00")
-    try:
-        return datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid {param_name}; expected ISO 8601 timestamp",
-        ) from exc
-
-
 def _ensure_search_scope(
     *,
     session_id: Optional[str],
@@ -1878,12 +1865,11 @@ async def search_traces(
         to_timestamp=to_timestamp,
     )
 
-    try:
-        from_dt = _parse_optional_datetime(from_timestamp, "from_timestamp")
-        to_dt = _parse_optional_datetime(to_timestamp, "to_timestamp")
+    from_dt = parse_optional_datetime(from_timestamp, "from_timestamp")
+    to_dt = parse_optional_datetime(to_timestamp, "to_timestamp")
 
-        def _run_search() -> Dict[str, Any]:
-            extractor = TraceExtractor(source=_effective_source(source))
+    def _run_search() -> Dict[str, Any]:
+        with search_provider(source, effective_source=_effective_source(source)) as extractor:
             return extractor.list_traces(
                 session_id=session_id,
                 user_id=user_id,
@@ -1897,14 +1883,7 @@ async def search_traces(
                 limit=limit,
             )
 
-        listing = await asyncio.to_thread(_run_search)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Unable to search Langfuse traces ({source}): {str(exc)}",
-        ) from exc
+    listing = await asyncio.to_thread(_run_search)
 
     response_data = _search_response_data(
         source=source,
