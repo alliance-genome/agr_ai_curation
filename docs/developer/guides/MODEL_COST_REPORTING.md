@@ -182,6 +182,18 @@ read-only coverage check above for `gpt-6.1-sol` before `--apply`; its calls
 stay unpriced until the reviewed definition matches. Historical `gpt-6-sol`
 calls keep their existing definition.
 
+December 8: Built-in validators moved to `gpt-6.1-terra` (medium reasoning; high
+for Experimental Condition Validation). Apply reviewed Langfuse model
+definitions for `gpt-6.1-terra` ($1.00 input, $0.05 cached input, $1.25 cache
+write, $5.00 output per million tokens) and `gpt-6-luna` ($0.10 input, $0.01
+cached input, $0.125 cache write, $0.50 output per million tokens) via
+`model_prices_cli`, each with 2x input/cache and 1.5x output above 272K input
+tokens, 2x Fast mode, and 0.5x Flex, so Langfuse GENERATION observations for
+both models record accurate USD instead of `$0`. (Note: validation review
+quick-check `/decisions` calls on `gpt-6-luna` currently record usage in
+paper-run budgets and extraction trace events rather than Langfuse GENERATION
+observations.)
+
 No production pricing is changed during code preparation. At release, review and
 apply the missing Astra definition separately, then run a bounded read-only report
 on retained new calls. Check actual nonzero matched model costs, exclusive token

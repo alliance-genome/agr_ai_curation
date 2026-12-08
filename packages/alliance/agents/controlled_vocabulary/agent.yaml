@@ -95,9 +95,9 @@ structured_finalization:
       - controlled_vocabulary_candidates[].vocabulary_label
 
 model_config:
-  model: "${AGENT_CONTROLLED_VOCABULARY_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_CONTROLLED_VOCABULARY_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_CONTROLLED_VOCABULARY_REASONING:-medium}"
 
 requires_document: false
 required_params: []

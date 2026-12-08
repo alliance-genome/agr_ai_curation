@@ -817,7 +817,7 @@ export function useWorkshopDraft({
         allowedGroupIds: selectedTemplate?.allowed_group_ids || [],
         visibility: 'private',
         modelId: templateModelId,
-        modelReasoning: resolveReasoningSelection(modelOptions, templateModelId),
+        modelReasoning: resolveReasoningSelection(modelOptions, templateModelId, selectedTemplate?.model_reasoning),
         toolIds: selectedTemplate?.tool_ids || [],
         outputDraft: customExtractionTemplateId === parentAgentId
           || selectedTemplate?.output_contract?.output_mode === 'unprofiled_generic'

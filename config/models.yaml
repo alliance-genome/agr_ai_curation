@@ -8,7 +8,7 @@ models:
     max_input_tokens: 922000
     max_output_tokens: 128000
     description: Used by Agent Studio AI Chat. Available for document extraction by explicit selection.
-    guidance: Agent Studio AI Chat uses Astra with medium reasoning. Routing, output, extraction and validation agents use Sol by default; Astra is available for extraction agents by explicit selection.
+    guidance: Agent Studio AI Chat uses Astra with medium reasoning. Extraction, routing, output, and Agent Studio custom agents use Sol by default; built-in validation agents use Terra; Astra is available for extraction agents by explicit selection.
     default: false
     curator_visible: true
     supports_reasoning: true
@@ -24,7 +24,7 @@ models:
     recommended_for:
       - Paper extraction when explicitly selected
     avoid_for:
-      - Routing, formatting, validation and database lookups, where Sol is the default
+      - Routing, formatting, validation and database lookups, where Sol or Terra is the default
 
   - model_id: gpt-6.2-sol
     name: GPT-6.2 Sol
@@ -34,8 +34,8 @@ models:
     context_window_tokens: 1050000
     max_input_tokens: 922000
     max_output_tokens: 128000
-    description: Default reasoning model for document extraction, validation, routing, output, and curation.
-    guidance: Default for new extraction agents, validation and utility agents, the supervisor, and output formatters. Start with medium reasoning for extraction; routing and output agents use low. Astra is available by explicit selection.
+    description: Default reasoning model for document extraction, custom agents, routing, output, and curation.
+    guidance: Default for new extraction agents, custom agents in Agent Studio, the supervisor, validation review, and output formatters. Start with medium reasoning for extraction; routing and output agents use low. Astra is available by explicit selection.
     default: true
     supports_reasoning: true
     supports_temperature: false
@@ -51,8 +51,35 @@ models:
       high: Deepest reasoning offered here. Use for hard ambiguity in extraction or validation, not routine DB lookups.
     recommended_for:
       - Document extraction and high-stakes interpretation where instruction fidelity matters
-      - Validation and database lookups after using search/read tools
+      - Custom validation and database lookups in Agent Studio
       - Complex evidence synthesis and conflict resolution
+
+  - model_id: gpt-6.1-terra
+    name: GPT-6.1 Terra
+    provider: openai
+    context_window_tokens: 1050000
+    max_input_tokens: 922000
+    max_output_tokens: 128000
+    description: Internal reasoning model for built-in validation and database lookup agents.
+    guidance: Default for built-in validation and database lookup agents (medium reasoning by default; high for complex multi-component validation). Hidden from Agent Studio custom agent selection.
+    default: false
+    curator_visible: false
+    supports_reasoning: true
+    supports_temperature: false
+    supports_tool_search: true
+    reasoning_options:
+      - low
+      - medium
+      - high
+    default_reasoning: medium
+    reasoning_descriptions:
+      low: Fastest Terra mode for simple lookups.
+      medium: Default for built-in validation and database lookup agents.
+      high: Deeper reasoning for complex multi-component validation.
+    recommended_for:
+      - Built-in validation and database lookup agents
+    avoid_for:
+      - Document extraction, routing, output formatting, and Agent Studio custom agents
 
   - model_id: deepseek/deepseek-v4-pro-0813
     name: DeepSeek V4 Pro 0813 (OpenRouter)

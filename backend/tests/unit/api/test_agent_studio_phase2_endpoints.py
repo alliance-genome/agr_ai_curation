@@ -203,6 +203,7 @@ def test_get_agent_templates_endpoint_returns_system_templates_and_canonical_gro
                     icon="🧬",
                     category="Validation",
                     model_id="gpt-4o",
+                    model_reasoning="high",
                     tool_ids=["agr_curation_query"],
                     output_schema_key=None,
                     allowed_group_ids=[],
@@ -221,6 +222,7 @@ def test_get_agent_templates_endpoint_returns_system_templates_and_canonical_gro
     assert len(response.templates) == 1
     assert response.templates[0].agent_id == "gene"
     assert response.templates[0].model_id == "gpt-4o"
+    assert response.templates[0].model_reasoning == "high"
     assert response.templates[0].allowed_group_ids == []
     assert [(group.group_id, group.name) for group in response.group_options] == [
         ("FB", "FlyBase"),

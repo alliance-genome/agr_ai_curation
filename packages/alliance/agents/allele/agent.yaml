@@ -121,9 +121,9 @@ structured_finalization:
 # MODEL CONFIGURATION
 # -----------------------------------------------------------------------------
 model_config:
-  model: "${AGENT_ALLELE_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_ALLELE_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_ALLELE_REASONING:-medium}"
 
 # -----------------------------------------------------------------------------
 # EXECUTION REQUIREMENTS

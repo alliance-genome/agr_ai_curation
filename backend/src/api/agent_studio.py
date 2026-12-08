@@ -599,6 +599,7 @@ async def get_agent_templates_endpoint(
                     icon=agent.icon or "🤖",
                     category=agent.category,
                     model_id=agent.model_id,
+                    model_reasoning=getattr(agent, "model_reasoning", None),
                     tool_ids=list(agent.tool_ids or []),
                     allowed_group_ids=list(agent.allowed_group_ids),
                     output_schema_key=agent.output_schema_key,

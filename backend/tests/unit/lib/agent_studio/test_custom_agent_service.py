@@ -1517,3 +1517,160 @@ def test_visible_agent_list_filters_private_nonmember_and_inactive(monkeypatch, 
         rows = service.list_custom_agents_visible_to_user(db, 1, template_source="gene")
         assert {row.id for row in rows} == expected
     engine.dispose()
+
+
+@pytest.mark.parametrize("system_clone", [False, True])
+@pytest.mark.parametrize("source_reasoning", ["medium", "high"])
+def test_builtin_validator_on_hidden_terra_clones_and_templates_to_catalog_default(
+    template_save, monkeypatch, system_clone, source_reasoning
+):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.config.models_loader import get_model, load_models
+
+    load_models(force_reload=True)
+    db, _base, _snapshots = template_save
+    validator_template = SimpleNamespace(
+        agent_key="experimental_condition_validation",
+        instructions="base system prompt",
+        model_id="gpt-6.1-terra",
+        model_temperature=0.1,
+        model_reasoning=source_reasoning,
+        tool_ids=["agr_curation_query"],
+        output_schema_key=None,
+        category="Validation",
+        allowed_group_ids=[],
+        visibility="system",
+        template_source=None,
+        name="Experimental Condition Validation Agent",
+        description="",
+        icon="🧪",
+        group_rules_enabled=False,
+        group_prompt_overrides={},
+    )
+    monkeypatch.setattr(service, "_resolve_system_template_agent", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_agent_by_key", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_model", get_model)
+
+    custom = (
+        service.clone_visible_agent_for_user(db, 7, "experimental_condition_validation", name="My Copy")
+        if system_clone
+        else service.create_custom_agent(
+            db=db,
+            user_id=7,
+            template_source="experimental_condition_validation",
+            name="My Copy",
+        )
+    )
+
+    assert custom.model_id == "gpt-6.2-sol"
+    assert custom.model_reasoning == source_reasoning
+
+
+def test_explicit_hidden_terra_selection_still_rejected_on_template_create(template_save, monkeypatch):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.config.models_loader import get_model, load_models
+
+    load_models(force_reload=True)
+    db, _base, _snapshots = template_save
+    monkeypatch.setattr(service, "get_model", get_model)
+
+    with pytest.raises(ValueError, match="Model is not selectable in Agent Workshop: gpt-6.1-terra"):
+        service.create_custom_agent(
+            db=db,
+            user_id=7,
+            template_source="gene_validation",
+            name="Explicit Hidden Model",
+            model_id="gpt-6.1-terra",
+        )
+
+
+def test_cloning_hidden_validator_clears_unsupported_reasoning_on_fallback(template_save, monkeypatch):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.config import models_loader
+
+    db, _base, _snapshots = template_save
+    validator_template = SimpleNamespace(
+        agent_key="experimental_condition_validation",
+        instructions="base system prompt",
+        model_id="gpt-6.1-terra",
+        model_temperature=0.1,
+        model_reasoning="high",
+        tool_ids=["agr_curation_query"],
+        output_schema_key=None,
+        category="Validation",
+        allowed_group_ids=[],
+        visibility="system",
+        template_source=None,
+        name="Experimental Condition Validation Agent",
+        description="",
+        icon="🧪",
+        group_rules_enabled=False,
+        group_prompt_overrides={},
+    )
+    fallback_model = SimpleNamespace(
+        model_id="fallback-no-reasoning",
+        provider="openai",
+        default=True,
+        curator_visible=True,
+        supports_reasoning=True,
+        reasoning_options=[],
+        default_reasoning=None,
+    )
+    hidden_model = SimpleNamespace(
+        model_id="gpt-6.1-terra",
+        provider="openai",
+        default=False,
+        curator_visible=False,
+        supports_reasoning=True,
+        reasoning_options=["low", "medium", "high"],
+        default_reasoning="medium",
+    )
+    catalog = {m.model_id: m for m in (fallback_model, hidden_model)}
+    monkeypatch.setattr(service, "_resolve_system_template_agent", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_agent_by_key", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_model", lambda model_id: catalog.get(model_id))
+    monkeypatch.setattr(models_loader, "get_default_model", lambda: fallback_model)
+    monkeypatch.setattr(models_loader, "is_model_selectable", lambda m: bool(m.curator_visible))
+    monkeypatch.setattr(models_loader, "resolve_model_id", lambda model_id: model_id)
+
+    custom = service.clone_visible_agent_for_user(
+        db, 7, "experimental_condition_validation", name="Cleared Reasoning Copy"
+    )
+
+    assert custom.model_id == "fallback-no-reasoning"
+    assert custom.model_reasoning is None
+
+
+def test_cloning_hidden_validator_fails_cleanly_when_default_provider_disabled(template_save, monkeypatch):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.config.models_loader import get_model, load_models
+
+    load_models(force_reload=True)
+    monkeypatch.setenv("LLM_DISABLED_PROVIDERS", "openai")
+    db, _base, _snapshots = template_save
+    validator_template = SimpleNamespace(
+        agent_key="experimental_condition_validation",
+        instructions="base system prompt",
+        model_id="gpt-6.1-terra",
+        model_temperature=0.1,
+        model_reasoning="high",
+        tool_ids=["agr_curation_query"],
+        output_schema_key=None,
+        category="Validation",
+        allowed_group_ids=[],
+        visibility="system",
+        template_source=None,
+        name="Experimental Condition Validation Agent",
+        description="",
+        icon="🧪",
+        group_rules_enabled=False,
+        group_prompt_overrides={},
+    )
+    monkeypatch.setattr(service, "_resolve_system_template_agent", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_agent_by_key", lambda *_a, **_k: validator_template)
+    monkeypatch.setattr(service, "get_model", get_model)
+
+    with pytest.raises(ValueError, match="disabled"):
+        service.clone_visible_agent_for_user(
+            db, 7, "experimental_condition_validation", name="Disabled OpenAI Copy"
+        )

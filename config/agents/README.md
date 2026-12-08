@@ -207,7 +207,7 @@ installs.
 | `supervisor_routing.description` | Yes | Tells the supervisor when to route to this agent |
 | `tools` | Yes | Tool IDs from the merged runtime tool registry |
 | `output_schema` | Yes | Pydantic class name from `schema.py` |
-| `model_config.model` | No | Registered LLM model (current validator default: `gpt-6.1-sol`) |
+| `model_config.model` | No | Registered LLM model (current built-in validator default: `gpt-6.1-terra`) |
 | `model_config.temperature` | No | Response randomness 0.0-1.0 (default: `0.1`) |
 | `model_config.reasoning` | No | Thinking effort: `disabled` / `low` / `medium` / `high` / `xhigh` |
 | `group_rules_enabled` | No | Load `group_rules/*.yaml` (default: `false`) |
@@ -258,7 +258,7 @@ Model configuration supports environment variable substitution:
 ```yaml
 # Database validation/lookup agent
 model_config:
-  model: "${AGENT_GENE_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_GENE_MODEL:-gpt-6.1-terra}"
   temperature: ${AGENT_GENE_TEMP:-0.1}
 ```
 

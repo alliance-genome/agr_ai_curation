@@ -175,13 +175,16 @@ def test_shipped_catalog_defaults_to_sol_and_retains_alternative_routes():
     assert [model["model_id"] for model in runtime_catalog] == [
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.1-terra",
         "deepseek/deepseek-v4-pro-0813",
         "google/gemini-3.7-flash",
         "qwen/qwen3.8-27b",
     ]
-    assert [model["default"] for model in runtime_catalog] == [False, True, False, False, False]
-    assert all(model["provider"] == "openrouter" for model in runtime_catalog[2:])
-    for model in runtime_catalog[:2]:
+    assert [model["default"] for model in runtime_catalog] == [False, True, False, False, False, False]
+    assert runtime_catalog[2]["provider"] == "openai"
+    assert runtime_catalog[2]["curator_visible"] is False
+    assert all(model["provider"] == "openrouter" for model in runtime_catalog[3:])
+    for model in runtime_catalog[:3]:
         assert model["reasoning_options"] == (
             ["low", "medium", "high", "xhigh"]
             if model["model_id"] == "gpt-6.2-astra"

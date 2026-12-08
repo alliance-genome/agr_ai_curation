@@ -123,9 +123,9 @@ structured_finalization:
       - component_validations[].resolved_values.taxon_id
 
 model_config:
-  model: "${AGENT_EXPERIMENTAL_CONDITION_MODEL:-gpt-6.1-sol}"
+  model: "${AGENT_EXPERIMENTAL_CONDITION_MODEL:-gpt-6.1-terra}"
   temperature: 0.1
-  reasoning: "medium"
+  reasoning: "${AGENT_EXPERIMENTAL_CONDITION_REASONING:-high}"
 
 requires_document: false
 required_params: []

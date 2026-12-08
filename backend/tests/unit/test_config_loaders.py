@@ -560,7 +560,7 @@ class TestErrorHandling:
 
         assert gene is not None
         # Should use the default from the gene agent.yaml.
-        assert gene.model_config.model == "gpt-6.1-sol"
+        assert gene.model_config.model == "gpt-6.1-terra"
 
     def test_force_reload_actually_reloads(self):
         """Test that force_reload=True actually reloads the definitions."""
