@@ -22,7 +22,7 @@ services:
       retries: 3
       start_period: 30s
     environment: &langfuse-worker-env
-      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:${LANGFUSE_HOST_PORT:-3000}}
+      NEXTAUTH_URL: "http://localhost:${LANGFUSE_HOST_PORT:-3000}"
       DATABASE_URL: ${LANGFUSE_LOCAL_DATABASE_URL:-${LANGFUSE_DATABASE_URL:-postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/postgres}}
       SALT: ${LANGFUSE_LOCAL_SALT:-${SALT:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}}
       ENCRYPTION_KEY: ${LANGFUSE_LOCAL_ENCRYPTION_KEY:-${ENCRYPTION_KEY:-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc}}
