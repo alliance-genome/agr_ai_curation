@@ -173,6 +173,71 @@ def file_limits(monkeypatch):
     ))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_phases,reporter_fails", [
+    pytest.param([], False, id="both-writes-succeed"),
+    pytest.param(["mark_file_failed"], False, id="file-write-fails"),
+    pytest.param(["sync_sql_document_status"], False, id="paper-write-fails"),
+    pytest.param(["mark_file_failed", "sync_sql_document_status"], True, id="both-writes-and-reporter-fail"),
+])
+async def test_indexing_error_survives_reconciliation(
+    monkeypatch, tmp_path, file_limits, caplog, failed_phases, reporter_fails,
+):
+    from src.lib.observability import runtime
+
+    document_id, file_id = uuid4(), uuid4()
+    curator = BenchmarkCuratorContext(
+        subject="synthetic-curator", auth_provider="oidc", db_user_id=42, active_groups=(),
+    )
+    content = json.dumps(_bundle_payload()).encode()
+    indexing_error = RuntimeError("synthetic indexing failure")
+    sql_text = "UPDATE private_table SET credential='synthetic-secret'"
+    reporter_text = "synthetic reporter credential"
+    mark_failed = MagicMock(
+        side_effect=ValueError(sql_text) if "mark_file_failed" in failed_phases else None,
+    )
+    sync_status = AsyncMock(side_effect=[
+        None, ValueError(sql_text) if "sync_sql_document_status" in failed_phases else None,
+    ])
+    report = MagicMock(side_effect=RuntimeError(reporter_text) if reporter_fails else None)
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+    monkeypatch.setattr(preparation, "get_pdf_storage_path", lambda: str(tmp_path))
+    monkeypatch.setattr(preparation, "_check_preparation_owner", MagicMock())
+    monkeypatch.setattr(preparation, "_insert_document", MagicMock(return_value=file_id))
+    monkeypatch.setattr(preparation, "create_document", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(preparation, "index_owned_document_elements", AsyncMock(side_effect=indexing_error))
+    monkeypatch.setattr(preparation, "mark_file_failed", mark_failed)
+    monkeypatch.setattr(preparation, "_sync_sql_document_status", sync_status)
+
+    with pytest.raises(RuntimeError) as caught:
+        await preparation.prepare_frozen_document(
+            document_id=document_id, content=content, content_type=preparation.BUNDLE_MEDIA_TYPE,
+            snapshot_digest=f"sha256:{hashlib.sha256(content).hexdigest()}",
+            curator=curator, weaviate_client=object(), stage_checkpoint=AsyncMock(),
+        )
+
+    assert caught.value is indexing_error
+    mark_failed.assert_called_once_with(file_id, error_message="Frozen benchmark preparation failed")
+    sync_status.assert_awaited_with(
+        str(document_id), user_id=curator.subject, owner_user_id=curator.db_user_id,
+        status="failed", error_message="Frozen benchmark preparation failed",
+    )
+    assert [call.kwargs["tags"]["phase"] for call in report.call_args_list] == failed_phases
+    for call in report.call_args_list:
+        (error,) = call.args
+        assert error.__traceback__ is not None
+        assert error.__context__ is error.__cause__ is None
+        assert call.kwargs["include_request"] is False
+    for sensitive in ("UPDATE private_table", "synthetic-secret", curator.subject, str(document_id)):
+        assert sensitive not in repr(report.call_args_list)
+        assert sensitive not in caplog.text
+    assert reporter_text not in caplog.text
+    if reporter_fails:
+        warnings = [record for record in caplog.records if record.name == preparation.__name__]
+        assert len(warnings) == len(failed_phases)
+        assert all(record.sentry_skip_event and record.exc_info is None for record in warnings)
+
+
 @pytest.mark.parametrize("text,changes,reason", [
     ("x" * 101, {}, "too_large"),
     ("bad\x02text", {}, "invalid_text"),

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -29,10 +30,12 @@ from src.lib.benchmarks.document_inputs import (
 )
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
 from src.lib.benchmarks.models import FrozenStrictModel
+from src.lib.benchmarks.observability import sanitized_benchmark_error
 from src.lib.document_files.service import element_text_bytes, mark_file_failed, mark_file_ready
 from src.lib.document_sources.file_assessment import FileCheckLimits, FileProfile, assess_converted_file
 from src.lib.document_sources.file_listing import current_file_check_limits
 from src.lib.document_sources.file_reasons import FileReason
+from src.lib.observability import runtime
 from src.lib.openai_agents.config import get_document_max_files_per_paper, get_document_paper_max_text_bytes
 from src.lib.document_sources.ingestion import (
     _sync_sql_document_status,
@@ -60,6 +63,9 @@ from src.models.sql.user import User
 from src.models.strategy import ChunkingStrategy
 from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
+
+
+logger = logging.getLogger(__name__)
 
 
 class PreparedBenchmarkFile(BundleFileMetadata):
@@ -393,14 +399,36 @@ async def prepare_frozen_document(
         # Keep partial state at the already-recorded document identity for
         # explicit cleanup; never silently repeat paid preparation calls.
         if file_id is not None:
-            await asyncio.to_thread(
-                mark_file_failed, file_id, error_message="Frozen benchmark preparation failed",
+            try:
+                await asyncio.to_thread(
+                    mark_file_failed, file_id, error_message="Frozen benchmark preparation failed",
+                )
+            except Exception as exc:
+                _report_reconciliation_failure("mark_file_failed", type(exc).__name__)
+        try:
+            await _sync_sql_document_status(
+                str(document_id), user_id=curator.subject, owner_user_id=curator.db_user_id,
+                status="failed", error_message="Frozen benchmark preparation failed",
             )
-        await _sync_sql_document_status(
-            str(document_id), user_id=curator.subject, owner_user_id=curator.db_user_id,
-            status="failed", error_message="Frozen benchmark preparation failed",
-        )
+        except Exception as exc:
+            _report_reconciliation_failure("sync_sql_document_status", type(exc).__name__)
         raise
+
+
+def _report_reconciliation_failure(phase: str, error_type: str) -> None:
+    try:
+        runtime.report_runtime_exception(
+            sanitized_benchmark_error(phase, error_type),
+            component="benchmark_document_preparation",
+            operation="reconcile_failed_preparation",
+            tags={"phase": phase},
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Could not report benchmark preparation reconciliation failure for %s", phase,
+            extra={"sentry_skip_event": True},
+        )
 
 
 def _write_manifest(path: Path, content: bytes) -> None:
