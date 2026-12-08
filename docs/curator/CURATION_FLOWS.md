@@ -207,7 +207,7 @@ Saved flow steps retain their selected agent revisions. Saving a new version in 
 
 **An updated agent did not change my flow.** The flow still uses its saved revision. Review and update the selected revision explicitly.
 
-For an unexpected run result, use the response's **three-dot menu (⋮)** to send feedback or **Open in Agent Studio**. Include the expected result and a specific example from the paper.
+For an unexpected run result, use the response's inline footer buttons (**Feedback**, **Agent Studio**, or **Debug ID** to copy the trace ID). Include the expected result and a specific example from the paper.
 
 
 ## Keep your usual flows beside chat

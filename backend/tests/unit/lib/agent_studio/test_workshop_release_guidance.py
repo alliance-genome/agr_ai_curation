@@ -302,7 +302,7 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         '"Retry with ABC"',
         '"Upload locally only"',
         "later background conversion failures are reported on the job in the PDF Jobs panel",
-        "Manually uploaded PDFs still cannot pull existing supplements from ABC, even after linking to an ABC reference",
+        "Both ABC-imported papers and curator-linked uploaded PDFs can pull supplements from ABC in View Details -> Files",
         "guarded direct submission to ABC where supported",
         '"Delete this paper?"',
         "Reading scope, batches, and benchmarks",
@@ -323,7 +323,7 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         "determined it by bookkeeping",
         "DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES",
         "Documents -> Library -> View Details -> Source",
-        "Unlink appears only after a curator-created link exists.",
+        "Unlink appears only after a curator-created link exists, removes only the link",
         "get_trace_summary reports reading_scope and selected_file_ids alongside files_read",
         'inspect_saved_studio_resource(action="recent_batches")',
         'inspect_saved_studio_resource(action="batch", batch_id=...)',
@@ -425,3 +425,102 @@ def test_v0120_studio_readiness_updates_cover_writers_stopped_review_and_documen
     trace_guide = _alliance_guide("trace_investigation")
     assert "`files_read`" in trace_guide
     assert "read studio guide topic `paper_files_and_supplements`" in trace_guide
+
+
+def test_v0140_studio_readiness_updates_cover_supplements_batch_handoff_models_and_docs():
+    template = (ROOT / "packages/alliance/config/agent_studio_system_prompt.md").read_text(encoding="utf-8")
+    assert "batch Review & Curate handoff" in template
+    paper_files = _alliance_guide("paper_files_and_supplements")
+    assert "Manually uploaded PDFs still cannot pull existing supplements from ABC" not in paper_files
+    for phrase in (
+        "showing file sizes when ABC reports them",
+        "tick the converted supplements",
+        "Multi-sheet spreadsheets are checked sheet by sheet",
+        "omitted-sheets warning naming skipped worksheets and reasons",
+        "readable one by one as soon as it finishes converting",
+        '"Paused — open AI Curation to continue"',
+        "automatically resumes read-only checks without re-requesting conversion",
+        "Retry / Add in Library",
+        "Both ABC-imported papers and curator-linked uploaded PDFs can pull supplements from ABC",
+        "warn which files are not ready yet and have not been read",
+        '"Also send to Review & Curate"',
+        '"Included in flow"',
+        '"Send to Review & Curate"',
+        '"Open in Review & Curate"',
+        '"Open Review & Curate Queue (N) ->"',
+        "?flow_run_id=<batch_id>",
+        "warns if ABC supplements are attached",
+        "send_to_curation (the separate batch-setup opt-in flag; the setup UI leaves this false when the flow already includes a Curation Handoff step)",
+        "successful preparation or reuse clears curation_handoff; always report a recorded curation_handoff failure even when review_session_ids remain",
+        "pending, skipped, or failed curation_handoff status/reason/error_code",
+    ):
+        assert phrase in paper_files
+
+    model_selection = _alliance_guide("model_selection")
+    for phrase in (
+        "gpt-6.1-terra",
+        "medium reasoning by default and high for Experimental Condition Validation",
+        "hidden from Agent Studio custom agent selection",
+        "gpt-6.2-sol",
+        "preserving supported template reasoning",
+        "explicit selection of gpt-6.1-terra on a custom agent is rejected",
+    ):
+        assert phrase in model_selection
+
+    domain_workflows = _alliance_guide("domain_workflows")
+    assert "keep uncertain or unexpected ABC write acknowledgments pending without silent replay" in domain_workflows
+    assert "ABC has no read-only receipt lookup" in domain_workflows
+
+    flow_design = _alliance_guide("flow_design")
+    assert "unprofiled General PDF extraction has no fields in Choose output fields and never offers Review status" in flow_design
+    assert "save" in flow_design and "Custom Output Structure in Agent Workshop" in flow_design
+
+    available_agents_doc = (ROOT / "docs/curator/AVAILABLE_AGENTS.md").read_text(encoding="utf-8")
+    assert "Nothing is written to ABC directly" not in available_agents_doc
+    assert "direct ABC submission is planned for `v0.14.0`" not in available_agents_doc
+    assert "header **Submit** button" in available_agents_doc
+    assert "Positive" in available_agents_doc and "Negative" in available_agents_doc
+
+    batch_doc = (ROOT / "docs/curator/BATCH_PROCESSING.md").read_text(encoding="utf-8")
+    for phrase in (
+        "**Also send to Review & Curate**",
+        "**Included in flow**",
+        "**Send to Review & Curate (N)**",
+        "**Open in Review & Curate →**",
+        "**Open in Review & Curate** when multiple sessions are ready",
+        "**Open Review & Curate Queue (N) →**",
+        "**Batch:** filter chip",
+        "**three-dot menu (⋮)**",
+    ):
+        assert phrase in batch_doc
+
+    for rel_path in (
+        "docs/curator/AGENT_STUDIO.md",
+        "docs/curator/CURATION_FLOWS.md",
+        "docs/curator/BEST_PRACTICES.md",
+        "docs/curator/README.md",
+    ):
+        doc_text = (ROOT / rel_path).read_text(encoding="utf-8")
+        assert "response's **three-dot menu (⋮)**" not in doc_text
+        assert "**Feedback**" in doc_text
+        assert "**Agent Studio**" in doc_text
+        assert "**Debug ID**" in doc_text
+
+    getting_started_doc = (ROOT / "docs/curator/GETTING_STARTED.md").read_text(encoding="utf-8")
+    for phrase in (
+        "showing file sizes when ABC reports them",
+        "checked sheet by sheet",
+        "omitted-sheets warning",
+        "**Ready in Curation Review**",
+        "**Open in Curation Review**",
+        "**Open Curation Queue**",
+        "**Prepare for Curation**",
+        "previews eligible extraction findings across the current chat session",
+    ):
+        assert phrase in getting_started_doc
+
+    audit_doc = (ROOT / "docs/developer/agent-studio/CHAT_CAPABILITY_AUDIT.md").read_text(encoding="utf-8")
+    assert "resolves via `config/models.yaml` `replaces` to `gpt-6.2-astra`" in audit_doc
+    assert "## Release 0.14.0 updates" in audit_doc
+    assert "send_to_curation" in audit_doc
+    assert "curation_handoff" in audit_doc

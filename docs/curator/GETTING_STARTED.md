@@ -18,8 +18,9 @@ Papers in your **Library** can include supplemental files alongside the main pap
 ### Choose supplements when importing a paper
 
 1. Open **Documents → Add Literature**, enter your identifiers under **Identifiers**, and click **Resolve**.
-2. On a resolved paper, click **Choose supplements** to see its files. The main paper is always included; tick any supplemental files you want to import with it.
+2. On a resolved paper, click **Choose supplements** to see its files (showing file sizes when ABC reports them). The main paper is always included; tick any supplemental files you want to import with it.
    - Supplements already converted by your configured literature source are ready to add right away.
+   - Multi-sheet spreadsheets are checked sheet by sheet: if at least one worksheet passes while others are skipped, the workbook stays selectable as one file and displays an omitted-sheets warning naming the skipped sheets and reasons in Add Literature, Library Files, Document Viewer, and upload confirmation.
    - When an import can request conversion, you may also tick unconverted supplements. The import asks your literature source to convert them in the background while the main paper becomes usable right away. Each chosen supplement becomes readable on its own as soon as it finishes converting instead of waiting for every other supplement to finish first; if a supplement fails or times out, the main paper and any supplements that already finished stay ready, and **PDF Jobs** explains why the remaining file was not added.
    - While any chosen or uploaded supplements are still converting, paused, or being added, **Chat** (the **Reading** menu), **Curation Flows**, **Batch**, and **Prepare for Curation** / the review workspace warn you which files are not ready yet and have not been read.
    - Files that cannot be added (such as unsupported file types, large data files, or text that did not pass readability checks) explain why without a checkbox.
@@ -33,7 +34,7 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 ### Add converted supplements later from the Library
 
 1. Open **Documents → Library**. The **Source & Files** column shows each paper's source, link state, and how many ready files it holds.
-2. Click **View Details** on a paper to open its details dialog. The **Files** section lists files already in the paper along with other files available from your configured literature source.
+2. Click **View Details** on a paper to open its details dialog. The **Files** section lists files already in the paper along with other files available from your configured literature source, showing file sizes when ABC reports them.
 3. Tick any converted or unconverted supplements you want to include and click **Add 1 file** (or **Add {n} files**).
    - Ready supplements are added right away; unconverted supplements request conversion in the background when supported and become readable one by one as each finishes. Use **Refresh details** in the dialog header to check for newly available source files later.
    - Adding supplements from your literature source applies to papers imported from or linked to that source (your uploaded PDF stays private in AI Curation as the main paper and is never pushed to your literature source; for unlinked uploaded PDFs, link the paper under **Source** or use **Upload file** below). Adding or removing is paused while an import or add job is active on the paper (you can click **Cancel** on a paused wait to free the paper immediately).
@@ -101,7 +102,7 @@ You can ask AI Chat to guide you and propose changes throughout. **Apply** chang
 
 ## Run and review a flow
 
-Open a paper in the main chat, find your saved flow under **Tools**, and choose **Run**. Review the extracted records, evidence, and validation findings. Download files from the output cards if your flow has a file formatter.
+Open a paper in the main chat, find your saved flow under **Tools**, and choose **Run**. Review the extracted records, evidence, and validation findings. Download files from the output cards if your flow has a file formatter. When a flow includes a **Curation Handoff** step and prepares at least one review session, chat shows an inline **Ready in Curation Review** card with **Open in Curation Review** (single session) or **Open Curation Queue** (multiple sessions). Separately, **Prepare for Curation** in the chat header previews eligible extraction findings across the current chat session—including completed flow results—for confirmation before creating review sessions.
 
 Start with one paper before [running a batch](BATCH_PROCESSING.md). A successful run or a recognized identifier still needs curator review; custom records and ordinary CSV exports are not automatically ready for Alliance submission.
 

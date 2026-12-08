@@ -83,7 +83,7 @@ Successful Flow and Workshop proposal Apply schedules one Chat follow-up after t
 Workshop Start now promotes Custom data extraction. It selects an available template declaring unprofiled generic output, retains its tools/model settings, initializes a fresh profile-bound structure, and opens the item-type wizard. Help distinguishes custom records from standard Alliance structures. Support labels use installed extraction metadata and model/object/schema definition states; an active domain pack alone does not establish readiness.
 
 AI Chat uses its own registered model selection: `AGENT_STUDIO_OPENAI_MODEL`
-(default `gpt-6-astra`) and `AGENT_STUDIO_REASONING_EFFORT` (default `medium`).
+(default `gpt-6-astra`, which resolves via `config/models.yaml` `replaces` to `gpt-6.2-astra`) and `AGENT_STUDIO_REASONING_EFFORT` (default `medium`).
 Backend restart applies changes. The shared extraction/routing default stays
 independent. Astra uses Responses tool calling and catalog capability metadata
 that disables temperature; unsupported reasoning levels fail configuration.
@@ -169,3 +169,12 @@ or notification bodies.
 - **`get_tool_calls_summary` narrowing filters and pool wait timing:** Added optional `tool_name`, `agent`, and `status` (`failed`, `rejected`, `failed_or_rejected`, `error`, `completed`) filters with strict argument validation and worker-pool wait timing in summaries.
 - **`get_chat_conversation` reading selection metadata:** Included reconciled active Reading selection fields (`reading_customized`, `reading_document_id`, `reading_file_ids`) and excluded hidden `reading_changed` and `application-event` rows alongside compaction rows.
 - **Configurable Curation window layout (`curation_layout`):** Added `curation_handoffs` topology inspection in `get_current_flow_topology`, extended `get_current_flow_projection_plan` (`complete_plan` and `source_fields`) with `curation_layout` and per-field eligibility metadata (`curation_column_eligible`, `curation_rule_eligible`, `curation_locked`, `enum_values`, `curation_layout_supported`), added `update_step.curation_layout` authoring in `propose_flow_draft_update`, and published the `curation_handoff_layout` output contract record in `search_studio_capabilities`.
+
+## Release 0.14.0 updates
+
+- **Stable prompt instructions across tab switches:** Moved per-tab, current-draft, and user-identity context from the top-level system prompt into latest-turn developer context via `StablePromptAgent` so OpenAI prompt caching stays warm across Studio tab switches.
+- **Fail-closed `ToolPolicy` authorization:** Studio callable tools (tool discovery, invocation, agent binding resolution, and forced direct `submit_prompt_suggestion` / `refresh_workshop_prompt` paths) now deny any tool lacking a current `ToolPolicy` row; all registered Studio tools are backfilled via migration and `tool_policy_defaults.yaml`.
+- **Pinned custom-validator tool-access verification:** `inspect_workshop_profile(action="validator_options")` verifies `authorized_revision_tool_ids` and `forbidden_tools_on_validator` for each pinned custom validator revision, marking ineligible revisions `available=False` with `unavailable_reason="Validator tools are unavailable"`, while preserving packaged binding IDs containing `--custom--`.
+- **Strict `search_traces` ISO 8601 timestamp validation:** TraceReview validates `from_timestamp` and `to_timestamp` strictly as ISO 8601 (`HTTP 400`), separating invalid timestamps from Langfuse `502`/`503` outages.
+- **Hidden built-in validator model (`gpt-6.1-terra`) and clone/template fallback:** Built-in validation and lookup agents run on `gpt-6.1-terra` (`curator_visible: false`, `medium` default and `high` for `experimental_condition_validation`); cloning or starting a Workshop draft from a built-in validator maps it to the curator-selectable default (`gpt-6.2-sol`) while preserving supported template reasoning, and explicit selection of `gpt-6.1-terra` on a custom agent is rejected.
+- **`inspect_saved_studio_resource` batch curation-handoff fields:** Surfaced `send_to_curation` on `recent_batches` and `batch` summaries and sanitized `curation_handoff` (`status`, `reason`, `error_code` extracted safely from `BatchDocument.review_details`) on per-paper `batch` rows so Studio can diagnose Batch → Review & Curate opt-in and skip/failure outcomes.

@@ -519,8 +519,11 @@ def test_tool_description_and_prompt_direct_assistant_to_recorded_run_reasons():
     assert "batch_id" in INSPECT_SAVED_STUDIO_RESOURCE_TOOL["input_schema"]["properties"]
     assert "cursor" in INSPECT_SAVED_STUDIO_RESOURCE_TOOL["input_schema"]["properties"]
     assert "recent_batches" in description
+    assert "send_to_curation" in description
     assert "skip_reason" in description
     assert "files_read" in description
+    assert "review_session_ids" in description
+    assert "curation_handoff" in description
     source = Path(prompt_builder.__file__).read_text(encoding="utf-8")
     assert "recent_flow_runs" in source
     assert "Run ID" in source
@@ -540,6 +543,7 @@ def _batch_row(
     completed_documents=1,
     failed_documents=0,
     skipped_documents=1,
+    send_to_curation=False,
     minute=20,
 ):
     return SimpleNamespace(
@@ -554,6 +558,7 @@ def _batch_row(
         review_pending_documents=0,
         review_exhausted_documents=0,
         interrupted_documents=0,
+        send_to_curation=send_to_curation,
         created_at=datetime(2026, 12, 1, 10, minute, 0, tzinfo=timezone.utc),
         started_at=datetime(2026, 12, 1, 10, minute, 5, tzinfo=timezone.utc),
         completed_at=datetime(2026, 12, 1, 10, minute, 45, tzinfo=timezone.utc),
@@ -574,6 +579,7 @@ def _batch_doc_row(
     output_status="complete",
     result_files=None,
     review_session_ids=None,
+    review_details=None,
     processing_time_ms=1200,
 ):
     return SimpleNamespace(
@@ -591,6 +597,7 @@ def _batch_doc_row(
         output_status=output_status,
         result_files=result_files,
         review_session_ids=review_session_ids,
+        review_details=review_details,
         processing_time_ms=processing_time_ms,
         processed_at=datetime(2026, 12, 1, 10, 20, 40, tzinfo=timezone.utc),
     )
@@ -1051,3 +1058,142 @@ async def test_batch_actions_dispatch_through_tool_handler_readonly(monkeypatch)
     )
     assert res_invalid["success"] is False
     assert "error" in res_invalid
+
+
+def test_batch_inspection_exposes_send_to_curation_and_sanitized_curation_handoff(monkeypatch):
+    monkeypatch.setattr(inspection, "get_tool_page_default_limit", lambda: 10)
+    monkeypatch.setattr(inspection, "get_tool_page_max_limit", lambda: 20)
+    monkeypatch.setenv("AGENT_STUDIO_FLOW_RUN_FAILURE_REASON_MAX_CHARS", "80")
+
+    b_enabled = _batch_row(minute=30, send_to_curation=True)
+    b_disabled = _batch_row(minute=20, send_to_curation=False)
+    db = MagicMock()
+    db.execute.return_value.all.return_value = [b_enabled, b_disabled]
+
+    recent = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=[],
+        request=inspection.SavedResourceInspection(action="recent_batches"),
+    )
+    assert [item["send_to_curation"] for item in recent["batches"]] == [True, False]
+    recent_sql = str(db.execute.call_args.args[0].compile())
+    assert "batches.send_to_curation" in recent_sql
+
+    docs = [
+        _batch_doc_row(
+            position=0,
+            status="completed",
+            review_details={
+                "curation_handoff": {
+                    "status": "skipped",
+                    "reason": "No extracted records available for Review & Curate",
+                    "unexpected_secret": "should-not-leak",
+                },
+                "other_internal_blob": {"token": "private-token"},
+            },
+        ),
+        _batch_doc_row(
+            position=1,
+            status="completed",
+            review_details={
+                "curation_handoff": {
+                    "status": "failed",
+                    "reason": "Failed reading '/app/data/secret.pdf': " + ("R" * 100),
+                    "error_code": "result_quotes_removed_file",
+                    "extra_payload": "/secret/path",
+                },
+            },
+        ),
+        _batch_doc_row(
+            position=2,
+            status="completed",
+            review_details={"curation_handoff": {"status": "pending"}},
+        ),
+        _batch_doc_row(
+            position=3,
+            status="completed",
+            review_details={
+                "curation_handoff": {
+                    "status": "/private/status.log",
+                    "error_code": "/private/code.log",
+                }
+            },
+        ),
+        _batch_doc_row(
+            position=4,
+            status="completed",
+            review_details=None,
+        ),
+        _batch_doc_row(
+            position=5,
+            status="completed",
+            review_details={"other_key": "ignored"},
+        ),
+        _batch_doc_row(
+            position=6,
+            status="completed",
+            review_details="not-a-dict",
+        ),
+        _batch_doc_row(
+            position=7,
+            status="completed",
+            review_details={"curation_handoff": "not-a-dict"},
+        ),
+        _batch_doc_row(
+            position=8,
+            status="completed",
+            review_details={"curation_handoff": {}},
+        ),
+        _batch_doc_row(
+            position=9,
+            status="completed",
+            review_details={
+                "curation_handoff": {
+                    "status": 123,
+                    "reason": "   ",
+                    "error_code": None,
+                    "unexpected": "secret",
+                }
+            },
+        ),
+    ]
+
+    batch_result = MagicMock()
+    batch_result.one_or_none.return_value = b_enabled
+    docs_result = MagicMock()
+    docs_result.all.return_value = docs
+    db.execute.side_effect = [batch_result, docs_result]
+
+    detail = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=[],
+        request=inspection.SavedResourceInspection(action="batch", batch_id=str(b_enabled.id)),
+    )
+    assert detail["send_to_curation"] is True
+    docs_sql = str(db.execute.call_args_list[-1].args[0].compile())
+    assert "batch_documents.review_details" in docs_sql
+
+    assert detail["documents"][0]["curation_handoff"] == {
+        "status": "skipped",
+        "reason": "No extracted records available for Review & Curate",
+    }
+    assert detail["documents"][1]["curation_handoff"] == {
+        "status": "failed",
+        "reason": ("Failed reading '[redacted path]': " + ("R" * 100))[:80] + "... [truncated]",
+        "error_code": "result_quotes_removed_file",
+    }
+    assert detail["documents"][2]["curation_handoff"] == {"status": "pending"}
+    for idx in range(3, 10):
+        assert detail["documents"][idx]["curation_handoff"] is None
+
+    serialized = json.dumps(detail)
+    assert "unexpected_secret" not in serialized
+    assert "other_internal_blob" not in serialized
+    assert "private-token" not in serialized
+    assert "extra_payload" not in serialized
+    assert "/app/data/secret.pdf" not in serialized
+    assert "/secret/path" not in serialized
+    assert "/private/status.log" not in serialized
+    assert "/private/code.log" not in serialized
