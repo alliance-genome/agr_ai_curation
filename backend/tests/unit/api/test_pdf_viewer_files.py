@@ -323,6 +323,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "content_url": _content_url(MAIN_ID),
                 "download_url": f"/api{_download_url(MAIN_ID)}",
                 "text_url": None,
+                "sheet_summary": None,
             },
             {
                 "file_id": str(TEXT_ID),
@@ -335,6 +336,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "content_url": None,
                 "download_url": f"/api{_download_url(TEXT_ID)}",
                 "text_url": _text_url(TEXT_ID),
+                "sheet_summary": None,
             },
             {
                 "file_id": str(PDF_SUPPLEMENT_ID),
@@ -347,6 +349,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "content_url": _content_url(PDF_SUPPLEMENT_ID),
                 "download_url": f"/api{_download_url(PDF_SUPPLEMENT_ID)}",
                 "text_url": None,
+                "sheet_summary": None,
             },
             {
                 "file_id": str(PENDING_ID),
@@ -359,6 +362,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "content_url": None,
                 "download_url": None,
                 "text_url": None,
+                "sheet_summary": None,
             },
         ],
         "pending_supplements": [

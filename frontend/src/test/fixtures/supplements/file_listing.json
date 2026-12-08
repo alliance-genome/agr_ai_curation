@@ -27,7 +27,8 @@
         "reason": null,
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": null
+        "few_characters_count": null,
+        "sheet_summary": null
       }
     },
     {
@@ -49,7 +50,8 @@
         "reason": null,
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": 120
+        "few_characters_count": 120,
+        "sheet_summary": null
       }
     },
     {
@@ -71,7 +73,8 @@
         "reason": "table_cells_mismatch",
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": null
+        "few_characters_count": null,
+        "sheet_summary": null
       }
     },
     {
@@ -96,7 +99,8 @@
         "reason": null,
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": null
+        "few_characters_count": null,
+        "sheet_summary": null
       }
     },
     {
@@ -118,7 +122,8 @@
         "reason": null,
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": null
+        "few_characters_count": null,
+        "sheet_summary": null
       }
     },
     {
@@ -140,7 +145,8 @@
         "reason": null,
         "measured_value": null,
         "limit_value": null,
-        "few_characters_count": null
+        "few_characters_count": null,
+        "sheet_summary": null
       }
     }
   ]

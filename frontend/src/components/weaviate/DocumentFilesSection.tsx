@@ -78,6 +78,7 @@ import {
 
 import SupplementFilesList from './SupplementFilesList'
 import UploadSupplementDialog, { paperUploadOptionsQueryKey } from './UploadSupplementDialog'
+import { OmittedSheetsNote } from './OmittedSheetsNote'
 import {
   LIBRARY_ADD_TEXT,
   LIBRARY_DOWNLOAD_TEXT,
@@ -579,43 +580,45 @@ function PaperFileRow({
   const hasActions = downloadableMode !== null || showRemove
 
   return (
-    <Box component="li" sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 0.5 }}>
-      <Box
-        sx={{
-          display: 'flex',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          columnGap: 1,
-          rowGap: 0.5,
-          minWidth: 0,
-          flex: 1,
-        }}
-      >
-        <Typography
-          variant="body2"
-          noWrap
-          title={displayName}
+    <Box component="li" sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, py: 0.5 }}>
+      <Box sx={{ minWidth: 0, flex: 1 }}>
+        <Box
           sx={{
-            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            columnGap: 1,
+            rowGap: 0.5,
             minWidth: 0,
-            maxWidth: '100%',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
           }}
         >
-          {displayName}
-        </Typography>
-        <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 0.75 }}>
-          <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
-          <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
-          <Chip
-            size="small"
-            label={STATE_TEXT[file.status]}
-            color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
-            sx={{ flexShrink: 0 }}
-          />
+          <Typography
+            variant="body2"
+            noWrap
+            title={displayName}
+            sx={{
+              fontWeight: 600,
+              minWidth: 0,
+              maxWidth: '100%',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {displayName}
+          </Typography>
+          <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 0.75 }}>
+            <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
+            <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
+            <Chip
+              size="small"
+              label={STATE_TEXT[file.status]}
+              color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
+              sx={{ flexShrink: 0 }}
+            />
+          </Box>
         </Box>
+        <OmittedSheetsNote summary={file.sheet_summary} />
       </Box>
       {hasActions ? (
         <Box
@@ -774,6 +777,9 @@ function SourceFileRow({
   const fileName = file.display_name || UNNAMED_FILE_LABEL
   const observation = file.recognized ? file.last_provider_observation : null
   const fewCharacters = file.recognized ? file.check.few_characters_count : null
+  const omittedSheetSummary = file.recognized && file.check.status === 'passed'
+    ? file.check.sheet_summary
+    : null
   return (
     <Box component="li" sx={{ py: 0.5 }}>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -798,6 +804,7 @@ function SourceFileRow({
       {fewCharacters !== null ? (
         <Typography variant="body2" color="text.secondary">{fewCharactersNote(fewCharacters)}</Typography>
       ) : null}
+      <OmittedSheetsNote summary={omittedSheetSummary} />
       {observation ? (
         <Typography variant="body2" color="text.secondary">
           {OBSERVATION_TEXT[observation.code](provider, formatObservedDate(observation.observed_at))}

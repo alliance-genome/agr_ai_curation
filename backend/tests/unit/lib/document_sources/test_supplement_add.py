@@ -1167,7 +1167,7 @@ async def test_add_with_prebuilt_listing_sends_only_downloads_and_reuses_stored_
     assert outcomes["50"].reason_code is FileReason.FILE_NOT_TICKABLE
     assert outcomes["99"].reason_code is FileReason.FILE_NOT_IN_REFERENCE
     assert outcomes["10"].reason_code is FileReason.ALREADY_IN_PAPER
-    assert client.calls == [("download_referencefile", {"artifact_id": "21", "max_bytes": 1_000_000})]
+    assert client.calls == [("download_referencefile", {"artifact_id": "21", "max_bytes": 5_000_000})]
 
 
 @pytest.mark.asyncio

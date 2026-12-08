@@ -374,6 +374,14 @@ class DocumentSourceProvider(Protocol):
         """
         raise NotImplementedError
 
+    def converted_text_uses_per_worksheet_checks(self, original: SourceArtifact) -> bool:
+        """Whether this original's converted text is split into ``## `` worksheets checked individually.
+
+        When true the file checks allow a larger workbook download cap and assess each
+        worksheet independently, keeping passing sheets and recording omitted ones.
+        """
+        raise NotImplementedError
+
     def validate_markdown(self, markdown: str) -> Sequence[str]:
         """Validate provider-converted Markdown and return non-blocking warnings.
 

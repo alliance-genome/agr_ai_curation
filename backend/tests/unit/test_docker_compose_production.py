@@ -729,6 +729,27 @@ def test_compose_forwards_document_file_converted_text_cap():
     ] == expected
 
 
+def test_compose_forwards_document_spreadsheet_max_download_bytes():
+    dev_env = _list_environment(
+        _load_dev_compose()["services"]["backend"]["environment"]
+    )
+    production_env = _load_compose()["services"]["backend"]["environment"]
+    documented_default = _load_env_assignments(ENV_EXAMPLE_PATH)[
+        "DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES"
+    ]
+
+    assert documented_default == "5000000"
+    expected = f"${{DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES:-{documented_default}}}"
+    assert dev_env["DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES"] == expected
+    assert production_env["DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES"] == expected
+    assert _load_dev_compose()["services"]["benchmark_worker"]["environment"][
+        "DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES"
+    ] == expected
+    assert _load_compose()["services"]["benchmark_worker"]["environment"][
+        "DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES"
+    ] == expected
+
+
 @pytest.mark.parametrize(
     ("name", "default"),
     [
@@ -815,6 +836,7 @@ def test_compose_forwards_document_file_listing_settings(name, default):
     "EMBEDDING_TOKEN_SAFETY_MARGIN", "CONTENT_PREVIEW_CHARS",
     "DOCUMENT_MAX_FILES_PER_PAPER", "DOCUMENT_PAPER_MAX_TEXT_BYTES",
     "DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW", "DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES",
+    "DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES",
 ])
 def test_benchmark_worker_uses_same_file_check_settings_as_backend(name):
     dev = _load_dev_compose()["services"]

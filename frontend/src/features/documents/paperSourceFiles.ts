@@ -74,12 +74,27 @@ const FILE_ROLES = ['main', 'supplement'] as const
 const CATEGORIES = ['convertible', 'large_data_file', 'unsupported_type'] as const
 const FILE_STATUSES = ['ready', 'no_converted_text', 'large_data_file', 'type_not_supported'] as const
 
+export interface PaperSourceOmittedSheet {
+  index: number
+  name: string | null
+  reason: CheckReasonCode
+  measured_value: number | null
+  limit_value: number | null
+}
+
+export interface PaperSourceSheetSummary {
+  total_sheets: number
+  kept_sheets: number
+  omitted_sheets: PaperSourceOmittedSheet[]
+}
+
 export interface PaperSourceFileCheck {
   status: CheckStatus
   reason: CheckReasonCode | null
   measured_value: number | null
   limit_value: number | null
   few_characters_count: number | null
+  sheet_summary?: PaperSourceSheetSummary | null
 }
 
 /** A file is either tickable with no reason, or not tickable with one (checked when parsed). */
@@ -217,6 +232,55 @@ function count(value: unknown, field: string): number {
   return parsed
 }
 
+function parseOmittedSheet(value: unknown, totalSheets: number): PaperSourceOmittedSheet {
+  if (!isRecord(value)) {
+    throw new PaperSourceFilesContractError('An omitted sheet entry must be an object')
+  }
+  const index = count(value.index, 'check.sheet_summary.omitted_sheets.index')
+  if (index < 1 || index > totalSheets) {
+    throw new PaperSourceFilesContractError('An omitted sheet index must be between 1 and total_sheets')
+  }
+  return {
+    index,
+    name: stringOrNull(value.name ?? null, 'check.sheet_summary.omitted_sheets.name'),
+    reason: code(value.reason, CHECK_REASON_CODES, 'check.sheet_summary.omitted_sheets.reason'),
+    measured_value: countOrNull(
+      value.measured_value ?? null,
+      'check.sheet_summary.omitted_sheets.measured_value',
+    ),
+    limit_value: countOrNull(
+      value.limit_value ?? null,
+      'check.sheet_summary.omitted_sheets.limit_value',
+    ),
+  }
+}
+
+function parseSheetSummary(value: unknown): PaperSourceSheetSummary | null {
+  if (value === undefined || value === null) {
+    return null
+  }
+  if (!isRecord(value)) {
+    throw new PaperSourceFilesContractError('Listing field "check.sheet_summary" must be an object or null')
+  }
+  const totalSheets = count(value.total_sheets, 'check.sheet_summary.total_sheets')
+  if (totalSheets < 1) {
+    throw new PaperSourceFilesContractError('Listing field "check.sheet_summary.total_sheets" must be at least 1')
+  }
+  const keptSheets = count(value.kept_sheets, 'check.sheet_summary.kept_sheets')
+  if (!Array.isArray(value.omitted_sheets)) {
+    throw new PaperSourceFilesContractError('Listing field "check.sheet_summary.omitted_sheets" must be a list')
+  }
+  const omittedSheets = value.omitted_sheets.map((item) => parseOmittedSheet(item, totalSheets))
+  if (keptSheets + omittedSheets.length !== totalSheets) {
+    throw new PaperSourceFilesContractError('Sheet summary kept_sheets + omitted_sheets must equal total_sheets')
+  }
+  return {
+    total_sheets: totalSheets,
+    kept_sheets: keptSheets,
+    omitted_sheets: omittedSheets,
+  }
+}
+
 function parseCheck(value: unknown): PaperSourceFileCheck {
   if (!isRecord(value)) {
     throw new PaperSourceFilesContractError('A listed file must have its check')
@@ -227,6 +291,7 @@ function parseCheck(value: unknown): PaperSourceFileCheck {
     measured_value: countOrNull(value.measured_value, 'check.measured_value'),
     limit_value: countOrNull(value.limit_value, 'check.limit_value'),
     few_characters_count: countOrNull(value.few_characters_count, 'check.few_characters_count'),
+    sheet_summary: parseSheetSummary(value.sheet_summary),
   }
 }
 

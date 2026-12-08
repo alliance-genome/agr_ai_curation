@@ -2700,14 +2700,30 @@ def validate_document_main_converted_text_limit() -> None:
 
 
 def get_document_file_max_converted_text_bytes() -> int:
-    """Largest converted text, in downloaded bytes, read for one provider file.
+    """Largest converted text, in bytes, read for one non-spreadsheet file or one spreadsheet worksheet.
 
-    A download stops as soon as it passes this size, before the file is
-    parsed or held in memory beyond it.
+    For non-spreadsheet files, a download stops as soon as it passes this size,
+    before the file is parsed or held in memory beyond it. For spreadsheet
+    workbooks checked per worksheet, this caps each individual worksheet while
+    ``DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES`` caps the raw workbook download.
     """
     return max(
         1,
         _get_env_int_with_fallback("DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES", 1_000_000),
+    )
+
+
+def get_document_spreadsheet_max_download_bytes() -> int:
+    """Largest converted spreadsheet workbook text, in downloaded bytes, read for per-worksheet checks.
+
+    A download stops mid-stream as soon as it passes this size, before the
+    workbook is parsed or held in memory beyond it. Individual worksheets
+    within the workbook are still checked against
+    ``DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES``.
+    """
+    return max(
+        1,
+        _get_env_int_with_fallback("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", 5_000_000),
     )
 
 

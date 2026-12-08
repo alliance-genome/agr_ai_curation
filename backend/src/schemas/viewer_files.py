@@ -10,6 +10,35 @@ from pydantic import BaseModel, ConfigDict, Field
 _FILE_URL_PATTERN = r"^/api/pdf-viewer/documents/[0-9a-f-]+/files/[0-9a-f-]+/{route}$"
 
 
+class OmittedSheetRef(BaseModel):
+    """One worksheet omitted during per-worksheet structural checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = Field(ge=1, description="1-based worksheet index in the source workbook")
+    name: str | None = Field(default=None, description="Worksheet heading name when available")
+    reason: Literal[
+        "too_large",
+        "invalid_text",
+        "table_cells_mismatch",
+        "table_row_too_wide",
+        "table_stray_separator",
+        "title_count",
+    ]
+    measured_value: int | None = None
+    limit_value: int | None = None
+
+
+class SheetSummaryRef(BaseModel):
+    """Per-worksheet inclusion summary for a partly-imported spreadsheet supplement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_sheets: int = Field(ge=1)
+    kept_sheets: int = Field(ge=0)
+    omitted_sheets: list[OmittedSheetRef] = Field(default_factory=list)
+
+
 class ViewerFileRef(BaseModel):
     """One file of a paper as the viewer shows it, in tab order."""
 
@@ -36,6 +65,10 @@ class ViewerFileRef(BaseModel):
     text_url: str | None = Field(
         pattern=_FILE_URL_PATTERN.format(route="text"),
         description="The file's display blocks; only for a ready text file",
+    )
+    sheet_summary: SheetSummaryRef | None = Field(
+        default=None,
+        description="Per-worksheet summary when one or more worksheets were skipped during import",
     )
 
 

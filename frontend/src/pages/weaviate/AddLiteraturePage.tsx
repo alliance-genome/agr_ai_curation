@@ -86,6 +86,7 @@ import {
   sourceFileStatusText,
   unconvertedTickableSupplementText,
 } from '../../components/weaviate/paperFileReasonText';
+import { OmittedSheetsNote } from '../../components/weaviate/OmittedSheetsNote';
 import {
   cancelPdfJob,
   fetchDocumentSourceFiles,
@@ -448,6 +449,9 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
 
     const observation = file.recognized ? file.last_provider_observation : null;
     const fewCharacters = file.recognized ? file.check.few_characters_count : null;
+    const omittedSheetSummary = file.recognized && file.check.status === 'passed'
+      ? file.check.sheet_summary
+      : null;
 
     if (file.recognized && file.tickable) {
       const isSelected = Boolean(selectedByFileId?.[file.provider_file_id]);
@@ -486,6 +490,7 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
               {fewCharactersNote(fewCharacters)}
             </Typography>
           ) : null}
+          <OmittedSheetsNote summary={omittedSheetSummary} sx={{ pl: 4 }} />
           {observation ? (
             <Typography variant="body2" color="text.secondary" sx={{ pl: 4 }}>
               {OBSERVATION_TEXT[observation.code](displayProvider, formatObservedDate(observation.observed_at))}
@@ -508,6 +513,7 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
             {fewCharactersNote(fewCharacters)}
           </Typography>
         ) : null}
+        <OmittedSheetsNote summary={omittedSheetSummary} />
         {observation ? (
           <Typography variant="body2" color="text.secondary">
             {OBSERVATION_TEXT[observation.code](displayProvider, formatObservedDate(observation.observed_at))}

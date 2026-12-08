@@ -40,6 +40,7 @@ import {
   type SupplementUploadResponse,
 } from '@/services/weaviate';
 
+import { OmittedSheetsNote } from './OmittedSheetsNote';
 import {
   DEFAULT_PROVIDER_LABEL,
   LIBRARY_ADD_TEXT,
@@ -753,6 +754,11 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
                     ? ` Also saved to ${providerShortLabel}.`
                     : ''}
                 </Alert>
+                <OmittedSheetsNote
+                  summary={uploadResult.response.file?.sheet_summary}
+                  variant="banner"
+                  sx={{ mb: 0 }}
+                />
                 {formattedWarnings.length > 0 ? (
                   <Alert severity="warning">
                     <Stack spacing={0.5}>

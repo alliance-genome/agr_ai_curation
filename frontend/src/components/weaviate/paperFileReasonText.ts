@@ -174,6 +174,69 @@ export function fewCharactersNote(count: number): string {
   return `Little text: about ${count.toLocaleString('en-US')} characters`
 }
 
+/** Short curator-plain reason labels for individual omitted worksheets in a spreadsheet supplement. */
+export const OMITTED_SHEET_REASON_TEXT: Record<CheckReasonCode, string> = {
+  too_large: 'too large',
+  invalid_text: 'unreadable characters',
+  table_cells_mismatch: 'mismatched table columns',
+  table_row_too_wide: 'row too wide',
+  table_stray_separator: 'unsupported table layout',
+  title_count: 'unexpected heading structure',
+}
+
+export interface OmittedSheetDisplayItem {
+  index: number
+  name: string | null
+  reason: CheckReasonCode
+  measured_value: number | null
+  limit_value: number | null
+}
+
+export interface WorkbookSheetSummaryDisplay {
+  total_sheets: number
+  kept_sheets: number
+  omitted_sheets: readonly OmittedSheetDisplayItem[]
+}
+
+/**
+ * Compact one-line summary for a partly-included spreadsheet workbook, e.g.
+ * `"1 of 5 sheets skipped (row too wide)"`. Returns null when no sheets were skipped.
+ */
+export function omittedSheetsSummaryNote(summary: WorkbookSheetSummaryDisplay | null | undefined): string | null {
+  if (!summary || summary.omitted_sheets.length === 0) {
+    return null
+  }
+  const omittedCount = summary.omitted_sheets.length
+  const sheetWord = summary.total_sheets === 1 ? 'sheet' : 'sheets'
+  const uniqueReasons = Array.from(
+    new Set(summary.omitted_sheets.map((sheet) => OMITTED_SHEET_REASON_TEXT[sheet.reason])),
+  )
+  return `${omittedCount.toLocaleString('en-US')} of ${summary.total_sheets.toLocaleString('en-US')} ${sheetWord} skipped (${uniqueReasons.join(', ')})`
+}
+
+/**
+ * Single omitted-sheet detail line, e.g.
+ * `"Sheet 3 of 5 (Raw_Counts) not included: row too wide"`.
+ */
+export function omittedSheetDetailLine(sheet: OmittedSheetDisplayItem, totalSheets: number): string {
+  const trimmedName = typeof sheet.name === 'string' ? sheet.name.trim() : ''
+  const namePart = trimmedName.length > 0 ? ` (${trimmedName})` : ''
+  return `Sheet ${sheet.index.toLocaleString('en-US')} of ${totalSheets.toLocaleString('en-US')}${namePart} not included: ${OMITTED_SHEET_REASON_TEXT[sheet.reason]}`
+}
+
+/**
+ * Banner heading for a partly-included spreadsheet workbook (viewer & upload confirmation), e.g.
+ * `"4 of 5 sheets included — 1 of 5 sheets skipped (row too wide)"`.
+ */
+export function viewerOmittedSheetsHeading(summary: WorkbookSheetSummaryDisplay | null | undefined): string | null {
+  const skippedNote = omittedSheetsSummaryNote(summary)
+  if (!summary || skippedNote === null) {
+    return null
+  }
+  const totalWord = summary.total_sheets === 1 ? 'sheet' : 'sheets'
+  return `${summary.kept_sheets.toLocaleString('en-US')} of ${summary.total_sheets.toLocaleString('en-US')} ${totalWord} included — ${skippedNote}`
+}
+
 /** Files of the paper in the provider that the curator cannot open: counted, never named (Card 8). */
 export function notShownText(count: number, provider: string): string {
   return count === 1

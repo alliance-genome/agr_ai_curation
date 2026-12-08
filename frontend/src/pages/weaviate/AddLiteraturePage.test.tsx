@@ -1195,6 +1195,61 @@ describe('AddLiteraturePage', () => {
       )).toBeInTheDocument();
     });
 
+    it('renders curator-plain omitted-sheet notes with a single checkbox per partly-rescued workbook', async () => {
+      const user = userEvent.setup();
+      stubRoutedFetch(
+        [
+          {
+            imported_count: 0,
+            results: [resolvedRow('PMID:101', 'paper-101.pdf')],
+          },
+        ],
+        allianceProviderConfig,
+        emptyPdfJobsResponse,
+        () => {
+          const listing = buildIdentifierListingFromFixture();
+          return {
+            ...listing,
+            files: listing.files.map((file) => (
+              file.provider_file_id === '20'
+                ? {
+                    ...file,
+                    check: {
+                      ...file.check,
+                      sheet_summary: {
+                        total_sheets: 5,
+                        kept_sheets: 4,
+                        omitted_sheets: [
+                          {
+                            index: 3,
+                            name: 'Raw_Counts',
+                            reason: 'table_row_too_wide',
+                            measured_value: 9200,
+                            limit_value: 7691,
+                          },
+                        ],
+                      },
+                    },
+                  }
+                : file
+            )),
+          };
+        },
+      );
+
+      render(<AddLiteraturePage />);
+      await screen.findByText('Use configured literature identifiers.');
+      fireEvent.change(screen.getByLabelText('Source identifiers'), { target: { value: 'PMID:101' } });
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+      await user.click(await screen.findByRole('button', { name: 'Choose supplements for PMID:101' }));
+
+      const panel = await screen.findByLabelText('Supplements for PMID:101');
+      expect(within(panel).getByText('1 of 5 sheets skipped (row too wide)')).toBeInTheDocument();
+      expect(within(panel).getByText('Sheet 3 of 5 (Raw_Counts) not included: row too wide')).toBeInTheDocument();
+      // Exactly one checkbox for the workbook (no nested per-sheet checkboxes).
+      expect(within(panel).getAllByRole('checkbox', { name: 'Made_up_S20' })).toHaveLength(1);
+    });
+
     it('renders Card 41 422 file_not_tickable with Alliance short_label ABC', async () => {
       const user = userEvent.setup();
       stubRoutedFetch(
