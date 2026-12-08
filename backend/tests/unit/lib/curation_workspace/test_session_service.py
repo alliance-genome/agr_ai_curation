@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -5082,6 +5083,8 @@ def test_unknown_submission_outcome_is_not_blindly_resent(db_session, monkeypatc
 
 
 def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, monkeypatch):
+    reporter = Mock()
+    monkeypatch.setattr(submission_module, "report_runtime_exception", reporter)
     seeded = _create_decision_session(
         db_session,
         first_candidate_status=CurationCandidateStatus.ACCEPTED,
@@ -5155,6 +5158,7 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
     assert retry_response.submission.attempt_state == "succeeded"
     assert adapter.keys == [idempotency_key, idempotency_key]
     assert adapter.field_values == ["edited-value", "edited-value"]
+    reporter.assert_not_called()
 
 
 def test_submission_attempt_idempotency_key_is_database_unique(db_session):
@@ -5468,70 +5472,113 @@ def test_execute_submission_persists_validation_errors_without_marking_session_s
     assert persisted_submission.validation_errors == ["Field A is empty."]
 
 
+@pytest.fixture
+def submission_sentry_events(monkeypatch):
+    import sentry_sdk
+    from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.transport import Transport
+    from src.lib.observability.sentry import before_send
+
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "false")
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1",
+        transport=MemoryTransport,
+        default_integrations=False,
+        integrations=[LoggingIntegration(event_level=logging.WARNING)],
+        before_send=before_send,
+        include_local_variables=False,
+    ) as client, sentry_sdk.new_scope() as scope:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"url": "/private-session"}})
+        yield events
+
+
+@pytest.mark.parametrize("reporter_fails", [False, True])
 def test_execute_submission_records_untyped_transport_errors_as_unknown(
-    db_session,
-    monkeypatch,
-    caplog,
+    db_session, monkeypatch, caplog, submission_sentry_events, reporter_fails,
 ):
     seeded = _create_decision_session(
         db_session,
         first_candidate_status=CurationCandidateStatus.ACCEPTED,
     )
-    session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
+    session_id = seeded["session_id"]
+    session_row = db_session.get(ReviewSessionModel, UUID(session_id))
     assert session_row is not None
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
-    db_session.add(session_row)
     db_session.commit()
 
-    class ExplodingSubmissionAdapter:
-        transport_key = "exploding_submission"
+    sensitive = "fake-private-downstream-token"
+    reporter_secret = "fake-private-reporter-detail"
+    adapter = Mock(spec=["transport_key", "submit", "reconcile"], transport_key="private-transport")
+    adapter.submit.side_effect = RuntimeError(sensitive)
+    adapter.reconcile.side_effect = RuntimeError(sensitive)
+    monkeypatch.setattr(submission_module, "_resolve_submission_transport_adapter", lambda _: adapter)
+    reporter = Mock(wraps=submission_module.report_runtime_exception)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError(reporter_secret)
+    monkeypatch.setattr(submission_module, "report_runtime_exception", reporter)
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
-            assert idempotency_key
-            assert payload.target_key == DEFAULT_JSON_BUNDLE_TARGET_KEY
-            raise RuntimeError("timeout talking to downstream submitter")
-
-    monkeypatch.setattr(
-        submission_module,
-        "_resolve_submission_transport_adapter",
-        lambda _target_key: ExplodingSubmissionAdapter(),
+    caplog.set_level(logging.WARNING, logger=submission_module.logger.name)
+    request = CurationSubmissionExecuteRequest(
+        session_id=session_id, idempotency_key=str(uuid4()), target_key=DEFAULT_JSON_BUNDLE_TARGET_KEY,
     )
+    for phase in ("submit", "reconcile"):
+        caplog.clear()
+        submission_sentry_events.clear()
+        response = module.execute_submission(
+            db_session, session_id, request, actor_claims={"sub": SESSION_OWNER},
+        )
+        db_session.commit()
 
-    caplog.set_level(logging.ERROR, logger=submission_module.logger.name)
+        assert response.submission.status == CurationSubmissionStatus.PENDING
+        assert response.submission.attempt_state == "unknown"
+        assert response.submission.response_message == (
+            "The downstream submission outcome is unknown; retry will reconcile "
+            "this attempt without issuing a new mutation."
+        )
+        assert response.session.status == CurationSessionStatus.NEW
+        assert response.session.submitted_at is None
+        assert sensitive not in response.model_dump_json()
+        assert reporter_secret not in response.model_dump_json()
 
-    response = module.execute_submission(
-        db_session,
-        seeded["session_id"],
-        CurationSubmissionExecuteRequest(
-            session_id=seeded["session_id"],
-            idempotency_key=str(uuid4()),
-            target_key=DEFAULT_JSON_BUNDLE_TARGET_KEY,
-        ),
-        actor_claims={"sub": "user-1"},
-    )
+        reporter.assert_called_once()
+        reporter.reset_mock()
+        if reporter_fails:
+            assert submission_sentry_events == []
+        else:
+            (event,) = submission_sentry_events
+            assert event["tags"]["phase"] == phase
+            assert event["tags"]["operation"] == "submission_transport_failure"
+            assert event["fingerprint"] == ["submission_transport_failure", phase]
+            assert "request" not in event
+            (error,) = event["exception"]["values"]
+            assert error["value"] == "Unexpected submission transport failure."
 
-    assert response.submission.status == CurationSubmissionStatus.PENDING
-    assert response.submission.attempt_state == "unknown"
-    assert response.submission.response_message is not None
-    assert "timeout talking to downstream submitter" not in (
-        response.submission.response_message or ""
-    )
-    assert response.session.status == CurationSessionStatus.NEW
-    assert response.session.submitted_at is None
-    assert "Submission transport adapter 'exploding_submission' failed" in caplog.text
-    assert seeded["session_id"] in caplog.text
-    assert DEFAULT_JSON_BUNDLE_TARGET_KEY in caplog.text
-    assert "timeout talking to downstream submitter" in caplog.text
+        records = [record for record in caplog.records if record.name == submission_module.logger.name]
+        assert any(record.levelno == logging.WARNING and phase in record.getMessage() for record in records)
+        assert all(record.exc_info is None and record.sentry_skip_event for record in records)
+        for private_value in (
+            sensitive, reporter_secret, session_id, request.idempotency_key,
+            adapter.transport_key, request.target_key,
+        ):
+            assert private_value not in json.dumps(submission_sentry_events)
+            assert private_value not in caplog.text
+            assert all(private_value not in str(vars(record)) for record in records)
 
+    adapter.submit.assert_called_once()
+    adapter.reconcile.assert_called_once()
     persisted_submission = db_session.scalars(
-        select(SubmissionModel).where(SubmissionModel.session_id == UUID(seeded["session_id"]))
+        select(SubmissionModel).where(SubmissionModel.session_id == UUID(session_id))
     ).one()
     assert persisted_submission.status == CurationSubmissionStatus.PENDING
     assert persisted_submission.attempt_state == "unknown"
-    assert persisted_submission.response_message is not None
-    assert "timeout talking to downstream submitter" not in (
-        persisted_submission.response_message or ""
-    )
+    assert persisted_submission.response_message == response.submission.response_message
 
 
 def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
