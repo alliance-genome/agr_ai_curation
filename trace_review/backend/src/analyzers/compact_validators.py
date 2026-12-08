@@ -61,16 +61,31 @@ def annotate_compact_validator_calls(tool_calls: list[dict[str, Any]]) -> None:
                     if source not in entries:
                         entries.append(source)
         arguments = _mapping(call.get("input"))
-        decisions = arguments.get("results")
-        if not isinstance(decisions, list):
-            decisions = [arguments.get("result")]
+        is_batch = isinstance(arguments.get("results"), list)
+        decisions = arguments.get("results") if is_batch else [arguments.get("result")]
+        output_request_id = (
+            payload.get("request_id")
+            if not is_batch and isinstance(payload.get("request_id"), str)
+            else None
+        )
         summaries = []
         for decision in decisions:
-            if not isinstance(decision, dict) or not isinstance(decision.get("request_id"), str):
+            if not isinstance(decision, dict):
                 continue
+            if is_batch:
+                request_id = decision.get("request_id")
+                if not isinstance(request_id, str):
+                    continue
+            else:
+                decision_request_id = decision.get("request_id")
+                request_id = (
+                    output_request_id
+                    if output_request_id is not None
+                    else (decision_request_id if isinstance(decision_request_id, str) else None)
+                )
             references = []
             for kind, reference, path in _references(decision):
-                sources = catalogs.get((decision["request_id"], kind, reference), [])
+                sources = catalogs.get((request_id, kind, reference), []) if request_id is not None else []
                 # SDK generation and TOOL observations can expose the same
                 # catalog under different observation IDs. Keep both sources,
                 # but do not call identical facts conflicting.
@@ -79,7 +94,7 @@ def annotate_compact_validator_calls(tool_calls: list[dict[str, Any]]) -> None:
                     "status": "matched" if len(distinct) == 1 else "conflicting" if sources else "unmatched",
                     "sources": deepcopy(sources)})
             if references:
-                summaries.append({"request_id": decision["request_id"],
+                summaries.append({"request_id": request_id,
                     "decision_status": decision.get("status"), "references": references})
         if summaries:
             call["compact_validation"] = summaries

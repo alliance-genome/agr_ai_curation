@@ -2704,6 +2704,7 @@ def _build_finalize_validator_result_tool(
             except ValueError as exc:
                 finalization_state.accepted_result = None
                 return {"status": "rejected", "message": str(exc),
+                        "request_id": request.request_id,
                         "repair_instructions": list(_validator_repair_instructions(
                             str(exc), compact_runtime=compact_runtime,
                         ))}
@@ -2721,6 +2722,8 @@ def _build_finalize_validator_result_tool(
         if feedback.incomplete_result is not None or feedback.accepted_result is not None:
             finalization_state.incomplete_result = feedback.incomplete_result
         payload = _validator_finalization_tool_payload(feedback)
+        if compact_runtime is not None and len(compact_runtime.contracts) == 1:
+            payload["request_id"] = request.request_id
         return payload
 
     if compact_runtime is not None:
@@ -2956,7 +2959,7 @@ def _validator_batch_results_finalization_feedback(
             continue
         if compact_runtime is not None:
             try:
-                raw_result = compact_runtime.assemble(raw_result)
+                raw_result = compact_runtime.assemble(raw_result, inject_single_request_id=False)
             except ValueError as exc:
                 result_errors.append({"request_id": request.request_id, "message": str(exc),
                                       "repair_instructions": list(_validator_repair_instructions(

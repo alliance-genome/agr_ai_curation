@@ -161,3 +161,64 @@ def test_external_history_reference_is_visible_without_claiming_inline_body():
     assert row["review_status"] == "requires_history_read"
     assert row["history_ref"] == history
     assert row["follow_up_question_count"] == 1
+
+
+def test_single_request_joins_when_request_id_is_omitted_or_mistyped():
+    # Single-request TOOL span with omitted or typo request_id uses runtime output request_id
+    # while keeping raw input untouched and preserving foreign-request rejection.
+    for raw_result in (
+        {"status": "unresolved", "candidates": [{"record_ref": "vr:scope:0"}], "components": [{"lookup_ref": "lookup"}]},
+        {"request_id": "a-typo", "status": "unresolved", "candidates": [{"record_ref": "vr:scope:0"}],
+         "components": [{"lookup_ref": "lookup"}]},
+    ):
+        finalize = {"call_id": "finalize", "input": {"result": deepcopy(raw_result)},
+                    "output": {"status": "accepted", "request_id": "a"}}
+        calls = [_lookup("a"), finalize]
+        original = deepcopy(calls)
+        annotate_compact_validator_calls(calls)
+        summary = calls[1].pop("compact_validation")[0]
+        assert summary["request_id"] == "a"
+        assert [row["status"] for row in summary["references"]] == ["matched", "matched"]
+        assert calls == original
+
+        foreign = [_lookup("b"), {"call_id": "finalize", "input": {"result": deepcopy(raw_result)},
+                                  "output": {"status": "accepted", "request_id": "a"}}]
+        annotate_compact_validator_calls(foreign)
+        assert [row["status"] for row in foreign[1]["compact_validation"][0]["references"]] == ["unmatched", "unmatched"]
+
+    # Without a trusted request_id (no input request_id and no finalizer output),
+    # TraceReview never guesses across earlier requests' catalogs and tolerates
+    # malformed non-string status values without crashing trace extraction.
+    lookup_b = _lookup("b", value="EX:2", call_id="lookup-b")
+    lookup_b["tool_result"]["parsed"]["json_data"]["validator_record_refs"][0]["record_ref"] = "vr:scope-b:0"
+    unscoped_cross = {"call_id": "finalize", "input": {"result": {
+        "status": "resolved",
+        "candidates": [{"record_ref": "vr:scope:0"}, {"record_ref": "vr:scope-b:0"}],
+    }}}
+    calls = [_lookup("a"), lookup_b, deepcopy(unscoped_cross)]
+    annotate_compact_validator_calls(calls)
+    summary = calls[2]["compact_validation"][0]
+    assert summary["request_id"] is None
+    assert [row["status"] for row in summary["references"]] == ["unmatched", "unmatched"]
+
+    for bad_status in ([], {}):
+        malformed_obs = [{
+            "id": "g1", "type": "GENERATION", "startTime": "2026-09-22T00:00:00Z",
+            "output": [{"type": "function_call", "call_id": "finalize", "name": "finalize_validator_result",
+                        "arguments": json.dumps({"result": {
+                            "status": bad_status, "candidates": [{"record_ref": "vr:scope:0"}],
+                        }})}],
+        }]
+        analyzed = ToolCallAnalyzer.extract_tool_calls(malformed_obs)
+        malformed_summary = analyzed["tool_calls"][0]["compact_validation"][0]
+        assert malformed_summary["request_id"] is None
+        assert malformed_summary["decision_status"] == bad_status
+        assert malformed_summary["references"][0]["status"] == "unmatched"
+
+    # Batch decisions still require explicit per-item request_id and never inherit output request_id.
+    batch_call = {"call_id": "finalize-batch",
+                  "input": {"results": [{"status": "resolved", "candidates": [{"record_ref": "vr:scope:0"}]}]},
+                  "output": {"status": "accepted", "request_id": "a"}}
+    batch_calls = [_lookup("a"), batch_call]
+    annotate_compact_validator_calls(batch_calls)
+    assert "compact_validation" not in batch_calls[1]

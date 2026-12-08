@@ -161,3 +161,172 @@ async def test_single_request_scope_owned_by_runtime_and_capture_is_immutable(re
     assert result.resolved_values == {"identifier": "EX:1"}
     with pytest.raises(ValueError, match="runtime"):
         await wrapped.on_invoke_tool(tool_context("lookup"), '{"method":"search","validator_request_ids":["a"]}')
+
+
+def _decision_schema_def(params_schema: dict, *, batch: bool) -> dict:
+    target = params_schema["properties"]["results"]["items"] if batch else params_schema["properties"]["result"]
+    if "$ref" in target and target["$ref"].startswith("#/$defs/"):
+        return params_schema["$defs"][target["$ref"][len("#/$defs/"):]]
+    return target
+
+
+@pytest.mark.parametrize("request_id_mode", ["omitted", "exact", "mismatched"])
+def test_single_request_assemble_auto_injects_canonical_request_id(request_id_mode):
+    canonical_id = "a" * 64
+    typo_id = "a" * 63 + "b"
+    runtime = CompactValidatorRuntime([contract(canonical_id)], adapter)
+    ref = runtime.workspace.record_lookup(
+        canonical_id, call_id="call-1",
+        attempt=ValidatorLookupAttempt(provider="lookup", method="search", query={"q": "x"}, result_count=1, outcome="success"),
+        records=[CanonicalValidatorRecord(candidate=ValidatorCandidate(value="EX:1"), values={"identifier": "EX:1"})],
+    )[0]
+
+    payload = decision(canonical_id, ref)
+    if request_id_mode == "omitted":
+        payload.pop("request_id")
+    elif request_id_mode == "mismatched":
+        payload["request_id"] = typo_id
+    original_snapshot = dict(payload)
+
+    result = runtime.assemble(payload)
+    assert result.request_id == canonical_id
+    assert result.status == "resolved"
+    assert result.resolved_values == {"identifier": "EX:1"}
+    assert payload == original_snapshot
+
+    bad_ref = {**payload, "candidates": [{"record_ref": "vr:other:0", "disposition": "selected", "explanation": "Wrong."}]}
+    with pytest.raises(ValueError, match="foreign"):
+        runtime.assemble(bad_ref)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id_mode", ["omitted", "exact", "mismatched"])
+async def test_single_request_finalizers_omit_schema_request_id_and_accept_without_retry(request_id_mode):
+    from agents import function_tool
+    from src.lib.domain_packs.compact_runtime import compact_repair_instructions
+    from src.lib.domain_packs.validator_dispatch import (
+        _ValidatorFinalizationState, _build_finalize_validator_result_tool,
+    )
+    from src.lib.openai_agents import streaming_tools
+    from src.schemas.domain_validator import DomainValidatorResultBase
+
+    canonical_id = "f" * 64
+    typo_id = "f" * 63 + "e"
+    item_contract = contract(canonical_id)
+    runtime = CompactValidatorRuntime([item_contract], adapter)
+    ref = runtime.workspace.record_lookup(
+        canonical_id, call_id="call-1",
+        attempt=ValidatorLookupAttempt(provider="lookup", method="search", query={"q": "x"}, result_count=1, outcome="success"),
+        records=[CanonicalValidatorRecord(candidate=ValidatorCandidate(value="EX:1"), values={"identifier": "EX:1"})],
+    )[0]
+
+    payload = decision(canonical_id, ref)
+    if request_id_mode == "omitted":
+        payload.pop("request_id")
+    elif request_id_mode == "mismatched":
+        payload["request_id"] = typo_id
+
+    # Single-request validator dispatch finalizer
+    dispatch_state = _ValidatorFinalizationState()
+    dispatch_tool = _build_finalize_validator_result_tool(
+        item_contract.request, finalization_state=dispatch_state,
+        function_tool_factory=function_tool, profile_mapped=True, compact_runtime=runtime,
+    )
+    single_def = _decision_schema_def(dispatch_tool.params_json_schema, batch=False)
+    assert "request_id" not in single_def.get("properties", {})
+    assert "request_id" not in single_def.get("required", [])
+    assert '"request_id"' not in compact_repair_instructions(runtime, batch=False)[0]
+
+    arguments = json.dumps({"result": payload})
+    response = await dispatch_tool.on_invoke_tool(tool_context(dispatch_tool.name, tool_call_id="fin-1"), arguments)
+    assert response["status"] == "accepted"
+    assert response["request_id"] == canonical_id
+    assert dispatch_state.accepted_result is not None
+    assert dispatch_state.accepted_result.request_id == canonical_id
+    assert dispatch_state.accepted_result.resolved_values == {"identifier": "EX:1"}
+
+    # Single-request streaming specialist finalizer
+    stream_state = streaming_tools._StructuredSpecialistFinalizationState(
+        required=True, tool_name="finalize_fixture", agent_name="Fixture", output_type_name="Fixture",
+    )
+    stream_tool = streaming_tools._build_structured_specialist_finalization_tool(
+        expected_output_type=DomainValidatorResultBase, finalization_state=stream_state,
+        tool_calls=[], live_evidence_records=[], function_tool_factory=function_tool,
+        compact_runtime=runtime,
+    )
+    stream_def = _decision_schema_def(stream_tool.params_json_schema, batch=False)
+    assert "request_id" not in stream_def.get("properties", {})
+    assert "request_id" not in stream_def.get("required", [])
+    stream_response = await stream_tool.on_invoke_tool(tool_context(stream_tool.name, tool_call_id="fin-2"), arguments)
+    assert stream_response["status"] == "accepted"
+    assert stream_response["request_id"] == canonical_id
+    assert stream_state.accepted_payload is not None
+    assert stream_state.accepted_payload["request_id"] == canonical_id
+
+
+@pytest.mark.asyncio
+async def test_batch_finalizer_keeps_request_id_required_and_rejects_omitted_or_mismatched():
+    from agents import function_tool
+    from src.lib.domain_packs.compact_runtime import compact_repair_instructions
+    from src.lib.domain_packs.validator_dispatch import (
+        _ValidatorFinalizationState, _build_finalize_validator_batch_results_tool,
+    )
+
+    first_id = "1" * 64
+    second_id = "2" * 64
+    typo_second_id = "2" * 63 + "3"
+    runtime = CompactValidatorRuntime([contract(first_id), contract(second_id)], adapter)
+    jobs = [
+        SimpleNamespace(request=item.request, match=SimpleNamespace(binding=SimpleNamespace(raw={"profile_validation": True})))
+        for item in runtime.contracts.values()
+    ]
+    state = _ValidatorFinalizationState()
+    batch_tool = _build_finalize_validator_batch_results_tool(
+        jobs, finalization_state=state, function_tool_factory=function_tool, compact_runtime=runtime,
+    )
+
+    batch_def = _decision_schema_def(batch_tool.params_json_schema, batch=True)
+    assert "request_id" in batch_def.get("properties", {})
+    assert "request_id" in batch_def.get("required", [])
+    assert '"request_id"' in compact_repair_instructions(runtime, batch=True)[0]
+
+    first_decision = {"request_id": first_id, "status": "unresolved", "explanation": "First unresolved.", "candidates": [], "slots": {}}
+    second_decision = {"request_id": second_id, "status": "unresolved", "explanation": "Second unresolved.", "candidates": [], "slots": {}}
+
+    # Direct runtime assembly still rejects omitted or mistyped request_id on multi-request runtimes.
+    omitted_second = {k: v for k, v in second_decision.items() if k != "request_id"}
+    typo_second = {**second_decision, "request_id": typo_second_id}
+    for bad in (omitted_second, typo_second):
+        with pytest.raises(ValueError, match="Unknown validator decision request"):
+            runtime.assemble(bad)
+        with pytest.raises(ValueError, match="exactly one"):
+            runtime.assemble_batch([first_decision, bad])
+
+    # Batch finalization tool rejects omitted and mistyped request_ids.
+    for bad in (omitted_second, typo_second):
+        arguments = json.dumps({"results": [first_decision, bad]})
+        rejected = await batch_tool.on_invoke_tool(tool_context(batch_tool.name, tool_call_id="fin-bad"), arguments)
+        assert rejected["status"] == "rejected"
+        assert state.accepted_results == ()
+
+    # Exact per-item request_ids succeed.
+    ok_args = json.dumps({"results": [second_decision, first_decision]})
+    accepted = await batch_tool.on_invoke_tool(tool_context(batch_tool.name, tool_call_id="fin-ok"), ok_args)
+    assert accepted["status"] == "accepted"
+    assert [item.request_id for item in state.accepted_results] == [first_id, second_id]
+
+    # Even a single-item batch tool keeps explicit request_id value and type validation.
+    one_runtime = CompactValidatorRuntime([contract(first_id)], adapter)
+    one_state = _ValidatorFinalizationState()
+    one_batch_tool = _build_finalize_validator_batch_results_tool(
+        jobs[:1], finalization_state=one_state, function_tool_factory=function_tool, compact_runtime=one_runtime,
+    )
+    one_batch_def = _decision_schema_def(one_batch_tool.params_json_schema, batch=True)
+    assert "request_id" in one_batch_def.get("required", [])
+    for bad_id in ("1" * 63 + "0", int(first_id)):
+        bad_single_batch = await one_batch_tool.on_invoke_tool(
+            tool_context(one_batch_tool.name, tool_call_id="fin-one-bad"),
+            json.dumps({"results": [{**first_decision, "request_id": bad_id}]}),
+        )
+        assert bad_single_batch["status"] == "rejected"
+        assert one_state.accepted_results == ()
