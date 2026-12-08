@@ -118,8 +118,13 @@ def test_stored_assessment_round_trips_sheet_summary(file_id):
         assert loaded == partial
 
 
-def test_sheet_summary_migration_downgrade_invalidates_v4_cache_and_reupgrades(file_id):
+def test_sheet_summary_migration_is_forward_only_and_preserves_data(file_id):
+    from alembic.script import ScriptDirectory
+
     cfg = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
+    scripts = ScriptDirectory.from_config(cfg)
+    assert scripts.get_heads() == ["b7e3a91c4d2e"]
+
     partial = FileAssessment(
         refused=False,
         sheet_summary=SheetAssessmentSummary(
@@ -136,19 +141,13 @@ def test_sheet_summary_migration_downgrade_invalidates_v4_cache_and_reupgrades(f
         assert "sheet_summary" in {c["name"] for c in inspector.get_columns("document_file_assessments")}
         assert "sheet_summary" in {c["name"] for c in inspector.get_columns("pdf_document_files")}
 
-    command.downgrade(cfg, "-1")
-    try:
-        with SessionLocal() as db:
-            inspector = inspect(db.bind)
-            assert "sheet_summary" not in {c["name"] for c in inspector.get_columns("document_file_assessments")}
-            assert "sheet_summary" not in {c["name"] for c in inspector.get_columns("pdf_document_files")}
-    finally:
-        command.upgrade(cfg, "head")
+    with pytest.raises(RuntimeError, match="forward-only"):
+        scripts.get_revision("b7e3a91c4d2e").module.downgrade()
+    with pytest.raises(RuntimeError, match="forward-only"):
+        command.downgrade(cfg, "f1296a1b2c3d")
 
     with SessionLocal() as db:
         inspector = inspect(db.bind)
         assert "sheet_summary" in {c["name"] for c in inspector.get_columns("document_file_assessments")}
         assert "sheet_summary" in {c["name"] for c in inspector.get_columns("pdf_document_files")}
-        # Downgrade must have invalidated the v4 partial cache row so re-upgrade never
-        # sees an 'ok' cache hit with sheet_summary=None.
-        assert stored_assessment(db, **_key(file_id, check_version="4-downgrade-test")) is None
+        assert stored_assessment(db, **_key(file_id, check_version="4-downgrade-test")) == partial

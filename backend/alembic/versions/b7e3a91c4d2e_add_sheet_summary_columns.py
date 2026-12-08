@@ -35,26 +35,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    partial_files_count = bind.execute(
-        sa.text(
-            "SELECT COUNT(*) FROM pdf_document_files "
-            "WHERE sheet_summary IS NOT NULL "
-            "AND jsonb_array_length(COALESCE(sheet_summary->'omitted_sheets', '[]'::jsonb)) > 0"
-        )
-    ).scalar_one()
-    if partial_files_count > 0:
-        raise RuntimeError(
-            "Cannot downgrade sheet_summary while partly-imported spreadsheet files exist; "
-            "dropping pdf_document_files.sheet_summary would hide omitted-worksheet notices."
-        )
-    # Invalidate v4 / sheet-summary cached assessments so a later re-upgrade cannot reuse
-    # a previously partial 'ok' cache row without its omitted_sheets list.
-    bind.execute(
-        sa.text(
-            "DELETE FROM document_file_assessments "
-            "WHERE sheet_summary IS NOT NULL OR check_version LIKE '4-%'"
-        )
+    raise RuntimeError(
+        "The sheet_summary migration (b7e3a91c4d2e) is forward-only. "
+        "Dropping sheet_summary columns would discard persisted omitted-worksheet "
+        "records for imported supplements and cached v4 assessments."
     )
-    op.drop_column("pdf_document_files", "sheet_summary")
-    op.drop_column("document_file_assessments", "sheet_summary")
