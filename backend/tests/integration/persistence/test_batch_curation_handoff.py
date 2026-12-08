@@ -94,12 +94,8 @@ def test_send_to_curation_migration_upgrade_and_downgrade():
                 ).scalar_one()
                 assert val is False
 
-                with Operations.context(ctx):
+                with pytest.raises(RuntimeError, match="forward-only"):
                     module.downgrade()
-                connection.commit()
-
-                cols_after = {c["name"] for c in inspect(connection).get_columns("batches", schema=schema_name)}
-                assert "send_to_curation" not in cols_after
             finally:
                 connection.rollback()
                 connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))

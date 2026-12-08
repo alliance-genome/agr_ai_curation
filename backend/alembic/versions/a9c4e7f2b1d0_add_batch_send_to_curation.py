@@ -28,4 +28,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("batches", "send_to_curation")
+    raise RuntimeError(
+        "The batch send_to_curation migration is forward-only. "
+        "Dropping batches.send_to_curation would discard persisted batch opt-in preferences."
+    )
