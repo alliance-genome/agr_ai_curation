@@ -373,6 +373,110 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     expect(screen.getByRole('button', { name: 'Add files' })).toBeDisabled()
   })
 
+  it('renders provider file sizes on both imported and unimported Library Files rows when present and renders nothing when absent', async () => {
+    let listingRequests = 0
+    const listingPayload = listingWith([
+      // Imported main paper and supplements (keep in_this_paper: true with local paper_file_id)
+      {
+        ...fileListingFixture.files[0],
+        in_this_paper: true,
+        paper_file_id: MAIN_FILE_ID,
+        size_bytes: 2_400_000,
+      },
+      {
+        ...fileListingFixture.files[1],
+        provider_file_id: '11',
+        in_this_paper: true,
+        paper_file_id: TEXT_SUPPLEMENT_FILE_ID,
+        tickable: false,
+        not_tickable_reason: 'already_in_paper',
+        size_bytes: 20_500_000,
+      },
+      {
+        ...fileListingFixture.files[1],
+        provider_file_id: '12',
+        in_this_paper: true,
+        paper_file_id: PDF_SUPPLEMENT_FILE_ID,
+        tickable: false,
+        not_tickable_reason: 'already_in_paper',
+        size_bytes: null,
+      },
+      // Unimported source files in "Also in ABC Literature"
+      {
+        ...fileListingFixture.files[1],
+        size_bytes: 12_000,
+      },
+      {
+        ...fileListingFixture.files[2],
+        size_bytes: 850,
+      },
+      {
+        ...fileListingFixture.files[4],
+        size_bytes: 0,
+      },
+      {
+        ...fileListingFixture.files[5],
+        size_bytes: null,
+      },
+      {
+        ...fileListingFixture.files[3],
+        not_tickable_reason: 'future_reason',
+        size_bytes: 3_000_000,
+      },
+    ])
+    stubApi({
+      listing: () => {
+        listingRequests += 1
+        return jsonResponse(listingPayload)
+      },
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const tree = (open: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={PROVIDER}
+          providerShortLabel={PROVIDER_SHORT}
+          processingStatus="completed"
+          open={open}
+          pollIntervalMs={20}
+        />
+      </QueryClientProvider>
+    )
+    const view = render(tree(true))
+
+    const inPaperList = await screen.findByRole('list', { name: 'Files in this paper' })
+    const inPaperRows = within(inPaperList).getAllByRole('listitem')
+    expect(await within(inPaperRows[0]!).findByText('2.4 MB')).toBeInTheDocument()
+    expect(within(inPaperRows[1]!).getByText('20.5 MB')).toBeInTheDocument()
+    // Imported file whose ABC size is null shows nothing for size.
+    expect(inPaperRows[2]!.textContent).toBe('Figure_S2.pdfSupplementPDFReadyDownload PDFRemove')
+    // Imported file with no matching ABC entry shows nothing for size.
+    expect(inPaperRows[3]!.textContent).toBe('Table_S3.docxSupplementTextBeing added')
+
+    const sourceList = await screen.findByRole('list', { name: 'Files in ABC Literature not in this paper' })
+    const sourceRows = within(sourceList).getAllByRole('listitem')
+    expect(sourceRows).toHaveLength(5)
+
+    // Tickable supplement, non-tickable supplements (including 0 B), and unrecognized row.
+    expect(within(sourceRows[0]!).getByRole('checkbox', { name: 'Made_up_S20' })).not.toBeChecked()
+    expect(within(sourceRows[0]!).getByText('12 KB')).toBeInTheDocument()
+    expect(within(sourceRows[1]!).getByText('850 B')).toBeInTheDocument()
+    expect(within(sourceRows[2]!).getByText('0 B')).toBeInTheDocument()
+    expect(within(sourceRows[4]!).getByText('3 MB')).toBeInTheDocument()
+
+    // Absent size renders nothing (no placeholder, dash, or stray separator).
+    expect(sourceRows[3]!.textContent).toBe('Made_up_S60File type not supported')
+
+    // Closing and reopening while mounted retains imported file sizes from cache with no extra fetch.
+    view.rerender(tree(false))
+    view.rerender(tree(true))
+    const reopenedInPaperList = await screen.findByRole('list', { name: 'Files in this paper' })
+    expect(within(reopenedInPaperList).getByText('2.4 MB')).toBeInTheDocument()
+    expect(within(reopenedInPaperList).getByText('20.5 MB')).toBeInTheDocument()
+    expect(listingRequests).toBe(1)
+  })
+
   it('ticks multiple files without duplicates, posts exact {files:[{provider_file_id,md5,converted_md5}]}, polls to terminal, renders SupplementFilesList, refreshes both lists, notifies parent, and refreshes open viewer only for this paper', async () => {
     const user = userEvent.setup()
     const onFilesChanged = vi.fn()

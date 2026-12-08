@@ -351,6 +351,39 @@ export function supplementWaitEndsText(
   return `${sentenceLead(shortLabel)} has until ${time} to convert them.`
 }
 
+const LISTED_FILE_SIZE_BASE = 1000
+const LISTED_FILE_SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+
+/**
+ * Format a provider-reported file size in bytes using decimal SI units matching
+ * `formatByteLimit` (e.g. "0 B", "850 B", "12 KB", "2.4 MB", "20.5 MB").
+ * Returns null when no valid size was reported.
+ */
+export function formatListedFileSize(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 0) {
+    return null
+  }
+  if (bytes < LISTED_FILE_SIZE_BASE) {
+    return `${bytes} B`
+  }
+  let value = bytes
+  let unitIndex = 0
+  while (value >= LISTED_FILE_SIZE_BASE && unitIndex < LISTED_FILE_SIZE_UNITS.length - 1) {
+    value /= LISTED_FILE_SIZE_BASE
+    unitIndex += 1
+  }
+  let decimals = value < 100 ? 1 : 0
+  let rounded = Number(value.toFixed(decimals))
+  if (rounded >= LISTED_FILE_SIZE_BASE && unitIndex < LISTED_FILE_SIZE_UNITS.length - 1) {
+    value /= LISTED_FILE_SIZE_BASE
+    unitIndex += 1
+    decimals = value < 100 ? 1 : 0
+    rounded = Number(value.toFixed(decimals))
+  }
+  const formatted = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+  return `${formatted} ${LISTED_FILE_SIZE_UNITS[unitIndex]}`
+}
+
 /**
  * Format a byte limit exactly: use a decimal SI unit (`GB`, `MB`, `KB`) ONLY when it
  * represents the byte threshold with zero rounding error (e.g. `20_000_000` -> `20 MB`,

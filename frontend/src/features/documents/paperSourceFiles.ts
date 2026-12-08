@@ -111,12 +111,16 @@ interface PaperSourceFileFields {
   provider_file_id: string
   display_name: string | null
   file_role: (typeof FILE_ROLES)[number] | null
+  /** Provider-reported original file size in bytes; null when unavailable. */
+  size_bytes: number | null
   /** The original file's MD5 as listed by the provider; null when unavailable. */
   md5: string | null
   converted_md5: string | null
   category: (typeof CATEGORIES)[number] | null
   status: (typeof FILE_STATUSES)[number]
   in_this_paper: boolean
+  /** Local `pdf_document_files.id` when this entry matches a file already in the paper; null otherwise. */
+  paper_file_id: string | null
   last_provider_observation: { code: ObservationCode; observed_at: string } | null
   check: PaperSourceFileCheck
 }
@@ -126,7 +130,9 @@ export interface UnrecognizedPaperSourceFile {
   recognized: false
   provider_file_id: string
   display_name: string | null
+  size_bytes: number | null
   in_this_paper: boolean
+  paper_file_id: string | null
 }
 
 export type PaperSourceListedFile = PaperSourceFile | UnrecognizedPaperSourceFile
@@ -313,6 +319,8 @@ function parseFile(value: unknown, route: ListingRoute): PaperSourceListedFile {
     throw new PaperSourceFilesContractError('Listing field "last_provider_observation" is malformed')
   }
   const fileRole = oneOfOrNull(value.file_role, FILE_ROLES, 'file_role')
+  const sizeBytes = countOrNull(value.size_bytes ?? null, 'size_bytes')
+  const paperFileId = stringOrNull(value.paper_file_id ?? null, 'paper_file_id')
   const md5 = stringOrNull(value.md5, 'md5')
   const convertedMd5 = stringOrNull(value.converted_md5, 'converted_md5')
   const status = oneOf(value.status, FILE_STATUSES, 'status')
@@ -332,11 +340,13 @@ function parseFile(value: unknown, route: ListingRoute): PaperSourceListedFile {
     provider_file_id: value.provider_file_id,
     display_name: displayName,
     file_role: fileRole,
+    size_bytes: sizeBytes,
     md5,
     converted_md5: convertedMd5,
     category: oneOfOrNull(value.category, CATEGORIES, 'category'),
     status,
     in_this_paper: value.in_this_paper,
+    paper_file_id: paperFileId,
   }
   try {
     const reason = codeOrNull(value.not_tickable_reason, NOT_TICKABLE_REASON_CODES, 'not_tickable_reason')
@@ -366,7 +376,14 @@ function parseFile(value: unknown, route: ListingRoute): PaperSourceListedFile {
     if (!(error instanceof UnknownCode)) {
       throw error
     }
-    return { recognized: false, provider_file_id: known.provider_file_id, display_name: displayName, in_this_paper: known.in_this_paper }
+    return {
+      recognized: false,
+      provider_file_id: known.provider_file_id,
+      display_name: displayName,
+      size_bytes: sizeBytes,
+      in_this_paper: known.in_this_paper,
+      paper_file_id: paperFileId,
+    }
   }
 }
 

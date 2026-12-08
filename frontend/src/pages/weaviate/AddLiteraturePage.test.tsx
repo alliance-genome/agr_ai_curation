@@ -2162,5 +2162,84 @@ describe('AddLiteraturePage', () => {
       expect(filteredDiscoveryCalls).toBe(1);
       expect(resumeOlderCalls).toBe(1);
     });
+
+    it('renders provider file sizes on Add Literature file rows when present and renders nothing when absent', async () => {
+      const user = userEvent.setup();
+      stubRoutedFetch(
+        [
+          {
+            imported_count: 0,
+            results: [
+              {
+                identifier: 'PMID:101',
+                normalized_identifier: 'PMID:101',
+                status: 'resolved',
+                message: 'Resolved',
+                filename: 'paper-101.pdf',
+              },
+            ],
+          },
+        ],
+        defaultProviderConfiguration,
+        emptyPdfJobsResponse,
+        () => ({
+          ...fileListingFixture,
+          files: [
+            {
+              ...fileListingFixture.files[0],
+              in_this_paper: false,
+              paper_file_id: null,
+              tickable: true,
+              not_tickable_reason: null,
+              size_bytes: 2_400_000,
+            },
+            {
+              ...fileListingFixture.files[1],
+              size_bytes: 12_000,
+            },
+            {
+              ...fileListingFixture.files[2],
+              size_bytes: 850,
+            },
+            {
+              ...fileListingFixture.files[3],
+              tickable: true,
+              not_tickable_reason: null,
+              size_bytes: 0,
+            },
+            {
+              ...fileListingFixture.files[4],
+              size_bytes: null,
+            },
+          ],
+        }),
+      );
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'PMID:101' },
+      });
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+      await user.click(await screen.findByRole('button', { name: 'Choose supplements for PMID:101' }));
+
+      const fileList = await screen.findByRole('list', { name: 'Files for PMID:101' });
+      const rows = within(fileList).getAllByRole('listitem');
+      expect(rows).toHaveLength(5);
+
+      // Present sizes render human-readable values while preserving clean checkbox accessible names.
+      expect(within(rows[0]!).getByRole('checkbox', { name: 'Made_up_main' })).toBeChecked();
+      expect(within(rows[0]!).getByText('2.4 MB')).toBeInTheDocument();
+
+      expect(within(rows[1]!).getByRole('checkbox', { name: 'Made_up_S20' })).not.toBeChecked();
+      expect(within(rows[1]!).getByText('12 KB')).toBeInTheDocument();
+
+      expect(within(rows[2]!).getByText('850 B')).toBeInTheDocument();
+
+      expect(within(rows[3]!).getByRole('checkbox', { name: 'Made_up_S40' })).not.toBeChecked();
+      expect(within(rows[3]!).getByText('0 B')).toBeInTheDocument();
+
+      // Absent size renders nothing (no placeholder text or stray punctuation/separators).
+      expect(rows[4]!.textContent).toBe('Made_up_S50Large data file. Files like this are not read.');
+    });
   });
 });

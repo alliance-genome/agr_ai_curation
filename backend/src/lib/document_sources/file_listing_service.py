@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -147,6 +147,7 @@ async def _list_resolved(
     route: ListingRoute,
     provider_observations: Mapping[str, ProviderObservation],
     find_paper_in_library: Callable[[ReferenceImportDecision], Awaitable[str | None]] | None,
+    paper_file_ids_by_provider_id: Mapping[str, str] | None = None,
     expected_reference_id: str | None = None,
     expected_reference_curie: str | None = None,
     artifacts: Sequence[SourceArtifact] | None = None,
@@ -180,6 +181,7 @@ async def _list_resolved(
         bearer_kind=context.bearer_kind,
         request_bearer_token=token,
         files_in_paper=files_in_paper,
+        paper_file_ids_by_provider_id=paper_file_ids_by_provider_id,
         limits=current_file_check_limits(),
         check_limit=get_document_file_listing_check_limit(),
         load_stored=load,
@@ -204,6 +206,7 @@ async def _list(
     route: ListingRoute,
     provider_observations: Mapping[str, ProviderObservation],
     owner_user_id: int,
+    paper_file_ids_by_provider_id: Mapping[str, str] | None = None,
     expected_reference_id: str | None = None,
     expected_reference_curie: str | None = None,
     conversion_result: SourceConversionResult | None = None,
@@ -225,6 +228,7 @@ async def _list(
         find_paper_in_library=(
             _library_lookup(provider.provider_id, owner_user_id) if route is ListingRoute.IDENTIFIER else None
         ),
+        paper_file_ids_by_provider_id=paper_file_ids_by_provider_id,
         expected_reference_id=expected_reference_id,
         expected_reference_curie=expected_reference_curie,
         conversion_result=conversion_result,
@@ -298,6 +302,7 @@ class _PaperSource:
     file_ids: tuple[str, ...]
     provider_observations: dict[str, ProviderObservation]
     reference_source: CurationDocumentReferenceSource | None = None
+    paper_file_ids_by_provider_id: Mapping[str, str] = field(default_factory=dict)
 
 
 def resolve_paper_provider_reference(
@@ -345,13 +350,20 @@ def _paper_lookup(document_id: UUID, owner_user_id: int) -> _PaperSource:
         # Files being removed and failed leftovers from a dead add are not live in the
         # paper: a removed file answers ``file_removal_unfinished`` until its row is gone
         # (``start_supplement_add``), and a failed leftover is cleared before the next add.
-        file_ids = tuple(
-            identifier
-            for file_row in paper.files
-            if file_row.status not in (FILE_STATUS_REMOVED, FILE_STATUS_FAILED)
-            for identifier in (file_row.source_provider_source_file_id, file_row.source_provider_pdf_artifact_id)
-            if identifier
-        )
+        file_ids_list: list[str] = []
+        paper_file_ids_by_provider_id: dict[str, str] = {}
+        for file_row in paper.files:
+            if file_row.status in (FILE_STATUS_REMOVED, FILE_STATUS_FAILED):
+                continue
+            local_file_id = str(file_row.id)
+            for identifier in (
+                file_row.source_provider_source_file_id,
+                file_row.source_provider_pdf_artifact_id,
+            ):
+                if identifier:
+                    file_ids_list.append(identifier)
+                    paper_file_ids_by_provider_id.setdefault(identifier, local_file_id)
+        file_ids = tuple(file_ids_list)
         # This paper's jobs, newest first; jobs belong to the paper's owner.
         job_metadata = session.execute(
             select(PdfProcessingJob.metadata_json)
@@ -371,6 +383,7 @@ def _paper_lookup(document_id: UUID, owner_user_id: int) -> _PaperSource:
             file_ids=file_ids,
             provider_observations=provider_observations_from_jobs(job_metadata),
             reference_source=resolved_reference_source,
+            paper_file_ids_by_provider_id=paper_file_ids_by_provider_id,
         )
 
 
@@ -421,6 +434,8 @@ async def list_files_for_paper(
         extra_kwargs["expected_reference_curie"] = expected_reference_curie
     if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
         extra_kwargs["main_is_local_upload"] = True
+    if paper.paper_file_ids_by_provider_id:
+        extra_kwargs["paper_file_ids_by_provider_id"] = paper.paper_file_ids_by_provider_id
     return await _list(
         provider, lookup_curie, context, paper.file_ids,
         route=ListingRoute.PAPER, provider_observations=paper.provider_observations,
@@ -473,6 +488,7 @@ async def list_files_for_paper_from_artifacts(
         route=ListingRoute.PAPER,
         provider_observations=paper.provider_observations,
         find_paper_in_library=None,
+        paper_file_ids_by_provider_id=paper.paper_file_ids_by_provider_id,
         expected_reference_id=expected_reference_id,
         expected_reference_curie=expected_reference_curie,
         artifacts=artifacts,

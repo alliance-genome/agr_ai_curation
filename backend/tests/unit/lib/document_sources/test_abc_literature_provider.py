@@ -3920,3 +3920,122 @@ async def test_read_only_conversion_status_preserves_provider_detail(status, rea
     assert answer.metadata["would_start"] is would_start
     assert answer.error_message == client.conversion_payload["error_message"]
     assert answer.per_file_progress == (progress,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_file_size", "expected_size_bytes"),
+    [
+        (2_516_582, 2_516_582),
+        (0, 0),
+        (None, None),
+        (True, None),
+        (False, None),
+        (-1, None),
+        ("1024", None),
+        (1024.5, None),
+    ],
+)
+async def test_list_artifacts_maps_abc_file_size_strictly(
+    raw_file_size: Any,
+    expected_size_bytes: int | None,
+) -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = _abc_reference_record()
+    row = _abc_show_all_row(
+        20,
+        "WB",
+        file_class="supplement",
+        file_extension="xlsx",
+        display_name="Table_S1",
+    )
+    row["file_size"] = raw_file_size
+    omitted_row = _abc_show_all_row(
+        21,
+        "WB",
+        file_class="supplement",
+        file_extension="pdf",
+        display_name="Supp_PDF",
+    )
+    omitted_row.pop("file_size", None)
+    client.show_referencefiles_payload = [row, omitted_row]  # type: ignore[assignment]
+
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:101", request_bearer_token="curator-token")
+    artifacts = {
+        artifact.artifact_id: artifact
+        for artifact in await provider.list_artifacts(reference, request_bearer_token="curator-token")
+    }
+
+    assert artifacts["20"].size_bytes == expected_size_bytes
+    assert artifacts["21"].size_bytes is None
+    assert not any(name == "download_referencefile" for name, _ in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_find_artifacts_by_checksum_and_upload_preserve_abc_file_size_without_fallback() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = _abc_reference_record(
+        copyright_license_open_access=True,
+        copyright_license_name="CC BY 4.0",
+    )
+    client.by_md5_payload = [
+        {
+            "referencefile_id": 501,
+            "reference_id": 101,
+            "reference_curie": "AGRKB:101",
+            "file_class": "main",
+            "file_extension": "pdf",
+            "display_name": "Paper.pdf",
+            "md5sum": "abc123",
+            "file_publication_status": "final",
+            "open_access": True,
+            "file_size": 4_194_304,
+            "referencefile_mods": [{"mod_abbreviation": "WB"}],
+            "converted_referencefiles": [
+                {
+                    "referencefile_id": 502,
+                    "file_class": "converted_merged_main",
+                    "file_extension": "md",
+                    "display_name": "Paper_merged",
+                    "file_size": 12_345,
+                }
+            ],
+        }
+    ]
+    provider = provider_from_fake(client)
+    matched = {
+        artifact.artifact_id: artifact
+        for artifact in await provider.find_artifacts_by_checksum(
+            "abc123",
+            request_bearer_token="curator-token",
+        )
+    }
+    assert matched["501"].size_bytes == 4_194_304
+    assert matched["502"].size_bytes == 12_345
+
+    async def _upload(**_kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "referencefile_id": 601,
+                "file_class": "supplement",
+                "file_extension": "xlsx",
+                "display_name": "Uploaded_S1",
+                "file_publication_status": "final",
+                "referencefile_mods": [{"mod_abbreviation": "WB"}],
+            }
+        ]
+
+    client.upload_supplement_referencefile = _upload  # type: ignore[attr-defined]
+    uploaded = await provider.upload_supplement_artifact(
+        reference_curie="AGRKB:101",
+        filename="Uploaded_S1.xlsx",
+        display_name="Uploaded_S1",
+        file_extension="xlsx",
+        content=b"raw-workbook-bytes",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        group_id="WB",
+        request_bearer_token="curator-token",
+    )
+    # No local len(content) fallback when ABC omits file_size.
+    assert uploaded.artifact.size_bytes is None
