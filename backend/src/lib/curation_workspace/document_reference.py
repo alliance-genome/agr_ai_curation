@@ -241,6 +241,7 @@ def _report_reference_failure(
             level=level,
             tags=tags,
             context={"exception_type": exception_type},
+            include_request=False,
         )
     except Exception:
         # Capture is best effort. The lookup still owes the curator its result.

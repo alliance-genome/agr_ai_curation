@@ -1,18 +1,23 @@
 """A curator can link a document with no source reference (ALL-1482)."""
 
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+import sentry_sdk
 from fastapi import HTTPException
+from sentry_sdk.transport import Transport
 from sqlalchemy import select
 
 from src.api import curation_workspace as api
 from src.lib.curation_workspace import document_reference as service
 from src.lib.curation_workspace.models import CurationActionLogEntry, CurationReviewSession
 from src.lib.curation_workspace.session_queries import get_session_detail
+from src.lib.observability.runtime import report_runtime_exception
+from src.lib.observability.sentry import before_send
 from src.lib.packages.document_source_provider_models import DevelopmentReaderUnavailable
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
@@ -328,6 +333,7 @@ async def test_an_unavailable_development_reader_is_reported_as_no_token(
         "level": "error",
         "tags": {"failure_category": "development_reader_unavailable"},
         "context": {"exception_type": "DevelopmentReaderUnavailable"},
+        "include_request": False,
     }
     warning, = [record for record in caplog.records if record.name == service.__name__]
     assert warning.sentry_skip_event is True
@@ -376,6 +382,7 @@ async def test_provider_failure_reporting_preserves_the_lookup_result(
     assert metadata["operation"] == ("provider_cleanup_failed" if during_cleanup else "find_document_reference")
     assert metadata["level"] == ("warning" if during_cleanup else "error")
     assert metadata["context"] == {"exception_type": "DocumentSourceError"}
+    assert metadata["include_request"] is False
     warning, = [record for record in caplog.records if record.name == service.__name__]
     assert warning.sentry_skip_event is True
     for private_value in (
@@ -385,6 +392,39 @@ async def test_provider_failure_reporting_preserves_the_lookup_result(
         assert private_value not in str(exc)
         assert private_value not in repr(metadata)
         assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reference_failure_event_omits_private_request(scope, migrated, wired, monkeypatch):
+    session_id = _session(scope.document_id)
+    request_url = f"https://example.invalid/api/curation-workspace/sessions/{session_id}/document-reference/find"
+    wired.provider.outcome = DocumentSourceError("fake-provider-secret")
+    monkeypatch.setattr(service, "report_runtime_exception", report_runtime_exception)
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1",
+        transport=MemoryTransport,
+        before_send=before_send,
+        default_integrations=False,
+        include_local_variables=False,
+    ) as client, sentry_sdk.isolation_scope() as request_scope:
+        request_scope.set_client(client)
+        request_scope.add_event_processor(lambda event, hint: {**event, "request": {"url": request_url}})
+        result = await _find(session_id)
+
+    assert result.status is CurationDocumentReferenceStatus.SOURCE_UNAVAILABLE
+    event, = events
+    assert event["tags"]["operation"] == "find_document_reference"
+    assert event["contexts"]["runtime_exception"]["exception_type"] == "DocumentSourceError"
+    serialized = json.dumps(event)
+    assert request_url not in serialized
+    assert session_id not in serialized
+    assert "request" not in event
 
 
 def test_the_request_cannot_carry_a_reference():
