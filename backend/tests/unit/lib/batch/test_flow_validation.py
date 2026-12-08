@@ -1,6 +1,6 @@
 """Tests for flow batch validation."""
 
-from src.lib.batch.validation import validate_flow_for_batch
+from src.lib.batch.validation import flow_has_curation_handoff, validate_flow_for_batch
 
 
 def test_custom_pdf_extraction_requires_exact_node_capability_not_registry(monkeypatch):
@@ -64,6 +64,8 @@ class TestFlowValidation:
 
         assert result.valid is True
         assert result.errors == []
+        assert result.has_file_output is True
+        assert result.has_curation_handoff is False
 
     def test_valid_flow_with_initial_instructions(self):
         """Flow starting with initial instructions but containing PDF agent is valid."""
@@ -87,6 +89,8 @@ class TestFlowValidation:
 
         assert result.valid is True
         assert result.errors == []
+        assert result.has_file_output is True
+        assert result.has_curation_handoff is False
 
     def test_invalid_no_pdf_agent(self):
         """Flow without any PDF extraction agent is invalid."""
@@ -141,6 +145,34 @@ class TestFlowValidation:
 
         assert result.valid is True
         assert result.errors == []
+        assert result.has_file_output is False
+        assert result.has_curation_handoff is True
+
+    def test_validate_flow_reports_handoff_only_and_hybrid_capabilities(self):
+        handoff_only = _flow_ending_in("curation_handoff")
+        assert flow_has_curation_handoff(handoff_only) is True
+
+        hybrid_flow = {
+            "version": "1.1",
+            "entry_node_id": "pdf",
+            "nodes": [
+                {"id": "pdf", "type": "agent", "data": {"agent_id": "pdf_extraction"}},
+                {"id": "gene", "type": "agent", "data": {"agent_id": "gene"}},
+                {"id": "handoff", "type": "agent", "data": {"agent_id": "curation_handoff"}},
+                {"id": "csv", "type": "output", "data": {"agent_id": "csv_formatter"}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "pdf", "target": "gene", "role": "control_flow"},
+                {"id": "e2", "source": "gene", "target": "handoff", "role": "control_flow"},
+                {"id": "e3", "source": "gene", "target": "csv", "role": "output_attachment"},
+            ],
+        }
+        hybrid_result = validate_flow_for_batch(hybrid_flow)
+        assert hybrid_result.valid is True
+        assert hybrid_result.has_file_output is True
+        assert hybrid_result.has_curation_handoff is True
+        assert flow_has_curation_handoff(hybrid_flow) is True
+        assert flow_has_curation_handoff(_flow_ending_in("csv_formatter")) is False
 
     def test_flow_ending_in_chat_output_still_rejected(self):
         result = validate_flow_for_batch(_flow_ending_in("chat_output_formatter"))
@@ -181,3 +213,5 @@ class TestFlowValidation:
 
         assert result.valid is True
         assert result.errors == []
+        assert result.has_file_output is True
+        assert result.has_curation_handoff is False

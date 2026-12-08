@@ -89,10 +89,20 @@ def _batch_document_provenance(batch: Any) -> Dict[str, Dict[str, Any]]:
 
 
 
+def _curation_handoff_snapshot_key(doc: Any) -> tuple[str, str] | None:
+    review_details = getattr(doc, "review_details", None)
+    if not isinstance(review_details, dict):
+        return None
+    handoff = review_details.get("curation_handoff")
+    if not isinstance(handoff, dict):
+        return None
+    return (str(handoff.get("status") or ""), str(handoff.get("reason") or ""))
+
+
 @dataclass(frozen=True)
 class Snapshot:
     events: tuple[str, ...] = ()
-    statuses: dict[str, str] = field(default_factory=dict)
+    statuses: dict[str, tuple[str, tuple[str, ...], tuple[str, str] | None]] = field(default_factory=dict)
     counts: tuple[int, ...] | None = None
     terminal: bool = False
 
@@ -126,10 +136,17 @@ def read_snapshot(batch_id: UUID, user_id: int, previous: Snapshot) -> Snapshot:
                     events=(_encode({"type": "ERROR", "message": "Batch not found"}),),
                     terminal=True,
                 )
-            statuses = {str(doc.id): doc.status.value for doc in batch.documents}
+            statuses = {
+                str(doc.id): (
+                    doc.status.value,
+                    tuple(str(sid) for sid in (doc.review_session_ids or ())),
+                    _curation_handoff_snapshot_key(doc),
+                )
+                for doc in batch.documents
+            }
             changed = [
                 doc for doc in batch.documents
-                if previous.statuses.get(str(doc.id)) != doc.status.value
+                if previous.statuses.get(str(doc.id)) != statuses[str(doc.id)]
             ]
             metadata = service.get_documents_handoff_metadata(batch, changed) if changed else {}
             status = {

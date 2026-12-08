@@ -1,4 +1,5 @@
 import type {
+  BatchCurationSessionsResponse,
   BatchDocumentProvenance,
   BatchDocumentResponse,
   BatchDocumentStatus,
@@ -8,6 +9,7 @@ import type {
   BatchResponse,
   BatchResultFile,
   BatchSummary,
+  BatchValidationResponse,
 } from '../types/batch';
 import { subscribeToBatchProgress } from './batchProgressStream';
 import {
@@ -25,7 +27,8 @@ import {
   selectFileIdsForShortcut,
   type BatchReadingShortcut,
 } from './batchReadingHelpers';
-import React, { useCallback, useRef, useState, useEffect } from 'react';
+import React, { useCallback, useContext, useRef, useState, useEffect } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   Box,
   Paper,
@@ -34,11 +37,13 @@ import {
   ButtonBase,
   Divider,
   FormControl,
+  FormControlLabel,
   Select,
   MenuItem,
   Alert,
   LinearProgress,
   IconButton,
+  Switch,
   Tooltip,
   Snackbar,
   Menu,
@@ -77,6 +82,11 @@ import FeedbackDialog from '../components/Chat/FeedbackDialog';
 import { submitFeedback } from '../services/feedbackService';
 import { useAuth } from '../contexts/AuthContext';
 import AuthoritativeReviewAndCurateButton from '@/features/curation/components/AuthoritativeReviewAndCurateButton';
+import {
+  RESULT_QUOTES_REMOVED_FILE_ERROR_CODE,
+  readCurationApiErrorWithCode,
+} from '@/features/curation/services/api';
+import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText';
 import { listFlows, type FlowSummaryResponse } from '@/services/agentStudioService';
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache';
 import { safeGetJson, safeRemoveItem, safeSetJson } from '@/lib/browserStorage';
@@ -215,7 +225,7 @@ interface BatchErrorStreamEvent {
 // These are the non-batch stream events this page actively consumes. Other
 // broadcaster events fall through and are ignored unless they are audit events.
 interface FlowBatchStreamEvent {
-  type: AuditEventType | 'CURATION_HANDOFF_READY' | 'RUN_STARTED' | 'BATCH_STREAM_COMPLETE';
+  type: AuditEventType | 'CURATION_HANDOFF_READY' | 'CURATION_HANDOFF_NOTICE' | 'RUN_STARTED' | 'BATCH_STREAM_COMPLETE';
   timestamp?: string;
   details?: Record<string, unknown>;
   document_id?: string;
@@ -293,6 +303,22 @@ const requireBatchEventEnum = <T extends string>(
  * in `review_details.set_aside`, or null when the review set nothing aside.
  * Stopped papers keep their own review details and have no such summary.
  */
+export const readBatchCurationHandoffNotice = (
+  status: DocumentStatus,
+  reviewDetails: unknown,
+): CurationHandoffRowNotice | null => {
+  if (status !== 'completed' || !isRecord(reviewDetails)) return null;
+  const handoff = reviewDetails.curation_handoff;
+  if (!isRecord(handoff)) return null;
+  if (handoff.status !== 'failed' && handoff.status !== 'skipped') return null;
+  const reason = typeof handoff.reason === 'string' && handoff.reason.trim()
+    ? handoff.reason.trim()
+    : (handoff.status === 'skipped'
+      ? 'No extracted records available for Review & Curate'
+      : 'Could not prepare a Review & Curate session for this paper.');
+  return { status: handoff.status, reason };
+};
+
 export const readBatchSetAside = (
   status: DocumentStatus,
   reviewDetails: unknown,
@@ -356,6 +382,7 @@ export interface BatchDocument {
   origin_session_id?: string;
   review_session_ids: string[];
   set_aside: FlowSetAsideSummary | null;
+  curation_handoff_notice?: CurationHandoffRowNotice | null;
 }
 
 export function mapBatchDocument(doc: BatchDocumentResponse): BatchDocument {
@@ -382,6 +409,7 @@ export function mapBatchDocument(doc: BatchDocumentResponse): BatchDocument {
     origin_session_id: doc.origin_session_id,
     review_session_ids: Array.isArray(doc.review_session_ids) ? doc.review_session_ids : [],
     set_aside: readBatchSetAside(doc.status, doc.review_details, doc.document_id),
+    curation_handoff_notice: readBatchCurationHandoffNotice(doc.status, doc.review_details),
   };
 }
 
@@ -570,7 +598,7 @@ interface BatchState {
   documents: BatchDocument[];
   selectedFlowId: string | null;
   selectedFlowName: string | null;
-  flowValidation: { valid: boolean; errors: string[] } | null;
+  flowValidation: BatchValidationResponse | null;
   completedCount: number;
   failedCount: number;
   skippedCount: number;
@@ -580,11 +608,145 @@ interface BatchState {
   totalCount: number;
 }
 
+function formatFlowCapabilities(validation: BatchValidationResponse): string {
+  const hasFileOutput = Boolean(validation.has_file_output);
+  const hasCurationHandoff = Boolean(validation.has_curation_handoff);
+  if (hasFileOutput && hasCurationHandoff) {
+    return 'PDF input · File output + Review & Curate';
+  }
+  if (hasCurationHandoff) {
+    return 'PDF input · Review & Curate';
+  }
+  return 'PDF input · File output';
+}
+
+function hasSendableExtractedRecords(doc: BatchDocument): boolean {
+  if (doc.status !== 'completed' || doc.review_session_ids.length > 0) {
+    return false;
+  }
+  const refs = doc.extraction_result_refs ?? [];
+  if (refs.length > 0) {
+    const hasNumericCounts = refs.some((ref) => typeof ref.candidate_count === 'number');
+    if (hasNumericCounts) {
+      return refs.some((ref) => typeof ref.candidate_count === 'number' && ref.candidate_count > 0);
+    }
+    return true;
+  }
+  return (doc.extraction_result_ids?.length ?? 0) > 0;
+}
+
+interface CurationHandoffRowNotice {
+  status: 'failed' | 'skipped';
+  reason: string;
+}
+
+interface BatchCurationSendSummaryAlert {
+  severity: 'warning' | 'info';
+  message: string;
+}
+
+function buildBatchCurationSendSummaryAlert(
+  payload: BatchCurationSessionsResponse,
+): BatchCurationSendSummaryAlert | null {
+  if (payload.failed_count === 0 && payload.skipped_count === 0) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (payload.created_count > 0) {
+    parts.push(`${payload.created_count} sent to Review & Curate`);
+  }
+  if (payload.reused_count > 0) {
+    parts.push(`${payload.reused_count} already in Review & Curate`);
+  }
+  if (payload.skipped_count > 0) {
+    const skippedReasons = new Set(
+      payload.documents
+        .filter((item) => item.status === 'skipped' && item.reason)
+        .map((item) => item.reason!.trim()),
+    );
+    const onlyNoRecords =
+      skippedReasons.size === 1
+      && [...skippedReasons][0].toLowerCase().includes('no extracted records');
+    parts.push(
+      onlyNoRecords
+        ? `${payload.skipped_count} skipped (no extracted records)`
+        : `${payload.skipped_count} skipped`,
+    );
+  }
+  if (payload.failed_count > 0) {
+    parts.push(`${payload.failed_count} failed`);
+  }
+  return {
+    severity: payload.failed_count > 0 ? 'warning' : 'info',
+    message: `${parts.join(' · ')} — see row details`,
+  };
+}
+
+function buildCurationHandoffSummaryFromDocuments(
+  documents: BatchDocument[],
+  noticeOverrides: Record<string, CurationHandoffRowNotice>,
+): BatchCurationSendSummaryAlert | null {
+  let readyPapers = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  const skippedReasons = new Set<string>();
+
+  for (const doc of documents) {
+    if (doc.review_session_ids.length > 0) {
+      readyPapers += 1;
+      continue;
+    }
+    const notice = noticeOverrides[doc.document_id] ?? doc.curation_handoff_notice ?? null;
+    if (!notice) continue;
+    if (notice.status === 'failed') {
+      failedCount += 1;
+    } else if (notice.status === 'skipped') {
+      skippedCount += 1;
+      skippedReasons.add(notice.reason.trim());
+    }
+  }
+
+  if (failedCount === 0 && skippedCount === 0) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (readyPapers > 0) {
+    parts.push(`${readyPapers} ready in Review & Curate`);
+  }
+  if (skippedCount > 0) {
+    const onlyNoRecords =
+      skippedReasons.size === 1
+      && [...skippedReasons][0].toLowerCase().includes('no extracted records');
+    parts.push(
+      onlyNoRecords
+        ? `${skippedCount} skipped (no extracted records)`
+        : `${skippedCount} skipped`,
+    );
+  }
+  if (failedCount > 0) {
+    parts.push(`${failedCount} failed`);
+  }
+  return {
+    severity: failedCount > 0 ? 'warning' : 'info',
+    message: `${parts.join(' · ')} — see row details`,
+  };
+}
+
 const BatchPage: React.FC = () => {
   const theme = useTheme();
   const location = useLocation();
   const navigate = useNavigate();
   const { user } = useAuth();
+  const queryClient = useContext(QueryClientContext);
+  const invalidateCurationQueries = useCallback(() => {
+    if (!queryClient) return;
+    void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] });
+    void queryClient.invalidateQueries({ queryKey: ['curation-session-stats'] });
+    void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-list'] });
+    void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] });
+    void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] });
+  }, [queryClient]);
 
   // Get selected documents from navigation state
   const selectedDocuments: { id: string; title: string }[] = location.state?.selectedDocuments || [];
@@ -640,6 +802,21 @@ const BatchPage: React.FC = () => {
   const trailingBackgroundFetchDocIdsRef = useRef<Set<string>>(new Set());
   const refreshSignalSeqByDocIdRef = useRef<Record<string, number>>({});
   const [isStartingBatch, setIsStartingBatch] = useState(false);
+  const [sendToCuration, setSendToCuration] = useState(false);
+  const [isSendingBatchToCuration, setIsSendingBatchToCuration] = useState(false);
+  const [sendingCurationDocIds, setSendingCurationDocIds] = useState<Set<string>>(() => new Set());
+  const [curationHandoffNoticeByDocId, setCurationHandoffNoticeByDocId] = useState<
+    Record<string, CurationHandoffRowNotice>
+  >({});
+  const [batchCurationSendSummary, setBatchCurationSendSummary] = useState<
+    BatchCurationSendSummaryAlert | null
+  >(null);
+  const [dismissedDerivedCurationSummaryKey, setDismissedDerivedCurationSummaryKey] = useState<
+    string | null
+  >(null);
+
+  // Track in-flight flow validation requests so rapid flow switching ignores stale responses
+  const validationRequestSeqRef = useRef(0);
 
   // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
   const recentBatchRequestSeqRef = useRef(0);
@@ -1135,6 +1312,8 @@ const BatchPage: React.FC = () => {
     if (isStartingBatch) {
       return;
     }
+    const requestSeq = ++validationRequestSeqRef.current;
+    setSendToCuration(false);
     setBatchState(prev => ({
       ...prev,
       selectedFlowId: flowId,
@@ -1148,14 +1327,23 @@ const BatchPage: React.FC = () => {
           method: 'GET',
           credentials: 'include',
         });
+        if (!isMountedRef.current || requestSeq !== validationRequestSeqRef.current) {
+          return;
+        }
         if (response.ok) {
           const validation = await response.json();
+          if (!isMountedRef.current || requestSeq !== validationRequestSeqRef.current) {
+            return;
+          }
           setBatchState(prev => ({
             ...prev,
             flowValidation: validation,
           }));
         }
       } catch (error) {
+        if (!isMountedRef.current || requestSeq !== validationRequestSeqRef.current) {
+          return;
+        }
         console.error('Failed to validate flow:', error);
         setBatchState(prev => ({
           ...prev,
@@ -1356,6 +1544,9 @@ const BatchPage: React.FC = () => {
               ? parsePendingSupplements(data.extraction_pending_supplements)
               : undefined;
             const setAside = readBatchSetAside(docStatus, data.review_details, docId);
+            const curationHandoffNotice = Object.prototype.hasOwnProperty.call(data, 'review_details')
+              ? readBatchCurationHandoffNotice(docStatus, data.review_details)
+              : undefined;
 
             // Reconnects repeat durable document statuses. Use the same audit ID on replay.
             const batchDocId = requireBatchEventString(data.batch_document_id, 'batch_document_id', data.type);
@@ -1453,6 +1644,9 @@ const BatchPage: React.FC = () => {
                       ? (Array.isArray(data.review_session_ids) ? data.review_session_ids : [])
                       : d.review_session_ids,
                     set_aside: setAside,
+                    curation_handoff_notice: curationHandoffNotice !== undefined
+                      ? curationHandoffNotice
+                      : d.curation_handoff_notice,
                   };
                 }
                 return d;
@@ -1568,6 +1762,20 @@ const BatchPage: React.FC = () => {
             if (data.type === 'CURATION_HANDOFF_READY') {
               const handoff = data.details && typeof data.details === 'object' ? data.details : {};
               const handoffDocumentId = data.document_id ?? handoff.document_id;
+              const readySessionIds = Array.isArray(handoff.review_session_ids)
+                ? handoff.review_session_ids
+                : [];
+              if (readySessionIds.length > 0) {
+                invalidateCurationQueries();
+              }
+              if (typeof handoffDocumentId === 'string') {
+                setCurationHandoffNoticeByDocId((prev) => {
+                  if (!prev[handoffDocumentId]) return prev;
+                  const next = { ...prev };
+                  delete next[handoffDocumentId];
+                  return next;
+                });
+              }
               setBatchState(prev => ({
                 ...prev,
                 documents: prev.documents.map(d => d.document_id === handoffDocumentId
@@ -1575,12 +1783,38 @@ const BatchPage: React.FC = () => {
                       ...d,
                       adapter_keys: Array.isArray(handoff.adapter_keys) ? handoff.adapter_keys : [],
                       origin_session_id: data.origin_session_id ?? data.session_id ?? d.origin_session_id,
-                      review_session_ids: Array.isArray(handoff.review_session_ids)
-                        ? handoff.review_session_ids
-                        : [],
+                      review_session_ids: readySessionIds,
+                      curation_handoff_notice: readySessionIds.length > 0 ? null : d.curation_handoff_notice,
                     }
                   : d),
               }));
+            }
+
+            if (data.type === 'CURATION_HANDOFF_NOTICE') {
+              const notice = data.details && typeof data.details === 'object' ? data.details : {};
+              const noticeDocId = data.document_id ?? notice.document_id;
+              const noticeStatus = notice.status === 'skipped' ? 'skipped' : 'failed';
+              const noticeReason = typeof notice.reason === 'string' && notice.reason.trim()
+                ? notice.reason.trim()
+                : 'Could not prepare a Review & Curate session for this paper.';
+              if (typeof noticeDocId === 'string') {
+                setCurationHandoffNoticeByDocId((prev) => ({
+                  ...prev,
+                  [noticeDocId]: { status: noticeStatus, reason: noticeReason },
+                }));
+                const docTitle = batchDocumentsRef.current.find((doc) => doc.document_id === noticeDocId)?.title
+                  || noticeDocId;
+                addAuditEvent({
+                  type: 'DOMAIN_WARNING',
+                  timestamp: new Date(),
+                  sessionId: batchId,
+                  details: {
+                    message: noticeStatus === 'skipped'
+                      ? `${docTitle}: Skipped for Review & Curate — ${noticeReason}`
+                      : `${docTitle}: Could not send to Review & Curate — ${noticeReason}`,
+                  },
+                }, `batch-document:${noticeDocId}:curation-handoff-notice:${noticeStatus}`);
+              }
             }
 
             // Capture trace_id from RUN_STARTED event and associate with document
@@ -1624,7 +1858,7 @@ const BatchPage: React.FC = () => {
       }
       return false;
     });
-  }, [activeBatchId, batchState.status, addAuditEvent, refreshBatchPendingSupplements]);
+  }, [activeBatchId, batchState.status, addAuditEvent, invalidateCurationQueries, refreshBatchPendingSupplements]);
 
   // Auto-resume running batch on mount
   useEffect(() => {
@@ -1714,6 +1948,9 @@ const BatchPage: React.FC = () => {
         body: JSON.stringify({
           flow_id: batchState.selectedFlowId,
           documents: documentsPayload,
+          ...(sendToCuration && !batchState.flowValidation?.has_curation_handoff
+            ? { send_to_curation: true }
+            : {}),
         }),
       });
 
@@ -1735,6 +1972,8 @@ const BatchPage: React.FC = () => {
       const runnableFromServer = Math.max(0, batch.total_documents - batch.skipped_documents);
 
       setExpandedReadDocIds({});
+      setCurationHandoffNoticeByDocId({});
+      setBatchCurationSendSummary(null);
       setActiveBatchId(batch.id);
       setBatchState((prev) => ({
         ...prev,
@@ -1833,6 +2072,193 @@ const BatchPage: React.FC = () => {
   const handleDownloadFile = (resultFile: BatchResultFile) => {
     window.open(resultFile.download_url, '_blank');
   };
+
+  // Send completed papers (all or one paper) to Review & Curate
+  const handleSendToReviewAndCurate = useCallback(async (documentIds?: string[]) => {
+    const targetBatchId = activeBatchIdRef.current;
+    if (!targetBatchId) {
+      return;
+    }
+    const isSingleDoc = Boolean(documentIds && documentIds.length === 1);
+    const singleDocId = isSingleDoc ? documentIds![0] : null;
+    if (isSendingBatchToCuration) {
+      return;
+    }
+    if (singleDocId && sendingCurationDocIds.has(singleDocId)) {
+      return;
+    }
+
+    if (singleDocId) {
+      setSendingCurationDocIds((prev) => {
+        const next = new Set(prev);
+        next.add(singleDocId);
+        return next;
+      });
+    } else {
+      setIsSendingBatchToCuration(true);
+    }
+
+    try {
+      const response = await fetch(`/api/batches/${targetBatchId}/curation-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(documentIds ? { document_ids: documentIds } : {}),
+      });
+
+      if (!response.ok) {
+        const { message, code } = await readCurationApiErrorWithCode(response);
+        if (!isMountedRef.current || activeBatchIdRef.current !== targetBatchId) {
+          return;
+        }
+        const snackbarMessage =
+          response.status === 409 && code === RESULT_QUOTES_REMOVED_FILE_ERROR_CODE
+            ? LIBRARY_REMOVE_TEXT.reviewAndCurateAfterRemoval
+            : (message || 'Could not send batch results to Review & Curate.');
+        if (singleDocId) {
+          setCurationHandoffNoticeByDocId((prev) => ({
+            ...prev,
+            [singleDocId]: { status: 'failed', reason: snackbarMessage },
+          }));
+        }
+        setSnackbar({
+          open: true,
+          message: snackbarMessage,
+          severity: 'error',
+        });
+        return;
+      }
+
+      const payload = await response.json() as BatchCurationSessionsResponse;
+      if (payload.created_count > 0) {
+        invalidateCurationQueries();
+      }
+      if (!isMountedRef.current || activeBatchIdRef.current !== targetBatchId) {
+        return;
+      }
+
+      const byDocId = new Map(payload.documents.map((item) => [item.document_id, item]));
+      setBatchState((prev) => ({
+        ...prev,
+        documents: prev.documents.map((doc) => {
+          const result = byDocId.get(doc.document_id);
+          if (!result) {
+            return doc;
+          }
+          if (result.review_session_ids.length > 0) {
+            return {
+              ...doc,
+              review_session_ids: result.review_session_ids,
+              adapter_keys: result.adapter_keys.length > 0 ? result.adapter_keys : doc.adapter_keys,
+              flow_run_id: payload.flow_run_id || doc.flow_run_id,
+              curation_handoff_notice: null,
+            };
+          }
+          if (result.status === 'failed' || result.status === 'skipped') {
+            return {
+              ...doc,
+              curation_handoff_notice: {
+                status: result.status,
+                reason: result.reason
+                  || (result.status === 'skipped'
+                    ? 'No extracted records available for Review & Curate'
+                    : 'Could not prepare a Review & Curate session for this paper.'),
+              },
+            };
+          }
+          return doc;
+        }),
+      }));
+
+      setCurationHandoffNoticeByDocId((prev) => {
+        const next = { ...prev };
+        for (const item of payload.documents) {
+          if (item.status === 'failed' || item.status === 'skipped') {
+            next[item.document_id] = {
+              status: item.status,
+              reason: item.reason
+                || (item.status === 'skipped'
+                  ? 'No extracted records available for Review & Curate'
+                  : 'Could not prepare a Review & Curate session for this paper.'),
+            };
+          } else {
+            delete next[item.document_id];
+          }
+        }
+        return next;
+      });
+      setDismissedDerivedCurationSummaryKey(null);
+      if (!singleDocId) {
+        setBatchCurationSendSummary(buildBatchCurationSendSummaryAlert(payload));
+      } else if (payload.failed_count === 0 && payload.skipped_count === 0) {
+        setBatchCurationSendSummary(null);
+      }
+
+      const readyCount = payload.created_count + payload.reused_count;
+      if (payload.failed_count > 0) {
+        const firstFailure = payload.documents.find((item) => item.status === 'failed');
+        setSnackbar({
+          open: true,
+          message: readyCount > 0
+            ? `Prepared ${readyCount} ${readyCount === 1 ? 'paper' : 'papers'} for Review & Curate; ${payload.failed_count} could not be sent.`
+            : (firstFailure?.reason || 'Could not send papers to Review & Curate.'),
+          severity: 'warning',
+        });
+      } else if (payload.created_count > 0) {
+        setSnackbar({
+          open: true,
+          message: payload.created_count === 1
+            ? 'Sent 1 paper to Review & Curate.'
+            : `Sent ${payload.created_count} papers to Review & Curate.`,
+          severity: 'success',
+        });
+      } else if (payload.reused_count > 0) {
+        setSnackbar({
+          open: true,
+          message: 'Review & Curate sessions are already ready.',
+          severity: 'info',
+        });
+      } else {
+        const firstSkipped = payload.documents.find((item) => item.status === 'skipped');
+        setSnackbar({
+          open: true,
+          message: firstSkipped?.reason || 'No extracted records available for Review & Curate.',
+          severity: 'info',
+        });
+      }
+    } catch (error) {
+      console.error('Error sending batch to Review & Curate:', error);
+      if (isMountedRef.current && activeBatchIdRef.current === targetBatchId) {
+        const errorMessage = error instanceof Error
+          ? error.message
+          : 'Failed to send results to Review & Curate';
+        if (singleDocId) {
+          setCurationHandoffNoticeByDocId((prev) => ({
+            ...prev,
+            [singleDocId]: { status: 'failed', reason: errorMessage },
+          }));
+        }
+        setSnackbar({
+          open: true,
+          message: errorMessage,
+          severity: 'error',
+        });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        if (singleDocId) {
+          setSendingCurationDocIds((prev) => {
+            if (!prev.has(singleDocId)) return prev;
+            const next = new Set(prev);
+            next.delete(singleDocId);
+            return next;
+          });
+        } else {
+          setIsSendingBatchToCuration(false);
+        }
+      }
+    }
+  }, [invalidateCurationQueries, isSendingBatchToCuration, sendingCurationDocIds]);
 
   // Download all results as ZIP
   const handleDownloadZip = async () => {
@@ -1966,6 +2392,11 @@ const BatchPage: React.FC = () => {
       }
 
       setExpandedReadDocIds({});
+      setIsSendingBatchToCuration(false);
+      setSendingCurationDocIds(new Set());
+      setCurationHandoffNoticeByDocId({});
+      setBatchCurationSendSummary(null);
+      setDismissedDerivedCurationSummaryKey(null);
       // Set the active batch ID for downloads
       setActiveBatchId(batchId);
 
@@ -2050,6 +2481,12 @@ const BatchPage: React.FC = () => {
   const handleStartNewBatch = useCallback(() => {
     invalidatePendingRecentBatchRequest();
     setActiveBatchId(null);
+    setSendToCuration(false);
+    setIsSendingBatchToCuration(false);
+    setSendingCurationDocIds(new Set());
+    setCurationHandoffNoticeByDocId({});
+    setBatchCurationSendSummary(null);
+    setDismissedDerivedCurationSummaryKey(null);
     setExpandedReadDocIds({});
     setFilesByDocId({});
     setSelectedFileIdsByDocId({});
@@ -2187,6 +2624,17 @@ const BatchPage: React.FC = () => {
   const hasDownloadableFiles = batchState.documents.some(
     (doc) => doc.status === 'completed' && doc.result_files.length > 0,
   );
+  const preparedSessionCount = batchState.documents.reduce(
+    (sum, doc) => sum + doc.review_session_ids.length,
+    0,
+  );
+  const hasPreparedSessions = preparedSessionCount > 0;
+  const sendableDocuments = batchState.documents.filter(hasSendableExtractedRecords);
+  const sendableCount = sendableDocuments.length;
+  const flowCapabilitySummary = batchState.flowValidation?.valid
+    ? formatFlowCapabilities(batchState.flowValidation)
+    : null;
+  const flowIncludesCurationHandoff = Boolean(batchState.flowValidation?.has_curation_handoff);
   const shortcutsDisabled = batchState.documents.length === 0 || anyFilesLoading || anyFilesError || isStartingBatch;
   const startDisabled =
     !batchState.selectedFlowId
@@ -2377,8 +2825,20 @@ const BatchPage: React.FC = () => {
       ).length
     : 0;
 
+  const derivedCurationSendSummary = !isSetup
+    ? buildCurationHandoffSummaryFromDocuments(batchState.documents, curationHandoffNoticeByDocId)
+    : null;
+  const derivedCurationSummaryKey = derivedCurationSendSummary
+    ? `${activeBatchId ?? ''}:${derivedCurationSendSummary.severity}:${derivedCurationSendSummary.message}`
+    : null;
+  const activeCurationSendSummary = batchCurationSendSummary
+    ?? (derivedCurationSummaryKey && derivedCurationSummaryKey !== dismissedDerivedCurationSummaryKey
+      ? derivedCurationSendSummary
+      : null);
+
   const hasActiveNotices = Boolean(
     (isSetup && (flowLoadError || isFlowInvalid || anyFilesError || setupPendingPapersCount > 0))
+    || (!isSetup && activeCurationSendSummary !== null)
     || (isTerminal && setAsideDocuments.length > 1),
   );
 
@@ -2518,12 +2978,39 @@ const BatchPage: React.FC = () => {
               </Tooltip>
             ))}
           </Box>
+        ) : doc.review_session_ids.length > 0 ? (
+          <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+            {doc.review_session_ids.length === 1
+              ? '1 review session ready'
+              : `${doc.review_session_ids.length} review sessions ready`}
+          </Typography>
         ) : (
           <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
             Finished
           </Typography>
         )}
         {doc.set_aside && renderSetAsideRowNotice(doc, doc.set_aside)}
+        {doc.review_session_ids.length === 0 && (curationHandoffNoticeByDocId[doc.document_id] ?? doc.curation_handoff_notice) && (() => {
+          const docHandoffNotice = curationHandoffNoticeByDocId[doc.document_id] ?? doc.curation_handoff_notice!;
+          return (
+            <Typography
+              variant="caption"
+              data-testid={`batch-doc-curation-notice-${doc.document_id}`}
+              sx={{
+                display: 'block',
+                mt: 0.5,
+                color: docHandoffNotice.status === 'failed'
+                  ? (theme.palette.mode === 'dark' ? theme.palette.error.light : theme.palette.error.dark)
+                  : 'text.secondary',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {docHandoffNotice.status === 'failed'
+                ? `Could not send to Review & Curate: ${docHandoffNotice.reason}`
+                : `Skipped for Review & Curate: ${docHandoffNotice.reason}`}
+            </Typography>
+          );
+        })()}
       </Box>
     );
   };
@@ -2761,10 +3248,10 @@ const BatchPage: React.FC = () => {
               </Select>
             </FormControl>
 
-            {isFlowValid && (
-              <Tooltip title="Valid: PDF input, file output" arrow>
+            {isFlowValid && flowCapabilitySummary && (
+              <Tooltip title={flowCapabilitySummary} arrow>
                 <ValidFlowIcon
-                  aria-label="Valid: PDF input, file output"
+                  aria-label={flowCapabilitySummary}
                   sx={{ fontSize: 18, color: 'success.main', flexShrink: 0 }}
                 />
               </Tooltip>
@@ -2843,41 +3330,105 @@ const BatchPage: React.FC = () => {
           )}
 
           {isRunning && (
-            <Button
-              type="button"
-              variant="outlined"
-              color="error"
-              size="small"
-              startIcon={<CancelIcon sx={{ fontSize: 18 }} />}
-              onClick={handleCancelBatch}
-            >
-              Cancel batch
-            </Button>
+            <>
+              {sendableCount > 0 && activeBatchId && (
+                <Button
+                  type="button"
+                  variant="outlined"
+                  size="small"
+                  disabled={isSendingBatchToCuration}
+                  startIcon={
+                    isSendingBatchToCuration
+                      ? <CircularProgress size={16} color="inherit" />
+                      : <RateReviewIcon sx={{ fontSize: 18 }} />
+                  }
+                  onClick={() => void handleSendToReviewAndCurate()}
+                  sx={tactileButtonSx}
+                >
+                  {isSendingBatchToCuration
+                    ? 'Sending to Review & Curate…'
+                    : `Send to Review & Curate (${sendableCount})`}
+                </Button>
+              )}
+              {hasPreparedSessions && activeBatchId && (
+                <Button
+                  type="button"
+                  variant="contained"
+                  size="small"
+                  startIcon={<RateReviewIcon sx={{ fontSize: 18 }} />}
+                  onClick={() => navigate(`/curation?flow_run_id=${encodeURIComponent(activeBatchId)}`)}
+                >
+                  {`Open Review & Curate Queue (${preparedSessionCount}) →`}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outlined"
+                color="error"
+                size="small"
+                startIcon={<CancelIcon sx={{ fontSize: 18 }} />}
+                onClick={handleCancelBatch}
+              >
+                Cancel batch
+              </Button>
+            </>
           )}
 
           {isTerminal && (
             <>
               <Button
                 type="button"
-                variant={hasDownloadableFiles ? 'outlined' : 'contained'}
+                variant={!hasPreparedSessions && !hasDownloadableFiles ? 'contained' : 'outlined'}
                 size="small"
                 startIcon={<AddIcon sx={{ fontSize: 18 }} />}
                 onClick={handleStartNewBatch}
-                sx={hasDownloadableFiles ? tactileButtonSx : undefined}
+                sx={hasPreparedSessions || hasDownloadableFiles ? tactileButtonSx : undefined}
               >
                 New batch
               </Button>
-              <Button
-                type="button"
-                variant={hasDownloadableFiles ? 'contained' : 'outlined'}
-                size="small"
-                startIcon={<DownloadIcon sx={{ fontSize: 18 }} />}
-                disabled={!hasDownloadableFiles}
-                onClick={handleDownloadZip}
-                sx={!hasDownloadableFiles ? tactileButtonSx : undefined}
-              >
-                Download ZIP
-              </Button>
+              {(hasDownloadableFiles || !hasPreparedSessions) && (
+                <Button
+                  type="button"
+                  variant={hasDownloadableFiles && !hasPreparedSessions ? 'contained' : 'outlined'}
+                  size="small"
+                  startIcon={<DownloadIcon sx={{ fontSize: 18 }} />}
+                  disabled={!hasDownloadableFiles}
+                  onClick={handleDownloadZip}
+                  sx={hasDownloadableFiles && !hasPreparedSessions ? undefined : tactileButtonSx}
+                >
+                  Download ZIP
+                </Button>
+              )}
+              {sendableCount > 0 && activeBatchId && (
+                <Button
+                  type="button"
+                  variant="outlined"
+                  size="small"
+                  disabled={isSendingBatchToCuration}
+                  startIcon={
+                    isSendingBatchToCuration
+                      ? <CircularProgress size={16} color="inherit" />
+                      : <RateReviewIcon sx={{ fontSize: 18 }} />
+                  }
+                  onClick={() => void handleSendToReviewAndCurate()}
+                  sx={tactileButtonSx}
+                >
+                  {isSendingBatchToCuration
+                    ? 'Sending to Review & Curate…'
+                    : `Send to Review & Curate (${sendableCount})`}
+                </Button>
+              )}
+              {hasPreparedSessions && activeBatchId && (
+                <Button
+                  type="button"
+                  variant="contained"
+                  size="small"
+                  startIcon={<RateReviewIcon sx={{ fontSize: 18 }} />}
+                  onClick={() => navigate(`/curation?flow_run_id=${encodeURIComponent(activeBatchId)}`)}
+                >
+                  {`Open Review & Curate Queue (${preparedSessionCount}) →`}
+                </Button>
+              )}
             </>
           )}
         </Box>
@@ -2915,7 +3466,7 @@ const BatchPage: React.FC = () => {
                       ? `${batchState.documents.length} ${batchState.documents.length === 1 ? 'paper' : 'papers'} · File list unavailable`
                       : formatRunCountSummary(runnableDocumentCount, batchState.documents.length)}
               </Typography>
-              {isFlowValid && (
+              {isFlowValid && flowCapabilitySummary && (
                 <>
                   <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>
                     ·
@@ -2927,8 +3478,61 @@ const BatchPage: React.FC = () => {
                       color: theme.palette.mode === 'dark' ? theme.palette.success.light : theme.palette.success.dark,
                     }}
                   >
-                    Valid: PDF input, file output
+                    {flowCapabilitySummary}
                   </Typography>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>
+                    ·
+                  </Typography>
+                  <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
+                    <FormControlLabel
+                      sx={{
+                        m: 0,
+                        '& .MuiFormControlLabel-label': {
+                          fontSize: '0.8125rem',
+                          color: flowIncludesCurationHandoff ? 'text.secondary' : 'text.primary',
+                          fontWeight: 500,
+                        },
+                      }}
+                      control={(
+                        <Switch
+                          size="small"
+                          checked={flowIncludesCurationHandoff ? true : sendToCuration}
+                          disabled={flowIncludesCurationHandoff || isStartingBatch}
+                          onChange={(_event, checked) => setSendToCuration(checked)}
+                          slotProps={{ input: { 'aria-label': 'Also send to Review & Curate' } }}
+                        />
+                      )}
+                      label="Also send to Review & Curate"
+                    />
+                    {flowIncludesCurationHandoff && (
+                      <Box
+                        component="span"
+                        data-testid="included-in-flow-pill"
+                        sx={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          height: 22,
+                          px: 1,
+                          borderRadius: '999px',
+                          border: `1px solid ${alpha(theme.palette.primary.main, 0.3)}`,
+                          backgroundColor: alpha(
+                            theme.palette.primary.main,
+                            theme.palette.mode === 'dark' ? 0.14 : 0.08,
+                          ),
+                          color: theme.palette.mode === 'dark'
+                            ? theme.palette.primary.light
+                            : theme.palette.primary.dark,
+                          fontSize: '0.6875rem',
+                          fontWeight: 500,
+                          lineHeight: 1,
+                          whiteSpace: 'nowrap',
+                          cursor: 'default',
+                        }}
+                      >
+                        Included in flow
+                      </Box>
+                    )}
+                  </Box>
                 </>
               )}
               <Button
@@ -3185,6 +3789,20 @@ const BatchPage: React.FC = () => {
                   {setupPendingPapersCount === 1
                     ? '1 paper in this batch still has pending supplements. Running now will only read files that are already ready.'
                     : `${setupPendingPapersCount} papers in this batch still have pending supplements. Running now will only read files that are already ready.`}
+                </Alert>
+              )}
+
+              {!isSetup && activeCurationSendSummary && (
+                <Alert
+                  severity={activeCurationSendSummary.severity}
+                  data-testid="batch-curation-send-summary-alert"
+                  onClose={() => {
+                    setBatchCurationSendSummary(null);
+                    setDismissedDerivedCurationSummaryKey(derivedCurationSummaryKey);
+                  }}
+                  sx={{ py: 0.5 }}
+                >
+                  {activeCurationSendSummary.message}
                 </Alert>
               )}
 
@@ -3468,10 +4086,15 @@ const BatchPage: React.FC = () => {
                                   <AuthoritativeReviewAndCurateButton
                                     authoritativeReviewSessionIds={doc.review_session_ids}
                                     documentId={doc.document_id}
-                                    flowRunId={doc.flow_run_id}
+                                    flowRunId={doc.flow_run_id ?? activeBatchId}
+                                    queueFlowRunId={activeBatchId}
                                     originSessionId={doc.origin_session_id}
                                     adapterKeys={doc.adapter_keys}
-                                    label={doc.review_session_ids.length === 1 ? 'Open in Curation →' : 'Open in Curation'}
+                                    label={
+                                      doc.review_session_ids.length === 1
+                                        ? 'Open in Review & Curate →'
+                                        : 'Open in Review & Curate'
+                                    }
                                     iconOnly={false}
                                     variant="outlined"
                                     size="small"
@@ -3481,19 +4104,25 @@ const BatchPage: React.FC = () => {
                                       color: t.palette.mode === 'dark' ? t.palette.primary.light : t.palette.primary.dark,
                                     })}
                                   />
-                                ) : (
-                                  <AuthoritativeReviewAndCurateButton
-                                    authoritativeReviewSessionIds={doc.review_session_ids}
-                                    disabledReason="No prepared review sessions are available for this completed document."
-                                    documentId={doc.document_id}
-                                    flowRunId={doc.flow_run_id}
-                                    originSessionId={doc.origin_session_id}
-                                    adapterKeys={doc.adapter_keys}
-                                    iconOnly={true}
+                                ) : hasSendableExtractedRecords(doc) ? (
+                                  <Button
+                                    type="button"
+                                    variant="outlined"
                                     size="small"
-                                    sx={tactileIconButtonSx}
-                                  />
-                                )
+                                    disabled={isSendingBatchToCuration || sendingCurationDocIds.has(doc.document_id)}
+                                    startIcon={
+                                      sendingCurationDocIds.has(doc.document_id)
+                                        ? <CircularProgress size={14} color="inherit" />
+                                        : <RateReviewIcon sx={{ fontSize: 16 }} />
+                                    }
+                                    onClick={() => void handleSendToReviewAndCurate([doc.document_id])}
+                                    sx={tactileButtonSx}
+                                  >
+                                    {sendingCurationDocIds.has(doc.document_id)
+                                      ? 'Sending…'
+                                      : 'Send to Review & Curate'}
+                                  </Button>
+                                ) : null
                               )}
                               <Tooltip title="Paper actions">
                                 <IconButton

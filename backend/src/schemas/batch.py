@@ -30,6 +30,7 @@ class BatchCreateRequest(BaseModel):
     documents: List[BatchDocumentInput] = Field(
         ..., min_length=1, max_length=MAX_BATCH_DOCUMENTS
     )
+    send_to_curation: bool = False
 
 
 class BatchResultFile(BaseModel):
@@ -126,6 +127,7 @@ class BatchSummary(BaseModel):
     review_pending_documents: int = 0
     review_exhausted_documents: int = 0
     interrupted_documents: int = 0
+    send_to_curation: bool = False
     created_at: datetime
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -167,3 +169,38 @@ class BatchValidationResponse(BaseModel):
     errors: List[str] = []
     # Codes of steps the flow policy refuses (the same codes a flow save returns).
     error_codes: List[str] = []
+    has_file_output: bool = False
+    has_curation_handoff: bool = False
+
+
+class BatchCurationSessionsRequest(BaseModel):
+    """Request to prepare Review & Curate sessions for completed batch papers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_ids: Optional[List[UUID]] = Field(default=None, min_length=1)
+
+
+class BatchDocumentCurationSessionResult(BaseModel):
+    """Per-document result from preparing Review & Curate sessions for a batch."""
+
+    batch_document_id: UUID
+    document_id: UUID
+    status: Literal["created", "reused", "skipped", "failed"]
+    review_session_ids: List[str] = Field(default_factory=list)
+    adapter_keys: List[str] = Field(default_factory=list)
+    reason: Optional[str] = None
+    error_code: Optional[str] = None
+
+
+class BatchCurationSessionsResponse(BaseModel):
+    """Summary of post-batch Review & Curate session preparation."""
+
+    batch_id: UUID
+    flow_run_id: str
+    prepared_session_ids: List[str] = Field(default_factory=list)
+    created_count: int = 0
+    reused_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    documents: List[BatchDocumentCurationSessionResult] = Field(default_factory=list)

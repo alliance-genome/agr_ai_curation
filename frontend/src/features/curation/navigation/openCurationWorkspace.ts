@@ -5,6 +5,9 @@ import {
   readCurationApiError,
   readCurationApiErrorWithCode,
 } from '@/features/curation/services/api'
+import {
+  buildCurationQueueNavigationState,
+} from '@/features/curation/services/curationQueueNavigationService'
 import { CurationWorkspaceRequestError } from '@/features/curation/services/curationWorkspaceService'
 import type {
   CurationDocumentBootstrapAvailabilityResponse,
@@ -15,12 +18,13 @@ export interface CurationWorkspaceLaunchTarget {
   sessionId?: string | null
   documentId?: string | null
   flowRunId?: string | null
+  queueFlowRunId?: string | null
   originSessionId?: string | null
   adapterKeys?: string[]
 }
 
 export interface OpenCurationWorkspaceOptions extends CurationWorkspaceLaunchTarget {
-  navigate: (path: string) => void
+  navigate: (path: string, options?: { state?: unknown }) => void
 }
 
 export interface CurationWorkspaceLaunchAvailability {
@@ -236,6 +240,17 @@ export async function openCurationWorkspace(
 ): Promise<string> {
   const { navigate, ...target } = options
   const sessionId = await resolveCurationWorkspaceSessionId(target)
-  navigate(`/curation/${sessionId}`)
+  const queueFlowRunId = target.queueFlowRunId?.trim() || null
+  if (queueFlowRunId) {
+    navigate(`/curation/${sessionId}?flow_run_id=${encodeURIComponent(queueFlowRunId)}`, {
+      state: buildCurationQueueNavigationState({
+        filters: { flow_run_id: queueFlowRunId },
+        sort_by: 'prepared_at',
+        sort_direction: 'desc',
+      }),
+    })
+  } else {
+    navigate(`/curation/${sessionId}`)
+  }
   return sessionId
 }

@@ -44,6 +44,8 @@ from src.lib.curation_workspace.session_serializers import (
     _submission_record,
 )
 from src.lib.domain_packs.materialization import materialize_persisted_envelope_review_rows
+from src.models.sql.batch import Batch as BatchModel
+from src.models.sql.curation_flow import CurationFlow as CurationFlowModel
 from src.models.sql.pdf_document import PDFDocument
 from src.models.sql.user import User
 from src.schemas.curation_workspace import (
@@ -419,6 +421,73 @@ def _flow_run_summary_statement(
     )
 
 
+def _format_batch_display_label(
+    flow_name: str | None,
+    created_at: datetime | None,
+    fallback: str,
+) -> str:
+    """Format a curator-friendly label for a batch flow run."""
+    normalized_name = (flow_name or "").strip()
+    date_part = (
+        f"{created_at.strftime('%b')} {created_at.day}, {created_at.year}"
+        if isinstance(created_at, datetime)
+        else None
+    )
+    if normalized_name and date_part:
+        return f"{normalized_name} · {date_part}"
+    if normalized_name:
+        return normalized_name
+    if date_part:
+        return f"Batch · {date_part}"
+    return fallback
+
+
+def _resolve_flow_run_display_labels(
+    db: Session,
+    flow_run_ids: Sequence[str],
+    *,
+    current_user_id: str | None = None,
+) -> dict[str, str]:
+    """Enrich batch UUID flow_run_ids with '<flow name> · <date>' labels."""
+    parsed_by_raw: dict[str, UUID] = {}
+    for raw_id in flow_run_ids:
+        normalized = str(raw_id or "").strip()
+        if not normalized or normalized in parsed_by_raw:
+            continue
+        try:
+            parsed_by_raw[normalized] = UUID(normalized)
+        except ValueError:
+            continue
+    if not parsed_by_raw:
+        return {}
+
+    statement = (
+        select(
+            BatchModel.id,
+            BatchModel.created_at,
+            CurationFlowModel.name.label("flow_name"),
+        )
+        .outerjoin(CurationFlowModel, CurationFlowModel.id == BatchModel.flow_id)
+        .where(BatchModel.id.in_(list(parsed_by_raw.values())))
+    )
+    if current_user_id:
+        statement = statement.join(User, User.id == BatchModel.user_id).where(
+            User.auth_sub == current_user_id
+        )
+    rows = db.execute(statement).all()
+    by_batch_id = {row.id: row for row in rows}
+    labels: dict[str, str] = {}
+    for raw_id, batch_uuid in parsed_by_raw.items():
+        match = by_batch_id.get(batch_uuid)
+        if match is not None:
+            labels[raw_id] = _format_batch_display_label(
+                match.flow_name,
+                match.created_at,
+                raw_id,
+            )
+    return labels
+
+
 def _flow_run_summaries(
     db: Session,
     filters: CurationSessionFilters,
@@ -428,13 +497,28 @@ def _flow_run_summaries(
     group_rows = db.execute(
         _flow_run_summary_statement(filters, current_user_id=current_user_id)
     ).mappings().all()
-    return [_flow_run_summary_from_row(row) for row in group_rows]
+    display_labels = _resolve_flow_run_display_labels(
+        db,
+        [row["flow_run_id"] for row in group_rows if row.get("flow_run_id")],
+        current_user_id=current_user_id,
+    )
+    return [
+        _flow_run_summary_from_row(
+            row,
+            display_label=display_labels.get(row["flow_run_id"]),
+        )
+        for row in group_rows
+    ]
 
 
-def _flow_run_summary_from_row(row: Mapping[str, Any]) -> CurationFlowRunSummary:
+def _flow_run_summary_from_row(
+    row: Mapping[str, Any],
+    *,
+    display_label: str | None = None,
+) -> CurationFlowRunSummary:
     return CurationFlowRunSummary(
         flow_run_id=row["flow_run_id"],
-        display_label=row["flow_run_id"],
+        display_label=display_label or row["flow_run_id"],
         session_count=row["session_count"],
         reviewed_count=row["reviewed_count"],
         pending_count=row["pending_count"],
@@ -481,7 +565,15 @@ def _flow_run_summary(
     if row["session_count"] == 0 or row["flow_run_id"] is None:
         return None
 
-    return _flow_run_summary_from_row(row)
+    display_labels = _resolve_flow_run_display_labels(
+        db,
+        [row["flow_run_id"]],
+        current_user_id=current_user_id,
+    )
+    return _flow_run_summary_from_row(
+        row,
+        display_label=display_labels.get(row["flow_run_id"]),
+    )
 
 
 def _list_session_summaries(

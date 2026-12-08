@@ -104,6 +104,8 @@ export default function AuthoritativeReviewAndCurateButton({
           <MenuItem key={sessionId} disableGutters>
             <ReviewAndCurateButton
               sessionId={sessionId}
+              flowRunId={launchTarget.flowRunId}
+              queueFlowRunId={launchTarget.queueFlowRunId}
               label={sessionChoiceLabel(sessionId, adapterKeys?.[index], index)}
               size="small"
               variant="text"

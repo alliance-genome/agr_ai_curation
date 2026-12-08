@@ -87,6 +87,7 @@ def _projection():
         Batch.review_pending_documents,
         Batch.review_exhausted_documents,
         Batch.interrupted_documents,
+        Batch.send_to_curation,
         Batch.created_at,
         Batch.started_at,
         Batch.completed_at,

@@ -66,9 +66,11 @@ from src.lib.openai_agents.config import (
 )
 from src.lib.openai_agents.extraction_trace_events import get_current_extraction_trace_run, use_extraction_trace_run
 from .cancellation import DocumentCancellation, current_document, document_cancellation_scope
+from .curation_handoff import prepare_batch_curation_sessions_sync
 from .events import get_batch_broadcaster
 from .service import BatchService
 from .status import require_batch_document_status_transition
+from .validation import flow_has_curation_handoff
 
 from src.lib.openai_agents.curator_errors import classify_failure
 from src.lib.openai_agents.paper_run_budget import (
@@ -260,6 +262,8 @@ class _ClaimedBatchPlan:
     flow_definition: dict[str, Any]
     total_documents: int
     pending_documents: tuple[_PendingBatchDocument, ...]
+    send_to_curation: bool = False
+    pending_handoff_documents: tuple[_PendingBatchDocument, ...] = ()
 
 
 def _has_completed_empty_output(output_status: str | None, branches: list[dict[str, Any]]) -> bool:
@@ -945,11 +949,29 @@ def _prepare_claimed_batch_plan(
         for batch_doc in batch.documents
         if batch_doc.status == BatchDocumentStatus.PENDING
     )
+    batch_send_to_curation = getattr(batch, "send_to_curation", False) is True
+    flow_def = copy.deepcopy(getattr(flow, "flow_definition", None) or {})
+    pending_handoff_documents: tuple[_PendingBatchDocument, ...] = ()
+    if batch_send_to_curation and not flow_has_curation_handoff(flow_def):
+        pending_handoff_documents = tuple(
+            _PendingBatchDocument(
+                batch_doc_id=batch_doc.id,
+                document_id=batch_doc.document_id,
+                position=batch_doc.position,
+            )
+            for batch_doc in batch.documents
+            if batch_doc.status == BatchDocumentStatus.COMPLETED
+            and not getattr(batch_doc, "review_session_ids", None)
+            and isinstance(getattr(batch_doc, "review_details", None), dict)
+            and isinstance(batch_doc.review_details.get("curation_handoff"), dict)
+            and batch_doc.review_details["curation_handoff"].get("status") == "pending"
+        )
     logger.info(
-        "Batch lease acquired: batch_id=%s, flow=%s, pending=%d, total=%d",
+        "Batch lease acquired: batch_id=%s, flow=%s, pending=%d, pending_handoff=%d, total=%d",
         batch_id,
         flow.name,
         len(pending_documents),
+        len(pending_handoff_documents),
         batch.total_documents,
     )
     return _ClaimedBatchPlan(
@@ -961,9 +983,11 @@ def _prepare_claimed_batch_plan(
         flow_id=getattr(flow, "id", batch.flow_id),
         flow_user_id=getattr(flow, "user_id", batch.user_id),
         flow_name=flow.name,
-        flow_definition=copy.deepcopy(getattr(flow, "flow_definition", None) or {}),
+        flow_definition=flow_def,
         total_documents=batch.total_documents,
         pending_documents=pending_documents,
+        send_to_curation=batch_send_to_curation,
+        pending_handoff_documents=pending_handoff_documents,
     )
 
 
@@ -1135,6 +1159,19 @@ def _run_claimed_batch_plan(
             },
         )
         return
+
+    if plan.pending_handoff_documents:
+        for pending_handoff in plan.pending_handoff_documents:
+            if stop_signal.is_stopped:
+                return
+            _run_opt_in_handoff_for_completed_document(
+                batch_id=plan.batch_id,
+                batch_doc_id=pending_handoff.batch_doc_id,
+                document_id=pending_handoff.document_id,
+                cognito_sub=plan.cognito_sub,
+                active_groups=plan.active_group_ids,
+                flow_name=plan.flow_name,
+            )
 
     with get_db_session() as db:
         service = BatchService(db)
@@ -1453,6 +1490,101 @@ def _capture_document_files_read(
     )
 
 
+def _run_opt_in_handoff_for_completed_document(
+    *,
+    batch_id: UUID,
+    batch_doc_id: UUID,
+    document_id: UUID,
+    cognito_sub: str,
+    active_groups: tuple[str, ...] | list[str],
+    flow_name: str,
+    session_factory: Optional[Callable[[], Any]] = None,
+) -> None:
+    """Run idempotent opt-in Review & Curate handoff for an already-COMPLETED paper."""
+    document_id_str = str(document_id)
+    session_id = f"batch-{batch_id}-doc-{document_id_str[:8]}"
+    try:
+        handoff_response = prepare_batch_curation_sessions_sync(
+            batch_id=batch_id,
+            target_documents=[(batch_doc_id, document_id)],
+            runner_user_id=cognito_sub,
+            active_groups=tuple(active_groups),
+            flow_name=flow_name,
+            single_document_request=False,
+            session_factory=session_factory or SessionLocal,
+            operation="opt_in_curation_handoff",
+        )
+    except Exception as handoff_exc:
+        logger.error(
+            "Opt-in Review & Curate handoff failed (%s); preserving completed "
+            "file outputs: batch_id=%s, doc_id=%s",
+            type(handoff_exc).__name__,
+            batch_id,
+            document_id_str,
+            extra={"sentry_skip_event": True},
+        )
+        report_runtime_exception(
+            sanitized_runtime_error(
+                f"Opt-in batch curation handoff failed ({type(handoff_exc).__name__})"
+            ),
+            component="batch",
+            operation="opt_in_curation_handoff",
+            context={
+                "batch_id": str(batch_id),
+                "document_id": document_id_str,
+            },
+            include_request=False,
+        )
+        get_batch_broadcaster().publish_sync(
+            batch_id,
+            _enrich_event_for_batch(
+                {
+                    "type": "CURATION_HANDOFF_NOTICE",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "details": {
+                        "status": "failed",
+                        "reason": "Could not prepare a Review & Curate session for this paper.",
+                        "document_id": document_id_str,
+                    },
+                },
+                str(batch_id),
+                document_id_str,
+                session_id,
+            ),
+        )
+        return
+
+    doc_handoff = handoff_response.documents[0] if handoff_response.documents else None
+    if handoff_response.prepared_session_ids:
+        handoff_event = {
+            "type": "CURATION_HANDOFF_READY",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "details": {
+                "review_session_ids": list(handoff_response.prepared_session_ids),
+                "adapter_keys": list(doc_handoff.adapter_keys if doc_handoff else ()),
+                "document_id": document_id_str,
+            },
+        }
+        get_batch_broadcaster().publish_sync(
+            batch_id,
+            _enrich_event_for_batch(handoff_event, str(batch_id), document_id_str, session_id),
+        )
+    elif doc_handoff is not None and doc_handoff.status in {"failed", "skipped"} and doc_handoff.reason:
+        notice_event = {
+            "type": "CURATION_HANDOFF_NOTICE",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "details": {
+                "status": doc_handoff.status,
+                "reason": doc_handoff.reason,
+                "document_id": document_id_str,
+            },
+        }
+        get_batch_broadcaster().publish_sync(
+            batch_id,
+            _enrich_event_for_batch(notice_event, str(batch_id), document_id_str, session_id),
+        )
+
+
 def _process_single_document(
     batch_id: UUID,
     batch_doc_id: UUID,
@@ -1509,6 +1641,7 @@ def _process_single_document(
         doc_total = total_documents if total_documents is not None else prep_batch.total_documents
         doc_user_id = prep_batch.user_id
         doc_active_groups = list(prep_batch.active_group_ids or [])
+        doc_send_to_curation = getattr(prep_batch, "send_to_curation", False) is True
 
         logger.info(
             "Processing document: batch_id=%s, doc_id=%s, position=%d/%d",
@@ -1599,6 +1732,12 @@ def _process_single_document(
 
         processing_time_ms = int((time.time() - start_time) * 1000)
 
+        needs_opt_in_handoff = (
+            doc_send_to_curation
+            and not review_session_ids
+            and not flow_has_curation_handoff(getattr(flow, "flow_definition", None) or {})
+        )
+
         # Checkpoint 2 (Completed): Capture files_read and persist terminal row under FOR UPDATE.
         with _checkpoint_session(session_factory) as done_db:
             files_read = _capture_document_files_read(
@@ -1626,13 +1765,30 @@ def _process_single_document(
             done_doc.output_branches = output_branches or None
             done_doc.files_read = files_read
             # A finished paper whose review set records aside keeps the
-            # run's summary for the row notice and the read-only viewer.
-            done_doc.review_details = {"set_aside": set_aside} if set_aside else None
+            # run's summary for the row notice and the read-only viewer;
+            # an opted-in paper records pending handoff for crash recovery.
+            done_review_details: dict[str, Any] = {}
+            if set_aside:
+                done_review_details["set_aside"] = set_aside
+            if needs_opt_in_handoff:
+                done_review_details["curation_handoff"] = {"status": "pending"}
+            done_doc.review_details = done_review_details or None
             done_doc.processing_time_ms = processing_time_ms
             done_doc.processed_at = datetime.now(timezone.utc)
             BatchService(done_db).recompute_batch_counters(done_batch)
             done_db.commit()
             logged_result_files = done_doc.result_files
+
+        if needs_opt_in_handoff:
+            _run_opt_in_handoff_for_completed_document(
+                batch_id=batch_id,
+                batch_doc_id=batch_doc_id,
+                document_id=doc_document_id,
+                cognito_sub=cognito_sub,
+                active_groups=doc_active_groups,
+                flow_name=flow.name,
+                session_factory=session_factory,
+            )
 
         paper_peak = tracker.sample()
         logger.info(

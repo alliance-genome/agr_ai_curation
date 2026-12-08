@@ -32,6 +32,8 @@ const MULTI_ADAPTER_SENTINEL = '__multiple_adapters__'
 export interface CurationInventoryFilterBarProps {
   statuses: CurationSessionStatus[]
   adapterKeys: string[]
+  flowRunId?: string | null
+  flowRunLabel?: string | null
   searchInput: string
   adapterOptions: InventoryFilterOption[]
   stats?: CurationSessionStats
@@ -39,6 +41,7 @@ export interface CurationInventoryFilterBarProps {
   onToggleStatus: (status: CurationSessionStatus) => void
   onClearStatuses: () => void
   onSelectAdapterKey: (adapterKey: string | null) => void
+  onClearFlowRun?: () => void
   onSearchChange: (value: string) => void
   onClearAllFilters: () => void
   hasActiveFilters: boolean
@@ -47,6 +50,8 @@ export interface CurationInventoryFilterBarProps {
 export default function CurationInventoryFilterBar({
   statuses,
   adapterKeys,
+  flowRunId = null,
+  flowRunLabel = null,
   searchInput,
   adapterOptions,
   stats,
@@ -54,6 +59,7 @@ export default function CurationInventoryFilterBar({
   onToggleStatus,
   onClearStatuses,
   onSelectAdapterKey,
+  onClearFlowRun,
   onSearchChange,
   onClearAllFilters,
   hasActiveFilters,
@@ -249,6 +255,70 @@ export default function CurationInventoryFilterBar({
             size={14}
             sx={{ color: 'text.secondary', flexShrink: 0 }}
           />
+        )}
+
+        {flowRunId && (
+          <Box
+            data-testid="active-batch-filter-chip"
+            sx={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 0.5,
+              height: 30,
+              pl: 1.25,
+              pr: 0.5,
+              maxWidth: 320,
+              borderRadius: '6px',
+              border: '1px solid',
+              borderColor: alpha(theme.palette.primary.main, 0.45),
+              backgroundColor: alpha(theme.palette.primary.main, isDark ? 0.16 : 0.08),
+              color: isDark ? theme.palette.primary.light : theme.palette.primary.dark,
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <Box
+              component="span"
+              sx={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {`Batch: ${flowRunLabel || flowRunId}`}
+            </Box>
+            {onClearFlowRun && (
+              <IconButton
+                aria-label="Clear batch filter"
+                onClick={onClearFlowRun}
+                size="small"
+                sx={{
+                  minWidth: 28,
+                  minHeight: 28,
+                  width: 28,
+                  height: 28,
+                  p: 0,
+                  color: 'inherit',
+                  borderRadius: '4px',
+                  '@media (hover: none)': {
+                    minWidth: 44,
+                    minHeight: 44,
+                    width: 44,
+                    height: 44,
+                  },
+                  '&:hover': {
+                    backgroundColor: alpha(theme.palette.primary.main, isDark ? 0.24 : 0.14),
+                  },
+                  '&:focus-visible': {
+                    outline: `2px solid ${theme.palette.primary.main}`,
+                    outlineOffset: 1,
+                  },
+                }}
+              >
+                <CloseRoundedIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            )}
+          </Box>
         )}
 
         <FormControl size="small" sx={{ minWidth: 136, maxWidth: 196 }}>

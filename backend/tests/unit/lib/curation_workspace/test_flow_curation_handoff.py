@@ -338,3 +338,42 @@ async def test_run_flow_curation_handoff_requires_adapter_scope():
         )
 
     db.rollback.assert_called_once()
+
+
+async def test_run_flow_curation_handoff_skips_empty_adapter_in_multi_adapter_run(monkeypatch):
+    db = Mock()
+    db.in_transaction.return_value = True
+    db.execute.return_value.all.return_value = []
+
+    async def _prep(records, **_kwargs):
+        adapter_key = records[0].adapter_key
+        if adapter_key == "allele":
+            raise ValueError(
+                "No evidence-verified candidates were available to prepare for curation review."
+            )
+        return SimpleNamespace(envelope_refs=[])
+
+    async def _bootstrap(_doc_id, request, **_kwargs):
+        return SimpleNamespace(
+            session=SimpleNamespace(session_id=f"session-{request.adapter_key}"),
+            created=True,
+        )
+
+    monkeypatch.setattr(bootstrap_service, "run_curation_prep", _prep)
+    monkeypatch.setattr(bootstrap_service, "bootstrap_document_session", _bootstrap)
+
+    result = await run_flow_curation_handoff(
+        extraction_results=[_record("gene", "gene-1"), _record("allele", "allele-1")],
+        document_id="doc-1",
+        runner_user_id="runner-sub",
+        flow_run_id="run-1",
+        origin_session_id="sess-1",
+        conversation_summary="summary",
+        db=db,
+        manage_transaction=False,
+    )
+
+    assert result.review_session_ids == ["session-gene"]
+    assert result.adapter_keys == ["gene"]
+    db.flush.assert_called_once()
+    db.commit.assert_not_called()

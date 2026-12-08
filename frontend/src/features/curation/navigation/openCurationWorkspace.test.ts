@@ -54,6 +54,29 @@ describe('openCurationWorkspace', () => {
     expect(navigate).toHaveBeenCalledWith('/curation/session-direct')
   })
 
+  it('attaches ?flow_run_id and queue navigation state when queueFlowRunId is provided', async () => {
+    const navigate = vi.fn()
+
+    await openCurationWorkspace({
+      sessionId: 'session-batch-1',
+      flowRunId: 'batch-99',
+      queueFlowRunId: 'batch-99',
+      navigate,
+    })
+
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(navigate).toHaveBeenCalledWith(
+      '/curation/session-batch-1?flow_run_id=batch-99',
+      expect.objectContaining({
+        state: expect.objectContaining({
+          queueRequest: expect.objectContaining({
+            filters: { flow_run_id: 'batch-99' },
+          }),
+        }),
+      }),
+    )
+  })
+
   it('navigates directly to an existing curation session when one already exists', async () => {
     vi.mocked(global.fetch).mockResolvedValueOnce(
       new Response(JSON.stringify(buildSessionListResponse(['session-existing'])), {

@@ -1488,6 +1488,251 @@ def test_execute_flow_for_document_keeps_the_set_aside_summary_of_a_completed_ru
     assert files[0]["set_aside"] == {"included": 0, "left_out": 1}
 
 
+@pytest.mark.parametrize("send_to_curation", [False, True])
+def test_process_single_document_opt_in_send_to_curation_runs_after_completed_checkpoint(
+    monkeypatch, send_to_curation
+):
+    from src.schemas.batch import BatchCurationSessionsResponse, BatchDocumentCurationSessionResult
+
+    batch, batch_doc, flow = _build_batch_context()
+    batch.send_to_curation = send_to_curation
+    result_file = {
+        "file_id": "00000000-0000-0000-0000-000000000123",
+        "filename": "genes.tsv",
+        "download_url": "/api/files/00000000-0000-0000-0000-000000000123/download",
+    }
+    published_events = []
+    seen_doc_statuses: list[BatchDocumentStatus] = []
+
+    async def _fake_execute_flow_for_document(**_kwargs):
+        return ([result_file], [], "complete", [], None, None)
+
+    def _fake_prepare_sync(**kwargs):
+        seen_doc_statuses.append(batch_doc.status)
+        batch_doc.review_session_ids = ["session-opt-in"]
+        return BatchCurationSessionsResponse(
+            batch_id=batch.id,
+            flow_run_id=str(batch.id),
+            prepared_session_ids=["session-opt-in"],
+            created_count=1,
+            documents=[
+                BatchDocumentCurationSessionResult(
+                    batch_document_id=batch_doc.id,
+                    document_id=batch_doc.document_id,
+                    status="created",
+                    review_session_ids=["session-opt-in"],
+                    adapter_keys=["gene"],
+                )
+            ],
+        )
+
+    prepare_spy = Mock(side_effect=_fake_prepare_sync)
+    monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
+    monkeypatch.setattr(processor, "prepare_batch_curation_sessions_sync", prepare_spy)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, event: published_events.append(event)),
+    )
+
+    processor._process_single_document(
+        batch_id=batch.id,
+        batch_doc_id=batch_doc.id,
+        flow=flow,
+        cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, batch_doc),
+    )
+
+    assert batch_doc.status == BatchDocumentStatus.COMPLETED
+    assert batch_doc.result_files == [result_file]
+    if send_to_curation:
+        prepare_spy.assert_called_once()
+        # Handoff MUST run strictly after Checkpoint 2 commits COMPLETED.
+        assert seen_doc_statuses == [BatchDocumentStatus.COMPLETED]
+        assert batch_doc.review_session_ids == ["session-opt-in"]
+        handoff_events = [e for e in published_events if e.get("type") == "CURATION_HANDOFF_READY"]
+        assert len(handoff_events) == 1
+        assert handoff_events[0]["details"]["review_session_ids"] == ["session-opt-in"]
+    else:
+        prepare_spy.assert_not_called()
+        assert batch_doc.review_session_ids is None
+
+
+def test_process_single_document_opt_in_does_not_mask_broken_zero_output_flow_and_emits_notice_on_skip(
+    monkeypatch,
+):
+    from src.schemas.batch import BatchCurationSessionsResponse, BatchDocumentCurationSessionResult
+
+    # 1. Broken files-only flow producing no output fails Checkpoint 2 even when send_to_curation=True.
+    batch_broken, doc_broken, flow_broken = _build_batch_context()
+    batch_broken.send_to_curation = True
+
+    async def _fake_broken_execute(**_kwargs):
+        return ([], [], "none", [], None, None)
+
+    prepare_spy = Mock()
+    monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_broken_execute)
+    monkeypatch.setattr(processor, "prepare_batch_curation_sessions_sync", prepare_spy)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, _event: None),
+    )
+
+    with pytest.raises(processor.BatchFlowExecutionError, match="without a saved file or curation output"):
+        processor._process_single_document(
+            batch_id=batch_broken.id,
+            batch_doc_id=doc_broken.id,
+            flow=flow_broken,
+            cognito_sub="auth-sub",
+            stop_signal=processor._BatchStopSignal(batch_broken.id),
+            session_factory=_checkpoint_factory(batch_broken, doc_broken),
+        )
+    prepare_spy.assert_not_called()
+    assert doc_broken.status == BatchDocumentStatus.FAILED
+
+    # 2. Completed files-only paper whose opt-in handoff skips (zero verified candidates)
+    # preserves COMPLETED status and emits CURATION_HANDOFF_NOTICE.
+    batch_ok, doc_ok, flow_ok = _build_batch_context()
+    batch_ok.send_to_curation = True
+    published_events = []
+    result_file = {
+        "file_id": "00000000-0000-0000-0000-000000000456",
+        "filename": "genes.tsv",
+        "download_url": "/api/files/00000000-0000-0000-0000-000000000456/download",
+    }
+
+    async def _fake_ok_execute(**_kwargs):
+        return ([result_file], [], "complete", [], None, None)
+
+    skip_spy = Mock(
+        return_value=BatchCurationSessionsResponse(
+            batch_id=batch_ok.id,
+            flow_run_id=str(batch_ok.id),
+            prepared_session_ids=[],
+            skipped_count=1,
+            documents=[
+                BatchDocumentCurationSessionResult(
+                    batch_document_id=doc_ok.id,
+                    document_id=doc_ok.document_id,
+                    status="skipped",
+                    reason="No extracted records available for Review & Curate",
+                )
+            ],
+        )
+    )
+    monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_ok_execute)
+    monkeypatch.setattr(processor, "prepare_batch_curation_sessions_sync", skip_spy)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, event: published_events.append(event)),
+    )
+
+    processor._process_single_document(
+        batch_id=batch_ok.id,
+        batch_doc_id=doc_ok.id,
+        flow=flow_ok,
+        cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch_ok.id),
+        session_factory=_checkpoint_factory(batch_ok, doc_ok),
+    )
+
+    skip_spy.assert_called_once()
+    assert doc_ok.status == BatchDocumentStatus.COMPLETED
+    assert doc_ok.result_files == [result_file]
+    notice_events = [e for e in published_events if e.get("type") == "CURATION_HANDOFF_NOTICE"]
+    assert len(notice_events) == 1
+    assert notice_events[0]["details"]["status"] == "skipped"
+    assert notice_events[0]["details"]["reason"] == "No extracted records available for Review & Curate"
+
+    # 3. Flow that already has curation_handoff skips opt-in handoff.
+    batch_handoff, doc_handoff, flow_handoff = _build_batch_context()
+    batch_handoff.send_to_curation = True
+    flow_handoff.flow_definition = {
+        "version": "1.1",
+        "entry_node_id": "1",
+        "nodes": [
+            {"id": "1", "type": "agent", "data": {"agent_id": "pdf_extraction"}},
+            {"id": "2", "type": "agent", "data": {"agent_id": "curation_handoff"}},
+        ],
+        "edges": [{"id": "e1", "source": "1", "target": "2", "role": "control_flow"}],
+    }
+    skip_spy.reset_mock()
+    processor._process_single_document(
+        batch_id=batch_handoff.id,
+        batch_doc_id=doc_handoff.id,
+        flow=flow_handoff,
+        cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch_handoff.id),
+        session_factory=_checkpoint_factory(batch_handoff, doc_handoff),
+    )
+    skip_spy.assert_not_called()
+
+
+def test_recovery_replays_pending_opt_in_handoff_before_completing_batch(monkeypatch):
+    batch, batch_doc, flow = _build_batch_context()
+    batch.flow_id = uuid4()
+    batch.send_to_curation = True
+    batch.documents = [batch_doc]
+    batch_doc.status = BatchDocumentStatus.COMPLETED
+    batch_doc.review_session_ids = None
+    batch_doc.review_details = {"curation_handoff": {"status": "pending"}}
+
+    fake_user = SimpleNamespace(id=batch.user_id, auth_sub="auth-sub")
+    claim_db = Mock()
+    claim_db.query.side_effect = [
+        Mock(filter=Mock(return_value=Mock(first=Mock(return_value=flow)))),
+        Mock(filter=Mock(return_value=Mock(first=Mock(return_value=fake_user)))),
+    ]
+    lease_owner = uuid4()
+    plan = processor._prepare_claimed_batch_plan(
+        claim_db,
+        Mock(),
+        batch,
+        lease_owner,
+    )
+    assert plan is not None
+    assert plan.pending_documents == ()
+    assert len(plan.pending_handoff_documents) == 1
+    assert plan.pending_handoff_documents[0].batch_doc_id == batch_doc.id
+
+    call_order: list[str] = []
+
+    def _fake_opt_in_replay(**kwargs):
+        call_order.append(f"handoff:{kwargs['batch_doc_id']}")
+
+    class _FakeBatchService:
+        def __init__(self, _db):
+            pass
+
+        def complete_running_batch(self, batch_id, owner):
+            call_order.append(f"complete:{batch_id}:{owner}")
+            return True
+
+    @contextmanager
+    def _fake_db_session():
+        fake_db = Mock()
+        fake_db.get.return_value = batch
+        yield fake_db
+
+    monkeypatch.setattr(processor, "_run_opt_in_handoff_for_completed_document", _fake_opt_in_replay)
+    monkeypatch.setattr(processor, "BatchService", _FakeBatchService)
+    monkeypatch.setattr(processor, "get_db_session", _fake_db_session)
+
+    processor._run_claimed_batch_plan(
+        plan,
+        stop_signal=processor._BatchStopSignal(batch.id),
+        thread_observer=processor._BatchThreadObserver(processor.PeakThreadTracker()),
+    )
+
+    assert call_order == [
+        f"handoff:{batch_doc.id}",
+        f"complete:{batch.id}:{lease_owner}",
+    ]
+
+
 def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch):
     batch, batch_doc, flow = _build_batch_context()
     result_file = {"file_id": "00000000-0000-0000-0000-000000000123", "filename": "genes.tsv",

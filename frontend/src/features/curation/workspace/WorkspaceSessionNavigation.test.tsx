@@ -89,6 +89,7 @@ function LocationProbe() {
   return (
     <>
       <div data-testid="location-path">{location.pathname}</div>
+      <div data-testid="location-search">{location.search}</div>
       <div data-testid="location-session">{params.sessionId}</div>
       <div data-testid="location-state">{JSON.stringify(queueState)}</div>
     </>
@@ -209,5 +210,47 @@ describe('WorkspaceSessionNavigation', () => {
     expect(screen.queryByRole('button', { name: /previous session/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /next session/i })).not.toBeInTheDocument()
     expect(vi.mocked(global.fetch)).not.toHaveBeenCalled()
+  })
+
+  it('preserves ?flow_run_id in the URL when stepping through a batch queue', async () => {
+    const user = userEvent.setup()
+    const batchFilters: CurationSessionFilters = {
+      ...queueFilters,
+      flow_run_id: 'batch-step-42',
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      const direction = url.searchParams.get('direction')
+      const response: CurationNextSessionResponse = {
+        session: buildSessionSummary(direction === 'previous' ? 'session-1' : 'session-3'),
+        queue_context: {
+          filters: batchFilters,
+          sort_by: 'prepared_at',
+          sort_direction: 'desc',
+          position: direction === 'previous' ? 1 : 3,
+          total_sessions: 3,
+          previous_session_id: direction === 'previous' ? null : 'session-2',
+          next_session_id: direction === 'previous' ? 'session-2' : null,
+        },
+      }
+      return jsonResponse(response)
+    }))
+
+    renderNavigation({
+      queueRequest: {
+        filters: batchFilters,
+        sort_by: 'prepared_at',
+        sort_direction: 'desc',
+      },
+    })
+
+    expect(await screen.findByText('2 / 3')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /next session/i }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-path')).toHaveTextContent('/curation/session-3')
+    })
+    expect(screen.getByTestId('location-search')).toHaveTextContent('?flow_run_id=batch-step-42')
   })
 })
