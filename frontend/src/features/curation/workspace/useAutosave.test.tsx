@@ -821,10 +821,11 @@ describe('useAutosave', () => {
 
   it('keeps newer queued edits dirty and advances expected_version after an in-flight save completes', async () => {
     const firstAutosave = createDeferred<ReturnType<typeof buildSavedWorkspaceResponse>>()
+    const secondAutosave = createDeferred<ReturnType<typeof buildSavedWorkspaceResponse>>()
 
     serviceMocks.autosaveCurationCandidateDraft
       .mockImplementationOnce(() => firstAutosave.promise)
-      .mockResolvedValueOnce(buildSavedWorkspaceResponse({ value: 'BRCA3', version: 3 }))
+      .mockImplementationOnce(() => secondAutosave.promise)
 
     const { result } = renderHook(
       () => ({
@@ -869,6 +870,7 @@ describe('useAutosave', () => {
     })
 
     await waitFor(() => {
+      expect(result.current.context.activeCandidate?.draft.version).toBe(2)
       expect(result.current.context.activeCandidate?.draft.fields[0].value).toBe('BRCA3')
       expect(result.current.autosave.isDirty).toBe(true)
     })
@@ -884,6 +886,11 @@ describe('useAutosave', () => {
           value: 'BRCA3',
         },
       ],
+    })
+
+    await act(async () => {
+      secondAutosave.resolve(buildSavedWorkspaceResponse({ value: 'BRCA3', version: 3 }))
+      await secondAutosave.promise
     })
 
     await waitFor(() => {

@@ -773,6 +773,13 @@ exception chains are omitted. Unmarked invalid-input/empty-document parsing
 errors and cancellation remain quiet. Terminal `extraction_failed` results are
 preserved even when capture fails, and companion warnings skip event promotion.
 
+When benchmark document preparation fails, the worker owns the original error.
+Preparation attempts the file and paper failure updates independently. Each rejected
+update reports under `benchmark_document_preparation` with operation
+`reconcile_failed_preparation` and phase `mark_file_failed` or `sync_sql_document_status`.
+The request-free report carries the phase and exception class. If reporting raises,
+the warning names only the phase and skips Sentry event promotion.
+
 Flow export reports a bundle main cannot build consistently with component
 `flow_export` and operation `flow_export_inconsistent`; the curator still sees the
 fixed `cannot_run` reason and the rest of the list answers. The benchmark flow import
