@@ -129,6 +129,7 @@ def test_dependency_changes_change_frozen_cell_and_plan_identity(configured):
 
 
 @pytest.mark.parametrize("setting,initial,changed", [
+    ("benchmark_max_invocations_per_cell", 12, 3),
     ("extraction_fanout_min_items", 0, 10),
     ("extraction_fanout_items_per_writer", 5, 3),
     ("extraction_fanout_max_writers", 8, 4),
@@ -138,7 +139,7 @@ def test_dependency_changes_change_frozen_cell_and_plan_identity(configured):
     ("extraction_fanout_writer_store_responses", False, True),
 ])
 @pytest.mark.asyncio
-async def test_fanout_drift_blocks_dispatch_and_changes_prepared_identity(
+async def test_execution_setting_drift_blocks_dispatch_and_changes_prepared_identity(
     monkeypatch, tmp_path, request, setting, initial, changed,
 ):
     _write_and_load_models_yaml(
@@ -165,7 +166,7 @@ async def test_fanout_drift_blocks_dispatch_and_changes_prepared_identity(
     deps.require_current_dependencies(original)
 
     monkeypatch.setenv(setting.upper(), str(changed).lower())
-    with pytest.raises(ValueError, match="dependencies changed"):
+    with pytest.raises(ValueError, match="dependencies changed; prepare a new experiment revision"):
         await runtime.execute_resolved_flow_cell(first.cells[0], {}, "run")
     dispatch.assert_not_called()
 
