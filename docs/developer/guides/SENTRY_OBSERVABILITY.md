@@ -976,16 +976,19 @@ Reference lookup reports configured development-reader authentication failures w
 component `document_reference`, operation `development_reader_authentication_failed`,
 and failure category `development_reader_unavailable`.
 The event uses a fixed, chain-free message and only the exception class as context.
-The curator receives `token_unavailable` even if reporting fails. Ordinary missing
-curator tokens stay quiet.
+The curator receives `token_unavailable` even if reporting fails. A missing
+curator token or a provider-rejected curator login returns `token_unavailable`
+with sign-in guidance and produces no lookup event. If the provider rejects a
+configured service reader, the lookup returns `source_unavailable` and reports
+an error under `reference_lookup_service_bearer_rejected`.
 
-Under the same `document_reference` component, provider lookup failures report
+Under the same `document_reference` component, other provider lookup failures report
 as errors with operation `find_document_reference`. Provider cleanup failures
 report as warnings with operation `provider_cleanup_failed`. Both use fixed,
 chain-free exceptions and the runtime facade bounds the exception class in
 context. Companion warnings skip log-event promotion. Cleanup and reporting
 failures preserve the lookup result. Not-found and access-denied outcomes
-produce no lookup event. All three reference failure events omit the framework
+produce no lookup event. All reference failure events omit the framework
 request because its URL can contain a private document or session UUID.
 
 Both file-listing routes report unexpected provider-acquisition and listing
