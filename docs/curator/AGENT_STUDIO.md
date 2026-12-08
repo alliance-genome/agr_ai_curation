@@ -155,7 +155,7 @@ Use **Verify with AI Chat** to discuss structure, missing connections, or valida
 
 ## Understand a result or report a problem
 
-In the main chat, open a response's **three-dot menu (⋮)** and choose **Open in Agent Studio**. Ask about the specific result, for example:
+In the main chat, choose **Agent Studio** in a response's inline footer buttons (alongside **Feedback**, and **Debug ID** to copy the trace ID). Ask about the specific result, for example:
 
 > Why did this allele remain unresolved? Which information did the validator receive?
 

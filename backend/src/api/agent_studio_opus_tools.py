@@ -193,10 +193,10 @@ INSPECT_SAVED_STUDIO_RESOURCE_TOOL = {
         "recorded codes. reason_codes null means an older record without codes: rely on its "
         "failure_reason and document_loaded and do not guess a cause. Ask for a Run ID only when no "
         "run matches; flow_run_traces with that ID returns its stored runs records even without trace_ids. "
-        "Use recent_batches to list your own saved batches newest first with status and per-status counts "
+        "Use recent_batches to list your own saved batches newest first with status, send_to_curation (the separate batch-setup opt-in flag; the setup UI leaves this false when the flow already has Curation Handoff), and per-status counts "
         "(including skipped_documents), and batch with batch_id to inspect bounded per-paper rows "
         "(including selected_file_ids, selected_file_names, persisted files_read, skip_reason, "
-        "error_message, and SKIPPED papers that have no trace). "
+        "error_message, review_session_ids, pending/skipped/failed curation_handoff status/reason/error_code, and SKIPPED papers that have no trace). "
         "Compare records to explain changes; these reads never restore, save, retarget or execute work."
     ),
     "input_schema": SavedResourceInspection.model_json_schema(),

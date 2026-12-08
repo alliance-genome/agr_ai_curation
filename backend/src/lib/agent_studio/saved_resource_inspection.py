@@ -23,6 +23,7 @@ from src.lib.agent_studio.execution_revision_service import (
 from src.lib.agent_studio.execution_revision_service import get_execution_profile_revision
 from src.lib.batch.result_files import canonical_result_files
 from src.lib.chat_transcript import FLOW_SUMMARY_MESSAGE_TYPE
+from src.lib.curation_workspace.removed_file_gate import RESULT_QUOTES_REMOVED_FILE
 from src.lib.flows.unavailable_steps import stored_flow_step_reason_codes
 from src.lib.openai_agents.config import (
     get_agent_studio_flow_run_failure_reason_max_chars,
@@ -156,6 +157,7 @@ def _owned_batch_summary_query(user_id: int):
             Batch.review_pending_documents,
             Batch.review_exhausted_documents,
             Batch.interrupted_documents,
+            Batch.send_to_curation,
             Batch.created_at,
             Batch.started_at,
             Batch.completed_at,
@@ -181,6 +183,7 @@ def _batch_summary(row) -> dict:
         "review_pending_documents": row.review_pending_documents,
         "review_exhausted_documents": row.review_exhausted_documents,
         "interrupted_documents": row.interrupted_documents,
+        "send_to_curation": bool(row.send_to_curation),
         "created_at": _iso(row.created_at),
         "started_at": _iso(row.started_at),
         "completed_at": _iso(row.completed_at),
@@ -210,6 +213,37 @@ def _batch_result_file_summaries(row) -> list[dict]:
         if summary:
             summaries.append(summary)
     return summaries
+
+
+_CURATION_HANDOFF_STATUSES = frozenset({"pending", "skipped", "failed"})
+_CURATION_HANDOFF_ERROR_CODES = frozenset({
+    RESULT_QUOTES_REMOVED_FILE,
+    "missing_review_session",
+    "handoff_validation_failed",
+    "handoff_failed",
+})
+
+
+def _sanitize_curation_handoff(review_details, *, max_chars: int) -> dict | None:
+    if not isinstance(review_details, dict):
+        return None
+    raw = review_details.get("curation_handoff")
+    if not isinstance(raw, dict):
+        return None
+    handoff: dict[str, str] = {}
+    raw_status = raw.get("status")
+    if isinstance(raw_status, str) and (status := raw_status.strip()) in _CURATION_HANDOFF_STATUSES:
+        handoff["status"] = status
+    raw_reason = raw.get("reason")
+    if isinstance(raw_reason, str) and (reason := raw_reason.strip()):
+        reason = _sanitize_error_message(reason)
+        if len(reason) > max_chars:
+            reason = reason[:max_chars] + "... [truncated]"
+        handoff["reason"] = reason
+    raw_error_code = raw.get("error_code")
+    if isinstance(raw_error_code, str) and (error_code := raw_error_code.strip()) in _CURATION_HANDOFF_ERROR_CODES:
+        handoff["error_code"] = error_code
+    return handoff or None
 
 
 def _batch_document_record(row) -> dict:
@@ -265,6 +299,9 @@ def _batch_document_record(row) -> dict:
         "output_status": row.output_status if isinstance(row.output_status, str) else None,
         "result_files": _batch_result_file_summaries(row),
         "review_session_ids": review_session_ids,
+        "curation_handoff": _sanitize_curation_handoff(
+            row.review_details, max_chars=max_chars
+        ),
         "processing_time_ms": row.processing_time_ms,
         "processed_at": _iso(row.processed_at),
     }
@@ -385,6 +422,7 @@ def _read_saved_resource(db, *, user_id: int, active_group_ids: list[str], reque
                 BatchDocument.output_status,
                 BatchDocument.result_files,
                 BatchDocument.review_session_ids,
+                BatchDocument.review_details,
                 BatchDocument.processing_time_ms,
                 BatchDocument.processed_at,
             )

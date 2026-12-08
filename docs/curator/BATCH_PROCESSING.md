@@ -19,9 +19,10 @@ Configure output columns and instructions in the flow before starting. CSV, TSV,
    - **Main only** ticks only each paper's main PDF.
    - **Supplements** ticks only ready supplement files. Papers with no ready supplements are cleared to **Nothing selected** and will be skipped rather than falling back to the main paper.
 4. Select your saved flow in batch setup and review the compatibility result.
-5. Use **Change papers** if you need to select different documents.
-6. Check the run count in the setup summary (for example, `Running 2 of 3 (1 skipped)`). **Run batch** stays disabled while paper files are loading, if a paper's files fail to load, or if every paper has **Nothing selected**.
-7. Choose **Run batch** to begin processing.
+5. Optionally turn on **Also send to Review & Curate** if you want completed papers to automatically prepare Review & Curate sessions alongside file outputs. When the selected flow already includes a **Curation Handoff** step, this control stays on and shows an **Included in flow** pill.
+6. Use **Change papers** if you need to select different documents.
+7. Check the run count in the setup summary (for example, `Running 2 of 3 (1 skipped)`). **Run batch** stays disabled while paper files are loading, if a paper's files fail to load, or if every paper has **Nothing selected**.
+8. Choose **Run batch** to begin processing.
 
 ## Follow progress
 
@@ -40,6 +41,13 @@ Choose **Cancel batch** to stop processing. The current document is marked **Int
 ## Review and download results
 
 The completion view summarizes successful, skipped, and failed documents. For file-producing flows, use a completed document's download action or **Download ZIP** for the available results together.
+
+To review extracted records in **Review & Curate** during or after a run:
+
+- Use **Send to Review & Curate (N)** in the header to prepare Review & Curate sessions for all sendable completed papers at once, or click **Send to Review & Curate** on an individual completed paper row.
+- Prepared rows display **Open in Review & Curate →** when a single session is ready (opening that session directly), or **Open in Review & Curate** when multiple sessions are ready (opening a menu to choose which session to open).
+- Choose **Open Review & Curate Queue (N) →** to open Curation Inventory filtered to that batch (with a **Batch:** filter chip).
+- If a paper cannot be sent or is skipped (for example, when extraction finished with zero records or when extracted records quote a file that was later removed), inline row notices and the batch summary explain why.
 
 When filenames were recorded for a run, completed and review-stopped rows display a compact expandable **Read:** summary (for example, `Read: Main paper + 2 supplements`). Click it to view the exact filenames read during the run; `(removed)` marks a file that was no longer ready or available on the paper by the time the result was saved (it does not reflect files removed from your Library later). Skipped rows show a **Skipped** badge and reason and produce no downloadable output.
 

@@ -74,8 +74,8 @@ Attach a compatible validator when you need database or ontology resolution. A g
 
 Check record boundaries, omitted observations, source associations, identifiers, and supporting passages. The audit panel shows tool activity; it is not proof that every conclusion is correct.
 
-Use the response's **three-dot menu (⋮)** for feedback. A useful report says what you asked for, what happened, and what should have happened:
+Use the response's inline footer buttons (**Feedback**, **Agent Studio**, or **Debug ID** to copy the trace ID). A useful report says what you asked for, what happened, and what should have happened:
 
 > The stock in Table 2 was assigned the supplier from the following row. These are two different stocks; each should keep its own source.
 
-Include your group's convention if it explains the expected result. **Open in Agent Studio** lets AI Chat examine the linked response and available trace information before suggesting a prompt or configuration change.
+Include your group's convention if it explains the expected result. **Agent Studio** lets AI Chat examine the linked response and available trace information before suggesting a prompt or configuration change.
