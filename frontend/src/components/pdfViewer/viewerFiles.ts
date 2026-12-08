@@ -20,6 +20,28 @@ export interface PendingSupplement {
   pause_reason: PendingSupplementPauseReason | null
 }
 
+export type ViewerSheetReasonCode =
+  | 'too_large'
+  | 'invalid_text'
+  | 'table_cells_mismatch'
+  | 'table_row_too_wide'
+  | 'table_stray_separator'
+  | 'title_count'
+
+export interface ViewerOmittedSheet {
+  index: number
+  name: string | null
+  reason: ViewerSheetReasonCode
+  measured_value: number | null
+  limit_value: number | null
+}
+
+export interface ViewerSheetSummary {
+  total_sheets: number
+  kept_sheets: number
+  omitted_sheets: ViewerOmittedSheet[]
+}
+
 export interface ViewerFile {
   file_id: string
   role: ViewerFileRole
@@ -35,6 +57,8 @@ export interface ViewerFile {
   download_url: string | null
   /** The file's display blocks; only for a ready text file. */
   text_url: string | null
+  /** Per-worksheet summary when one or more sheets were skipped on import. */
+  sheet_summary?: ViewerSheetSummary | null
 }
 
 export interface ViewerFilesPayload {
@@ -88,6 +112,14 @@ const DISPLAY_MODES: readonly ViewerFileDisplayMode[] = ['local_pdf', 'provider_
 const STATUSES: readonly ViewerFileStatus[] = ['pending', 'ready', 'failed']
 const PENDING_SUPPLEMENT_STATES: readonly PendingSupplementState[] = ['queued', 'waiting', 'adding', 'paused']
 const PENDING_SUPPLEMENT_PAUSE_REASONS: readonly PendingSupplementPauseReason[] = ['auth_expired', 'backend_restart']
+const SHEET_REASON_CODES: readonly ViewerSheetReasonCode[] = [
+  'too_large',
+  'invalid_text',
+  'table_cells_mismatch',
+  'table_row_too_wide',
+  'table_stray_separator',
+  'title_count',
+]
 const PAPER_FILE_DOWNLOAD_PATH_PATTERN = /^\/api\/weaviate\/documents\/[^/?#]+\/files\/[^/?#]+\/download$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,6 +186,65 @@ export function isPdfFile(file: ViewerFile): boolean {
   return isPdfDisplayMode(file.display_mode)
 }
 
+function parseNullableNonNegativeInt(value: unknown, field: string): number | null {
+  if (value === undefined || value === null) {
+    return null
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new ViewerFilesContractError(`Viewer file field "${field}" must be a whole number or null`)
+  }
+  return value
+}
+
+function parseViewerSheetSummary(value: unknown): ViewerSheetSummary | null {
+  if (value === undefined || value === null) {
+    return null
+  }
+  if (!isRecord(value)) {
+    throw new ViewerFilesContractError('Viewer file field "sheet_summary" must be an object or null')
+  }
+  const totalSheets = value.total_sheets
+  const keptSheets = value.kept_sheets
+  if (typeof totalSheets !== 'number' || !Number.isInteger(totalSheets) || totalSheets < 1) {
+    throw new ViewerFilesContractError('Viewer file field "sheet_summary.total_sheets" must be >= 1')
+  }
+  if (typeof keptSheets !== 'number' || !Number.isInteger(keptSheets) || keptSheets < 0) {
+    throw new ViewerFilesContractError('Viewer file field "sheet_summary.kept_sheets" must be >= 0')
+  }
+  if (!Array.isArray(value.omitted_sheets)) {
+    throw new ViewerFilesContractError('Viewer file field "sheet_summary.omitted_sheets" must be a list')
+  }
+  const omittedSheets: ViewerOmittedSheet[] = value.omitted_sheets.map((raw) => {
+    if (!isRecord(raw)) {
+      throw new ViewerFilesContractError('A viewer omitted sheet entry must be an object')
+    }
+    const index = raw.index
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 1 || index > totalSheets) {
+      throw new ViewerFilesContractError('A viewer omitted sheet index must be between 1 and total_sheets')
+    }
+    const rawName = raw.name
+    if (rawName !== undefined && rawName !== null && typeof rawName !== 'string') {
+      throw new ViewerFilesContractError('A viewer omitted sheet name must be a string or null')
+    }
+    const reason = requireOneOf(raw, 'reason', SHEET_REASON_CODES)
+    return {
+      index,
+      name: typeof rawName === 'string' ? rawName : null,
+      reason,
+      measured_value: parseNullableNonNegativeInt(raw.measured_value, 'sheet_summary.omitted_sheets.measured_value'),
+      limit_value: parseNullableNonNegativeInt(raw.limit_value, 'sheet_summary.omitted_sheets.limit_value'),
+    }
+  })
+  if (keptSheets + omittedSheets.length !== totalSheets) {
+    throw new ViewerFilesContractError('Viewer sheet_summary kept_sheets + omitted_sheets must equal total_sheets')
+  }
+  return {
+    total_sheets: totalSheets,
+    kept_sheets: keptSheets,
+    omitted_sheets: omittedSheets,
+  }
+}
+
 export function parseViewerFile(value: unknown): ViewerFile {
   if (!isRecord(value)) {
     throw new ViewerFilesContractError('A viewer file must be an object')
@@ -167,6 +258,7 @@ export function parseViewerFile(value: unknown): ViewerFile {
     throw new ViewerFilesContractError('Viewer file field "page_count" must be a whole number of 1 or more, or null')
   }
 
+  const parsedSheetSummary = parseViewerSheetSummary(value.sheet_summary)
   const file: ViewerFile = {
     file_id: requireString(value, 'file_id'),
     role: requireOneOf(value, 'role', ROLES),
@@ -179,6 +271,7 @@ export function parseViewerFile(value: unknown): ViewerFile {
     content_url: requireNullableString(value, 'content_url'),
     download_url: requireNullableString(value, 'download_url'),
     text_url: requireNullableString(value, 'text_url'),
+    ...(parsedSheetSummary !== null ? { sheet_summary: parsedSheetSummary } : {}),
   }
 
   const pdf = isPdfFile(file)

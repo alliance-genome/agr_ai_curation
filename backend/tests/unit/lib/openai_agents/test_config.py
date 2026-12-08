@@ -2418,6 +2418,19 @@ def test_document_file_converted_text_cap_default_and_override(monkeypatch):
     assert get_document_file_max_converted_text_bytes() == 250_000
 
 
+def test_document_spreadsheet_max_download_bytes_default_override_and_clamp(monkeypatch):
+    from src.lib.openai_agents.config import get_document_spreadsheet_max_download_bytes
+
+    monkeypatch.delenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", raising=False)
+    assert get_document_spreadsheet_max_download_bytes() == 5_000_000
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "3500000")
+    assert get_document_spreadsheet_max_download_bytes() == 3_500_000
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "0")
+    assert get_document_spreadsheet_max_download_bytes() == 1
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "not-an-int")
+    assert get_document_spreadsheet_max_download_bytes() == 5_000_000
+
+
 def test_paper_file_and_text_limits_default_and_override(monkeypatch):
     from src.lib.openai_agents.config import (
         get_document_max_files_per_paper,

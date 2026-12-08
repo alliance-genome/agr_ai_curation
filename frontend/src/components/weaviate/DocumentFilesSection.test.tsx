@@ -298,6 +298,53 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     ])
   })
 
+  it('shows omitted-sheet notes on partly-rescued workbooks in both imported and source file lists', async () => {
+    const partialSummary = {
+      total_sheets: 5,
+      kept_sheets: 4,
+      omitted_sheets: [
+        {
+          index: 3,
+          name: 'Raw_Counts',
+          reason: 'table_row_too_wide' as const,
+          measured_value: 9200,
+          limit_value: 7691,
+        },
+      ],
+    }
+    const viewerPayloadWithSummary = {
+      ...FOUR_FILES_PAYLOAD,
+      files: FOUR_FILES_PAYLOAD.files.map((file) => (
+        file.display_name === 'Table_S1.xlsx'
+          ? { ...file, sheet_summary: partialSummary }
+          : file
+      )),
+    }
+    const sourceListingWithSummary = {
+      ...fileListingFixture,
+      files: fileListingFixture.files.map((file) => (
+        file.provider_file_id === '20'
+          ? { ...file, check: { ...file.check, sheet_summary: partialSummary } }
+          : file
+      )),
+    }
+    stubApi({
+      paperFiles: viewerPayloadWithSummary,
+      listing: { status: 200, payload: sourceListingWithSummary },
+    })
+    renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+    const inPaperList = await screen.findByRole('list', { name: 'Files in this paper' })
+    expect(within(inPaperList).getByText('1 of 5 sheets skipped (row too wide)')).toBeInTheDocument()
+    expect(within(inPaperList).getByText('Sheet 3 of 5 (Raw_Counts) not included: row too wide')).toBeInTheDocument()
+
+    const sourceList = await screen.findByRole('list', { name: 'Files in ABC Literature not in this paper' })
+    expect(within(sourceList).getByText('1 of 5 sheets skipped (row too wide)')).toBeInTheDocument()
+    expect(within(sourceList).getByText('Sheet 3 of 5 (Raw_Counts) not included: row too wide')).toBeInTheDocument()
+    // Single checkbox per workbook — no nested per-sheet checkboxes.
+    expect(within(sourceList).getAllByRole('checkbox', { name: 'Made_up_S20' })).toHaveLength(1)
+  })
+
   it('lists the provider\'s other files with tickboxes only on addable supplements, keeping descriptions and counts', async () => {
     stubApi()
     renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })

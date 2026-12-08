@@ -255,6 +255,8 @@ class PDFDocumentFile(Base):
     chunk_index_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
     chunk_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     text_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Per-worksheet inclusion summary when a spreadsheet supplement had omitted sheets.
+    sheet_summary: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     document: Mapped[PDFDocument] = relationship(back_populates="files")
 

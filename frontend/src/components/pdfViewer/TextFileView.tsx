@@ -11,6 +11,7 @@ import {
   type TextQuoteBlockSpan,
 } from './viewerFileNavigation'
 import { fetchViewerText, type DisplayBlock, type ViewerFile } from './viewerFiles'
+import { OmittedSheetsNote } from '../weaviate/OmittedSheetsNote'
 import { TextFileBlocks } from './TextFileBlocks'
 
 export const VIEWER_FILE_PANEL_ID = 'viewer-file-panel'
@@ -148,6 +149,7 @@ export function TextFileView({ documentId, file, navigation, onNavigationResult 
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
           {CONVERTED_TEXT_NOTE}
         </Typography>
+        <OmittedSheetsNote summary={file.sheet_summary} variant="banner" />
         <TextFileBlocks
           blocks={loadState.blocks}
           highlightedBlocks={highlight}

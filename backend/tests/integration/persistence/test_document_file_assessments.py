@@ -8,10 +8,14 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import delete
+from sqlalchemy import delete, inspect
 from sqlalchemy.exc import IntegrityError
 
-from src.lib.document_sources.file_assessment import FileAssessment
+from src.lib.document_sources.file_assessment import (
+    FileAssessment,
+    OmittedSheet,
+    SheetAssessmentSummary,
+)
 from src.lib.document_sources.file_assessment_store import store_assessment, stored_assessment
 from src.lib.document_sources.file_reasons import FileReason, FileReasonGroupError
 from src.models.sql.database import SessionLocal
@@ -90,3 +94,61 @@ def test_stored_assessment_normalizes_md5_case_and_whitespace(file_id):
         assert stored_assessment(db, **_key(file_id, md5="   ")) is None
         row = db.query(DocumentFileAssessment).filter_by(provider_file_id=file_id).one()
         assert row.md5 == "a" * 32
+
+
+def test_stored_assessment_round_trips_sheet_summary(file_id):
+    summary = SheetAssessmentSummary(
+        total_sheets=5,
+        kept_sheets=4,
+        omitted_sheets=(
+            OmittedSheet(
+                index=3,
+                name="Raw_Counts",
+                reason=FileReason.TABLE_ROW_TOO_WIDE,
+                measured_value=9200,
+                limit_value=7691,
+            ),
+        ),
+    )
+    partial = FileAssessment(refused=False, sheet_summary=summary)
+    with SessionLocal.begin() as db:
+        store_assessment(db, **_key(file_id, check_version="4-abc"), assessment=partial)
+    with SessionLocal() as db:
+        loaded = stored_assessment(db, **_key(file_id, check_version="4-abc"))
+        assert loaded == partial
+
+
+def test_sheet_summary_migration_downgrade_invalidates_v4_cache_and_reupgrades(file_id):
+    cfg = Config(str(Path(__file__).resolve().parents[3] / "alembic.ini"))
+    partial = FileAssessment(
+        refused=False,
+        sheet_summary=SheetAssessmentSummary(
+            total_sheets=2,
+            kept_sheets=1,
+            omitted_sheets=(
+                OmittedSheet(index=2, name="Wide", reason=FileReason.TABLE_ROW_TOO_WIDE, measured_value=9000, limit_value=7691),
+            ),
+        ),
+    )
+    with SessionLocal.begin() as db:
+        store_assessment(db, **_key(file_id, check_version="4-downgrade-test"), assessment=partial)
+        inspector = inspect(db.bind)
+        assert "sheet_summary" in {c["name"] for c in inspector.get_columns("document_file_assessments")}
+        assert "sheet_summary" in {c["name"] for c in inspector.get_columns("pdf_document_files")}
+
+    command.downgrade(cfg, "-1")
+    try:
+        with SessionLocal() as db:
+            inspector = inspect(db.bind)
+            assert "sheet_summary" not in {c["name"] for c in inspector.get_columns("document_file_assessments")}
+            assert "sheet_summary" not in {c["name"] for c in inspector.get_columns("pdf_document_files")}
+    finally:
+        command.upgrade(cfg, "head")
+
+    with SessionLocal() as db:
+        inspector = inspect(db.bind)
+        assert "sheet_summary" in {c["name"] for c in inspector.get_columns("document_file_assessments")}
+        assert "sheet_summary" in {c["name"] for c in inspector.get_columns("pdf_document_files")}
+        # Downgrade must have invalidated the v4 partial cache row so re-upgrade never
+        # sees an 'ok' cache hit with sheet_summary=None.
+        assert stored_assessment(db, **_key(file_id, check_version="4-downgrade-test")) is None

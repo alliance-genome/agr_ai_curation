@@ -20,9 +20,12 @@ from typing import Any, Iterable
 
 from lxml import etree
 
+from src.lib.document_sources.file_assessment import OmittedSheet, sanitize_sheet_name
+from src.lib.document_sources.file_reasons import FileReason
 from src.lib.openai_agents.config import (
     get_document_file_max_converted_text_bytes,
     get_document_file_max_pdf_bytes,
+    get_document_spreadsheet_max_download_bytes,
     get_document_supplement_max_table_columns,
     get_document_supplement_max_table_rows,
     get_document_supplement_upload_max_bytes,
@@ -129,6 +132,10 @@ class ConvertedSupplementMarkdown:
     markdown_bytes: bytes
     sha256: str
     single_title_required: bool
+    per_worksheet_checks: bool = False
+    total_sheets: int | None = None
+    sheet_index_map: tuple[int, ...] = ()
+    pre_omitted_sheets: tuple[OmittedSheet, ...] = ()
 
 
 def validate_supplement_filename(raw_filename: str | None) -> ValidatedSupplementName:
@@ -267,9 +274,16 @@ def convert_supplement_to_markdown(
 
     ext = extension.lower().lstrip(".")
     title = _clean_heading_text(stem) or _clean_heading_text(filename) or "Supplement"
+    per_worksheet_checks = False
+    total_sheets: int | None = None
+    sheet_index_map: tuple[int, ...] = ()
+    pre_omitted_sheets: tuple[OmittedSheet, ...] = ()
     if ext == "xlsx":
-        markdown = _convert_xlsx_to_markdown(content, title=title)
+        markdown, total_sheets, sheet_index_map, pre_omitted_sheets = _convert_xlsx_to_markdown(
+            content, title=title
+        )
         single_title_required = True
+        per_worksheet_checks = True
     elif ext == "docx":
         markdown = _convert_docx_to_markdown(content, title=title)
         single_title_required = True
@@ -298,6 +312,10 @@ def convert_supplement_to_markdown(
         markdown_bytes=markdown_bytes,
         sha256=hashlib.sha256(markdown_bytes).hexdigest(),
         single_title_required=single_title_required,
+        per_worksheet_checks=per_worksheet_checks,
+        total_sheets=total_sheets,
+        sheet_index_map=sheet_index_map,
+        pre_omitted_sheets=pre_omitted_sheets,
     )
 
 
@@ -716,13 +734,16 @@ def _check_output_byte_budget(current_bytes: int, max_bytes: int) -> None:
         )
 
 
-def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
+def _convert_xlsx_to_markdown(
+    content: bytes, *, title: str
+) -> tuple[str, int, tuple[int, ...], tuple[OmittedSheet, ...]]:
     import openpyxl
 
     xml_members = _check_zip_container_safety(content, required_member="[Content_Types].xml")
     max_rows = get_document_supplement_max_table_rows()
     max_cols = get_document_supplement_max_table_columns()
-    max_output_bytes = get_document_file_max_converted_text_bytes()
+    max_sheet_bytes = get_document_file_max_converted_text_bytes()
+    max_workbook_bytes = get_document_spreadsheet_max_download_bytes()
     _validate_xlsx_worksheet_bounds(xml_members, max_rows=max_rows, max_cols=max_cols)
 
     try:
@@ -735,8 +756,11 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
         ) from exc
 
     sections: list[str] = [f"# {title}"]
-    output_bytes = len(sections[0].encode("utf-8"))
-    found_sheet_data = False
+    scanned_workbook_bytes = len(sections[0].encode("utf-8")) + 1
+    _check_output_byte_budget(scanned_workbook_bytes, max_workbook_bytes)
+    non_empty_sheet_count = 0
+    kept_sheet_indices: list[int] = []
+    pre_omitted: list[OmittedSheet] = []
 
     try:
         for sheet_name in workbook.sheetnames:
@@ -748,8 +772,10 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
             max_used_col = 0
             sheet_cell_text_bytes = 0
             scanned_rows = 0
+            current_sheet_index: int | None = None
+            sheet_oversized = False
             clean_sheet_title = _clean_heading_text(sheet_name) or "Sheet"
-            sheet_heading_bytes = len(f"\n\n## {clean_sheet_title}\n\n".encode("utf-8"))
+            sheet_heading_bytes = len(f"## {clean_sheet_title}\n\n".encode("utf-8"))
             for raw_row in worksheet.iter_rows(values_only=True):
                 scanned_rows += 1
                 if scanned_rows > max_rows:
@@ -778,6 +804,9 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
                     escaped.pop()
                 if not escaped:
                     continue
+                if current_sheet_index is None:
+                    non_empty_sheet_count += 1
+                    current_sheet_index = non_empty_sheet_count
                 if len(sheet_rows) >= max_rows:
                     raise SupplementValidationError(
                         "too_many_table_rows",
@@ -792,17 +821,43 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
                 projected_sheet_bytes = sheet_heading_bytes + _estimate_padded_table_bytes(
                     len(sheet_rows), max_used_col, sheet_cell_text_bytes
                 )
-                _check_output_byte_budget(output_bytes + projected_sheet_bytes, max_output_bytes)
+                # Count ALL scanned sheets (kept or omitted) against the workbook download cap
+                # to match provider download bounds and prevent multi-sheet amplification DoS.
+                _check_output_byte_budget(
+                    scanned_workbook_bytes + 2 + projected_sheet_bytes,
+                    max_workbook_bytes,
+                )
+                if projected_sheet_bytes > max_sheet_bytes:
+                    scanned_workbook_bytes += 2 + projected_sheet_bytes
+                    pre_omitted.append(OmittedSheet(
+                        index=current_sheet_index,
+                        name=sanitize_sheet_name(clean_sheet_title),
+                        reason=FileReason.TOO_LARGE,
+                        measured_value=projected_sheet_bytes,
+                        limit_value=max_sheet_bytes,
+                    ))
+                    sheet_oversized = True
+                    break
 
-            if not sheet_rows or max_used_col == 0:
+            if sheet_oversized or not sheet_rows or max_used_col == 0 or current_sheet_index is None:
                 continue
 
-            found_sheet_data = True
             normalized_rows = [row + [""] * (max_used_col - len(row)) for row in sheet_rows]
             table_lines = _format_markdown_table(normalized_rows)
             section_text = f"## {clean_sheet_title}\n\n" + "\n".join(table_lines)
-            output_bytes += 2 + len(section_text.encode("utf-8"))
-            _check_output_byte_budget(output_bytes, max_output_bytes)
+            section_bytes = len((section_text + "\n").encode("utf-8"))
+            scanned_workbook_bytes += 2 + len(section_text.encode("utf-8"))
+            _check_output_byte_budget(scanned_workbook_bytes, max_workbook_bytes)
+            if section_bytes > max_sheet_bytes:
+                pre_omitted.append(OmittedSheet(
+                    index=current_sheet_index,
+                    name=sanitize_sheet_name(clean_sheet_title),
+                    reason=FileReason.TOO_LARGE,
+                    measured_value=section_bytes,
+                    limit_value=max_sheet_bytes,
+                ))
+                continue
+            kept_sheet_indices.append(current_sheet_index)
             sections.append(section_text)
     except SupplementValidationError:
         raise
@@ -815,13 +870,27 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
     finally:
         workbook.close()
 
-    if not found_sheet_data:
+    if non_empty_sheet_count == 0:
         raise SupplementValidationError(
             "empty_content",
             "The spreadsheet contains no readable text or table data.",
             status_code=422,
         )
-    return "\n\n".join(sections) + "\n"
+    if not kept_sheet_indices:
+        first_omitted = pre_omitted[0]
+        raise SupplementValidationError(
+            "too_large",
+            f"Converted text exceeds the maximum allowed file size ({max_sheet_bytes} bytes).",
+            status_code=422,
+            measured_value=first_omitted.measured_value,
+            limit_value=max_sheet_bytes,
+        )
+    return (
+        "\n\n".join(sections) + "\n",
+        non_empty_sheet_count,
+        tuple(kept_sheet_indices),
+        tuple(pre_omitted),
+    )
 
 
 def _extract_docx_paragraph_text(paragraph_el: etree._Element) -> str:

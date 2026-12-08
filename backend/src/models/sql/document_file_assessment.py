@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import CheckConstraint, DateTime, Integer, String, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import UUID as PostgresUUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PostgresUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.models.sql.database import Base
@@ -34,6 +34,7 @@ class DocumentFileAssessment(Base):
     measured_value: Mapped[int | None] = mapped_column(Integer, nullable=True)
     limit_value: Mapped[int | None] = mapped_column(Integer, nullable=True)
     few_characters_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sheet_summary: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     assessed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(),
     )

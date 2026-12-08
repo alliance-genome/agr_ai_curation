@@ -21,6 +21,7 @@ from src.lib.document_sources.file_assessment import (
     FileProfile,
     assess_converted_file,
 )
+from src.lib.document_sources.file_reasons import FileReason
 
 
 def _sample_limits() -> FileCheckLimits:
@@ -512,3 +513,74 @@ def test_convert_xlsx_validates_dimension_resets_understated_and_maps_lazy_error
         )
     assert lazy_exc.value.code == "invalid_office_file"
     assert lazy_exc.value.status_code == 422
+
+
+def test_convert_xlsx_per_worksheet_budget_rescues_multi_sheet_and_skips_oversized_sheets(monkeypatch) -> None:
+    monkeypatch.setenv("DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES", "260")
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "1500")
+
+    # 1. Two small sheets whose combined size exceeds 260 bytes (per-sheet cap) both convert cleanly.
+    sheet_row = "A" * 60
+    full_rescue_raw = _build_xlsx_bytes({
+        "Summary": [["Gene", "Note"], ["g1", sheet_row], ["g2", sheet_row]],
+        "Details": [["Gene", "Note"], ["g3", sheet_row], ["g4", sheet_row]],
+    })
+    converted_full = convert_supplement_to_markdown(
+        full_rescue_raw, filename="multi.xlsx", extension="xlsx", stem="multi"
+    )
+    assert converted_full.per_worksheet_checks is True
+    assert len(converted_full.markdown_bytes) > 260
+    assert converted_full.total_sheets == 2
+    assert converted_full.sheet_index_map == (1, 2)
+    assert converted_full.pre_omitted_sheets == ()
+    assert "## Summary" in converted_full.markdown
+    assert "## Details" in converted_full.markdown
+
+    # 2. One good sheet + one oversized sheet (> 260 bytes): good sheet kept, oversized recorded.
+    huge_row = "B" * 120
+    partial_raw = _build_xlsx_bytes({
+        "GoodSheet": [["Gene", "Score"], ["g1", "10"]],
+        "HugeSheet": [["Gene", "Blob"], *[[f"g{i}", huge_row] for i in range(6)]],
+        "Legend": [["Term", "Meaning"], ["wt", "wild type"]],
+    })
+    converted_partial = convert_supplement_to_markdown(
+        partial_raw, filename="partial.xlsx", extension="xlsx", stem="partial"
+    )
+    assert converted_partial.per_worksheet_checks is True
+    assert converted_partial.total_sheets == 3
+    assert converted_partial.sheet_index_map == (1, 3)
+    assert len(converted_partial.pre_omitted_sheets) == 1
+    omitted = converted_partial.pre_omitted_sheets[0]
+    assert omitted.index == 2
+    assert omitted.name == "HugeSheet"
+    assert omitted.reason is FileReason.TOO_LARGE
+    assert omitted.limit_value == 260
+    assert "## GoodSheet" in converted_partial.markdown
+    assert "## Legend" in converted_partial.markdown
+    assert "## HugeSheet" not in converted_partial.markdown
+
+    # 3. Multi-sheet workbook exceeding DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES fails loudly.
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "300")
+    with pytest.raises(SupplementValidationError) as workbook_exc:
+        convert_supplement_to_markdown(
+            full_rescue_raw, filename="too_big_wb.xlsx", extension="xlsx", stem="too_big_wb"
+        )
+    assert workbook_exc.value.code == "too_large"
+    assert workbook_exc.value.limit_value == 300
+
+    # 4. Omitted oversized sheets ALSO count against DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES
+    # so a workbook with many huge skipped sheets cannot bypass the workbook cap.
+    monkeypatch.setenv("DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES", "200")
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "500")
+    many_oversized_raw = _build_xlsx_bytes({
+        "Small": [["Gene", "Score"], ["g1", "1"]],
+        "Big1": [["Gene", "Blob"], *[[f"a{i}", "X" * 80] for i in range(4)]],
+        "Big2": [["Gene", "Blob"], *[[f"b{i}", "Y" * 80] for i in range(4)]],
+        "Big3": [["Gene", "Blob"], *[[f"c{i}", "Z" * 80] for i in range(4)]],
+    })
+    with pytest.raises(SupplementValidationError) as scanned_cap_exc:
+        convert_supplement_to_markdown(
+            many_oversized_raw, filename="many_big.xlsx", extension="xlsx", stem="many_big"
+        )
+    assert scanned_cap_exc.value.code == "too_large"
+    assert scanned_cap_exc.value.limit_value == 500

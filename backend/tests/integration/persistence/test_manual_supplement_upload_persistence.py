@@ -439,6 +439,93 @@ async def test_manual_supplement_upload_persists_canonical_files_and_deletes_cle
     assert limit_exc.value.code == "paper_text_limit"
 
 
+@pytest.mark.asyncio
+async def test_manual_xlsx_upload_partly_rescues_workbook_and_persists_sheet_summary(
+    monkeypatch, tmp_path, _cleanup_docs,
+) -> None:
+    from src.lib.pdf_viewer.files import viewer_file_refs
+
+    owner_sub = f"{PREFIX}{uuid4().hex[:8]}"
+    with SessionLocal() as session, session.begin():
+        owner_id = ensure_test_pdf_owner(session, auth_sub=owner_sub)
+
+    storage_root = tmp_path / "pdf_storage"
+    doc_id = _create_completed_paper(
+        owner_user_id=owner_id,
+        owner_sub=owner_sub,
+        storage_root=storage_root,
+    )
+    _cleanup_docs.append(doc_id)
+
+    monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: storage_root)
+    monkeypatch.setattr(upload_mod, "get_pdf_storage_path", lambda: storage_root)
+    monkeypatch.setenv("DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES", "280")
+    monkeypatch.setenv("DOCUMENT_SPREADSHEET_MAX_DOWNLOAD_BYTES", "5000")
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "5000")
+
+    stored_pieces: list[tuple[int, int, list[Any]]] = []
+    updated_piece_counts: list[int] = []
+    monkeypatch.setattr("src.lib.pipeline.store.store_added_file_pieces", _make_fake_store_pieces(stored_pieces))
+    monkeypatch.setattr("src.lib.pipeline.store.update_document_piece_count", _make_fake_update_piece_count(updated_piece_counts))
+    monkeypatch.setattr("src.lib.document_cache.invalidate_cache", lambda *_: None)
+    monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **_kw: object())
+
+    big_blob = "X" * 120
+    wb = openpyxl.Workbook()
+    ws_summary = wb.active
+    ws_summary.title = "Summary"
+    ws_summary.append(["Gene", "Phenotype"])
+    ws_summary.append(["daf-2", "long-lived"])
+    ws_dump = wb.create_sheet("Raw_Dump")
+    ws_dump.append(["Gene", "Blob"])
+    for idx in range(6):
+        ws_dump.append([f"g{idx}", big_blob])
+    ws_legend = wb.create_sheet("Legend")
+    ws_legend.append(["Code", "Meaning"])
+    ws_legend.append(["wt", "wild type"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+
+    ctx = DocumentSourceRequestContext((), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt")
+    response = await upload_mod.upload_manual_supplement(
+        document_id=doc_id,
+        owner_user_id=owner_id,
+        owner_subject=owner_sub,
+        file=UploadFile(filename="Table_S2.xlsx", file=io.BytesIO(buf.getvalue())),
+        save_to_provider=False,
+        group_id=None,
+        context=ctx,
+        background_tasks=BackgroundTasks(),
+        weaviate_client_factory=lambda: object(),
+    )
+    assert response.status == "ready"
+    assert response.file is not None
+    assert response.file.sheet_summary is not None
+    assert response.file.sheet_summary.total_sheets == 3
+    assert response.file.sheet_summary.kept_sheets == 2
+    assert len(response.file.sheet_summary.omitted_sheets) == 1
+    assert response.file.sheet_summary.omitted_sheets[0].index == 2
+    assert response.file.sheet_summary.omitted_sheets[0].name == "Raw_Dump"
+    assert response.file.sheet_summary.omitted_sheets[0].reason == "too_large"
+
+    with SessionLocal() as session:
+        paper = session.get(PDFDocument, doc_id)
+        assert paper is not None
+        file_row = session.get(PDFDocumentFile, response.file.file_id)
+        assert file_row is not None
+        assert file_row.sheet_summary is not None
+        assert file_row.sheet_summary["kept_sheets"] == 2
+        stored_md = (storage_root / file_row.source_markdown_path).read_text(encoding="utf-8")
+        assert "## Summary" in stored_md
+        assert "## Legend" in stored_md
+        assert "## Raw_Dump" not in stored_md
+        refs = viewer_file_refs(paper)
+        uploaded_ref = next(ref for ref in refs if ref.file_id == file_row.id)
+        assert uploaded_ref.sheet_summary is not None
+        assert uploaded_ref.sheet_summary.omitted_sheets[0].name == "Raw_Dump"
+
+
 def _make_fake_store_pieces(sink: list[tuple[int, int, list[Any]]]):
     async def _store(chunks: list[Any], _doc_id: str, _client: Any, _user: str, *, chunk_range: tuple[int, int]):
         sink.append((chunk_range[0], chunk_range[1], list(chunks)))

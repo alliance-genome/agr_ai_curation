@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from src.lib.document_sources.file_assessment import SheetAssessmentSummary
 from src.models.sql.pdf_document import (
     DISPLAY_MODE_LOCAL_PDF,
     DISPLAY_MODE_PROVIDER_PDF_PROXY,
@@ -13,7 +14,7 @@ from src.models.sql.pdf_document import (
     PDFDocument,
     PDFDocumentFile,
 )
-from src.schemas.viewer_files import ViewerFileRef
+from src.schemas.viewer_files import OmittedSheetRef, SheetSummaryRef, ViewerFileRef
 
 PDF_DISPLAY_MODES = frozenset({DISPLAY_MODE_LOCAL_PDF, DISPLAY_MODE_PROVIDER_PDF_PROXY})
 
@@ -57,6 +58,28 @@ def find_paper_file(document: PDFDocument, file_id: UUID) -> PDFDocumentFile | N
     )
 
 
+def _viewer_sheet_summary(raw_summary: object) -> SheetSummaryRef | None:
+    if raw_summary is None:
+        return None
+    summary = SheetAssessmentSummary.from_dict(raw_summary)  # type: ignore[arg-type]
+    if not summary.omitted_sheets:
+        return None
+    return SheetSummaryRef(
+        total_sheets=summary.total_sheets,
+        kept_sheets=summary.kept_sheets,
+        omitted_sheets=[
+            OmittedSheetRef(
+                index=sheet.index,
+                name=sheet.name,
+                reason=sheet.reason.value,
+                measured_value=sheet.measured_value,
+                limit_value=sheet.limit_value,
+            )
+            for sheet in summary.omitted_sheets
+        ],
+    )
+
+
 def viewer_file_refs(document: PDFDocument) -> list[ViewerFileRef]:
     """Every file of the paper in tab order, with URLs only for files the viewer can serve."""
 
@@ -76,6 +99,7 @@ def viewer_file_refs(document: PDFDocument) -> list[ViewerFileRef]:
                 if serves_download(file_row) else None
             ),
             text_url=file_text_url(document.id, file_row.id) if serves_text(file_row) else None,
+            sheet_summary=_viewer_sheet_summary(getattr(file_row, "sheet_summary", None)),
         )
         for file_row in sorted(document.files, key=lambda file_row: file_row.tab_order)
         # A file being removed is gone for every reader.

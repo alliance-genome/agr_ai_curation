@@ -47,6 +47,7 @@ from src.lib.document_sources.file_assessment import (
     FileAssessment,
     FileCheckLimits,
     FileProfile,
+    SheetAssessmentSummary,
     assess_converted_file,
     normalize_md5,
 )
@@ -119,6 +120,7 @@ class ListedFileCheck:
     measured_value: int | None = None
     limit_value: int | None = None
     few_characters_count: int | None = None
+    sheet_summary: SheetAssessmentSummary | None = None
 
 
 class ListingRoute(str, Enum):
@@ -175,6 +177,8 @@ class ListedFile:
     copy_provider_file_ids: tuple[str, ...] = ()
     # Optional provider page-provenance sidecar for converted text; never sent to the browser.
     page_provenance_artifact: SourceArtifact | None = None
+    # The provider's profile: converted text is split into ``## `` worksheets checked individually.
+    per_worksheet_checks: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +429,7 @@ def current_file_check_limits() -> FileCheckLimits:
     from src.lib.openai_agents.config import (
         get_document_file_few_characters_note_below,
         get_document_file_max_converted_text_bytes,
+        get_document_spreadsheet_max_download_bytes,
     )
     from src.lib.pipeline import store
 
@@ -435,6 +440,7 @@ def current_file_check_limits() -> FileCheckLimits:
         row_token_limit=store.TOKEN_HARD_LIMIT,
         count_tokens=lambda text: len(encoder.encode(text)),
         token_encoding=encoder.name,
+        spreadsheet_max_download_bytes=get_document_spreadsheet_max_download_bytes(),
     )
 
 
@@ -669,7 +675,7 @@ async def list_reference_files(
             try:
                 outcome = await download_provider_file(
                     provider, text.artifact_id, request_bearer_token=request_bearer_token,
-                    max_bytes=limits.max_bytes, use=assess,
+                    max_bytes=limits.download_cap_for(candidate.profile), use=assess,
                     abort=abort_or_count_download,
                 )
             except DocumentSourceLoginExpired as exc:
@@ -764,6 +770,7 @@ async def list_reference_files(
             converted_artifact=candidate.converted,
             copy_provider_file_ids=copy_ids,
             page_provenance_artifact=candidate.page_provenance,
+            per_worksheet_checks=candidate.profile.per_worksheet_checks,
         ))
 
     return FileListing(
@@ -868,7 +875,8 @@ def visible_supplement_candidates(
                 original=artifact,
                 category=category,
                 profile=FileProfile(
-                    single_title_required=provider.converted_text_has_single_title(artifact)
+                    single_title_required=provider.converted_text_has_single_title(artifact),
+                    per_worksheet_checks=provider.converted_text_uses_per_worksheet_checks(artifact),
                 ),
             )
     converted_by_parent: dict[str, list[SourceArtifact]] = {}
@@ -965,6 +973,7 @@ def _check_from_assessment(assessment: FileAssessment) -> ListedFileCheck:
         measured_value=assessment.measured_value,
         limit_value=assessment.limit_value,
         few_characters_count=assessment.few_characters_count,
+        sheet_summary=assessment.sheet_summary,
     )
 
 
@@ -1007,6 +1016,10 @@ def listing_to_payload(listing: FileListing) -> dict[str, Any]:
                     "measured_value": item.check.measured_value,
                     "limit_value": item.check.limit_value,
                     "few_characters_count": item.check.few_characters_count,
+                    "sheet_summary": (
+                        item.check.sheet_summary.to_dict()
+                        if item.check.sheet_summary is not None else None
+                    ),
                 },
             }
             for item in listing.files

@@ -158,7 +158,7 @@ async def test_a_main_paper_and_a_checked_ready_supplement():
     assert "21" not in files  # converted text is never its own entry
     assert listing.not_shown_count == 0
     downloads = [kwargs for name, kwargs in client.calls if name == "download_referencefile"]
-    assert downloads == [{"artifact_id": "21", "max_bytes": 10_000}]
+    assert downloads == [{"artifact_id": "21", "max_bytes": 5_000_000}]
 
 
 @pytest.mark.asyncio
@@ -194,8 +194,8 @@ async def test_changed_bytes_are_not_checked_or_cached_and_can_be_retried():
 async def test_a_previous_check_version_is_reassessed():
     store = _Store()
     rows = _pair(20, "WB")
-    # Version 2 key for _limits(), before the title rule and byte verification.
-    store.save("21", rows[1]["md5sum"], "2-0ca4b65e03f97bcd", FileAssessment(True, FileReason.INVALID_TEXT))
+    # Version 3 key for _limits(), before per-worksheet spreadsheet checks.
+    store.save("21", rows[1]["md5sum"], "3-0ca4b65e03f97bcd-t1", FileAssessment(True, FileReason.TOO_LARGE))
     listing, _ = await _listing(rows, payloads={"21": GOOD_TABLE}, store=store)
     assert _by_id(listing)["20"].check.status is ListedFileCheckStatus.PASSED
     assert len(store.saved) == 2
@@ -225,11 +225,67 @@ async def test_a_refusal_is_stored_and_reported_with_its_code():
 async def test_an_oversized_download_is_reported_without_caching_unverified_bytes():
     store = _Store()
     listing, _ = await _listing(
-        [*_pair(20, "WB")], payloads={"21": _http_error(413)}, store=store,
+        [*_pair(20, "WB", extension="docx")], payloads={"21": _http_error(413)}, store=store,
     )
     check = _by_id(listing)["20"].check
     assert check.reason is FileReason.TOO_LARGE and check.limit_value == 10_000
     assert store.saved == {}
+
+
+@pytest.mark.asyncio
+async def test_spreadsheet_uses_workbook_download_cap_and_reports_partly_rescued_sheet_summary():
+    store = _Store()
+    workbook = (
+        "# Workbook\n\n"
+        "## Summary\n\n| gene | note |\n| --- | --- |\n| g1 | clean summary row |\n\n"
+        "## Raw_Counts\n\n| gene | note |\n| --- | --- |\n| " + ("w" * 90) + " | wide |\n"
+    ).encode()
+    docx_content = b"# Word Supplement\n\nClean paragraph text.\n"
+    rows = [
+        _abc_show_all_main_pdf(10, "WB"),
+        *_pair(20, "WB", extension="xlsx", content=workbook),
+        *_pair(30, "WB", extension="docx", content=docx_content),
+    ]
+    limits = _limits(max_bytes=200, spreadsheet_max_download_bytes=5000, row_token_limit=60)
+    listing, client = await _listing(
+        rows,
+        payloads={"21": workbook, "31": docx_content},
+        store=store,
+        limits=limits,
+    )
+    downloads = {
+        kwargs["artifact_id"]: kwargs["max_bytes"]
+        for name, kwargs in client.calls
+        if name == "download_referencefile"
+    }
+    assert downloads == {"21": 5000, "31": 200}
+
+    xlsx_entry = _by_id(listing)["20"]
+    assert xlsx_entry.per_worksheet_checks is True
+    assert xlsx_entry.tickable is True
+    assert xlsx_entry.check.status is ListedFileCheckStatus.PASSED
+    assert xlsx_entry.check.sheet_summary is not None
+    assert xlsx_entry.check.sheet_summary.total_sheets == 2
+    assert xlsx_entry.check.sheet_summary.kept_sheets == 1
+    assert [(s.index, s.name, s.reason) for s in xlsx_entry.check.sheet_summary.omitted_sheets] == [
+        (2, "Raw_Counts", FileReason.TABLE_ROW_TOO_WIDE),
+    ]
+
+    payload = listing_to_payload(listing)
+    xlsx_payload = next(item for item in payload["files"] if item["provider_file_id"] == "20")
+    assert xlsx_payload["check"]["sheet_summary"] == {
+        "total_sheets": 2,
+        "kept_sheets": 1,
+        "omitted_sheets": [
+            {
+                "index": 2,
+                "name": "Raw_Counts",
+                "reason": "table_row_too_wide",
+                "measured_value": len("| " + ("w" * 90) + " | wide |"),
+                "limit_value": 60,
+            }
+        ],
+    }
 
 
 @pytest.mark.asyncio
