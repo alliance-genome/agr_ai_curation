@@ -108,8 +108,8 @@ def _get_provider_or_503() -> AuthProvider:
 def _report_auth_failure(operation: str, exc: Exception) -> None:
     """Capture outages without promoting expected credential rejection or secrets."""
     if isinstance(exc, httpx.HTTPStatusError):
-        # Discovery HTTP failures arrive as OIDCProviderResponseError, so this
-        # status policy keeps credential/grant rejection quiet.
+        # The shared OIDC runtime classifies configured-client and discovery
+        # failures before other HTTP errors reach this status check.
         operational = exc.response.status_code >= 500 or exc.response.status_code == 429
     elif isinstance(exc, (OIDCProviderResponseError, httpx.RequestError, PyJWKClientConnectionError)):
         operational = True
@@ -118,7 +118,7 @@ def _report_auth_failure(operation: str, exc: Exception) -> None:
     else:
         operational = not isinstance(exc, (InvalidTokenError, ValueError))
     if operational:
-        _capture_auth_failure(operation, exc, include_request=True)
+        _capture_auth_failure(operation, exc, include_request=operation != "callback")
 
 
 def _capture_auth_failure(operation: str, exc: Exception, *, include_request: bool) -> None:

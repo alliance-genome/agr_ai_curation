@@ -553,11 +553,61 @@ async def test_discovery_http_failure_reporting_preserves_response(
     assert reported.__context__ is None
     assert report.call_args.kwargs == {
         "component": "authentication", "operation": operation, "level": "error",
-        "context": {"error_type": "OIDCProviderResponseError"}, "include_request": True,
+        "context": {"error_type": "OIDCProviderResponseError"}, "include_request": operation == "login",
     }
     assert "sensitive" not in str(report.call_args)
     assert "sensitive" not in caplog.text
     assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,error,category", [
+    (401, "invalid_client", "OIDCClientAuthenticationError"),
+    (400, "invalid_client", "OIDCClientAuthenticationError"),
+    (400, "invalid_grant", None),
+    (429, "invalid_grant", "OIDCProviderResponseError"),
+    (503, "invalid_grant", "OIDCProviderResponseError"),
+])
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_callback_token_endpoint_rejection(
+    monkeypatch, caplog, status, error, category, report_fails,
+):
+    import httpx
+    from auth_runtime.oidc import OIDCAuthProvider
+
+    provider = OIDCAuthProvider({
+        "issuer_url": "https://issuer.example.org", "client_id": "client",
+        "client_secret": "private-secret",
+    })
+    endpoint = "https://issuer.example.org/token"
+    provider._discovery = {"token_endpoint": endpoint}
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, json={
+        "error": error, "error_description": "private-body", "access_token": "private-token",
+    }))
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr("auth_runtime.oidc.httpx.AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: provider)
+    report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
+    monkeypatch.setattr(auth_api, "report_runtime_exception", report)
+
+    with pytest.raises(HTTPException) as caught:
+        await auth_api.callback(
+            _request(cookies={"oauth_state": "s", "oauth_code_verifier": "private-verifier"}),
+            Response(), "private-code", "s",
+        )
+    assert (caught.value.status_code, caught.value.detail) == (400, "Authentication callback failed")
+    assert "private-" not in caplog.text
+    if category is None:
+        report.assert_not_called()
+    else:
+        report.assert_called_once()
+        reported, = report.call_args.args
+        assert str(reported) == "Authentication provider operation failed"
+        assert reported.__cause__ is reported.__context__ is None
+        assert report.call_args.kwargs == {
+            "component": "authentication", "operation": "callback", "level": "error",
+            "context": {"error_type": category}, "include_request": False,
+        }
 
 
 @pytest.mark.asyncio
