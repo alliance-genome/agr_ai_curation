@@ -1252,8 +1252,13 @@ class ToolCallAnalyzer:
 
         for obs in sorted_obs:
             obs_type = obs.get("type")
-            obs_id = obs.get("id")
-            parent_id = obs.get("parentObservationId")
+            obs_id = obs.get("id") or obs.get("observationId") or obs.get("observation_id")
+            parent_id = (
+                obs.get("parentObservationId")
+                or obs.get("parent_observation_id")
+                or obs.get("parentId")
+                or obs.get("parent_id")
+            )
 
             if obs_type == "GENERATION":
                 # Store this generation by ID (for parent-child relationship)

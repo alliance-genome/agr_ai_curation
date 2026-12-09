@@ -78,7 +78,7 @@ def _obs_id(obs: dict[str, Any]) -> str | None:
 
 
 def _obs_parent_id(obs: dict[str, Any]) -> str | None:
-    for key in ("parentObservationId", "parent_observation_id"):
+    for key in ("parentObservationId", "parent_observation_id", "parentId", "parent_id"):
         val = obs.get(key)
         if isinstance(val, str) and val:
             return val

@@ -440,3 +440,65 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     }
     annotate_compact_validator_calls([unknown_owner_decision], observations=observations)
     assert unknown_owner_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Supported observation ID and parent ID aliases (observationId, observation_id, parentId, parent_id).
+    for id_key in ("id", "observationId", "observation_id"):
+        gen_alias = [
+            {
+                id_key: "gen-alias",
+                "type": "GENERATION",
+                "parentObservationId": "inv-alias",
+                "startTime": "2026-09-22T00:00:01Z",
+                "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "finalize-alias",
+                        "name": "finalize_validator_result",
+                        "arguments": json.dumps(
+                            {
+                                "result": {
+                                    "request_id": "a",
+                                    "status": "resolved",
+                                    "candidates": [{"record_ref": "vr:scope:0"}],
+                                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                                }
+                            }
+                        ),
+                    }
+                ],
+            }
+        ]
+        res = ToolCallAnalyzer.extract_tool_calls(gen_alias)["tool_calls"][0]
+        assert res["id"] == "gen-alias"
+        assert [row["status"] for row in res["compact_validation"][0]["references"]] == ["matched", "matched"]
+
+    for parent_key in ("parentObservationId", "parentId", "parent_id"):
+        sib_alias = [
+            {
+                "id": "g-sib",
+                "type": "GENERATION",
+                parent_key: "inv-sib",
+                "startTime": "2026-09-22T00:00:01Z",
+                "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+                "output": [],
+            },
+            {
+                "id": "t-sib",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                parent_key: "inv-sib",
+                "startTime": "2026-09-22T00:00:02Z",
+                "input": {
+                    "result": {
+                        "request_id": "a",
+                        "status": "resolved",
+                        "candidates": [{"record_ref": "vr:scope:0"}],
+                        "components": [{"lookup_ref": "prefetch:abc123"}],
+                    }
+                },
+                "output": {"status": "accepted"},
+            },
+        ]
+        sib_res = ToolCallAnalyzer.extract_tool_calls(sib_alias)["tool_calls"][0]
+        assert [row["status"] for row in sib_res["compact_validation"][0]["references"]] == ["matched", "matched"]
