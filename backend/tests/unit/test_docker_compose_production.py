@@ -251,6 +251,26 @@ def test_compose_forwards_table_header_rule_to_every_chunking_service(
     assert getter() == expected
 
 
+@pytest.mark.parametrize("key,default,override", [
+    row.split("|") for row in (WORKSPACE_ROOT / "scripts/testing/fixtures/model_retry_env.txt").read_text().splitlines()
+    if row.startswith("OPENAI_MODEL_RETRY_")
+])
+def test_model_retry_backoff_deployment_contract(monkeypatch, key, default, override):
+    from src.lib.openai_agents.config import get_model_retry_backoff
+
+    reference = f"${{{key}-{default}}}"
+    for compose in (_load_compose(), _load_dev_compose()):
+        for service in ("backend", "benchmark_worker"):
+            env = compose["services"][service]["environment"]
+            assert (_list_environment(env) if isinstance(env, list) else env)[key] == reference
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == default
+    field = key.removeprefix("OPENAI_MODEL_RETRY_").lower()
+    monkeypatch.delenv(key, raising=False)
+    assert getattr(get_model_retry_backoff(), field) == float(default)
+    monkeypatch.setenv(key, override)
+    assert getattr(get_model_retry_backoff(), field) == float(override)
+
+
 def test_compose_forwards_admin_emails_to_backend():
     production = _load_compose()["services"]["backend"]["environment"]
     development_entries = _load_dev_compose()["services"]["backend"]["environment"]

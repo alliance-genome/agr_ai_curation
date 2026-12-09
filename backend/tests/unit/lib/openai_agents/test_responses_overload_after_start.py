@@ -224,12 +224,21 @@ async def test_overload_after_response_start_is_resent_and_succeeds(harness, cap
 @pytest.mark.asyncio
 @both_modes
 async def test_overload_after_response_start_raises_the_original_error_when_the_budget_is_spent(
-        harness, caplog, streamed):
+        harness, caplog, streamed, monkeypatch):
+    history = AsyncMock()
+    monkeypatch.setattr("src.lib.openai_agents.run_history.record_model_history", history)
     with caplog.at_level(logging.INFO):
         run = await harness([_PRODUCTION_ORDER] * 4, streamed=streamed)
 
     assert isinstance(run.error, ResponsesWebSocketError)
     assert (run.error.error_type, run.error.code) == ("service_unavailable_error", "server_is_overloaded")
+    errors = [call.args[2] for call in history.await_args_list if call.args[1] == "model_error"]
+    assert errors == [{
+        "error_type": "ResponsesWebSocketError",
+        "provider_error_type": "service_unavailable_error",
+        "provider_error_code": "server_is_overloaded",
+        "http_status": None,
+    }] * 4
     assert len(run.sent) == 4, "the first request and OPENAI_MODEL_MAX_RETRIES=3 resends"
     assert run.delays == [6.0, 6.0, 6.0]
     assert [r["attempt"] for r in run.reports] == [1, 2, 3, 4]

@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from agents import Model
     from agents.models.openai_responses import ResponsesWebSocketError
+    from agents.retry import ModelRetryBackoffSettings
 
 # =============================================================================
 # LLM Provider Configuration
@@ -980,6 +981,29 @@ def responses_websocket_overload_advice(request, advice, *, retry_settings):
     )
 
 
+def _get_nonnegative_env_float(key: str, default: float) -> float:
+    message = f"{key} must be a finite, non-negative number"
+    try:
+        value = float(_get_env(key, str(default)))
+    except ValueError:
+        raise RuntimeError(message) from None
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError(message)
+    return value
+
+
+def get_model_retry_backoff() -> "ModelRetryBackoffSettings":
+    """Read and validate the same backoff settings at startup and at model construction."""
+    from agents.retry import ModelRetryBackoffSettings
+
+    return ModelRetryBackoffSettings(
+        initial_delay=_get_nonnegative_env_float("OPENAI_MODEL_RETRY_INITIAL_DELAY", 0.5),
+        max_delay=_get_nonnegative_env_float("OPENAI_MODEL_RETRY_MAX_DELAY", 8.0),
+        multiplier=_get_nonnegative_env_float("OPENAI_MODEL_RETRY_MULTIPLIER", 2.0),
+        jitter=True,
+    )
+
+
 def build_default_model_retry():
     """Opt-in runner-managed retry for transient model-call failures.
 
@@ -991,10 +1015,11 @@ def build_default_model_retry():
     """
     # Import here to avoid circular dependency at module load.
     from agents import retry_policies
-    from agents.retry import ModelRetrySettings, ModelRetryBackoffSettings
+    from agents.retry import ModelRetrySettings
 
     install_responses_websocket_output_observation()
-    retry_max_delay = _get_env_float("OPENAI_MODEL_RETRY_MAX_DELAY", 8.0)
+    backoff = get_model_retry_backoff()
+    retry_max_delay = backoff.max_delay
 
     def retry_responses_websocket_overload(context):
         """Retry OpenAI's typed overload frame without logging frame content."""
@@ -1211,12 +1236,7 @@ def build_default_model_retry():
     )
     return ModelRetrySettings(
         max_retries=max_retries,
-        backoff=ModelRetryBackoffSettings(
-            initial_delay=_get_env_float("OPENAI_MODEL_RETRY_INITIAL_DELAY", 0.5),
-            max_delay=retry_max_delay,
-            multiplier=_get_env_float("OPENAI_MODEL_RETRY_MULTIPLIER", 2.0),
-            jitter=True,
-        ),
+        backoff=backoff,
         policy=policy,
     )
 
@@ -1501,18 +1521,6 @@ def _get_positive_env_int(key: str, default: int) -> int:
     if value < 1:
         raise ValueError(f"{key} must be a positive integer")
     return value
-
-
-def _get_env_float(key: str, default: Optional[float]) -> Optional[float]:
-    """Get environment variable as float."""
-    val = os.getenv(key)
-    if val is None:
-        return default
-    try:
-        return float(val)
-    except ValueError:
-        logger.warning('Invalid float value for %s: %s, using default %s', key, val, default)
-        return default
 
 
 def _get_env_reasoning(key: str, default: Optional[ReasoningEffort]) -> Optional[ReasoningEffort]:

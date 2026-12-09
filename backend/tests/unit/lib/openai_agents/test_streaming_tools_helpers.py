@@ -86,10 +86,13 @@ class _FakeFailingRunResult:
     final_output = None
     new_items = []
 
+    def __init__(self, error):
+        self.error = error
+
     async def stream_events(self):
         if False:
             yield None
-        raise TimeoutError("Responses websocket connect timed out after 5.0 seconds.")
+        raise self.error
 
     def to_input_list(self):
         return [{"role": "user", "content": "prior query"}]
@@ -533,7 +536,15 @@ async def test_run_specialist_preserves_stream_creation_error_when_sentry_record
 
 
 @pytest.mark.asyncio
-async def test_run_specialist_records_sentry_error_for_stream_failure(monkeypatch):
+@pytest.mark.parametrize("already_captured", [False, True])
+async def test_run_specialist_records_sentry_error_for_stream_failure(monkeypatch, caplog, already_captured):
+    from src.lib.observability.sentry import before_send
+
+    error = TimeoutError("Responses websocket connect timed out")
+    if already_captured:
+        cause = RuntimeError("PRIVATE PROVIDER ERROR")
+        cause._ai_curation_sentry_captured = True
+        error.__cause__ = cause
     sentry_calls = []
     context_exits = {"conversation": 0, "span": 0}
 
@@ -554,7 +565,7 @@ async def test_run_specialist_records_sentry_error_for_stream_failure(monkeypatc
     monkeypatch.setattr(
         streaming_tools.Runner,
         "run_streamed",
-        lambda *args, **kwargs: _FakeFailingRunResult(),
+        lambda *args, **kwargs: _FakeFailingRunResult(error),
     )
     monkeypatch.setattr(
         streaming_tools,
@@ -595,6 +606,9 @@ async def test_run_specialist_records_sentry_error_for_stream_failure(monkeypatc
     assert error_span[1]["span_data"]["ai_curation.error.detail"]["phase"] == "specialist_stream"
     assert ("data", "ai_curation.finalization.status", "error") in sentry_calls
     assert context_exits == {"conversation": 2, "span": 2}
+    record, = [record for record in caplog.records if "stream error:" in record.message]
+    assert "PRIVATE PROVIDER ERROR" not in record.message
+    assert (before_send({"level": "error"}, {"log_record": record}) is None) == already_captured
 
 
 @pytest.mark.asyncio
@@ -4101,7 +4115,7 @@ async def test_policy_failure_aborts_staged_workspace_without_finalization(monke
         # A stream can fail after work has already been staged.
         workspace.upsert_candidate(candidate_id="staged-only", staged_fields={})
         raise ResponsesWebSocketError({
-            "type": "error", "error": {"type": "invalid_request_error",
+            "type": "error", "status": 400, "error": {"type": "invalid_request_error",
             "code": "bio_policy", "message": "PRIVATE PROVIDER PAYLOAD", "param": None},
         })
 
@@ -4132,6 +4146,18 @@ async def test_policy_failure_aborts_staged_workspace_without_finalization(monke
     records = [record for record in caplog.records if "stream error:" in record.message]
     assert len(records) == (1 if phase == "stream" else 0)
     assert all(record.sentry_skip_event for record in records)
+    if phase == "stream":
+        from src.lib.logging_config import JsonFormatter
+
+        serialized = JsonFormatter().format(records[0])
+        assert "PRIVATE PROVIDER PAYLOAD" not in serialized
+        log = json.loads(serialized)
+        assert {key: log[key] for key in ("error_type", "provider_error_type", "provider_error_code", "http_status")} == {
+            "error_type": "ResponsesWebSocketError",
+            "provider_error_type": "invalid_request_error",
+            "provider_error_code": "bio_policy",
+            "http_status": 400,
+        }
 
 
 @pytest.mark.parametrize("tool_name", sorted(streaming_tools.tool_roles.builder_finalization_tool_names()))

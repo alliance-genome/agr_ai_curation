@@ -96,6 +96,17 @@ async def test_startup_stops_on_partial_flow_transfer_config(monkeypatch):
             pass
 
 
+@pytest.mark.parametrize("key", [
+    "OPENAI_MODEL_RETRY_INITIAL_DELAY", "OPENAI_MODEL_RETRY_MAX_DELAY", "OPENAI_MODEL_RETRY_MULTIPLIER",
+])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-0.1", "invalid", ""])
+async def test_startup_stops_on_invalid_model_retry_backoff(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(RuntimeError, match=f"{key} must be a finite, non-negative number"):
+        async with _main_module().lifespan(FastAPI()):
+            pytest.fail("Invalid backoff reached application startup")
+
+
 @pytest.mark.parametrize("key,value", [
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "on"),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "0"),
