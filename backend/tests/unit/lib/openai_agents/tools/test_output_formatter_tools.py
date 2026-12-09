@@ -1806,8 +1806,8 @@ async def test_evidence_policy_preserves_fixed_layout_and_disabled_requirement(l
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("identifier", ["FB:FBgn0259685", None], ids=["available", "unavailable"])
-async def test_requested_identifier_in_reviewed_json_export(identifier, tmp_path, published_formatter_sources):
+@pytest.mark.parametrize("identifier_available", [True, False], ids=["available", "unavailable"])
+async def test_requested_identifier_in_reviewed_json_export(identifier_available, tmp_path, published_formatter_sources):
     from hashlib import sha256
     from pathlib import Path
 
@@ -1816,6 +1816,10 @@ async def test_requested_identifier_in_reviewed_json_export(identifier, tmp_path
 
     fixture = Path(__file__).parents[4] / "fixtures/flows/requested_gene_id_projection.json"
     trace = json.loads(fixture.read_text())
+    id_ref = trace["omitted_requested_field"]
+    id_field, = (field for field in trace["available_fields_excerpt"] if field["ref"] == id_ref)
+    retained_id, = id_field["examples"]
+    identifier = retained_id if identifier_available else None
     original_row, = trace["actual_output"]
     evidence_id, = original_row["evidence_record_ids"]
     evidence = {
@@ -1858,10 +1862,9 @@ async def test_requested_identifier_in_reviewed_json_export(identifier, tmp_path
         save_projected_output=save,
         configured_plan={**plan, "selection_mode": "guided", "columns": [plan["columns"][0], plan["columns"][2]]},
     )
-    id_ref = trace["omitted_requested_field"]
     catalog = await _invoke(_tool_by_name(tools, "inspect_output_artifacts"), {"catalog_query": id_ref})
     field, = catalog["inventory"]["field_catalog"]["entries"]
-    assert (field["ref"], field["label"], field["non_empty_count"]) == (id_ref, "Gene ID", int(identifier is not None))
+    assert (field["ref"], field["label"], field["non_empty_count"]) == (id_ref, "Gene ID", int(identifier_available))
     assert bundle.rows_for_source("object")[0][id_ref] == identifier
 
     plan_arg = {"plan_json": json.dumps(plan)}
