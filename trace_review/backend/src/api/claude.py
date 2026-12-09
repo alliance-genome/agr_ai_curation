@@ -23,6 +23,7 @@ from pydantic import create_model
 
 from ..observability import report_failure
 from ..services.cache_manager import CacheManager
+from ..services.trace_analysis import build_trace_cache_entry
 from ..services.trace_extractor import TraceExtractor, TraceNotFoundError, ScoreProviderError
 from ..services.feedback_artifacts import (
     feedback_artifacts_contain_trace,
@@ -51,9 +52,7 @@ from ..config import (
     get_trace_review_tool_rollup_failed_limit,
     get_trace_review_tool_rollup_group_limit,
 )
-from ..analyzers.conversation import ConversationAnalyzer
 from ..analyzers.tool_calls import ToolCallAnalyzer
-from ..analyzers.trace_summary import TraceSummaryAnalyzer
 from ..analyzers.extraction_timeline import (
     ANALYZER_SCHEMA_VERSION as EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
     ExtractionTimelineAnalyzer,
@@ -78,10 +77,8 @@ from ..models.responses import (
     ConversationData,
 )
 from ..utils.trace_output import is_trace_output_cacheable
-from ..utils.group_context import group_context_from_metadata
 from .trace_search import parse_optional_datetime, search_provider
 from .auth import get_auth_dependency
-from .domain_envelope_responses import domain_envelope_response_views
 
 
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
@@ -1537,107 +1534,6 @@ def _cached_trace_extraction(
     }
 
 
-def _analyze_trace_data(
-    trace_id: str,
-    trace_data: Dict[str, Any],
-    effective_source: str,
-) -> Dict[str, Any]:
-    raw_trace = trace_data["raw_trace"]
-    observations = trace_data["observations"]
-    scores = trace_data["scores"]
-
-    # Import remaining analyzers lazily as before
-    from ..analyzers.pdf_citations import PDFCitationsAnalyzer
-    from ..analyzers.token_analysis import TokenAnalysisAnalyzer
-    from ..analyzers.agent_context import AgentContextAnalyzer
-    from ..analyzers.document_hierarchy import DocumentHierarchyAnalyzer
-    from ..analyzers.agent_config import AgentConfigAnalyzer
-    from ..analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
-
-    domain_envelope_analysis = trace_data.get("domain_envelope_analysis")
-    if domain_envelope_analysis is None:
-        root_obs_id = raw_trace.get("rootObservationId") if isinstance(raw_trace, dict) else None
-        domain_envelope_analysis = DomainEnvelopeTraceAnalyzer.analyze(
-            raw_trace,
-            observations,
-            scores=scores if isinstance(scores, list) else None,
-            skip_observation_ids=[str(root_obs_id)] if root_obs_id else None,
-        )
-
-    # Generate all views with precomputed intermediate outputs reused cleanly
-    conversation = ConversationAnalyzer.extract_conversation(
-        raw_trace,
-        observations,
-        domain_envelope=domain_envelope_analysis,
-    )
-    tool_calls = ToolCallAnalyzer.extract_tool_calls(observations)
-    pdf_citations = PDFCitationsAnalyzer.analyze(observations)
-    token_analysis = TokenAnalysisAnalyzer.analyze(trace_data, observations)
-    agent_context = AgentContextAnalyzer.analyze(
-        trace_data,
-        observations,
-        domain_envelope=domain_envelope_analysis,
-    )
-    trace_summary = TraceSummaryAnalyzer.analyze(
-        trace_data,
-        observations,
-        tool_calls_analysis=tool_calls,
-        conversation=conversation,
-        domain_envelope=domain_envelope_analysis,
-    )
-    domain_envelope, compact_domain_envelope = domain_envelope_response_views(trace_summary)
-    document_hierarchy = DocumentHierarchyAnalyzer.analyze(trace_data, observations)
-    agent_configs = AgentConfigAnalyzer.extract_agent_configs(observations)
-    extraction_timeline = ExtractionTimelineAnalyzer.analyze(
-        trace_id=trace_id,
-        raw_trace=raw_trace,
-        observations=observations,
-        tool_calls_analysis=tool_calls,
-    )
-
-    # Build summary
-    metadata = raw_trace.get("metadata") or {}
-    system_domain = metadata.get("destination", "unknown")
-
-    summary = {
-        "trace_id": trace_id,
-        "trace_id_short": trace_data["trace_id_short"],
-        "trace_name": trace_data["metadata"]["trace_name"],
-        "duration_seconds": trace_data["metadata"]["duration_seconds"],
-        "total_cost": trace_data["metadata"]["total_cost"],
-        "total_tokens": trace_data["metadata"]["total_tokens"],
-        "observation_count": trace_data["metadata"]["observation_count"],
-        "score_count": trace_data["metadata"]["score_count"],
-        "timestamp": trace_data["metadata"]["timestamp"],
-        "system_domain": system_domain,
-        "domain_envelope": compact_domain_envelope,
-    }
-
-    return {
-        "analyzer_schema_version": EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
-        "source": effective_source,
-        "raw_trace": raw_trace,
-        "observations": observations,
-        "scores": scores,
-        "trace_id_short": trace_data["trace_id_short"],
-        "metadata": trace_data["metadata"],
-        "analysis": {
-            "summary": summary,
-            "conversation": conversation,
-            "tool_calls": tool_calls,
-            "pdf_citations": pdf_citations,
-            "token_analysis": token_analysis,
-            "agent_context": agent_context,
-            "trace_summary": trace_summary,
-            "domain_envelope": domain_envelope,
-            "document_hierarchy": document_hierarchy,
-            "agent_configs": agent_configs,
-            "extraction_timeline": extraction_timeline,
-            "group_context": group_context_from_metadata(metadata)
-        }
-    }
-
-
 async def _ensure_trace_analyzed(
     trace_id: str,
     request: Request,
@@ -1707,7 +1603,7 @@ async def _ensure_trace_analyzed(
         # Run analyzers off FastAPI's event loop and cache the result
         try:
             cache_data = await asyncio.to_thread(
-                _analyze_trace_data,
+                build_trace_cache_entry,
                 trace_id,
                 trace_data,
                 effective_source,

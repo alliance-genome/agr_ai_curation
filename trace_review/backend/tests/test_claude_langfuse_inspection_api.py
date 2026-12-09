@@ -32,6 +32,7 @@ def _handler_request() -> SimpleNamespace:
 def _trace_data():
     repeated = {"question": "Which payload got large?"}
     return {
+        "domain_envelope_analysis": {"found": False, "summary": {}},
         "raw_trace": {
             "id": "856df16f1752cb53ee43dcb2f5ecfd16",
             "name": "AI Curation chat",
@@ -286,6 +287,7 @@ async def test_search_traces_partial_window_pagination_terminates(extractor_cls:
 @patch("src.api.claude.TraceExtractor")
 async def test_exact_trace_authorization_allows_owner_and_hides_other_user(extractor_cls: Mock):
     extractor_cls.return_value.extract_complete_trace.return_value = {
+        "domain_envelope_analysis": {"found": False, "summary": {}},
         "raw_trace": {"id": "trace-1", "userId": "curator-1"},
     }
     owner_request = _authorization_request()

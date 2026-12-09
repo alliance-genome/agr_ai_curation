@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from src.analyzers.conversation import ConversationAnalyzer
 from src.analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
 from src.analyzers.tool_calls import ToolCallAnalyzer
-from src.api import auth, claude
+from src.api import auth, claude, traces
 from src.services.cache_manager import CacheManager
 from src.services.trace_extractor import TraceExtractor
 
@@ -169,6 +169,58 @@ def _create_app(caller_sub: str = "curator-1") -> FastAPI:
     return app
 
 
+async def _request_cold_analysis(router, trace_id, extracted):
+    app = _create_app()
+    app.include_router(traces.router, prefix="/api/traces")
+    with patch.object(router, "TraceExtractor") as extractor_cls:
+        extractor_cls.return_value.extract_complete_trace.return_value = extracted
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            if router is traces:
+                response = await client.post("/api/traces/analyze", json={"trace_id": trace_id, "source": "local"})
+            else:
+                response = await client.get(f"/api/claude/traces/{trace_id}/summary")
+        extractor_cls.return_value.extract_complete_trace.assert_called_once_with(trace_id)
+    return response, app.state.cache_manager.get(trace_id, source="local")
+
+
+@pytest.mark.asyncio
+async def test_cold_routes_cache_identical_views_from_one_domain_analysis():
+    trace_id = "trace-view-parity"
+    with patch.object(DomainEnvelopeTraceAnalyzer, "analyze", wraps=DomainEnvelopeTraceAnalyzer.analyze) as analyze:
+        extracted = _build_extracted_trace(trace_id)
+        entries = []
+        for router in (traces, claude):
+            response, entry = await _request_cold_analysis(router, trace_id, extracted)
+            assert response.status_code == 200
+            assert entry["analysis"]["domain_envelope"] == extracted["domain_envelope_analysis"]
+            entries.append({k: v for k, v in entry.items() if k not in ("cached_at", "expires_at")})
+        analyze.assert_called_once()
+    assert entries[0] == entries[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", [traces, claude], ids=["traces", "claude"])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "null"])
+async def test_cold_routes_reject_incomplete_domain_analysis(router, missing):
+    trace_id = "trace-incomplete"
+    extracted = _build_extracted_trace(trace_id)
+    if missing:
+        del extracted["domain_envelope_analysis"]
+    else:
+        extracted["domain_envelope_analysis"] = None
+
+    with (
+        patch.object(DomainEnvelopeTraceAnalyzer, "analyze", wraps=DomainEnvelopeTraceAnalyzer.analyze) as analyze,
+        patch.object(router, "report_failure") as report_failure,
+    ):
+        response, entry = await _request_cold_analysis(router, trace_id, extracted)
+    assert response.status_code == 500
+    assert "domain_envelope_analysis" in response.json()["detail"]
+    assert entry is None
+    analyze.assert_not_called()
+    report_failure.assert_called_once_with("analysis", source="local", trace_id=trace_id)
+
+
 def test_trace_extractor_computes_cost_summary_once():
     extractor = object.__new__(TraceExtractor)
     extractor.source = "local"
@@ -235,11 +287,11 @@ async def test_cold_summary_fetches_once_deduplicates_analyzers_and_warms_langfu
     with (
         patch("src.api.claude.TraceExtractor") as extractor_cls,
         patch(
-            "src.api.claude.ToolCallAnalyzer.extract_tool_calls",
+            "src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls",
             wraps=ToolCallAnalyzer.extract_tool_calls,
         ) as tool_calls_spy,
         patch(
-            "src.api.claude.ConversationAnalyzer.extract_conversation",
+            "src.analyzers.conversation.ConversationAnalyzer.extract_conversation",
             wraps=ConversationAnalyzer.extract_conversation,
         ) as conversation_spy,
         patch(
@@ -326,7 +378,7 @@ async def test_concurrent_cold_requests_coalesce_via_single_flight_and_clean_up_
     with (
         patch("src.api.claude.TraceExtractor") as extractor_cls,
         patch(
-            "src.api.claude.ToolCallAnalyzer.extract_tool_calls",
+            "src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls",
             wraps=ToolCallAnalyzer.extract_tool_calls,
         ) as tool_calls_spy,
     ):
@@ -361,7 +413,7 @@ async def test_cancelling_leader_does_not_spawn_duplicate_analyzer_and_waiter_su
     analysis_started = threading.Event()
     release_analysis = threading.Event()
     analysis_calls = 0
-    orig_analyze = claude._analyze_trace_data
+    orig_analyze = claude.build_trace_cache_entry
 
     def _slow_analyze(trace_id: str, trace_data: dict, effective_source: str) -> dict:
         nonlocal analysis_calls
@@ -372,7 +424,7 @@ async def test_cancelling_leader_does_not_spawn_duplicate_analyzer_and_waiter_su
 
     with (
         patch("src.api.claude.TraceExtractor") as extractor_cls,
-        patch("src.api.claude._analyze_trace_data", side_effect=_slow_analyze),
+        patch("src.api.claude.build_trace_cache_entry", side_effect=_slow_analyze),
     ):
         extractor_cls.return_value.extract_complete_trace.return_value = extracted
 
@@ -813,7 +865,7 @@ async def test_concurrent_refresh_coalesces_and_waits_for_in_flight_fill():
     fresh_trace = _build_extracted_trace("trace-ref-race")
     fresh_trace["raw_trace"]["name"] = "fresh-snapshot"
 
-    real_analyze = claude._analyze_trace_data
+    real_analyze = claude.build_trace_cache_entry
 
     def _controlled_analyze(trace_id: str, trace_data: dict, effective_source: str) -> dict:
         nonlocal call_count
@@ -829,7 +881,7 @@ async def test_concurrent_refresh_coalesces_and_waits_for_in_flight_fill():
 
     with (
         patch("src.api.claude.TraceExtractor") as extractor_cls,
-        patch("src.api.claude._analyze_trace_data", side_effect=_controlled_analyze),
+        patch("src.api.claude.build_trace_cache_entry", side_effect=_controlled_analyze),
     ):
         extractor_cls.return_value.extract_complete_trace.side_effect = [old_trace, fresh_trace]
 

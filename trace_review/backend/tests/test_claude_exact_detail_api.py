@@ -801,6 +801,7 @@ def _large_payload_trace() -> dict:
             }
         )
     return {
+        "domain_envelope_analysis": {"found": False, "summary": {}},
         "raw_trace": {
             "id": TRACE_ID,
             "name": "large payload trace",
