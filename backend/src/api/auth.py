@@ -19,6 +19,7 @@ from jwt.exceptions import (
     ExpiredSignatureError,
     InvalidSignatureError,
     InvalidTokenError,
+    MissingRequiredClaimError,
     PyJWKClientConnectionError,
     PyJWKClientError,
 )
@@ -56,13 +57,9 @@ _provider_failed: bool = False
 _provider_lock = threading.Lock()
 
 
-class _InvalidAuthTokenError(InvalidTokenError):
-    """Raised when authenticated claims are structurally invalid."""
-
-
 def expected_token_failure_reason(exc: Exception) -> str:
     """Return a non-sensitive category for expected credential rejection."""
-    if isinstance(exc, _InvalidAuthTokenError):
+    if isinstance(exc, MissingRequiredClaimError) and exc.claim == "sub":
         return "missing_subject"
     if isinstance(exc, ExpiredSignatureError):
         return "expired"
@@ -288,7 +285,7 @@ async def _get_user_from_cookie_impl(
             ),
         )
         if not principal.subject:
-            raise _InvalidAuthTokenError("Authenticated principal missing subject")
+            raise MissingRequiredClaimError("sub")
 
         payload = {
             "sub": principal.subject,

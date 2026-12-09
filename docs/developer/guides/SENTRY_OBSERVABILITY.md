@@ -1598,7 +1598,9 @@ Both backends report an operational provider failure during proactive browser se
 Both omit request data, tokens and provider responses. A successful exchange that returns an
 invalid ID token or a principal without a subject triggers the same report before any replacement
 cookie is staged. Rejected grants stay quiet. Both backends continue to authenticate the request
-with the current valid token even when reporting fails.
+with the current valid token even when reporting fails. If the session has already expired,
+both backends reject an undecodable or subjectless replacement with HTTP 401 before staging
+cookies. This credential rejection produces no operational report.
 
 Authentication login/callback boundaries explicitly report provider outages and malformed protocol responses. OIDC discovery HTTP failures, including upstream 4xx responses, are classified at the configured-issuer boundary as provider response errors and reported through the sanitized authentication facade. Discovery does not exchange user credentials. During authorization-code exchange, both apps report a structured `invalid_client` rejection once and keep `invalid_grant` quiet. Token-endpoint rate limits and server failures still alert. The main app records the failure category in `runtime_exception.type` so it survives content redaction. It omits callback request metadata to keep the authorization code out of the event. Expected invalid tokens and state mismatches remain quiet. Code-exchange failures retain HTTP 400 in the main app and HTTP 503 in TraceReview, including when reporting fails. Main login retains its 503 response. Durable trace-file writes and benchmark reader-progress writes report sanitized failures while preserving best-effort diagnostics/progress; reporting itself must not interrupt work. Events contain fixed messages and exception types, never provider payloads, SQL, paths, or credentials.
 

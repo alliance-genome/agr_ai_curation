@@ -225,6 +225,34 @@ async def test_proactive_refresh_failure_preserves_current_user(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["undecodable_token", "missing_subject"])
+async def test_expired_session_rejects_invalid_replacement(provider, signing_key, monkeypatch, failure):
+    p, token, _ = provider
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    claims = await p.validate_token(token)
+    expired = jwt.encode({**claims, "exp": 0}, signing_key, algorithm="RS256", headers={"kid": "key-1"})
+    replacement = "private-invalid-token"
+    if failure == "missing_subject":
+        del claims["sub"]
+        replacement = jwt.encode(claims, signing_key, algorithm="RS256", headers={"kid": "key-1"})
+    refresh = AsyncMock(return_value=TokenSet(id_token=replacement, refresh_token="private-rotated"))
+    monkeypatch.setattr(p, "refresh_tokens", refresh)
+    report = Mock()
+    monkeypatch.setattr(auth, "report_failure", report)
+    req = request(cookies={"auth_token": expired, "auth_refresh": encrypt_refresh_token("private-refresh")})
+    req.state = SimpleNamespace()
+
+    with pytest.raises(HTTPException) as exc:
+        await auth._get_user_from_cookie_impl(req)
+
+    assert exc.value.status_code == 401
+    assert exc.value.detail == "Invalid authentication token"
+    refresh.assert_awaited_once_with("private-refresh")
+    assert vars(req.state) == {}
+    report.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_invalid_callback_state_does_not_exchange(provider, monkeypatch):
     p, _, _ = provider
     exchange = AsyncMock()

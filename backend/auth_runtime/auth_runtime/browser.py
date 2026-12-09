@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
-from jwt.exceptions import ExpiredSignatureError
+from jwt.exceptions import ExpiredSignatureError, MissingRequiredClaimError
 
 from .base import AuthPrincipal, AuthProvider, TokenSet
 from .oidc import OIDCProviderResponseError, OIDCRefreshRejectedError, is_operational_auth_failure
@@ -252,7 +252,7 @@ async def validate_or_refresh_browser_session(
     if not is_auth_subrequest and encrypted_refresh and refresh_token is None:
         request.state._clear_auth_refresh = True
 
-    async def _attempt_refresh() -> tuple[dict[str, Any], AuthPrincipal]:
+    async def _attempt_refresh(*, proactive: bool = False) -> tuple[dict[str, Any], AuthPrincipal]:
         if not refresh_token:
             raise ExpiredSignatureError("No refresh token available")
         try:
@@ -263,13 +263,13 @@ async def validate_or_refresh_browser_session(
         try:
             claims = await provider.validate_token(refreshed.id_token)
             principal = provider.extract_principal(claims)
+            if not principal.subject:
+                raise MissingRequiredClaimError("sub")
         except Exception as exc:
-            if is_operational_auth_failure(exc):
+            if not proactive or is_operational_auth_failure(exc):
                 raise
             # The provider just issued this token in a successful refresh response.
             raise OIDCProviderResponseError("Refresh response contains an invalid ID token") from None
-        if not principal.subject:
-            raise OIDCProviderResponseError("Refresh response ID token is missing its subject")
 
         request.state.refreshed_id_token = refreshed.id_token
         request.state._refreshed_auth_token = refreshed.id_token
@@ -294,7 +294,7 @@ async def validate_or_refresh_browser_session(
             and exp <= time.time() + proactive_window_seconds
         ):
             try:
-                return await _attempt_refresh()
+                return await _attempt_refresh(proactive=True)
             except Exception as exc:
                 if not is_operational_auth_failure(exc):
                     return claims, principal
