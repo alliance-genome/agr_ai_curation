@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from jwt.exceptions import ExpiredSignatureError
 
 from .base import AuthPrincipal, AuthProvider, TokenSet
-from .oidc import OIDCRefreshRejectedError, is_operational_auth_failure
+from .oidc import OIDCProviderResponseError, OIDCRefreshRejectedError, is_operational_auth_failure
 
 logger = logging.getLogger(__name__)
 
@@ -260,8 +260,17 @@ async def validate_or_refresh_browser_session(
         except OIDCRefreshRejectedError:
             request.state._clear_auth_refresh = True
             raise ExpiredSignatureError("Refresh token rejected by provider") from None
-        claims = await provider.validate_token(refreshed.id_token)
-        principal = provider.extract_principal(claims)
+        try:
+            claims = await provider.validate_token(refreshed.id_token)
+            principal = provider.extract_principal(claims)
+        except Exception as exc:
+            if is_operational_auth_failure(exc):
+                raise
+            # The provider just issued this token in a successful refresh response.
+            raise OIDCProviderResponseError("Refresh response contains an invalid ID token") from None
+        if not principal.subject:
+            raise OIDCProviderResponseError("Refresh response ID token is missing its subject")
+
         request.state.refreshed_id_token = refreshed.id_token
         request.state._refreshed_auth_token = refreshed.id_token
         if refreshed.refresh_token:

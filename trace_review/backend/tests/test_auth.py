@@ -33,8 +33,13 @@ def clean_auth(monkeypatch):
     auth._configured_provider.cache_clear()
 
 
+@pytest.fixture
+def signing_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 @pytest.fixture(params=["oidc", "cognito"])
-def provider(request, monkeypatch):
+def provider(request, monkeypatch, signing_key):
     kind = request.param
     monkeypatch.setenv("AUTH_PROVIDER", kind)
     if kind == "oidc":
@@ -67,7 +72,6 @@ def provider(request, monkeypatch):
         "jwks_uri": f"{issuer}/jwks",
         "end_session_endpoint": f"{issuer}/logout",
     }
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     claims = {
         "sub": "curator",
         "email": "curator@example.org",
@@ -81,12 +85,12 @@ def provider(request, monkeypatch):
         if kind == "oidc"
         else {"cognito:groups": ["curators"]}
     )
-    token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "key-1"})
+    token = jwt.encode(claims, signing_key, algorithm="RS256", headers={"kid": "key-1"})
     monkeypatch.setattr(
         p,
         "_get_jwks_client",
         lambda: SimpleNamespace(
-            get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key())
+            get_signing_key_from_jwt=lambda token: SimpleNamespace(key=signing_key.public_key())
         ),
     )
     return p, token, kind
@@ -188,11 +192,23 @@ async def test_provider_outage_is_unavailable(provider, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_fails", [False, True])
-async def test_proactive_refresh_outage_preserves_current_user(provider, monkeypatch, caplog, report_fails):
+@pytest.mark.parametrize("failure", ["outage", "undecodable_token", "missing_subject"])
+async def test_proactive_refresh_failure_preserves_current_user(
+    provider, signing_key, monkeypatch, caplog, report_fails, failure,
+):
     p, token, _ = provider
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
     monkeypatch.setenv("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "600")
-    monkeypatch.setattr(p, "refresh_tokens", AsyncMock(side_effect=RuntimeError("private-provider-response")))
+    if failure == "outage":
+        refresh = AsyncMock(side_effect=RuntimeError("private-provider-response"))
+    else:
+        replacement = "private-invalid-token"
+        if failure == "missing_subject":
+            claims = await p.validate_token(token)
+            del claims["sub"]
+            replacement = jwt.encode(claims, signing_key, algorithm="RS256", headers={"kid": "key-1"})
+        refresh = AsyncMock(return_value=TokenSet(id_token=replacement, refresh_token="private-rotated"))
+    monkeypatch.setattr(p, "refresh_tokens", refresh)
     report = Mock(side_effect=RuntimeError("private-reporter-error") if report_fails else None)
     monkeypatch.setattr(auth, "report_failure", report)
     req = request(cookies={"auth_token": token, "auth_refresh": encrypt_refresh_token("private-refresh")})
@@ -205,6 +221,7 @@ async def test_proactive_refresh_outage_preserves_current_user(provider, monkeyp
     assert vars(req.state) == {}
     report.assert_called_once_with("auth_proactive_refresh")
     assert "private-" not in caplog.text
+    assert token not in caplog.text
 
 
 @pytest.mark.asyncio
