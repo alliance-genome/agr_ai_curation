@@ -73,7 +73,7 @@ def test_http_dsn_requires_explicit_opt_in(monkeypatch):
 
 @pytest.mark.parametrize("operation", [
     "scores", "auth_configuration", "auth_validation", "auth_login",
-    "auth_callback", "auth_callback_invalid_client", "auth_logout",
+    "auth_callback", "auth_callback_invalid_client", "auth_logout", "auth_proactive_refresh",
 ])
 def test_real_sdk_event_excludes_ambient_content(monkeypatch, operation):
     envelopes = []

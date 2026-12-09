@@ -12,10 +12,10 @@ import time
 from typing import Any, Callable
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
-from jwt.exceptions import ExpiredSignatureError
+from jwt.exceptions import ExpiredSignatureError, MissingRequiredClaimError
 
 from .base import AuthPrincipal, AuthProvider, TokenSet
-from .oidc import OIDCRefreshRejectedError
+from .oidc import OIDCProviderResponseError, OIDCRefreshRejectedError, is_operational_auth_failure
 
 logger = logging.getLogger(__name__)
 
@@ -234,9 +234,11 @@ async def validate_or_refresh_browser_session(
     provider: AuthProvider,
     *,
     proactive_window_seconds: int | None = None,
+    report_proactive_failure: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], AuthPrincipal]:
     """Validate auth_token cookie, silently refreshing via auth_refresh when expired or near expiry.
 
+    The optional proactive failure reporter receives only the operational exception class name.
     Records refreshed cookies on ``request.state`` so the shared HTTP middleware can attach
     ``Set-Cookie`` headers on any response type (including ``JSONResponse`` and ``StreamingResponse``).
     """
@@ -250,7 +252,7 @@ async def validate_or_refresh_browser_session(
     if not is_auth_subrequest and encrypted_refresh and refresh_token is None:
         request.state._clear_auth_refresh = True
 
-    async def _attempt_refresh() -> tuple[dict[str, Any], AuthPrincipal]:
+    async def _attempt_refresh(*, proactive: bool = False) -> tuple[dict[str, Any], AuthPrincipal]:
         if not refresh_token:
             raise ExpiredSignatureError("No refresh token available")
         try:
@@ -258,8 +260,17 @@ async def validate_or_refresh_browser_session(
         except OIDCRefreshRejectedError:
             request.state._clear_auth_refresh = True
             raise ExpiredSignatureError("Refresh token rejected by provider") from None
-        claims = await provider.validate_token(refreshed.id_token)
-        principal = provider.extract_principal(claims)
+        try:
+            claims = await provider.validate_token(refreshed.id_token)
+            principal = provider.extract_principal(claims)
+            if not principal.subject:
+                raise MissingRequiredClaimError("sub")
+        except Exception as exc:
+            if not proactive or is_operational_auth_failure(exc):
+                raise
+            # The provider just issued this token in a successful refresh response.
+            raise OIDCProviderResponseError("Refresh response contains an invalid ID token") from None
+
         request.state.refreshed_id_token = refreshed.id_token
         request.state._refreshed_auth_token = refreshed.id_token
         if refreshed.refresh_token:
@@ -283,13 +294,21 @@ async def validate_or_refresh_browser_session(
             and exp <= time.time() + proactive_window_seconds
         ):
             try:
-                return await _attempt_refresh()
+                return await _attempt_refresh(proactive=True)
             except Exception as exc:
-                # Token is still valid right now; keep the current request succeeding.
+                if not is_operational_auth_failure(exc):
+                    return claims, principal
+                failure_type = type(exc).__name__
                 logger.warning(
                     "Proactive token refresh failed while current token is still valid: %s",
-                    type(exc).__name__,
+                    failure_type,
+                    extra={"sentry_skip_event": True},
                 )
+                if report_proactive_failure is not None:
+                    try:
+                        report_proactive_failure(failure_type)
+                    except Exception:
+                        logger.warning("Proactive refresh failure could not be reported", extra={"sentry_skip_event": True})
         return claims, principal
 
     if refresh_token:

@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
-from jwt.exceptions import ExpiredSignatureError
+from jwt.exceptions import DecodeError, ExpiredSignatureError
 
 from auth_runtime.base import AuthPrincipal, AuthProvider, TokenSet
 from auth_runtime.browser import (
@@ -134,12 +135,8 @@ def _build_test_app(provider: AuthProvider) -> FastAPI:
             claims, principal = await validate_or_refresh_browser_session(request, provider)
             return {"sub": principal.subject, "exp": claims["exp"]}
         except ExpiredSignatureError:
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=401, detail="Not authenticated") from None
         except httpx.HTTPStatusError:
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=503, detail="Provider unavailable") from None
 
     @app.get("/json")
@@ -217,6 +214,92 @@ def test_transient_503_preserves_refresh_cookie_while_invalid_grant_clears_it(mo
     assert r401.status_code == 401
     set_cookies = r401.headers.get_list("set-cookie")
     assert any(REFRESH_COOKIE_NAME in c and "Max-Age=0" in c for c in set_cookies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,body,failure_type,clear_refresh", [
+    (503, {"error": "invalid_grant"}, "HTTPStatusError", False),
+    (200, {"id_token": None}, "OIDCProviderResponseError", False),
+    (401, {"error": "invalid_client"}, "OIDCClientAuthenticationError", False),
+    (400, {"error": "invalid_grant"}, None, True),
+    (403, {"error": "access_denied"}, None, False),
+])
+async def test_main_proactive_refresh_failure(
+    monkeypatch, caplog, status, body, failure_type, clear_refresh,
+):
+    from src.api import auth
+
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    monkeypatch.setenv("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "300")
+    monkeypatch.setattr(auth, "is_dev_mode", lambda: False)
+    monkeypatch.setattr(auth, "is_auth_configured", lambda: True)
+    provider = OIDCAuthProvider({"issuer_url": "https://issuer.example", "client_id": "client"})
+    provider._discovery = {"token_endpoint": "https://issuer.example/token"}
+    exp = int(time.time()) + 60
+    monkeypatch.setattr(provider, "validate_token", AsyncMock(return_value={"sub": "curator", "exp": exp}))
+    monkeypatch.setattr(auth, "_get_provider_or_503", lambda: provider)
+    monkeypatch.setattr(auth, "get_group_claim_key", lambda: "groups")
+    exchange = Mock(return_value=httpx.Response(status, json={**body, "detail": "private-response"}))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    report = Mock()
+    monkeypatch.setattr(auth, "report_runtime_exception", report)
+    request = SimpleNamespace(
+        cookies={SESSION_COOKIE_NAME: "private-token", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")},
+        headers={"Authorization": "private-header"}, state=SimpleNamespace(),
+    )
+
+    user = await auth._get_user_from_cookie_impl(request)
+
+    assert (user["sub"], user["exp"]) == ("curator", exp)
+    exchange.assert_called_once()
+    assert vars(request.state) == ({"_clear_auth_refresh": True} if clear_refresh else {})
+    if failure_type is None:
+        report.assert_not_called()
+    else:
+        report.assert_called_once()
+        error, = report.call_args.args
+        assert str(error) == "Authentication provider operation failed"
+        assert error.__context__ is error.__cause__ is None
+        assert report.call_args.kwargs == {
+            "component": "authentication", "operation": "auth_proactive_refresh", "level": "error",
+            "context": {"type": failure_type}, "include_request": False,
+        }
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["malformed", "missing_subject"])
+async def test_expired_session_rejects_invalid_replacement(monkeypatch, caplog, reason):
+    from src.api import auth
+
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    monkeypatch.setattr(auth, "is_dev_mode", lambda: False)
+    monkeypatch.setattr(auth, "is_auth_configured", lambda: True)
+    replacement = DecodeError("private-invalid-token") if reason == "malformed" else {"sub": ""}
+    provider = _StubProvider(
+        validate_fn=AsyncMock(side_effect=[ExpiredSignatureError(), replacement]),
+        refresh_fn=AsyncMock(return_value=TokenSet(id_token="private-id", refresh_token="private-rotated")),
+    )
+    monkeypatch.setattr(auth, "_get_provider_or_503", lambda: provider)
+    report = Mock(wraps=auth.raise_sanitized_http_exception)
+    monkeypatch.setattr(auth, "raise_sanitized_http_exception", report)
+    runtime_report = Mock()
+    monkeypatch.setattr(auth, "report_runtime_exception", runtime_report)
+    request = SimpleNamespace(
+        cookies={SESSION_COOKIE_NAME: "expired", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")},
+        headers={}, state=SimpleNamespace(),
+    )
+
+    with caplog.at_level(logging.INFO, logger=auth.logger.name), pytest.raises(HTTPException) as exc:
+        await auth._get_user_from_cookie_impl(request)
+
+    assert exc.value.status_code == 401
+    assert exc.value.detail == "Invalid authentication token"
+    assert vars(request.state) == {}
+    assert [r.reason for r in caplog.records if r.message == "Authentication token rejected"] == [reason]
+    report.assert_not_called()
+    runtime_report.assert_not_called()
 
 
 def test_dedicated_key_ring_excludes_provider_secret_and_enforces_ttl(monkeypatch):
@@ -349,8 +432,6 @@ def test_middleware_clears_session_cookies_on_logout_503():
     @app.get("/logout-fail")
     async def logout_fail(request: Request):
         request.state._clear_auth_session = True
-        from fastapi import HTTPException
-
         raise HTTPException(status_code=503, detail="Authentication provider unavailable")
 
     client = TestClient(app)

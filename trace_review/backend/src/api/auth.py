@@ -20,7 +20,7 @@ from auth_runtime.browser import (
     validate_or_refresh_browser_session,
 )
 from auth_runtime.factory import create_auth_provider
-from auth_runtime.oidc import OIDCClientAuthenticationError, OIDCInvalidGrantError
+from auth_runtime.oidc import OIDCClientAuthenticationError, OIDCInvalidGrantError, is_unknown_signing_key_error
 from jwt.exceptions import (
     InvalidTokenError,
     PyJWKClientConnectionError,
@@ -74,7 +74,10 @@ async def _get_user_from_cookie_impl(
             claims = await provider.validate_token(token or "dev-token")
             principal = provider.extract_principal(claims)
         else:
-            claims, principal = await validate_or_refresh_browser_session(request, provider)
+            claims, principal = await validate_or_refresh_browser_session(
+                request, provider,
+                report_proactive_failure=lambda _: report_failure("auth_proactive_refresh"),
+            )
         if not principal.subject:
             raise InvalidTokenError("Authenticated principal missing subject")
     except PyJWKClientConnectionError:
@@ -83,7 +86,7 @@ async def _get_user_from_cookie_impl(
             status_code=503, detail="Authentication provider unavailable"
         ) from None
     except PyJWKClientError as exc:
-        if str(exc).startswith("Unable to find a signing key that matches:"):
+        if is_unknown_signing_key_error(exc):
             raise HTTPException(
                 status_code=401, detail="Invalid authentication token"
             ) from None

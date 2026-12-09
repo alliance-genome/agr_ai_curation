@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 from jwt import PyJWKClient
+from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError, PyJWKClientError
 
 from .base import AuthPrincipal, AuthProvider, TokenSet
 
@@ -33,6 +34,22 @@ class OIDCInvalidGrantError(ValueError):
 
 class OIDCRefreshRejectedError(ValueError):
     """The identity provider permanently rejected a refresh token (e.g., invalid_grant)."""
+
+
+def is_unknown_signing_key_error(exc: PyJWKClientError) -> bool:
+    """Return whether PyJWT rejected the token because its key ID is unknown."""
+    return str(exc).startswith("Unable to find a signing key that matches:")
+
+
+def is_operational_auth_failure(exc: Exception) -> bool:
+    """Distinguish provider failures from expected credential rejections."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or exc.response.status_code == 429
+    if isinstance(exc, (OIDCProviderResponseError, httpx.RequestError, PyJWKClientConnectionError)):
+        return True
+    if isinstance(exc, PyJWKClientError):
+        return not is_unknown_signing_key_error(exc)
+    return not isinstance(exc, (InvalidTokenError, ValueError))
 
 
 def _response_object(response: httpx.Response) -> Dict[str, Any]:
@@ -249,16 +266,11 @@ class OIDCAuthProvider(AuthProvider):
             )
 
         if response.status_code in (400, 401):
-            error_code = ""
-            try:
-                err_payload = response.json()
-                if isinstance(err_payload, dict):
-                    error_code = str(err_payload.get("error", "")).strip().lower()
-            except ValueError:
-                error_code = ""
+            error_code = str(_response_object(response).get("error", "")).strip().lower()
+            if error_code == "invalid_client":
+                raise OIDCClientAuthenticationError("OIDC client authentication failed")
             if error_code in ("invalid_grant", "invalid_token"):
                 raise OIDCRefreshRejectedError(f"Refresh token rejected: {error_code}")
-            response.raise_for_status()
 
         response.raise_for_status()
         payload = _response_object(response)
