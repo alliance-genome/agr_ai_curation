@@ -30,7 +30,9 @@ from agr_ai_curation_alliance.literature.client import (
     ABCLiteratureHTTPError,
 )
 from src.api import documents as documents_api
+from src.lib.config import groups_loader
 from src.lib.document_files import supplement_upload as upload_mod
+from src.lib.document_sources import access
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileCheckLimits
 from src.lib.document_sources.models import (
@@ -107,7 +109,7 @@ def _fake_job(document_id: UUID, *, job_id: UUID | None = None) -> PdfJobRespons
     )
 
 
-def _build_test_client(monkeypatch) -> TestClient:
+def _build_test_client(monkeypatch, *, groups: tuple[str, ...] = ()) -> TestClient:
     app = FastAPI()
     app.include_router(documents_api.router, prefix="/api")
 
@@ -118,6 +120,7 @@ def _build_test_client(monkeypatch) -> TestClient:
     app.dependency_overrides[documents_api.get_auth_dependency().dependency] = lambda: {
         "sub": "user-sub-7",
         "email": "curator@example.org",
+        "groups": groups,
     }
     return TestClient(app)
 
@@ -228,8 +231,25 @@ def _patch_provider_env(monkeypatch, *, supported: bool = True, enabled: bool = 
     )
 
 
-def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkeypatch) -> None:
-    client = _build_test_client(monkeypatch)
+@pytest.fixture
+def upload_groups(tmp_path):
+    groups_path = tmp_path / "groups.yaml"
+    groups_path.write_text(
+        "identity_provider: {type: oidc, group_claim: groups}\n"
+        "groups:\n"
+        "  ORG_A: {provider_groups: [org-a-curators]}\n"
+        "  ORG_B: {provider_groups: [org-b-curators]}\n",
+        encoding="utf-8",
+    )
+    groups_loader.load_groups(groups_path, force_reload=True)
+    yield
+    groups_loader.reset_cache()
+
+
+def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkeypatch, upload_groups) -> None:
+    monkeypatch.setenv("DEV_MODE", "false")
+    client = _build_test_client(monkeypatch, groups=("org-a-curators",))
+    client.cookies.set("auth_token", "curator-jwt")
     doc_id = uuid4()
     _patch_provider_env(monkeypatch)
 
@@ -244,15 +264,6 @@ def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkey
         ),
     )
 
-    async def _curator_ctx(**_kw):
-        return DocumentSourceRequestContext(
-            provider_groups=("org-a-curators",),
-            authorized_group_ids=("ORG_A",),
-            bearer_kind=ProviderBearerKind.CURATOR,
-            curator_token="curator-jwt",
-        )
-
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _curator_ctx)
     resp = client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
     assert resp.status_code == 200
     body = resp.json()
@@ -280,16 +291,9 @@ def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkey
     # 3. Multiple active groups -> available=True, default_group=None, default_checked=False.
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
 
-    async def _multi_group_ctx(**_kw):
-        return DocumentSourceRequestContext(
-            provider_groups=("org-a", "org-b"),
-            authorized_group_ids=("ORG_A", "ORG_B"),
-            bearer_kind=ProviderBearerKind.CURATOR,
-            curator_token="curator-jwt",
-        )
-
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _multi_group_ctx)
-    resp_multi = client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
+    multi_client = _build_test_client(monkeypatch, groups=("org-a-curators", "org-b-curators"))
+    multi_client.cookies.set("auth_token", "curator-jwt")
+    resp_multi = multi_client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
     assert resp_multi.status_code == 200
     assert resp_multi.json()["provider_upload"]["available"] is True
     assert resp_multi.json()["provider_upload"]["default_group"] is None
@@ -300,11 +304,6 @@ def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkey
 def test_upload_endpoint_rejects_legacy_xls_doc_ownership_and_incomplete_paper(monkeypatch) -> None:
     client = _build_test_client(monkeypatch)
     doc_id = uuid4()
-
-    async def _ctx(**_kw):
-        return DocumentSourceRequestContext((), (), ProviderBearerKind.CURATOR, None)
-
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
 
     # Legacy .xls on a completed owned paper -> 422 with exact code.
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
@@ -374,17 +373,53 @@ async def test_upload_checks_ownership_and_readiness_before_reading_upload_bytes
     assert read_called is False
 
 
-def test_upload_endpoint_local_xlsx_returns_201_ready_and_local_pdf_returns_202(
-    monkeypatch, tmp_path
-) -> None:
+@pytest.fixture
+def login_free_upload_client(monkeypatch, upload_groups):
+    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr("src.config._ec2_detection_cache", False)
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_ENABLED", "true")
+    monkeypatch.setenv("DOCUMENT_SOURCE_PROVIDER", "example_literature")
+    monkeypatch.setenv("DEV_USER_GROUPS", "ORG_A")
+    _patch_provider_env(monkeypatch)
+    reader = AsyncMock(side_effect=AssertionError("Unexpected machine-reader credential lookup"))
+    monkeypatch.setattr(access, "get_development_reader_credentials", reader)
     client = _build_test_client(monkeypatch)
+    client.app.dependency_overrides.clear()
+    # Login-free development does not authenticate a leftover browser cookie.
+    client.cookies.set("auth_token", "stale-browser-cookie")
+    yield client
+    reader.assert_not_called()
+
+
+def test_login_free_upload_options_and_provider_write_require_curator(monkeypatch, login_free_upload_client):
+    client = login_free_upload_client
+    files_url = f"/api/weaviate/documents/{uuid4()}/files"
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+
+    options = client.get(f"{files_url}/upload-options")
+    assert options.status_code == 200
+    assert options.json()["can_upload"] is True
+    provider = options.json()["provider_upload"]
+    assert provider["eligible_groups"] == ["ORG_A"]
+    assert provider["available"] is False
+    assert provider["unavailable_reason"] == "curator_token_unavailable"
+
+    refused = client.post(
+        f"{files_url}/upload",
+        files={"file": ("counts.csv", b"id,count\n1,1\n", "text/csv")},
+        data={"save_to_provider": "true", "group_id": "ORG_A"},
+    )
+    assert refused.status_code == 401
+    assert refused.json()["detail"]["code"] == "document_source_curator_token_unavailable"
+
+
+def test_login_free_upload_endpoint_local_xlsx_returns_201_ready_and_local_pdf_returns_202(
+    monkeypatch, tmp_path, login_free_upload_client
+) -> None:
+    client = login_free_upload_client
     doc_id = uuid4()
     file_id = uuid4()
 
-    async def _ctx(**_kw):
-        return DocumentSourceRequestContext((), ("ORG_A",), ProviderBearerKind.CURATOR, "tok")
-
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
     monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
     monkeypatch.setattr(upload_mod, "get_connection", lambda **_kw: object())
@@ -451,21 +486,24 @@ def test_upload_endpoint_local_xlsx_returns_201_ready_and_local_pdf_returns_202(
 
 
 def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_formats(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, upload_groups
 ) -> None:
-    client = _build_test_client(monkeypatch)
+    monkeypatch.setenv("DEV_MODE", "false")
+    client = _build_test_client(monkeypatch, groups=("org-a-curators",))
+    client.cookies.set("auth_token", "curator-jwt")
     doc_id = uuid4()
     _patch_provider_env(monkeypatch)
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
     monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
     monkeypatch.setattr(upload_mod, "_spool_directory", lambda: tmp_path)
 
-    async def _ctx(**_kw):
-        return DocumentSourceRequestContext(
-            ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
-        )
-
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    unauthorized = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("counts.csv", b"id,count\n1,1\n", "text/csv")},
+        data={"save_to_provider": "true", "group_id": "ORG_B"},
+    )
+    assert unauthorized.status_code == 403
+    assert unauthorized.json()["detail"]["code"] == "unauthorized_group"
     started_jobs: list[dict[str, Any]] = []
     failed_jobs: list[dict[str, Any]] = []
     updated_jobs: list[dict[str, Any]] = []
@@ -546,6 +584,8 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert len(scheduled) == 1
     assert scheduled[0][0] is upload_mod.run_provider_uploaded_supplement_job
     assert scheduled[0][1].provider_file_id == "77001"
+    assert scheduled[0][1].context.curator_token == "curator-jwt"
+    assert scheduled[0][1].context.authorized_group_ids == ("ORG_A",)
     original_md5 = hashlib.md5(original_upload).hexdigest()
     assert scheduled[0][1].uploaded_md5 == original_md5
     assert updated_jobs[-1]["metadata"]["uploaded_supplement"]["uploaded_md5"] == original_md5
@@ -1233,7 +1273,7 @@ def test_upload_endpoint_sanitizes_unexpected_errors_from_http_logs_and_sentry(
         )
 
     reported: list[dict[str, Any]] = []
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    monkeypatch.setattr(documents_api, "build_document_source_request_context", _ctx)
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
     monkeypatch.setattr(upload_mod, "upload_manual_supplement", _boom)
     monkeypatch.setattr(
@@ -1373,7 +1413,7 @@ def test_upload_endpoint_reports_502_503_provider_outages_sanitized_to_sentry(mo
         )
 
     reported: list[dict[str, Any]] = []
-    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    monkeypatch.setattr(documents_api, "build_document_source_request_context", _ctx)
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
     monkeypatch.setattr(upload_mod, "upload_manual_supplement", _raise_503)
     monkeypatch.setattr(

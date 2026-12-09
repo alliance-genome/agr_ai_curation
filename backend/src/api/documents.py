@@ -2434,28 +2434,6 @@ async def add_files_to_paper_endpoint(
     return job
 
 
-async def _optional_document_source_context(
-    *,
-    request: Request,
-    user: dict[str, Any],
-):
-    """Build document-source request context without failing local-only supplement flows."""
-    from ..lib.document_sources.access import DocumentSourceRequestContext
-
-    try:
-        return await build_document_source_request_context(
-            request=request,
-            user_claims=user,
-        )
-    except DevelopmentReaderUnavailable:
-        return DocumentSourceRequestContext(
-            provider_groups=(),
-            authorized_group_ids=(),
-            bearer_kind=ProviderBearerKind.SERVICE,
-            curator_token=None,
-        )
-
-
 @router.get(
     "/documents/{document_id}/files/upload-options",
     response_model=SupplementUploadOptionsResponse,
@@ -2471,7 +2449,9 @@ async def get_supplement_upload_options_endpoint(
     document_uuid = _parse_document_uuid(document_id)
     try:
         db_user = await provision_user_async(principal_from_claims(user))
-        context = await _optional_document_source_context(request=request, user=user)
+        context = await build_document_source_request_context(
+            request=request, user_claims=user, allow_development_reader=False,
+        )
         options = await get_supplement_upload_options(
             document_id=document_uuid,
             owner_user_id=db_user.id,
@@ -2610,7 +2590,9 @@ async def upload_supplement_file_endpoint(
                     },
                 )
             effective_group_id = (raw_group_id or "").strip() or None
-            context = await _optional_document_source_context(request=request, user=user)
+            context = await build_document_source_request_context(
+                request=request, user_claims=user, allow_development_reader=False,
+            )
             result = await upload_manual_supplement(
                 document_id=document_uuid,
                 owner_user_id=db_user.id,
