@@ -989,6 +989,12 @@ fixed error message. It omits request data, identifiers and database error
 details. The shutdown warning records that the lease is retained until expiry.
 A release rejected because ownership has changed stays quiet.
 
+If the database fails during a batch output file ownership check, the worker
+withholds the file and reports `batch` / `validate_file_ownership`. The event
+contains a fixed message and the exception class in `failure_type`. It omits
+request data, SQL, file paths and identifiers. The check also withholds files
+with missing or mismatched ownership records without reporting a database failure.
+
 Batch ZIP downloads report recoverable member write/compression failures with
 component `batch_zip` and operation `entry_write_failed`. A failed construction
 whose requesting coroutine was cancelled reports `abandoned_build_failed` when

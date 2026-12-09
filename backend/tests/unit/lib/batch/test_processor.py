@@ -14,6 +14,7 @@ import pytest
 from src.lib.batch import processor
 from src.lib.document_files.readable import SelectedFilesScope, current_reading_scope
 from src.lib.batch.service import BatchService
+from src.lib.observability.sentry import before_send
 from src.models.sql.batch import BatchDocumentStatus, BatchStatus
 
 _maintain_batch_lease = processor._maintain_batch_lease
@@ -1240,7 +1241,7 @@ def test_execute_flow_for_document_fails_if_flow_error_follows_handoff(monkeypat
     ]
 
 
-def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypatch):
+def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypatch, caplog):
     async def _fake_execute_flow(**_kwargs):
         yield {
             "type": "FILE_READY",
@@ -1277,6 +1278,11 @@ def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypat
 
     assert result == ([], [], "none", [], None, None)
     assert published_events == []
+    [denial_warning] = [
+        record for record in caplog.records if record.getMessage().startswith("FILE_READY event ignored")
+    ]
+    assert denial_warning.levelno == logging.WARNING
+    assert before_send({"message": denial_warning.getMessage()}, {"log_record": denial_warning}) is None
 
 
 def test_execute_flow_for_document_fails_malformed_file_ready_details(monkeypatch):
@@ -1359,13 +1365,58 @@ def test_execute_flow_for_document_strips_internal_payload_before_publish(monkey
     assert "internal" not in published_events[0]
 
 
-def test_validate_file_ownership_fails_closed_on_session_error(monkeypatch):
-    def _raise_session_local():
-        raise RuntimeError("db unavailable")
+@pytest.mark.parametrize(
+    ("failure_at", "reporter_raises"),
+    [("session", False), ("query", False), ("query", True)],
+)
+def test_validate_file_ownership_reports_database_failure(monkeypatch, caplog, failure_at, reporter_raises):
+    from sqlalchemy.exc import OperationalError
 
-    monkeypatch.setattr(processor, "SessionLocal", _raise_session_local)
+    file_id = "private-file-id"
+    curator = "private-curator-sub"
+    path = "/private/output.tsv"
+    sql = "SELECT * FROM private_outputs"
+    error = OperationalError(sql, {"file_id": file_id, "curator": curator}, OSError(path))
+    session_factory = Mock()
+    if failure_at == "session":
+        session_factory.side_effect = error
+    else:
+        session_factory.return_value.query.return_value.filter.return_value.first.side_effect = error
+    monkeypatch.setattr(processor, "SessionLocal", session_factory)
+    capture = Mock(side_effect=RuntimeError("private-reporter-error") if reporter_raises else None)
+    monkeypatch.setattr(processor, "report_runtime_exception", capture)
 
-    assert processor._validate_file_ownership("file-id", "auth-sub") is False
+    assert processor._validate_file_ownership(file_id, curator) is False
+
+    capture.assert_called_once()
+    (safe_error,), details = capture.call_args
+    assert str(safe_error) == "Failed to verify batch file ownership"
+    assert safe_error.__cause__ is safe_error.__context__ is None
+    assert details == {
+        "component": "batch",
+        "operation": "validate_file_ownership",
+        "tags": {"failure_type": "OperationalError"},
+        "include_request": False,
+    }
+    records = [r for r in caplog.records if r.name == processor.__name__]
+    assert any(r.levelno == logging.ERROR for r in records)
+    assert all(r.sentry_skip_event and r.exc_info is None for r in records)
+    for sensitive in (sql, file_id, curator, path, "private-reporter-error"):
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.parametrize("record", [None, SimpleNamespace(curator_id="other-curator")])
+def test_validate_file_ownership_denies_unowned_file_quietly(monkeypatch, caplog, record):
+    session_factory = Mock()
+    session_factory.return_value.query.return_value.filter.return_value.first.return_value = record
+    monkeypatch.setattr(processor, "SessionLocal", session_factory)
+    capture = Mock()
+    monkeypatch.setattr(processor, "report_runtime_exception", capture)
+
+    assert processor._validate_file_ownership("file-id", "expected-curator") is False
+
+    capture.assert_not_called()
+    assert all(r.sentry_skip_event for r in caplog.records if r.name == processor.__name__)
 
 
 def test_unexpected_batch_failure_is_safe_and_has_batch_recovery_guidance():
