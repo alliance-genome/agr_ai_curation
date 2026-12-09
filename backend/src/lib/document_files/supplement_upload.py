@@ -173,6 +173,8 @@ logger = logging.getLogger(__name__)
 
 PAPER_STATUS_COMPLETED = "completed"
 _UPLOAD_READ_CHUNK_BYTES = 65_536
+_LOCAL_SPOOL_CLEANUP = "manual_pdf_supplement_spool_cleanup_failed"
+_PROVIDER_SPOOL_CLEANUP = "manual_provider_supplement_spool_cleanup_failed"
 _ASSESSMENT_REFUSAL_MESSAGES: dict[FileReason, str] = {
     FileReason.TOO_LARGE: "Converted supplement text exceeds the maximum allowed size.",
     FileReason.INVALID_TEXT: "Supplement text contains invalid characters or could not be decoded as UTF-8.",
@@ -609,7 +611,7 @@ def _assessment_refusal_message(assessment: FileAssessment) -> str:
     )
 
 
-def _write_spooled_pdf(file_id: UUID, content: bytes) -> Path:
+def _write_spooled_pdf(file_id: UUID, content: bytes, *, cleanup_operation: str) -> Path:
     spool_dir = _spool_directory()
     target = spool_dir / f"{file_id}.pdf"
     tmp_path = spool_dir / f".{file_id}.pdf.tmp"
@@ -617,22 +619,25 @@ def _write_spooled_pdf(file_id: UUID, content: bytes) -> Path:
         tmp_path.write_bytes(content)
         os.replace(tmp_path, target)
     except BaseException:
-        _safe_unlink(tmp_path)
-        _safe_unlink(target)
+        _safe_unlink(tmp_path, operation=cleanup_operation)
+        _safe_unlink(target, operation=cleanup_operation)
         raise
     return target
 
 
-def _safe_unlink(path: Path | None) -> None:
+def _safe_unlink(path: Path | None, *, operation: str) -> None:
     if path is None:
         return
     try:
-        path.unlink(missing_ok=True)
+        path.unlink()
+    except FileNotFoundError:
+        return
     except OSError as exc:
-        logger.warning(
-            "Could not remove spooled supplement file (%s)",
-            type(exc).__name__,
-            extra={"sentry_skip_event": True},
+        _report_supplement_failure(
+            exc,
+            operation=operation,
+            message="Could not remove spooled supplement file",
+            level="warning",
         )
 
 
@@ -661,11 +666,13 @@ async def _write_spooled_pdf_shielded(
     spooled_holder: list[Path],
     file_id: UUID,
     content: bytes,
+    *,
+    cleanup_operation: str,
 ) -> Path:
     """Write spooled PDF bytes uninterruptibly and record the path in ``spooled_holder``."""
 
     async def _spool() -> Path:
-        path = await asyncio.to_thread(_write_spooled_pdf, file_id, content)
+        path = await asyncio.to_thread(_write_spooled_pdf, file_id, content, cleanup_operation=cleanup_operation)
         spooled_holder.append(path)
         return path
 
@@ -1611,6 +1618,7 @@ async def upload_manual_supplement(
                     spooled_local_paths,
                     file_id,
                     content,
+                    cleanup_operation=_LOCAL_SPOOL_CLEANUP,
                 )
                 job = await _create_manual_supplement_job_shielded(
                     created_local_jobs,
@@ -1650,8 +1658,9 @@ async def upload_manual_supplement(
                     asyncio.to_thread(
                         _safe_unlink,
                         spooled_local_paths[0] if spooled_local_paths else None,
+                        operation=_LOCAL_SPOOL_CLEANUP,
                     ),
-                    operation="manual_pdf_supplement_spool_cleanup_failed",
+                    operation=_LOCAL_SPOOL_CLEANUP,
                     message="Manual PDF supplement spool cleanup failed",
                 )
                 raise
@@ -1852,7 +1861,9 @@ async def upload_manual_supplement(
             }
             spooled_pdf_path = None
             if name.extension == "pdf":
-                spooled_pdf_path = await _write_spooled_pdf_shielded(spooled_provider_paths, job_id, content)
+                spooled_pdf_path = await _write_spooled_pdf_shielded(
+                    spooled_provider_paths, job_id, content, cleanup_operation=_PROVIDER_SPOOL_CLEANUP,
+                )
             effective_job = await asyncio.to_thread(
                 pdf_job_service.update_progress, job_id=job_id, document_id=document_id,
                 stage=pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
@@ -1934,8 +1945,9 @@ async def upload_manual_supplement(
                 asyncio.to_thread(
                     _safe_unlink,
                     spooled_provider_paths[0] if spooled_provider_paths else None,
+                    operation=_PROVIDER_SPOOL_CLEANUP,
                 ),
-                operation="manual_provider_supplement_spool_cleanup_failed",
+                operation=_PROVIDER_SPOOL_CLEANUP,
                 message="Provider supplement spool cleanup failed",
             )
         raise
@@ -2262,8 +2274,8 @@ async def run_local_pdf_supplement_job(
         )
     finally:
         await _drain_after_cancel(
-            asyncio.to_thread(_safe_unlink, request.spooled_pdf_path),
-            operation="manual_pdf_supplement_spool_cleanup_failed",
+            asyncio.to_thread(_safe_unlink, request.spooled_pdf_path, operation=_LOCAL_SPOOL_CLEANUP),
+            operation=_LOCAL_SPOOL_CLEANUP,
             message="Manual PDF supplement spool cleanup failed",
         )
 
@@ -2959,7 +2971,7 @@ async def run_provider_uploaded_supplement_job(
         if request.spooled_pdf_path is not None:
             await _drain_after_cancel(
                 asyncio.to_thread(_clean_provider_upload_spool, job_id),
-                operation="manual_provider_supplement_spool_cleanup_failed",
+                operation=_PROVIDER_SPOOL_CLEANUP,
                 message="Provider-converted supplement spool cleanup failed",
             )
 
