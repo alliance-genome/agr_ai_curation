@@ -3024,6 +3024,17 @@ async def stream_document_progress(
     )
 
 
+def _report_missing_download(file_row: PDFDocumentFile, file_type: str) -> None:
+    """Report only artifacts expected to be in this ready file's local storage."""
+    if not serves_download(file_row):
+        return
+    is_text = file_row.display_mode == DISPLAY_MODE_TEXT
+    if (file_type == "pdf" and not is_text) or (
+        file_type == "source_markdown" and (is_text or file_row.source_markdown_path)
+    ):
+        report_ready_artifact_failure("paper_download_artifact_missing", "Local download missing for a ready file")
+
+
 @router.get("/documents/{document_id}/download-info")
 async def get_download_info(
     document_id: str = Path(..., description="Document ID"),
@@ -3124,6 +3135,11 @@ async def get_download_info(
                     else None
                 )
 
+            if not pdf_available:
+                _report_missing_download(main_file, "pdf")
+            if not source_markdown_available:
+                _report_missing_download(main_file, "source_markdown")
+
             return {
                 "pdf_available": pdf_available,
                 "pdf_size": pdf_size,
@@ -3173,10 +3189,12 @@ def download_paper_file(
     filename = FilePath(file_row.display_name.replace("\\", "/")).name
     if file_row.display_mode == DISPLAY_MODE_TEXT:
         relative_path = file_row.source_markdown_path
+        file_type = "source_markdown"
         filename = f"{FilePath(filename).stem}.md"
         media_type = "text/markdown; charset=utf-8"
     else:
         relative_path = file_row.file_path
+        file_type = "pdf"
         media_type = "application/pdf"
 
     storage_root = get_pdf_storage_path()
@@ -3185,7 +3203,7 @@ def download_paper_file(
         if relative_path else None
     )
     if path is None or not path.is_file():
-        report_ready_artifact_failure("paper_download_artifact_missing", "Local download missing for a ready file")
+        _report_missing_download(file_row, file_type)
         raise HTTPException(status_code=404, detail="File download unavailable")
 
     return FileResponse(path=path, filename=filename, media_type=media_type, content_disposition_type="attachment")
@@ -3281,6 +3299,7 @@ async def download_document_file(
                     media_type = "text/markdown; charset=utf-8"
 
             if not file_path or not file_path.exists():
+                _report_missing_download(main_file, file_type)
                 raise HTTPException(
                     status_code=404,
                     detail=f"{file_type} file not available for document {document_id}"

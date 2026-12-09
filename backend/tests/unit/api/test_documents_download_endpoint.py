@@ -3,12 +3,14 @@
 import importlib
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
 from src.api import documents
+from src.lib.pdf_viewer import artifact_failures
 
 
 _DOC_ID = "11111111-1111-1111-1111-111111111111"
@@ -27,14 +29,14 @@ _PAPER_PROVENANCE_FIELDS = (
 )
 
 
-def _doc(*, display_mode="local_pdf", document_kind="library", **values):
+def _doc(*, display_mode="local_pdf", status="ready", document_kind="library", **values):
     """A paper record whose per-file values live on its main file."""
     file_values = {field: values.pop(field, None) for field in _FILE_FIELDS}
     file_values["display_mode"] = display_mode
     if display_mode == "text":
         file_values["page_count"] = None
     paper_values = {field: values.pop(field, None) for field in _PAPER_PROVENANCE_FIELDS}
-    main_file = SimpleNamespace(id="main-file", role="main", **file_values)
+    main_file = SimpleNamespace(id="main-file", role="main", status=status, **file_values)
     return SimpleNamespace(
         document_kind=document_kind, main_file=main_file, main_file_or_none=main_file, files=[main_file],
         **paper_values, **values,
@@ -125,28 +127,99 @@ async def test_download_document_file_returns_403_for_cross_user_access(monkeypa
     assert exc.value.status_code == 403
 
 
+async def _assert_unavailable(route, file_type):
+    args = {"document_id": _DOC_ID, "user": {"sub": "user123"}}
+    if route == "download-info":
+        info = await documents.get_download_info(**args)
+        assert info[f"{file_type}_available"] is False
+        assert info[f"{file_type}_size"] is None
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await documents.download_document_file(file_type=file_type, **args)
+        assert exc.value.status_code == 404
+        assert exc.value.detail == f"{file_type} file not available for document {_DOC_ID}"
+
+
+@pytest.fixture
+def reporter(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr(artifact_failures.runtime, "report_runtime_exception", capture)
+    return capture
+
+
 @pytest.mark.asyncio
-async def test_download_document_file_returns_404_when_file_missing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("route", ["download-info", "download"])
+@pytest.mark.parametrize("reporter_fails", [False, True])
+@pytest.mark.parametrize(("mode", "file_type", "markdown_path"), [
+    ("local_pdf", "pdf", None),
+    ("text", "source_markdown", "user123/private-source.md"),
+    ("text", "source_markdown", None),
+    ("local_pdf", "source_markdown", "user123/private-source.md"),
+])
+async def test_missing_ready_download_is_reported(
+    monkeypatch, tmp_path, caplog, reporter, route, reporter_fails, mode, file_type, markdown_path,
+):
     _patch_runtime_pdf_storage_path(monkeypatch, tmp_path)
-
+    pdf_path = "user123/private-paper.pdf"
+    if mode == "local_pdf" and file_type == "source_markdown":
+        (tmp_path / "user123").mkdir()
+        (tmp_path / pdf_path).write_bytes(b"%PDF")
     doc = _doc(
-        id=_DOC_ID,
-        user_id=1,
-        file_path="user123/original.pdf",
-        pdfx_json_path=None,
-        processed_json_path=None,
-        filename="paper.pdf",
+        id=_DOC_ID, user_id=1, filename="private-title", display_mode=mode,
+        file_path=pdf_path, source_markdown_path=markdown_path,
     )
-    _mock_session(monkeypatch, doc=doc, user_id=1)
+    _mock_session(monkeypatch, doc)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError("private delivery failure")
 
-    with pytest.raises(HTTPException, match="file not available") as exc:
-        await documents.download_document_file(
-            document_id=_DOC_ID,
-            file_type="pdf",
-            user={"sub": "user123"},
-        )
+    await _assert_unavailable(route, file_type)
 
-    assert exc.value.status_code == 404
+    reporter.assert_called_once()
+    (error,) = reporter.call_args.args
+    assert str(error) == "Local download missing for a ready file"
+    assert error.__cause__ is None and error.__context__ is None
+    assert reporter.call_args.kwargs == {
+        "component": "pdf_viewer", "operation": "paper_download_artifact_missing",
+        "include_request": False, "context": {},
+    }
+    records = [r for r in caplog.records if r.name == artifact_failures.__name__]
+    assert records and all(r.sentry_skip_event and r.exc_info is None for r in records)
+    diagnostics = repr((reporter.call_args, [vars(r) for r in records]))
+    for private in (
+        _DOC_ID, "user123", str(tmp_path), doc.filename, "private-source.md",
+        "private-paper.pdf", "private delivery failure",
+    ):
+        assert private not in diagnostics
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["download-info", "download"])
+@pytest.mark.parametrize(("mode", "status", "file_type"), [
+    ("text", "ready", "pdf"),
+    ("local_pdf", "pending", "pdf"),
+    ("text", "failed", "source_markdown"),
+    ("provider_pdf_proxy", "ready", "pdf"),
+    ("local_pdf", "ready", "source_markdown"),
+    ("local_pdf", "ready", "pdfx_json"),
+    ("local_pdf", "ready", "processed_json"),
+])
+async def test_absent_optional_download_is_quiet(monkeypatch, tmp_path, reporter, route, mode, status, file_type):
+    _patch_runtime_pdf_storage_path(monkeypatch, tmp_path)
+    doc = _doc(
+        id=_DOC_ID, user_id=1, filename="paper", display_mode=mode, status=status,
+        file_path="user123/paper.pdf", source_markdown_path="user123/source.md" if mode == "text" else None,
+        pdfx_json_path="user123/pdfx.json", processed_json_path="user123/processed.json",
+    )
+    if status == "ready":
+        (tmp_path / "user123").mkdir()
+        if mode == "text":
+            (tmp_path / doc.main_file.source_markdown_path).write_text("source")
+        elif mode == "local_pdf":
+            (tmp_path / doc.main_file.file_path).write_bytes(b"%PDF")
+    _mock_session(monkeypatch, doc)
+
+    await _assert_unavailable(route, file_type)
+    reporter.assert_not_called()
 
 
 @pytest.mark.asyncio
