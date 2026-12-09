@@ -48,19 +48,21 @@ async def build_document_source_request_context(
     *,
     request: Request | None,
     user_claims: Mapping[str, Any],
+    allow_development_reader: bool = True,
 ) -> DocumentSourceRequestContext:
     """Build provider access context from validated user claims and cookies.
 
     Authorization always comes from the requesting user's own groups. In
     login-free development the provider bearer is the package's machine reader,
     which may see every provider file, so these groups are the only access gate.
+    Write paths disable the reader and receive no bearer in that mode.
     The raw token is kept only in this in-memory request object. It must not be
     logged, serialized, stored, or returned to the browser.
     """
 
     provider_groups = _extract_provider_groups(user_claims)
     if development_reader_required():
-        curator_token = (await get_development_reader_credentials()).token
+        curator_token = (await get_development_reader_credentials()).token if allow_development_reader else None
         bearer_kind = ProviderBearerKind.SERVICE
     else:
         curator_token = extract_curator_token(request, user_claims)

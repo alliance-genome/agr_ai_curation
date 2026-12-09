@@ -101,6 +101,10 @@ non-local provider are all enabled. Any other ABC auth mode makes development
 imports fail with a sanitized "authentication unavailable" error; nothing falls
 back to unauthenticated access.
 
+In login-free development, checking supplement upload options and attaching a
+local supplement both work without reader credentials. Saving a supplement to
+ABC requires a signed-in curator with an authorized group.
+
 ## Groups And Access
 
 Curator access is based on identity-provider group claims mapped through
