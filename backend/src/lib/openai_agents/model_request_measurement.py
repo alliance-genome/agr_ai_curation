@@ -71,6 +71,7 @@ from src.lib.observability.payload_contracts import (
     PayloadContractViolation,
     report_payload_contract_violation,
 )
+from src.lib.openai_agents.provider_errors import provider_error_fields
 from src.lib.openai_agents.tool_surface import ToolSurface, canonical_tool_name
 from src.lib.runtime_payload_budget import estimate_tokens_from_chars
 
@@ -1343,7 +1344,7 @@ class MeasuredModel(Model):
         except BaseException as exc:
             from .run_history import record_model_history
             await record_model_history(self._history, "model_error",
-                {"error_type": type(exc).__name__, "phase": "context_preflight"}, outcome="raised")
+                {**provider_error_fields(exc), "phase": "context_preflight"}, outcome="raised")
             write_extraction_trace_event(event_type="runtime.context_capacity", output_summary={
                 "outcome": "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed_before_generation",
                 "error_type": type(exc).__name__, "token_count_requests": request.count_calls,
@@ -1488,7 +1489,7 @@ class MeasuredModel(Model):
             async def finalize_failure(error: BaseException):
                 self._observe_tool_surface(measurement, None)
                 await _record_outcome_async(measurement, outcome=_failure_outcome(error), error_type=type(error).__name__)
-                await record_model_history(self._history, "model_error", {"error_type": type(error).__name__, "message": str(error)}, outcome="raised")
+                await record_model_history(self._history, "model_error", provider_error_fields(error), outcome="raised")
             await _await_finalization(finalize_failure(exc), prior_error=exc)
             raise
         from .run_history import record_model_history
@@ -1620,7 +1621,7 @@ class MeasuredModel(Model):
                         outcome=_failure_outcome(error),
                         error_type=type(error).__name__,
                     )
-                await record_model_history(self._history, "model_error", {"error_type": type(error).__name__, "message": str(error)}, outcome="raised")
+                await record_model_history(self._history, "model_error", provider_error_fields(error), outcome="raised")
             await _await_finalization(finalize_stream_failure(exc), prior_error=exc)
             raise
         finally:

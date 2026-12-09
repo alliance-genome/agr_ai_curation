@@ -437,7 +437,13 @@ async def test_token_count_failure_is_recorded_and_never_dispatches_generation(h
     capacity_event = next(event for event in events if event["event_type"] == "runtime.context_capacity")
     assert capacity_event["output_summary"]["outcome"] == "failed_before_generation"
     assert capacity_event["output_summary"]["error_type"] == "ConnectionError"
-    assert any(kind == "model_error" for kind, _ in history.store.events)
+    assert [history.store.rows[ref] for kind, ref in history.store.events if kind == "model_error"] == [{
+        "error_type": "ConnectionError",
+        "provider_error_type": None,
+        "provider_error_code": None,
+        "http_status": None,
+        "phase": "context_preflight",
+    }]
 
 
 @pytest.mark.asyncio

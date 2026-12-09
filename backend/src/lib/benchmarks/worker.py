@@ -641,8 +641,10 @@ def initialize_worker_runtime() -> None:
         )
 
     from src.lib.config.groups_loader import load_groups
+    from src.lib.openai_agents.config import get_model_retry_backoff
     from src.lib.prompts.cache import initialize as initialize_prompt_cache
 
+    get_model_retry_backoff()
     failure_type = None
     try:
         with SessionLocal() as session:

@@ -137,7 +137,7 @@ from src.lib.prompts.context import (
 )
 from src.lib.alerts.tool_failure_notifier import notify_tool_failure
 from agr_ai_curation_runtime.group_errors import reported_group_refusal
-from src.lib.openai_agents.provider_errors import provider_policy_error
+from src.lib.openai_agents.provider_errors import provider_error_fields, provider_policy_error
 from src.lib.context import (
     get_current_session_id,
     get_current_trace_id,
@@ -5905,14 +5905,14 @@ async def _stream_specialist(
                 "phase": "specialist_stream",
             },
         )
+        error_fields = provider_error_fields(e)
         logger.error(
-            "%s stream error: %s: %s. Events before error: %s, Event types: %s",
+            "%s stream error: %s. Events before error: %s, Event types: %s",
             specialist_name,
-            type(e).__name__,
-            e,
+            error_fields,
             total_event_count,
             event_type_counts,
-            extra={"sentry_skip_event": (
+            extra={**error_fields, "sentry_skip_event": (
                 terminal_failure_capture_owned() or provider_policy_error(e) is not None
                 or reported_group_refusal(e) is not None
                 or paper_run_budget_error(e) is not None

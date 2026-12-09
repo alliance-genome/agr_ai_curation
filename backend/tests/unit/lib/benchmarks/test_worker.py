@@ -241,6 +241,14 @@ async def test_main_disabled_gates_skip_all_startup_and_worker_construction(
 
 
 @pytest.mark.asyncio
+async def test_worker_refuses_invalid_retry_backoff_before_claiming(monkeypatch, startup_runtime):
+    monkeypatch.setenv("OPENAI_MODEL_RETRY_MAX_DELAY", "inf")
+    with pytest.raises(RuntimeError, match="OPENAI_MODEL_RETRY_MAX_DELAY"):
+        await startup_runtime.worker._main()
+    startup_runtime.factory.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_main_initializes_once_before_all_claim_loops(monkeypatch, startup_runtime):
     from src.lib.pipeline import text_cleanup
 

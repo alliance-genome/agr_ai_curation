@@ -4132,6 +4132,18 @@ async def test_policy_failure_aborts_staged_workspace_without_finalization(monke
     records = [record for record in caplog.records if "stream error:" in record.message]
     assert len(records) == (1 if phase == "stream" else 0)
     assert all(record.sentry_skip_event for record in records)
+    if phase == "stream":
+        from src.lib.logging_config import JsonFormatter
+
+        serialized = JsonFormatter().format(records[0])
+        assert "PRIVATE PROVIDER PAYLOAD" not in serialized
+        log = json.loads(serialized)
+        assert {key: log[key] for key in ("error_type", "provider_error_type", "provider_error_code", "http_status")} == {
+            "error_type": "ResponsesWebSocketError",
+            "provider_error_type": "invalid_request_error",
+            "provider_error_code": "bio_policy",
+            "http_status": None,
+        }
 
 
 @pytest.mark.parametrize("tool_name", sorted(streaming_tools.tool_roles.builder_finalization_tool_names()))
