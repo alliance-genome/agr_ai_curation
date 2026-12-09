@@ -728,7 +728,13 @@ class AllianceValidationPrefetchPlanner:
             scoped_payload["data"] = {"items": scoped_items}
             scoped_payload["returned_count"] = total_results
             scoped_payload["count"] = total_results
-            scoped_payload["lookup_status"] = scoped_status
+            if method == "search_alleles_bulk" and scoped_items:
+                from .tools.agr_lookup import allele_bulk_lookup_status
+                scoped_status = allele_bulk_lookup_status(scoped_items, inputs_skipped=False)
+                scoped_payload["lookup_status"] = scoped_status
+                scoped_payload["failure_classification"] = scoped_status
+            else:
+                scoped_payload["lookup_status"] = scoped_status
             return scoped_payload, ledger_remap, view_remap
 
         if method == "get_ontology_terms":
@@ -788,6 +794,7 @@ class AllianceValidationPrefetchPlanner:
             "explanation",
             "message",
             "warnings",
+            "failure_classification",
         ):
             cleaned.pop(key, None)
         return cleaned

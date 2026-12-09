@@ -366,6 +366,29 @@ def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejecti
     assert planner.matches_bulk_record(it_shh, capped_gene_rec) is True
     assert planner.matches_bulk_record(it_gli, capped_gene_rec) is False
 
+    # Scoped allele view derives BOTH lookup_status and failure_classification from retained items.
+    allele_bulk_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_alleles_bulk", "allele_symbols": ["a1", "a2"], "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "failure_classification": "ambiguous",
+            "data": {
+                "items": [
+                    {"input": "a1", "lookup_status": "ambiguous", "results": [{"curie": "FB:FBal1"}, {"curie": "FB:FBal2"}]},
+                    {"input": "a2", "lookup_status": "not_found", "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    scoped_a2_view = planner.scope_bulk_view([it_a2], allele_bulk_rec)
+    assert scoped_a2_view is not None
+    assert scoped_a2_view["lookup_status"] == "not_found"
+    assert scoped_a2_view["failure_classification"] == "not_found"
+
 
 def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
     from src.lib.config.schema_discovery import discover_agent_schemas

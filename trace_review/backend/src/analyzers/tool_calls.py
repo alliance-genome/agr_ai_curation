@@ -1409,7 +1409,7 @@ class ToolCallAnalyzer:
                     "duration": duration,
                     "model": model,
                     "agent": tool_agent,
-                    "id": obs.get("id"),
+                    "id": obs.get("id") or obs.get("observationId") or obs.get("observation_id"),
                     "name": obs.get("name"),
                     "url": url,
                     "method": method,

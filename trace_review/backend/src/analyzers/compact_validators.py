@@ -69,12 +69,24 @@ def _extract_generation_prefetched_lookups(obs: dict[str, Any]) -> list[dict[str
     return entries
 
 
+def _obs_id(obs: dict[str, Any]) -> str | None:
+    for key in ("id", "observationId", "observation_id"):
+        val = obs.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _obs_parent_id(obs: dict[str, Any]) -> str | None:
+    for key in ("parentObservationId", "parent_observation_id"):
+        val = obs.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
 def _observation_scope_id(obs: dict[str, Any]) -> str | None:
-    parent = obs.get("parentObservationId") or obs.get("parent_observation_id")
-    if isinstance(parent, str) and parent:
-        return parent
-    obs_id = obs.get("id")
-    return obs_id if isinstance(obs_id, str) and obs_id else None
+    return _obs_parent_id(obs) or _obs_id(obs)
 
 
 def _index_catalog_payload(
@@ -131,11 +143,11 @@ def annotate_compact_validator_calls(
         for obs in observations:
             if not isinstance(obs, dict):
                 continue
-            obs_id = obs.get("id")
-            if isinstance(obs_id, str) and obs_id:
+            obs_id = _obs_id(obs)
+            if obs_id is not None:
                 obs_type_by_id[obs_id] = str(obs.get("type") or "").upper()
-                parent = obs.get("parentObservationId") or obs.get("parent_observation_id")
-                if isinstance(parent, str) and parent:
+                parent = _obs_parent_id(obs)
+                if parent is not None:
                     obs_parent_by_id[obs_id] = parent
             entries = _extract_generation_prefetched_lookups(obs)
             if not entries:
@@ -150,16 +162,15 @@ def annotate_compact_validator_calls(
 
     def _resolve_call_invocation_scope(call: dict[str, Any]) -> str | None:
         """Resolve a call's owning invocation scope without climbing into outer invocations."""
-        call_id = call.get("id")
-        if isinstance(call_id, str) and call_id:
+        call_id = _obs_id(call)
+        if call_id is not None:
             obs_type = obs_type_by_id.get(call_id)
             parent = obs_parent_by_id.get(call_id)
             if obs_type == "TOOL" and parent and obs_type_by_id.get(parent) == "GENERATION":
                 # Child TOOL -> parent GENERATION -> owning invocation span (or GENERATION itself); stop there.
                 return obs_parent_by_id.get(parent, parent)
             return parent or call_id
-        parent = call.get("parent_observation_id")
-        return parent if isinstance(parent, str) and parent else None
+        return _obs_parent_id(call)
 
     catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for call in tool_calls:
@@ -177,23 +188,17 @@ def annotate_compact_validator_calls(
         call_scope = _resolve_call_invocation_scope(call)
 
         scoped_prefetch_catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        if prefetch_by_scope:
-            matching_buckets = (
-                [prefetch_by_scope.get(call_scope, [])]
-                if call_scope is not None
-                else (list(prefetch_by_scope.values()) if len(prefetch_by_scope) == 1 else [])
-            )
-            for bucket in matching_buckets:
-                for obs_time, obs_id, entry in bucket:
-                    if call_time and obs_time and obs_time > call_time:
-                        continue
-                    _index_catalog_payload(
-                        scoped_prefetch_catalogs,
-                        _mapping(entry.get("result")),
-                        source_call_id=entry.get("lookup_ref") or obs_id,
-                        source_kind="prefetch",
-                        source_observation_id=obs_id,
-                    )
+        if prefetch_by_scope and call_scope is not None:
+            for obs_time, obs_id, entry in prefetch_by_scope.get(call_scope, ()):
+                if call_time and obs_time and obs_time > call_time:
+                    continue
+                _index_catalog_payload(
+                    scoped_prefetch_catalogs,
+                    _mapping(entry.get("result")),
+                    source_call_id=entry.get("lookup_ref") or obs_id,
+                    source_kind="prefetch",
+                    source_observation_id=obs_id,
+                )
 
         arguments = _mapping(call.get("input"))
         is_batch = isinstance(arguments.get("results"), list)

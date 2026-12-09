@@ -379,7 +379,8 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     assert [row["status"] for row in child_summary["references"]] == ["matched", "matched"]
     assert child_summary["references"][0]["sources"][0]["source_kind"] == "prefetch"
 
-    # A nested inner validator without its own prefetch catalog must NOT inherit an outer invocation's catalog.
+    # A nested inner validator without its own prefetch catalog must NOT inherit an outer invocation's catalog
+    # (including when the inner TOOL uses observationId or has unknown ownership).
     nested_observations = [
         {
             "id": "outer-gen",
@@ -404,7 +405,7 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
             "output": [],
         },
         {
-            "id": "inner-tool",
+            "observationId": "inner-tool",
             "type": "TOOL",
             "name": "finalize_validator_result",
             "parentObservationId": "inner-gen",
@@ -423,3 +424,19 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     nested_analyzed = ToolCallAnalyzer.extract_tool_calls(nested_observations)
     nested_summary = nested_analyzed["tool_calls"][0]["compact_validation"][0]
     assert [row["status"] for row in nested_summary["references"]] == ["unmatched", "unmatched"]
+
+    # Unknown invocation ownership (no id/parent) must stay unmatched rather than falling back.
+    unknown_owner_decision = {
+        "call_id": "finalize-unknown",
+        "time": "2026-09-22T00:00:05Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([unknown_owner_decision], observations=observations)
+    assert unknown_owner_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"

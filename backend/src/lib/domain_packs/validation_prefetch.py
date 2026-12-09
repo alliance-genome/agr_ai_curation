@@ -1205,6 +1205,7 @@ def attach_prefetched_lookups(
                 rec.tool_id,
                 rec.arguments.get("method"),
                 type(exc).__name__,
+                extra={"sentry_skip_event": True},
             )
 
     if not seeded_views:
