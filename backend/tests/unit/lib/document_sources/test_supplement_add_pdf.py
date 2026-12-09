@@ -413,6 +413,7 @@ async def test_pdf_supplement_with_matching_page_provenance_sets_real_page_numbe
     ("bad_payload", "expect_outage_report"),
     [
         (_http_error(404), False),
+        (_http_error(422), False),
         (_http_error(502), True),
         (b"{malformed-json", False),
         (
@@ -434,9 +435,8 @@ async def test_pdf_supplement_falls_back_to_pageless_when_provenance_fails_or_mi
 ):
     outage_reports = []
     monkeypatch.setattr(
-        supplement_add,
-        "report_download_outage",
-        lambda **kwargs: outage_reports.append(kwargs),
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda _exc, **kwargs: outage_reports.append(kwargs),
     )
     _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": bad_payload})
     _paper_lookup(monkeypatch)
@@ -449,7 +449,7 @@ async def test_pdf_supplement_falls_back_to_pageless_when_provenance_fails_or_mi
     if expect_outage_report:
         assert len(outage_reports) == 1
         assert outage_reports[0]["operation"] == "supplement_page_provenance_download_unavailable"
-        assert outage_reports[0]["counts"] == {"unavailable_count": 1}
+        assert outage_reports[0]["context"] == {"unavailable_count": 1}
     else:
         assert outage_reports == []
 

@@ -1067,8 +1067,12 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             _raise_if_login_refused(exc, "ABC Literature conversion request failed")
             if isinstance(exc, ABCLiteratureHTTPError) and exc.status_code == 403:
                 raise DocumentSourceAccessDenied("Document-source conversion access was denied") from exc
-            if dry_run and isinstance(exc, ABCLiteratureHTTPError) and 500 <= exc.status_code < 600:
-                raise DocumentSourceUnavailable("ABC Literature conversion status unavailable") from exc
+            if isinstance(exc, ABCLiteratureHTTPError) and 500 <= exc.status_code < 600:
+                message = (
+                    "ABC Literature conversion status unavailable" if dry_run
+                    else "ABC Literature conversion request failed"
+                )
+                raise DocumentSourceUnavailable(message) from exc
             raise DocumentSourceError("ABC Literature conversion request failed") from exc
         return _map_conversion_result(payload, provider=self.provider_id)
 

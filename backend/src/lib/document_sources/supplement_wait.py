@@ -28,7 +28,12 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID
 
-from src.lib.document_sources.file_listing import FileListing, FileListingError, report_download_outage
+from src.lib.document_sources.file_listing import (
+    FileListing,
+    FileListingError,
+    report_download_outage,
+    report_page_provenance_outage,
+)
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
 from src.lib.document_sources.import_selection import poll_conversion_status
 from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices, request_supplement_conversion
@@ -296,12 +301,7 @@ def _maybe_report_add_download_outages(
             },
         )
     if provenance_unavailable_count > 0:
-        report_download_outage(
-            component="document_files",
-            operation="supplement_page_provenance_download_unavailable",
-            message="Document source unavailable while downloading supplement page provenance",
-            counts={"unavailable_count": provenance_unavailable_count},
-        )
+        report_page_provenance_outage(provenance_unavailable_count)
 
 
 @dataclass(slots=True)

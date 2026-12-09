@@ -72,6 +72,7 @@ from src.lib.document_sources.file_listing import (
     converted_text_access_allowed,
     current_file_check_limits,
     download_provider_file,
+    report_page_provenance_outage,
 )
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
 from src.lib.document_sources.import_selection import (
@@ -2323,6 +2324,16 @@ def _supplement_job_entry(
     }
 
 
+def _report_manual_provider_outage(exc: DocumentSourceUnavailable, *, phase: str) -> None:
+    _report_supplement_failure(
+        exc,
+        operation="manual_supplement_provider_unavailable",
+        message="Document source unavailable while processing an uploaded supplement",
+        level="warning",
+        phase=phase,
+    )
+
+
 def _clean_provider_upload_spool(job_id: UUID) -> None:
     with SessionLocal() as session:
         pdf_job_service.clean_terminal_wait_spool(session, job_id)
@@ -2433,9 +2444,13 @@ async def run_provider_uploaded_supplement_job(
                 )
             except DocumentSourceLoginExpired:
                 raise
-            except DocumentSourceError:
-                await fail_with_reason(FileReason.SOURCE_UNAVAILABLE,
-                                       "The upstream document source could not start conversion for this supplement.")
+            except DocumentSourceError as exc:
+                if isinstance(exc, DocumentSourceUnavailable):
+                    _report_manual_provider_outage(exc, phase="conversion_request")
+                await fail_with_reason(
+                    FileReason.SOURCE_UNAVAILABLE,
+                    "The upstream document source could not start conversion for this supplement.",
+                )
                 return
 
         resolved_reference = None
@@ -2458,11 +2473,13 @@ async def run_provider_uploaded_supplement_job(
             if clock() >= lifetime_ends_at:
                 await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
                 return
+            read_phase = "reference_lookup"
             try:
                 if resolved_reference is None:
                     resolved_reference = await provider.resolve_reference(request.reference_curie, request_bearer_token=token)
                 poll_answer = None
                 if poll_status and clock() < deadline:
+                    read_phase = "conversion_status"
                     poll_answer = await poll_conversion_status(
                         provider, resolved_reference, request_bearer_token=token,
                         job_id=str(job_id), document_id=str(document_id),
@@ -2471,6 +2488,7 @@ async def run_provider_uploaded_supplement_job(
                         conversion_answer = poll_answer
                 poll_status = True
                 # The fresh listing confirms availability for this upload, including a just-published file.
+                read_phase = "artifact_listing"
                 artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
                 source_artifact, converted_artifact = _find_converted_artifact_for_source(
                     provider,
@@ -2481,6 +2499,7 @@ async def run_provider_uploaded_supplement_job(
                 if source_artifact is not None and converted_artifact is not None:
                     break
                 if isinstance(poll_answer, DocumentSourceUnavailable):
+                    read_phase = "conversion_status"
                     raise poll_answer
                 failed_reads = 0
             except DocumentSourceLoginExpired:
@@ -2496,6 +2515,7 @@ async def run_provider_uploaded_supplement_job(
                         exc, operation="manual_supplement_conversion_poll_unavailable",
                         message="Provider unavailable while checking uploaded supplement conversion",
                         level="warning",
+                        phase=read_phase,
                     )
                 if failed_reads >= max_failed_reads:
                     await fail_with_reason(
@@ -2602,11 +2622,15 @@ async def run_provider_uploaded_supplement_job(
             )
         except DocumentSourceLoginExpired:
             raise
-        except DocumentSourceError:
+        except DocumentSourceError as exc:
+            if isinstance(exc, DocumentSourceUnavailable):
+                _report_manual_provider_outage(exc, phase="converted_text_download")
             await fail_with_reason(FileReason.SOURCE_DOWNLOAD_FAILED, "Could not download converted supplement text.")
             return
 
         if outcome.failure is not None:
+            if outcome.failure is ProviderFileDownloadFailure.UNAVAILABLE:
+                _report_manual_provider_outage(DocumentSourceUnavailable(), phase="converted_text_download")
             failure_map = {
                 ProviderFileDownloadFailure.TOO_LARGE: FileReason.TOO_LARGE,
                 ProviderFileDownloadFailure.MISSING: FileReason.SOURCE_FILE_MISSING,
@@ -2662,12 +2686,14 @@ async def run_provider_uploaded_supplement_job(
                 bearer_kind=request.context.bearer_kind,
             )
             if provenance_artifact is not None:
-                page_provenance_raw, _is_outage = await _download_page_provenance(
+                page_provenance_raw, is_outage = await _download_page_provenance(
                     provider,
                     provenance_artifact,
                     token=token,
                     context_id=request.provider_file_id,
                 )
+                if is_outage:
+                    report_page_provenance_outage(1)
 
         try:
             if page_provenance_raw is not None:

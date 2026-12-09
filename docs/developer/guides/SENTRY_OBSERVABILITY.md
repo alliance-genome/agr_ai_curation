@@ -1292,10 +1292,21 @@ events):
   failure reports are not dropped, and `asyncio.CancelledError` is never
   replaced.
 
-A manual supplement upload whose read-only conversion poll ends on a provider
-outage reports `manual_supplement_conversion_poll_unavailable` once through
-the supplement failure facade. The warning uses a fixed message and exception
-type. Transient failures that recover within the poll budget stay quiet.
+Manual supplement uploads report a terminal provider outage once under
+`document_files`. The `manual_supplement_provider_unavailable` warning has
+phase `conversion_request` or `converted_text_download`. The read-only poll
+uses `manual_supplement_conversion_poll_unavailable` with phase
+`reference_lookup`, `conversion_status`, or `artifact_listing`. Both warnings
+omit the request and use a fixed message. Recovered reads, expired logins,
+and ordinary file refusals stay quiet.
+
+When an advertised PDF page-provenance sidecar cannot be downloaded due to
+an outage, manual uploads and supplement adds emit
+`supplement_page_provenance_download_unavailable` with only
+`unavailable_count` in its operation-specific context. The PDF can still be
+attached without page numbers, including when the reporter fails. A provider
+validation refusal (for example, HTTP 422) also leaves the PDF without page
+numbers and emits no outage warning.
 
 Expected curator cancellations (`PDFCancellationError`), ordinary business
 refusals (`paper_not_completed`, `FileListingUnavailable`), and

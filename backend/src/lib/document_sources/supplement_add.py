@@ -70,15 +70,15 @@ from src.lib.document_sources.file_listing import (
     current_file_check_limits,
     download_provider_file,
     report_download_outage,
+    report_page_provenance_outage,
 )
 from src.lib.document_sources.file_reasons import ADD_REFUSAL_REASONS, FileReason, SupplementState
 from src.lib.document_sources.import_selection import source_artifact_is_authorized
 from src.lib.document_sources.models import (
-    DocumentSourceAccessDenied,
-    DocumentSourceArtifactNotFound,
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
+    DocumentSourceUnavailable,
     ProviderBearerKind,
     SourceArtifact,
     SourceArtifactFormat,
@@ -749,12 +749,7 @@ async def _check_and_write(
                     outage_sink.get("provenance_unavailable_count", 0) + provenance_outage_count
                 )
             else:
-                report_download_outage(
-                    component="document_files",
-                    operation="supplement_page_provenance_download_unavailable",
-                    message="Document source unavailable while downloading supplement page provenance",
-                    counts={"unavailable_count": provenance_outage_count},
-                )
+                report_page_provenance_outage(provenance_outage_count)
 
     if accepted:
         skipped = await _write(
@@ -957,10 +952,8 @@ async def _download_page_provenance(
 ) -> tuple[bytes | None, bool]:
     """Download optional supplement page provenance, returning ``(bytes, is_outage)``.
 
-    Re-raises ``DocumentSourceLoginExpired`` (401). Missing or forbidden sidecars
-    log a sanitized warning without outage reporting; availability/5xx errors mark
-    ``is_outage=True`` so the caller reports the outage once while continuing
-    without page numbers.
+    Login expiry propagates so the caller can pause. Other download failures
+    leave the PDF without page numbers. Only a typed provider outage sets the flag.
     """
 
     async with _download_limiter():
@@ -972,15 +965,6 @@ async def _download_page_provenance(
             return content, False
         except DocumentSourceLoginExpired:
             raise
-        except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
-            logger.warning(
-                "Provider page provenance unavailable for supplement %s (%s); "
-                "continuing without page numbers",
-                context_id,
-                type(exc).__name__,
-                extra={"sentry_skip_event": True},
-            )
-            return None, False
         except DocumentSourceError as exc:
             logger.warning(
                 "Provider page provenance download failed for supplement %s (%s); "
@@ -989,7 +973,7 @@ async def _download_page_provenance(
                 type(exc).__name__,
                 extra={"sentry_skip_event": True},
             )
-            return None, True
+            return None, isinstance(exc, DocumentSourceUnavailable)
 
 
 async def _prepare(
@@ -1052,6 +1036,7 @@ def _report_supplement_failure(
     message: str,
     level: Literal["fatal", "error", "warning", "info", "debug"] = "error",
     extra_context: Mapping[str, Any] | None = None,
+    phase: str | None = None,
 ) -> None:
     from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
     from src.lib.observability.sentry import exception_chain_already_captured
@@ -1076,6 +1061,7 @@ def _report_supplement_failure(
             operation=operation,
             level=level,
             context=context,
+            tags={"phase": phase} if phase is not None else None,
             fingerprint=[operation],
             include_request=False,
         )
