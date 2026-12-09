@@ -70,7 +70,7 @@ from .langfuse_client import (
 )
 from .agents.supervisor_agent import create_supervisor_agent
 from .chat_compaction_session import build_standard_chat_session
-from .sdk_stream import log_websocket_close_during_stop, owned_sdk_events
+from .sdk_stream import handle_websocket_close_during_stop, owned_sdk_events
 from .curator_errors import classify_failure
 from .audit_labels import (
     BUILTIN_SPECIALIST_DISPLAY_NAMES,
@@ -1895,7 +1895,7 @@ async def _run_agent_with_owned_resources(
                 raise
             except Exception as e:
                 if sdk_stop_requested and isinstance(e, ConnectionClosedError):
-                    log_websocket_close_during_stop(result)
+                    handle_websocket_close_during_stop(result)
                     return
                 sdk_error = e
                 logger.error(

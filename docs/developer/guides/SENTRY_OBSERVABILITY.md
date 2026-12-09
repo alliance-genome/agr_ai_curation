@@ -422,11 +422,13 @@ failure. For each case, record whether Sentry provides:
 
 ### Caught failures and correlation
 
-When a chat stream stops, the runtime cancels and drains its active SDK run
-before closing the provider. A WebSocket close from cancellation of an active
-run is logged at DEBUG. If the run had already failed when the consumer stopped,
-the reader logs the undelivered connection failure at ERROR so configured log
-promotion can report it to Sentry.
+When a stream stops, the runtime drains the SDK run before closing the provider.
+A WebSocket close caused by cancellation of an active run produces only a DEBUG
+log. If the WebSocket had already failed when the consumer stopped, the reader
+explicitly reports `undelivered_websocket_failure` under `sdk_stream`. The
+event uses a fixed message and omits the provider close reason and request
+metadata. The companion ERROR log skips Sentry promotion. Teardown continues
+even if reporting fails.
 
 PDF upload/conversion exception handlers own their explicit background-task
 capture. Their diagnostic ERROR logs use `extra={"sentry_skip_event": True}`
