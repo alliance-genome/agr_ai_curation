@@ -884,6 +884,11 @@ async def test_finalize_and_save_saves_once_per_formatter_tool_suite(published_f
 
 @pytest.mark.asyncio
 async def test_validate_preview_and_finalize_support_full_csv_shaping_surface(published_formatter_sources):
+    import csv
+    import io
+
+    from src.lib.openai_agents.tools.file_output_tools import _projection_content_for_file_type
+
     saved = []
 
     async def _fake_save(output_format, projection, filename_hint, formatter_agent_id):
@@ -1008,9 +1013,19 @@ async def test_validate_preview_and_finalize_support_full_csv_shaping_surface(pu
         "TP53",
     ]
 
+    finalize = _tool_by_name(tools, "finalize_and_save")
+    count_only = {**plan, "columns": [col for col in plan["columns"] if col["key"] != "evidence_ids"]}
+    rejected = await _invoke(finalize, {
+        "plan_json": json.dumps(count_only), "requested_identifier_refs": ["object.evidence_record_ids"],
+    })
+    assert rejected["status"] == "invalid"
+    assert "object.evidence_record_ids" in str(rejected["errors"])
+    assert not saved
+
     result = await _invoke(
-        _tool_by_name(tools, "finalize_and_save"),
-        {"plan_json": json.dumps(plan), "filename_hint": "gene-shaped", "requested_identifier_refs": []},
+        finalize,
+        {"plan_json": json.dumps(plan), "filename_hint": "gene-shaped",
+         "requested_identifier_refs": ["object.evidence_record_ids"]},
     )
     assert result["status"] == "ok"
     assert len(saved) == 1
@@ -1038,6 +1053,57 @@ async def test_validate_preview_and_finalize_support_full_csv_shaping_surface(pu
             "approval": "Not approved",
         },
     ]
+
+    content = _projection_content_for_file_type(output_format="csv", projection=saved[0])
+    records = csv.DictReader(io.StringIO(content))
+    assert records.fieldnames == [column.get("header", column["key"]) for column in plan["columns"]]
+    assert [row["evidence_ids"] for row in records] == ["ev-3", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split", [False, True], ids=["joined", "split"])
+async def test_requested_list_identifiers_preserve_csv_layout(split, published_formatter_sources):
+    import csv
+    import io
+
+    from src.lib.openai_agents.tools.file_output_tools import _projection_content_for_file_type
+
+    files = []
+
+    async def save(fmt, projection, filename_hint, agent):
+        files.append(_projection_content_for_file_type(output_format=fmt, projection=projection))
+        return {"file_id": "list-ids"}
+
+    bundle = _bundle()
+    finalize = _tool_by_name(build_output_formatter_tools(
+        bundle=bundle, output_format="csv", formatter_agent_id="formatter", save_projected_output=save,
+    ), "finalize_and_save")
+    ref = "object.evidence_record_ids"
+    column = {"key": "ids", "field_ref": ref, "split_list": {}} if split else {
+        "key": "ids", "transform": {"type": "join_list", "field_ref": ref, "separator": " / "},
+    }
+    plan = {
+        "format": "csv", "row_source": "object",
+        "columns": [column, {"key": "label", "field_ref": "object.payload.symbol"}],
+        "filters": [{"field_ref": "object.object_id", "op": "eq", "value": "gene-1"}],
+    }
+
+    async def finalize_with_override(column_key):
+        plan["overrides"] = [{"row_ref": "object#1", "value": "replacement", "column_key": column_key}]
+        return await _invoke(finalize, {"plan_json": json.dumps(plan), "requested_identifier_refs": [ref]})
+
+    rejected = await finalize_with_override("ids_2" if split else "ids")
+    assert rejected["status"] == "invalid"
+    assert ref in str(rejected["errors"])
+    assert not files
+
+    result = await finalize_with_override("label")
+    assert result["status"] == "ok", result
+    content, = files
+    assert list(csv.reader(io.StringIO(content))) == (
+        [["ids 1", "ids 2", "label"], ["ev-1", "ev-2", "replacement"]] if split
+        else [["ids", "label"], ["ev-1 / ev-2", "replacement"]]
+    )
 
 
 @pytest.mark.asyncio
@@ -1816,6 +1882,20 @@ async def test_requested_identifier_in_reviewed_json_export(identifier, tmp_path
     assert not output_path.exists()
 
     plan["columns"].append({"key": "gene_id", "field_ref": id_ref})
+    override = {"row_ref": "object#1", "column_key": "gene_id", "value": "TEST:replacement"}
+    invalid_plans = [{**plan, "overrides": [override]}]
+    if identifier is None:
+        invalid_plans.append({**plan, "missing_value": "TEST:replacement"})
+    else:
+        invalid_plans.append({**plan, "columns": [
+            *plan["columns"][:-1], {**plan["columns"][-1], "source_node_id": "another-node"},
+        ]})
+    for invalid in invalid_plans:
+        rejected = await _invoke(finalize, {"plan_json": json.dumps(invalid), "requested_identifier_refs": requested})
+        assert rejected["status"] == "invalid", rejected
+        assert id_ref in str(rejected["errors"])
+        assert not output_path.exists()
+
     result = await _invoke(finalize, {"plan_json": json.dumps(plan), "requested_identifier_refs": requested})
     assert result["status"] == "ok", result
     assert json.loads(output_path.read_bytes()) == [{**original_row, "gene_id": identifier or ""}]

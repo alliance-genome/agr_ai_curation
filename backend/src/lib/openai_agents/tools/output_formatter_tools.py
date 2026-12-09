@@ -1475,7 +1475,7 @@ def build_output_formatter_tools(
                 "the request names no identifier to retain."
             )
         if requested_identifier_refs:
-            retained = {column.field_ref for column in columns if column.transform is None}
+            retained = {column.retained_field_ref for column in columns}
             if plan.format == "json" and plan.json_shape == "grouped":
                 retained.update(plan.group_by)
             for ref in dict.fromkeys(requested_identifier_refs):
@@ -2117,7 +2117,8 @@ def build_output_formatter_tools(
             "Finalize a projection over all saved bundle rows and save one CSV/TSV/JSON file. "
             "For guided files, map identifiers requested as saved values to their catalog "
             "field refs and pass them in requested_identifier_refs ([] if none). Each must be "
-            "a direct output field or JSON group key. If a required ID has no source field, "
+            "a source-backed column (direct, split_list, or join_list) or JSON group key. "
+            "Keep identifier values intact and missing IDs empty. If a required ID has no source field, "
             "call formatter_cannot_complete. Fixed layouts need only the saved plan. "
             "Empty plan_json uses the validated default projection. Returns a compact "
             "receipt with measured export_accounting and export_details.read for full saved diagnostics. "
@@ -2167,7 +2168,9 @@ def build_output_formatter_tools(
                             ],
                         },
                     )
-                projection = finalize_output_projection(bundle, plan)
+                projection = finalize_output_projection(
+                    bundle, plan, requested_identifier_refs=(requested_identifier_refs or ()) if locked_plan is None else (),
+                )
                 if (projection.total_count < 1 and locked_plan is None
                         and not _is_intentional_empty_projection(projection)):
                     return _tool_json(
