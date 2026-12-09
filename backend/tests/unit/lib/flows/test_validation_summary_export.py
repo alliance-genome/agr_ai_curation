@@ -209,7 +209,8 @@ async def test_inventory_inspect_validate_preview_and_saved_csv(tmp_path):
     plan_json = plan().model_dump_json()
     assert (await invoke("validate_output_projection", plan_json=plan_json))["status"] == "ok"
     preview = await invoke("preview_output_projection", plan_json=plan_json)
-    result = await invoke("finalize_and_save", plan_json=plan_json, filename_hint="summary")
+    result = await invoke("finalize_and_save", plan_json=plan_json, filename_hint="summary",
+                          requested_identifier_refs=[PREFIX + "resolved.curie"])
     assert result["status"] == "ok"
     assert "/download/test-file" in json.dumps(result)
     projection, path = saved[0]

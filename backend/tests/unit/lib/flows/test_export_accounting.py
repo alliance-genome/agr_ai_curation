@@ -141,7 +141,7 @@ async def test_intentional_empty_export_vs_absent_source(count, removed, success
     payload = json.loads(
         await finalizer.on_invoke_tool(
             tool_context(finalizer.name),
-            json.dumps({"plan_json": plan().model_dump_json()}),
+            json.dumps({"plan_json": plan().model_dump_json(), "requested_identifier_refs": []}),
         )
     )
     assert (payload["status"] == "ok") == success
@@ -310,7 +310,7 @@ async def test_parallel_formatter_receipts_keep_counts_and_warnings_isolated():
         return json.loads(
             await tool.on_invoke_tool(
                 tool_context(tool.name),
-                json.dumps({"plan_json": plan().model_dump_json()}),
+                json.dumps({"plan_json": plan().model_dump_json(), "requested_identifier_refs": []}),
             )
         )
 

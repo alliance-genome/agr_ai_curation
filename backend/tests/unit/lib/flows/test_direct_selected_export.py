@@ -84,10 +84,13 @@ async def test_direct_export_reuses_validation_and_saver(monkeypatch, profile_st
     assert len(saved) == 1
     assert saved[0][0] == format
     assert saved[0][3] == expected_agent_id
+    assert [column.key for column in saved[0][1].columns] == [column.key for column in plan.columns]
     assert saved[0][1].total_count == (0 if empty else 1)
     if not empty:
         if format == "json":
-            assert saved[0][1].rows[0]["stocks sources"][1] == {"name": "B"}
+            assert saved[0][1].rows[0]["stocks sources"] == [
+                {"name": "A", "identifier": "A:1"}, {"name": "B"}, {"identifier": "C:3"},
+            ]
         else:
             # CSV/TSV cells hold display text for structured values, never JSON.
             assert saved[0][1].rows[0]["stocks sources"] == "A (A:1) | B | C:3"

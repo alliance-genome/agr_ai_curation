@@ -313,7 +313,10 @@ async def test_supervisor_chat_csv_from_saved_flow_and_chat_results(monkeypatch,
             ("Node", "artifact.node_id"), ("Observation", "object.payload.label"),
         )],
     }
-    receipt = await _invoke(_tool_by_name(tools, "finalize_and_save"), {"plan_json": json.dumps(plan)})
+    receipt = await _invoke(
+        _tool_by_name(tools, "finalize_and_save"),
+        {"plan_json": json.dumps(plan), "requested_identifier_refs": ["artifact.extraction_result_id"]},
+    )
     assert receipt["status"] == "ok", receipt
     assert saved == [[
         ["Result", "Source", "Node", "Observation"],
@@ -672,7 +675,7 @@ async def test_bundle_default_source_binds_default_custom_and_blank_finalize_pat
 
     finalized = await _invoke(
         _tool_by_name(tools, "finalize_and_save"),
-        {"plan_json": "", "filename_hint": "latest-session-result"},
+        {"plan_json": "", "filename_hint": "latest-session-result", "requested_identifier_refs": []},
     )
     assert finalized["status"] == "ok"
     assert finalized["projection_summary"]["total_count"] == 1
@@ -786,6 +789,7 @@ async def test_default_plan_and_finalize_save_projected_rows_only(published_form
         {
             "plan_json": "",
             "filename_hint": "gene-export",
+            "requested_identifier_refs": [],
         },
     )
     assert result["status"] == "ok"
@@ -833,6 +837,7 @@ async def test_finalize_and_save_saves_once_per_formatter_tool_suite(published_f
         {
             "plan_json": "",
             "filename_hint": "gene-export",
+            "requested_identifier_refs": [],
         },
     )
     second = await _invoke(
@@ -840,6 +845,7 @@ async def test_finalize_and_save_saves_once_per_formatter_tool_suite(published_f
         {
             "plan_json": "",
             "filename_hint": "gene-export-recreated",
+            "requested_identifier_refs": [],
         },
     )
 
@@ -866,6 +872,7 @@ async def test_finalize_and_save_saves_once_per_formatter_tool_suite(published_f
         {
             "plan_json": "",
             "filename_hint": "gene-export-recreated",
+            "requested_identifier_refs": [],
         },
     )
 
@@ -1003,7 +1010,7 @@ async def test_validate_preview_and_finalize_support_full_csv_shaping_surface(pu
 
     result = await _invoke(
         _tool_by_name(tools, "finalize_and_save"),
-        {"plan_json": json.dumps(plan), "filename_hint": "gene-shaped"},
+        {"plan_json": json.dumps(plan), "filename_hint": "gene-shaped", "requested_identifier_refs": []},
     )
     assert result["status"] == "ok"
     assert len(saved) == 1
@@ -1060,23 +1067,19 @@ async def test_json_formatter_supports_grouped_and_bundle_shapes(published_forma
             {"key": "symbol", "field_ref": "object.payload.symbol"},
             {"key": "status", "field_ref": "object.status"},
         ],
-        "group_by": ["object.status"],
+        "group_by": ["object.status", "object.object_id"],
         "json_shape": "grouped",
     }
 
     grouped = await _invoke(
         _tool_by_name(tools, "finalize_and_save"),
-        {"plan_json": json.dumps(grouped_plan), "filename_hint": "gene-grouped"},
+        {"plan_json": json.dumps(grouped_plan), "filename_hint": "gene-grouped",
+         "requested_identifier_refs": ["object.object_id"]},
     )
     assert grouped["status"] == "ok"
     assert saved[0].json_data is not None
-    assert {
-        tuple(group["group"].items())[0]
-        for group in saved[0].json_data
-    } == {
-        ("object.status", "validated"),
-        ("object.status", "needs_review"),
-    }
+    assert {group["group"]["object.object_id"] for group in saved[0].json_data} == {"gene-1", "gene-2", "gene-3"}
+    assert {group["group"]["object.status"] for group in saved[0].json_data} == {"validated", "needs_review"}
 
     bundle_plan = {
         "format": "json",
@@ -1534,7 +1537,7 @@ async def test_finalizer_refuses_unreviewed_canonical_source_without_saving():
     tools = build_output_formatter_tools(bundle=_bundle(), output_format="csv",
         formatter_agent_id="csv_formatter", save_projected_output=forbidden_save)
     result = await _invoke(_tool_by_name(tools, "finalize_and_save"),
-                           {"plan_json": "", "filename_hint": "pending"})
+                           {"plan_json": "", "filename_hint": "pending", "requested_identifier_refs": []})
     assert result["status"] == "invalid"
     assert "explicit review" in json.dumps(result)
 
@@ -1558,7 +1561,7 @@ async def test_all_retired_source_saves_an_explicit_empty_file(monkeypatch):
                                          save_projected_output=save)
     result = await _invoke(_tool_by_name(tools, "finalize_and_save"), {"plan_json": json.dumps({
         "format": "csv", "row_source": "object", "source_keys": ["source"],
-        "columns": [{"key": "name", "header": "Name", "field_ref": "object.name"}]}), "filename_hint": "empty"})
+        "columns": [{"key": "name", "header": "Name", "field_ref": "object.name"}]}), "filename_hint": "empty", "requested_identifier_refs": []})
     assert result["status"] == "ok"
     assert result["projection_summary"]["empty_reason"] == "all_records_retired"
     assert len(saved) == 1 and saved[0].rows == []
@@ -1637,7 +1640,7 @@ async def test_all_retired_evidence_preview_and_finalize_agree(monkeypatch):
 
     result = await _invoke(
         _tool_by_name(tools, "finalize_and_save"),
-        {"plan_json": plan_json, "filename_hint": "empty-evidence"},
+        {"plan_json": plan_json, "filename_hint": "empty-evidence", "requested_identifier_refs": []},
     )
     assert result["status"] == "ok"
     assert result["projection_summary"]["empty_reason"] == "all_records_retired"
@@ -1679,7 +1682,7 @@ async def test_evidence_requirement_defaults_repairs_and_rendered_files(output_f
         assert result["status"] == "invalid"
         assert "object.supporting_evidence" in json.dumps(result)
     assert not saved
-    result = await _invoke(_tool_by_name(tools, "finalize_and_save"), {})
+    result = await _invoke(_tool_by_name(tools, "finalize_and_save"), {"requested_identifier_refs": []})
     assert result["status"] == "ok", result
     assert len(saved) == 1
     import csv
@@ -1734,3 +1737,85 @@ async def test_evidence_policy_preserves_fixed_layout_and_disabled_requirement(l
     result = await _invoke(_tool_by_name(tools, "validate_output_projection"), {"plan_json": json.dumps(plan)})
     assert result["status"] == "ok"
     assert len(result["plan"]["columns"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["FB:FBgn0259685", None], ids=["available", "unavailable"])
+async def test_requested_identifier_in_reviewed_json_export(identifier, tmp_path, published_formatter_sources):
+    from hashlib import sha256
+    from pathlib import Path
+
+    from src.lib.flows.output_projection import FlowOutputProjectionPlan, apply_projection_plan
+    from src.lib.openai_agents.tools.file_output_tools import _projection_content_for_file_type
+
+    fixture = Path(__file__).parents[4] / "fixtures/flows/requested_gene_id_projection.json"
+    trace = json.loads(fixture.read_text())
+    original_row, = trace["actual_output"]
+    evidence_id, = original_row["evidence_record_ids"]
+    evidence = {
+        "evidence_record_id": evidence_id,
+        "verified_quote": original_row["quote"],
+        "page": original_row["page"],
+        "subsection": original_row["subsection"],
+    }
+    step = _completed_gene_step()
+    step["candidate"].candidate_count = 1
+    step["candidate"].payload_json.update(
+        extracted_objects=[{
+            "object_type": "gene_mention_evidence",
+            "object_id": "reviewed-crb",
+            "payload": {
+                "gene_symbol": original_row["gene"],
+                "primary_external_id": identifier,
+                "resolution_state": "resolved",
+                "lookup_outcome": "matched",
+                "species": original_row["organism"],
+                **evidence,
+            },
+            "evidence_record_ids": [evidence_id],
+        }],
+        metadata={"evidence_records": [evidence]},
+    )
+    bundle = build_flow_output_artifact_bundle(completed_steps=[step], flow_name="Reviewed export", output_format="json")
+    output_path = tmp_path / "batch_extraction_smoke_result.json"
+
+    async def save(fmt, projection, filename_hint, formatter_agent_id):
+        content = _projection_content_for_file_type(output_format=fmt, projection=projection)
+        output_path.write_bytes(content.encode())
+        return {"file_id": "reviewed-export"}
+
+    plan = trace["chosen_plan"]
+    tools = build_output_formatter_tools(
+        bundle=bundle,
+        output_format="json",
+        formatter_agent_id="formatter",
+        save_projected_output=save,
+        configured_plan={**plan, "selection_mode": "guided", "columns": [plan["columns"][0], plan["columns"][2]]},
+    )
+    id_ref = trace["omitted_requested_field"]
+    catalog = await _invoke(_tool_by_name(tools, "inspect_output_artifacts"), {"catalog_query": id_ref})
+    field, = catalog["inventory"]["field_catalog"]["entries"]
+    assert (field["ref"], field["label"], field["non_empty_count"]) == (id_ref, "Gene ID", int(identifier is not None))
+    assert bundle.rows_for_source("object")[0][id_ref] == identifier
+
+    plan_arg = {"plan_json": json.dumps(plan)}
+    validation = await _invoke(_tool_by_name(tools, "validate_output_projection"), plan_arg)
+    assert validation["status"] == "ok", validation
+    historical = apply_projection_plan(bundle, FlowOutputProjectionPlan.model_validate(plan))
+    original_file = _projection_content_for_file_type(output_format="json", projection=historical)
+    assert sha256(original_file.encode()).hexdigest() == trace["output_sha256"]
+
+    finalize = _tool_by_name(tools, "finalize_and_save")
+    unchecked = await _invoke(finalize, plan_arg)
+    assert unchecked["status"] == "invalid", unchecked
+    assert "requested_identifier_refs" in str(unchecked["errors"])
+    requested = [id_ref, "object.evidence_record_ids"]
+    omitted = await _invoke(finalize, {**plan_arg, "requested_identifier_refs": requested})
+    assert omitted["status"] == "invalid"
+    assert id_ref in str(omitted["errors"])
+    assert not output_path.exists()
+
+    plan["columns"].append({"key": "gene_id", "field_ref": id_ref})
+    result = await _invoke(finalize, {"plan_json": json.dumps(plan), "requested_identifier_refs": requested})
+    assert result["status"] == "ok", result
+    assert json.loads(output_path.read_bytes()) == [{**original_row, "gene_id": identifier or ""}]

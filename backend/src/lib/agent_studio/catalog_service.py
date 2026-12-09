@@ -412,6 +412,15 @@ _OUTPUT_FORMATTER_TOOL_CATALOG: Dict[str, Dict[str, Any]] = {
                 "required": False,
                 "description": "Clean base filename hint without extension or timestamp.",
             },
+            {
+                "name": "requested_identifier_refs",
+                "type": "array",
+                "required": False,
+                "description": (
+                    "Catalog field refs for identifiers the curator explicitly asks to retain. "
+                    "Required for guided files, with [] for none. Fixed layouts may omit this argument."
+                ),
+            },
         ],
     },
     "finalize_chat_output": {
