@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 import httpx
 import openpyxl
 import pytest
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from sqlalchemy.exc import SQLAlchemyError
@@ -1405,7 +1405,7 @@ def test_spool_cleanup_reports_one_redacted_warning(monkeypatch, tmp_path) -> No
     error = PermissionError(errno.EACCES, "private storage diagnostic", str(spool))
     monkeypatch.setattr(Path, "unlink", Mock(side_effect=error))
     with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
-        upload_mod._safe_unlink(spool)
+        upload_mod._safe_unlink(spool, operation=upload_mod._LOCAL_SPOOL_CLEANUP)
 
     (event,) = events
     assert event["level"] == "warning"
@@ -1418,11 +1418,65 @@ def test_spool_cleanup_reports_one_redacted_warning(monkeypatch, tmp_path) -> No
         assert private not in repr(event)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["spool_write", "schedule"])
+async def test_provider_spool_cleanup(monkeypatch, tmp_path, failure_stage) -> None:
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
+
+    document_id = uuid4()
+    job = _fake_job(document_id)
+    _patch_provider_env(monkeypatch)
+    monkeypatch.setattr(upload_mod, "_start_manual_supplement_job", Mock(return_value=job))
+    monkeypatch.setattr(upload_mod, "_spool_directory", lambda: tmp_path)
+    monkeypatch.setattr(upload_mod.pdf_job_service, "update_progress", Mock(return_value=job))
+    mark_failed = Mock()
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_failed", mark_failed)
+    original_error = OSError("private upload failure")
+    if failure_stage == "spool_write":
+        monkeypatch.setattr(upload_mod.os, "replace", Mock(side_effect=original_error))
+        spool = tmp_path / f".{job.job_id}.pdf.tmp"
+    else:
+        monkeypatch.setattr(upload_mod, "add_observed_background_task", Mock(side_effect=original_error))
+        spool = tmp_path / f"{job.job_id}.pdf"
+
+    unlink = Path.unlink
+
+    def deny_spool_unlink(path):
+        if path == spool:
+            raise PermissionError(errno.EACCES, "private storage diagnostic", str(path))
+        unlink(path)
+
+    monkeypatch.setattr(Path, "unlink", deny_spool_unlink)
+    with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
+        with pytest.raises(OSError) as raised:
+            await upload_mod.upload_manual_supplement(
+                document_id=document_id, owner_user_id=7, owner_subject="user-sub-7",
+                file=UploadFile(io.BytesIO(_make_pdf_bytes()), filename="private.pdf"),
+                save_to_provider=True, group_id="ORG_A",
+                context=DocumentSourceRequestContext(
+                    ("org-a",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt",
+                ),
+                background_tasks=BackgroundTasks(), provider_factory=_FakeUploadProvider,
+                preloaded_snapshot=_snapshot(),
+            )
+
+    assert raised.value is original_error
+    mark_failed.assert_called_once()
+    assert mark_failed.call_args.kwargs["metadata"]["error_code"] == "provider_upload_aborted"
+    (event,) = events
+    assert event["level"] == "warning"
+    assert event["tags"]["operation"] == "manual_provider_supplement_spool_cleanup_failed"
+    assert event["fingerprint"] == ["manual_provider_supplement_spool_cleanup_failed"]
+    assert "request" not in event
+    for private in (str(tmp_path), spool.name, "private.pdf", "private storage diagnostic", str(original_error)):
+        assert private not in repr(event)
+
+
 def test_spool_cleanup_of_missing_file_is_quiet(monkeypatch, tmp_path) -> None:
     from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
 
     with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
-        upload_mod._safe_unlink(tmp_path / "absent.pdf")
+        upload_mod._safe_unlink(tmp_path / "absent.pdf", operation=upload_mod._LOCAL_SPOOL_CLEANUP)
 
     assert not events
 
