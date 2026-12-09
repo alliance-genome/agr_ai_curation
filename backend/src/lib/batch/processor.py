@@ -523,32 +523,6 @@ def _require_running_batch(
             raise _BatchLeaseExpired(f"Batch {batch.id} worker lease expired")
 
 
-def _log_monitor_check_error(
-    exc: Exception,
-    *,
-    message_prefix: str,
-    batch_id: UUID,
-    retrying: bool = False,
-) -> None:
-    """Log monitor DB/runtime errors without exposing raw SQLAlchemy SQL or parameters."""
-    db_error = _find_sqlalchemy_error(exc)
-    if db_error is not None or retrying:
-        logger.warning(
-            "%s (%s); renewal will retry on the next interval: batch_id=%s",
-            message_prefix,
-            type(db_error if db_error is not None else exc).__name__,
-            batch_id,
-            extra={"sentry_skip_event": True},
-        )
-        return
-    logger.warning(
-        "%s; renewal will retry on the next interval: batch_id=%s",
-        message_prefix,
-        batch_id,
-        exc_info=True,
-    )
-
-
 @contextmanager
 def _maintain_batch_lease(
     batch_id: UUID,
@@ -662,11 +636,13 @@ def _maintain_batch_lease(
                         next_heartbeat = tick_started + heartbeat_seconds
                         _arm_deadline_timer(current_deadline)
             except Exception as exc:
-                _log_monitor_check_error(
-                    exc,
-                    message_prefix="Batch lease/cancel monitor check failed",
-                    batch_id=batch_id,
-                    retrying=True,
+                db_error = _find_sqlalchemy_error(exc)
+                logger.warning(
+                    "Batch lease/cancel monitor check failed (%s); renewal will retry "
+                    "on the next interval: batch_id=%s",
+                    type(db_error if db_error is not None else exc).__name__,
+                    batch_id,
+                    extra={"sentry_skip_event": True},
                 )
                 if time.monotonic() >= current_deadline:
                     _on_deadline_expired()
@@ -829,11 +805,24 @@ def _release_batch_lease_on_shutdown(batch_id: UUID, lease_owner: UUID) -> None:
                     batch_id,
                 )
     except Exception as exc:
-        _log_monitor_check_error(
-            exc,
-            message_prefix="Failed to release batch lease on shutdown",
-            batch_id=batch_id,
+        logger.warning(
+            "Failed to release batch lease on shutdown (%s); lease retained until expiry: batch_id=%s",
+            type(exc).__name__,
+            batch_id,
+            extra={"sentry_skip_event": True},
         )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Failed to release batch lease on shutdown"),
+                component="batch",
+                operation="release_batch_lease_on_shutdown",
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report shutdown lease release failure to Sentry",
+                extra={"sentry_skip_event": True},
+            )
 
 
 def process_batch_task(

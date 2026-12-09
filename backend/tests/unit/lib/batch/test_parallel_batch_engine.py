@@ -738,6 +738,55 @@ def test_shutdown_stops_and_joins_active_batch_and_blocks_pool_respawn(
     assert processor._BATCH_PAPER_POOL is None
 
 
+@pytest.mark.parametrize("capture_raises", [False, True], ids=["reported", "reporting-failed"])
+def test_shutdown_lease_release_failure(
+    in_memory_batch_env, monkeypatch, runtime_capture, caplog, capture_raises,
+):
+    from sqlalchemy.exc import OperationalError
+
+    secret = "private-shutdown-sql-parameter"
+    db_error = OperationalError("UPDATE private_table", {"value": secret}, RuntimeError(secret))
+    monkeypatch.setattr(BatchService, "release_batch_lease_for_recovery", Mock(side_effect=db_error))
+    if capture_raises:
+        runtime_capture.side_effect = RuntimeError("private-reporter-error")
+
+    processor._release_batch_lease_on_shutdown(uuid4(), uuid4())
+
+    runtime_capture.assert_called_once()
+    (error,) = runtime_capture.call_args.args
+    assert str(error) == "Failed to release batch lease on shutdown"
+    assert error.__traceback__ is not None
+    assert error.__cause__ is error.__context__ is None
+    assert runtime_capture.call_args.kwargs == {
+        "component": "batch",
+        "operation": "release_batch_lease_on_shutdown",
+        "include_request": False,
+    }
+    warnings = [
+        r for r in caplog.records if r.name == processor.__name__ and r.levelno >= logging.WARNING
+    ]
+    assert len(warnings) == 1 + int(capture_raises)
+    assert "lease retained until expiry" in warnings[0].getMessage()
+    assert all(getattr(r, "sentry_skip_event", False) and not r.exc_info for r in warnings)
+    for sensitive in (secret, "private_table", "private-reporter-error"):
+        assert sensitive not in caplog.text
+
+
+def test_shutdown_lease_release_after_ownership_transfer_is_quiet(
+    in_memory_batch_env, runtime_capture, caplog,
+):
+    batch = in_memory_batch_env.store.add_batch()
+    batch.status = BatchStatus.RUNNING
+    batch.lease_owner = uuid4()
+    caplog.set_level(logging.INFO, logger=processor.__name__)
+
+    processor._release_batch_lease_on_shutdown(batch.id, uuid4())
+
+    runtime_capture.assert_not_called()
+    assert not [r for r in caplog.records if r.name == processor.__name__]
+    assert in_memory_batch_env.released_leases == []
+
+
 def test_independent_lease_deadline_timer_fences_papers_while_heartbeat_blocks(
     in_memory_batch_env,
     monkeypatch,
