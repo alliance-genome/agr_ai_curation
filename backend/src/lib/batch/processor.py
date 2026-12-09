@@ -691,7 +691,8 @@ def _validate_file_ownership(file_id: str, expected_curator_id: str) -> bool:
             if not file_record:
                 logger.warning(
                     "File %s not found in database during ownership check",
-                    file_id
+                    file_id,
+                    extra={"sentry_skip_event": True},
                 )
                 return False
 
@@ -699,16 +700,34 @@ def _validate_file_ownership(file_id: str, expected_curator_id: str) -> bool:
                 logger.warning(
                     "File ownership mismatch: file %s owned by %s, expected %s "
                     "(possible race condition or event routing bug)",
-                    file_id, file_record.curator_id, expected_curator_id
+                    file_id, file_record.curator_id, expected_curator_id,
+                    extra={"sentry_skip_event": True},
                 )
                 return False
 
             return True
         finally:
             db.close()
-    except Exception as e:
-        logger.error("Error validating file ownership: %s", e)
-        # Fail closed - do not trust file ownership when validation cannot run.
+    except Exception as exc:
+        error_type = type(exc).__name__
+        logger.error(
+            "Failed to verify batch file ownership (%s)",
+            error_type,
+            extra={"sentry_skip_event": True},
+        )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Failed to verify batch file ownership"),
+                component="batch",
+                operation="validate_file_ownership",
+                tags={"failure_type": error_type},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report batch file ownership check failure to Sentry",
+                extra={"sentry_skip_event": True},
+            )
         return False
 
 
