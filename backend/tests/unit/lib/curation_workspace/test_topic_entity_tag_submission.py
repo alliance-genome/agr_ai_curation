@@ -924,6 +924,13 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
         }
     ]
     assert SECRET_TOKEN not in blocked_preview.model_dump_json()
+    summary = blocked_preview.confirmation_summary
+    assert summary is not None
+    assert summary.ready_context is None
+    assert [[(field.label, field.value) for field in group.fields] for group in summary.groups] == [
+        [("Reference CURIE", REFERENCE_CURIE)],
+        [("Topic", "ATP:0000041"), ("MOD", "WB"), ("Verdict", "Has data"), ("Note", "Curator confirmed expression.")],
+    ]
 
     in_corpus = True
     ready_preview = submission_module.submission_preview(
@@ -939,6 +946,9 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
     assert ready_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
     assert ready_preview.submission.validation_errors == []
     assert ready_preview.submission.submission_state["in_corpus"] is True
+    assert ready_preview.confirmation_summary is not None
+    assert ready_preview.confirmation_summary.ready_context == "In corpus"
+    assert ready_preview.confirmation_summary.groups == summary.groups
     assert SECRET_TOKEN not in ready_preview.model_dump_json()
 
 

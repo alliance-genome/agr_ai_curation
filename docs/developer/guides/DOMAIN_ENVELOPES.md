@@ -353,6 +353,14 @@ Export and direct submission payloads include:
 - expected envelope revisions,
 - adapter-selected target details.
 
+For a custom direct-submit confirmation, the payload builder can implement
+`build_confirmation_summary(*, payload, submission_state)`. The preview service
+calls it after preflight when the request includes the payload. Return a
+`SubmissionConfirmationSummary` with ordered groups of label/value fields and
+optional ready-state context, or return `None` for the generic readiness view.
+The service returns this metadata in the preview response's `confirmation_summary`
+field. Readiness and blockers continue to determine whether submission is enabled.
+
 Submission results append `submitted` history rows with target result history,
 external references, warnings, validation errors, and submission state.
 

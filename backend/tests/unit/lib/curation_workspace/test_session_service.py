@@ -22,7 +22,12 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from src.lib.curation_adapters.reference import REFERENCE_ADAPTER_KEY
-from src.lib.curation_workspace.export_adapters import DEFAULT_JSON_BUNDLE_TARGET_KEY
+from src.lib.curation_workspace.export_adapters import (
+    DEFAULT_JSON_BUNDLE_TARGET_KEY,
+    ExportAdapterRegistry,
+    ExportBundleArtifact,
+    JsonBundleExportAdapter,
+)
 from src.lib.curation_workspace import session_queries as query_module
 from src.lib.curation_workspace import session_serializers as serializer_module
 from src.lib.curation_workspace.submission_adapters import (
@@ -2525,6 +2530,18 @@ def test_direct_submission_preview_defaults_when_one_transport_target_is_configu
         def target_keys(self):
             return (DEFAULT_JSON_BUNDLE_TARGET_KEY,)
 
+    overlapping_payload = {"tags": ["reviewed"], "reference_curie": "catalog-1"}
+
+    class CatalogExportAdapter(JsonBundleExportAdapter):
+        def build_export_bundle(self, *, mode, target_key, export_context):
+            return ExportBundleArtifact(payload_json=overlapping_payload)
+
+    catalog_adapter = CatalogExportAdapter(adapter_key=REFERENCE_ADAPTER_KEY)
+    monkeypatch.setattr(
+        submission_module,
+        "_export_adapter_registry",
+        lambda: ExportAdapterRegistry((catalog_adapter,)),
+    )
     monkeypatch.setattr(
         submission_module,
         "_submission_adapter_registry",
@@ -2546,6 +2563,9 @@ def test_direct_submission_preview_defaults_when_one_transport_target_is_configu
     assert response.submission.payload.mode == SubmissionMode.DIRECT_SUBMIT
     assert response.submission.payload.target_key == DEFAULT_JSON_BUNDLE_TARGET_KEY
     assert response.submission.payload.candidate_ids == [seeded["first_candidate_id"]]
+
+    assert response.submission.payload.payload_json == overlapping_payload
+    assert response.confirmation_summary is None
 
 
 def test_direct_submission_preview_requires_target_when_multiple_transports_are_configured(
@@ -4587,7 +4607,6 @@ def test_build_submission_execute_payload_sanitizes_adapter_errors(caplog, monke
             target_key="target-1",
             ready_candidates=[],
             session_validation=None,
-            adapter_key=REFERENCE_ADAPTER_KEY,
         )
 
     assert exc.value.status_code == 400

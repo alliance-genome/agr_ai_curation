@@ -17,7 +17,11 @@ from sqlalchemy.orm import Session
 from src.lib.http_errors import raise_sanitized_http_exception
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.openai_agents.config import get_submission_attempt_retention_days
-from src.lib.curation_workspace.export_adapters import build_default_export_adapter_registry
+from src.lib.curation_workspace.export_adapters import (
+    DeterministicExportAdapter,
+    build_default_export_adapter_registry,
+)
+from src.lib.curation_workspace.export_adapters.base import SubmissionConfirmationProvider
 from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
 from src.lib.curation_workspace.extraction_results import (
     canonical_extraction_payload_hash,
@@ -1818,17 +1822,19 @@ def _supported_object_states_for_target(target_key: str) -> Sequence[DefinitionS
     return getattr(transport_adapter, "supported_object_states", (DefinitionState.STABLE,))
 
 
-def _export_adapter_supports_direct_submit(adapter_key: str, target_key: str) -> bool:
+def _direct_submit_export_adapter(adapter_key: str, target_key: str) -> DeterministicExportAdapter | None:
     export_adapter = _export_adapter_registry().get(adapter_key)
     if export_adapter is None:
-        return False
+        return None
     modes = getattr(export_adapter, "supported_submission_modes", ())
     targets = getattr(export_adapter, "supported_target_keys", ())
-    return (
+    if (
         SubmissionMode.DIRECT_SUBMIT in modes
         and (not targets or target_key in targets)
         and callable(getattr(export_adapter, "build_submission_payload", None))
-    )
+    ):
+        return export_adapter
+    return None
 
 
 def _effective_submission_auth_context(
@@ -2013,11 +2019,12 @@ def _build_submission_execute_payload(
     target_key: str,
     ready_candidates: Sequence[CurationCandidate],
     session_validation: CurationValidationSnapshotSchema | None,
-    adapter_key: str | None = None,
+    export_adapter: SubmissionDomainAdapter | None = None,
     domain_context: _DomainEnvelopeSubmissionContext | None = None,
     readiness: Sequence[CurationCandidateSubmissionReadiness] = (),
 ) -> SubmissionPayloadContract:
-    export_adapter = _resolve_export_adapter(adapter_key or session_row.adapter_key)
+    if export_adapter is None:
+        export_adapter = _resolve_export_adapter(session_row.adapter_key)
     payload_context = _export_submission_payload_context(
         db=db,
         session_row=session_row,
@@ -2765,7 +2772,9 @@ def submission_preview(
 
     complete_download = bool(ready_candidates) and len(ready_candidates) == len(readiness)
     transport_readiness: SubmissionReadinessResult | None = None
+    confirmation_summary = None
     if request.mode == SubmissionMode.DIRECT_SUBMIT:
+        export_adapter = _direct_submit_export_adapter(session_row.adapter_key, target_key)
         transport_adapter = _optional_submission_transport_adapter(target_key)
         should_build_direct_payload = request.include_payload or (
             transport_adapter is not None and hasattr(transport_adapter, "check_readiness")
@@ -2775,6 +2784,7 @@ def submission_preview(
                 _build_submission_execute_payload(
                     db=db,
                     session_row=session_row,
+                    export_adapter=export_adapter,
                     mode=request.mode,
                     target_key=target_key,
                     ready_candidates=ready_candidates,
@@ -2782,7 +2792,7 @@ def submission_preview(
                     domain_context=domain_context,
                     readiness=readiness,
                 )
-                if _export_adapter_supports_direct_submit(session_row.adapter_key, target_key)
+                if export_adapter is not None
                 else _build_submission_preview_payload(
                     db=db,
                     session_row=session_row,
@@ -2811,6 +2821,12 @@ def submission_preview(
                 auth_context=effective_auth_context,
             )
         payload = direct_payload if request.include_payload else None
+        preview_adapter = export_adapter if export_adapter is not None else submission_adapter
+        if payload is not None and isinstance(preview_adapter, SubmissionConfirmationProvider):
+            confirmation_summary = preview_adapter.build_confirmation_summary(
+                payload=payload,
+                submission_state=transport_readiness.submission_state if transport_readiness else {},
+            )
     else:
         payload = (
             (
@@ -2854,6 +2870,7 @@ def submission_preview(
         preview_status = CurationSubmissionStatus.PREVIEW_READY
 
     return CurationSubmissionPreviewResponse(
+        confirmation_summary=confirmation_summary,
         submission=CurationSubmissionRecord(
             submission_id=str(uuid4()),
             session_id=str(session_row.id),
@@ -3131,7 +3148,7 @@ def retry_submission(
     payload = _build_submission_execute_payload(
         db=db,
         session_row=session_row,
-        adapter_key=original_submission.adapter_key,
+        export_adapter=_resolve_export_adapter(original_submission.adapter_key),
         mode=original_submission.mode,
         target_key=original_submission.target_key,
         ready_candidates=ready_candidates,

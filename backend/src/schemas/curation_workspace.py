@@ -2788,12 +2788,31 @@ class CurationSubmissionPreviewRequest(CurationWorkspaceBaseModel):
     )
 
 
+class SubmissionConfirmationField(CurationWorkspaceBaseModel):
+    label: str
+    value: str
+    appearance: Literal["text", "identifier", "warning", "success"] = "text"
+
+
+class SubmissionConfirmationGroup(CurationWorkspaceBaseModel):
+    heading: str | None = None
+    fields: list[SubmissionConfirmationField] = Field(min_length=1)
+
+
+class SubmissionConfirmationSummary(CurationWorkspaceBaseModel):
+    """Display-only fields supplied by the adapter after direct-submit preflight."""
+
+    groups: list[SubmissionConfirmationGroup] = Field(min_length=1)
+    ready_context: str | None = Field(default=None, description="Context shown alongside ready status")
+
+
 class CurationSubmissionPreviewResponse(CurationWorkspaceBaseModel):
     """Response contract for submission preview and export payload generation."""
 
     submission: CurationSubmissionRecord = Field(
         description="Preview or export submission record",
     )
+    confirmation_summary: SubmissionConfirmationSummary | None = None
     session_validation: Optional[CurationValidationSnapshot] = Field(
         default=None,
         description="Validation snapshot evaluated before preview generation",
@@ -3159,6 +3178,9 @@ __all__ = [
     "CurationSubmissionHistoryResponse",
     "CurationSubmissionPreviewRequest",
     "CurationSubmissionPreviewResponse",
+    "SubmissionConfirmationField",
+    "SubmissionConfirmationGroup",
+    "SubmissionConfirmationSummary",
     "CurationSubmissionRecord",
     "CurationSubmissionRetryRequest",
     "CurationSubmissionRetryResponse",

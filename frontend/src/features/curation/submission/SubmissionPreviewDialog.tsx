@@ -44,6 +44,7 @@ import type {
   CurationSubmissionPreviewResponse,
   CurationSubmissionReadinessBlocker,
   CurationSubmissionRecord,
+  SubmissionConfirmationSummary,
   SubmissionMode,
 } from '@/features/curation/types'
 
@@ -90,19 +91,6 @@ interface SubmissionPreviewDialogProps {
   destinationLabel?: string | null
 }
 
-interface DirectSubmitTopicTagItem {
-  topic: string | null
-  modAbbreviation: string | null
-  negated: boolean | null
-  note: string | null
-}
-
-interface DirectSubmitTopicTagSummary {
-  referenceCurie: string | null
-  tags: DirectSubmitTopicTagItem[]
-  inCorpus: boolean | null
-}
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -113,47 +101,6 @@ function optionalTrimmedString(value: unknown): string | null {
   }
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : null
-}
-
-function extractDirectSubmitTopicTagSummary(
-  response: CurationSubmissionPreviewResponse | null,
-  session: CurationReviewSession,
-): DirectSubmitTopicTagSummary | null {
-  const submission = response?.submission
-  const payloadJson = submission?.payload?.payload_json
-  if (!submission || !isPlainRecord(payloadJson)) {
-    return null
-  }
-
-  const rawTags = payloadJson.tags
-  const isTopicTagPayload =
-    Array.isArray(rawTags) && 'reference_curie' in payloadJson
-  if (!isTopicTagPayload) {
-    return null
-  }
-
-  const referenceCurie =
-    optionalTrimmedString(payloadJson.reference_curie)
-    ?? optionalTrimmedString(submission.submission_state?.reference_curie)
-    ?? optionalTrimmedString(session.document.reference_curie)
-
-  const tags: DirectSubmitTopicTagItem[] = rawTags
-    .filter(isPlainRecord)
-    .map((item) => ({
-      topic: optionalTrimmedString(item.topic),
-      modAbbreviation: optionalTrimmedString(item.mod_abbreviation),
-      negated: typeof item.negated === 'boolean' ? item.negated : null,
-      note: optionalTrimmedString(item.note),
-    }))
-
-  const rawInCorpus = submission.submission_state?.in_corpus
-  const inCorpus = typeof rawInCorpus === 'boolean' ? rawInCorpus : null
-
-  return {
-    referenceCurie,
-    tags,
-    inCorpus,
-  }
 }
 
 function countBlockingValidationIssues(
@@ -405,7 +352,7 @@ function DirectSubmitSummaryCard({
   readinessBlocked,
   destinationLabel,
 }: {
-  summary: DirectSubmitTopicTagSummary
+  summary: SubmissionConfirmationSummary
   preflightBlocked: boolean
   readinessBlocked: boolean
   destinationLabel?: string | null
@@ -413,8 +360,8 @@ function DirectSubmitSummaryCard({
   const isBlocked = preflightBlocked || readinessBlocked
   const statusText = isBlocked
     ? 'Blocked'
-    : summary.inCorpus === true
-      ? 'In corpus · Ready'
+    : summary.ready_context
+      ? `${summary.ready_context} · Ready`
       : 'Ready to submit'
 
   return (
@@ -478,93 +425,41 @@ function DirectSubmitSummaryCard({
             alignItems: 'baseline',
           }}
         >
-          <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-            Reference CURIE
-          </Typography>
-          <Typography
-            variant="body2"
-            sx={{
-              fontFamily: summary.referenceCurie
-                ? '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace'
-                : undefined,
-              color: summary.referenceCurie ? 'text.primary' : 'warning.main',
-              fontWeight: summary.referenceCurie ? 500 : 400,
-            }}
-          >
-            {summary.referenceCurie ?? 'Not linked'}
-          </Typography>
-
-          {summary.tags.map((tag, index) => (
-            <Box key={`${tag.topic ?? 'tag'}-${tag.modAbbreviation ?? index}-${index}`} sx={{ display: 'contents' }}>
-              {summary.tags.length > 1 ? (
+          {summary.groups.map((group, groupIndex) => (
+            <Box key={groupIndex} sx={{ display: 'contents' }}>
+              {group.heading && (
                 <>
                   <Divider sx={{ gridColumn: '1 / -1', my: 0.5 }} />
                   <Typography
                     variant="caption"
                     sx={{ gridColumn: '1 / -1', color: 'text.secondary', fontWeight: 600 }}
                   >
-                    Tag {index + 1}
+                    {group.heading}
                   </Typography>
                 </>
-              ) : null}
-
-              <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-                Topic
-              </Typography>
-              <Typography
-                variant="body2"
-                sx={{
-                  fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-                  fontWeight: 500,
-                }}
-              >
-                {tag.topic ?? '—'}
-              </Typography>
-
-              <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-                MOD
-              </Typography>
-              <Typography
-                variant="body2"
-                sx={{
-                  fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-                  fontWeight: 500,
-                }}
-              >
-                {tag.modAbbreviation ?? '—'}
-              </Typography>
-
-              <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-                Verdict
-              </Typography>
-              <Typography
-                variant="body2"
-                sx={{
-                  fontWeight: 500,
-                  color: tag.negated === true
-                    ? 'warning.main'
-                    : tag.negated === false
-                      ? 'success.main'
-                      : 'text.secondary',
-                }}
-              >
-                {tag.negated === true
-                  ? 'No data (negated)'
-                  : tag.negated === false
-                    ? 'Has data'
-                    : '—'}
-              </Typography>
-
-              {tag.note ? (
-                <>
+              )}
+              {group.fields.map((field, fieldIndex) => (
+                <Box key={fieldIndex} sx={{ display: 'contents' }}>
                   <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 500 }}>
-                    Note
+                    {field.label}
                   </Typography>
-                  <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                    {tag.note}
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      fontFamily: field.appearance === 'identifier'
+                        ? '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace'
+                        : undefined,
+                      color: field.appearance === 'warning' || field.appearance === 'success'
+                        ? `${field.appearance}.main`
+                        : 'text.primary',
+                      whiteSpace: 'pre-wrap',
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    {field.value}
                   </Typography>
-                </>
-              ) : null}
+                </Box>
+              ))}
             </Box>
           ))}
         </Box>
@@ -835,10 +730,8 @@ export default function SubmissionPreviewDialog({
       ),
   )
 
-  const topicTagSummary = useMemo(
-    () => (mode === 'direct_submit' ? extractDirectSubmitTopicTagSummary(response, session) : null),
-    [mode, response, session],
-  )
+  // Payload keys can overlap across adapters. Only explicit metadata selects the confirmation view.
+  const confirmationSummary = mode === 'direct_submit' ? response?.confirmation_summary : null
 
   const canDownload = Boolean(
     mode === 'export'
@@ -975,15 +868,14 @@ export default function SubmissionPreviewDialog({
     : 'Submission preview'
 
   const showObjectReadinessCard =
-    mode !== 'direct_submit'
-    || !topicTagSummary
+    !confirmationSummary
     || blockedCount > 0
     || !hasReadinessData
     || (loading && !response)
 
   const showSessionValidationBanner = Boolean(
     validationSummary
-      && (mode !== 'direct_submit' || !topicTagSummary || blockingValidationIssues > 0),
+      && (!confirmationSummary || blockingValidationIssues > 0),
   )
 
   return (
@@ -1121,16 +1013,16 @@ export default function SubmissionPreviewDialog({
             </Paper>
           ) : null}
 
-          {topicTagSummary && !loading ? (
+          {confirmationSummary && !loading ? (
             <DirectSubmitSummaryCard
               destinationLabel={destinationLabel}
               preflightBlocked={preflightBlocked}
               readinessBlocked={readinessBlocksAction}
-              summary={topicTagSummary}
+              summary={confirmationSummary}
             />
           ) : null}
 
-          {(!isFocusedDirectSubmit || (!topicTagSummary && !loading)) ? (
+          {(!isFocusedDirectSubmit || (!confirmationSummary && !loading)) ? (
             <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
               <Chip
                 color="success"
@@ -1207,11 +1099,10 @@ export default function SubmissionPreviewDialog({
             </Paper>
           ) : null}
 
-          {topicTagSummary && mode === 'direct_submit' ? (
+          {confirmationSummary ? (
             <Paper variant="outlined" sx={{ p: 1.5 }}>
               <ButtonBase
                 aria-expanded={showRawPayload}
-                data-testid="toggle-raw-payload-button"
                 onClick={() => setShowRawPayload((current) => !current)}
                 sx={{
                   width: '100%',
@@ -1225,7 +1116,7 @@ export default function SubmissionPreviewDialog({
                 }}
               >
                 <Typography variant="body2" sx={{ fontWeight: 500, color: 'text.secondary' }}>
-                  {showRawPayload ? 'Hide raw JSON payload' : 'Show raw JSON payload'}
+                  {showRawPayload ? 'Hide raw payload' : 'Show raw payload'}
                 </Typography>
                 {showRawPayload ? (
                   <ExpandLessRoundedIcon fontSize="small" sx={{ color: 'text.secondary' }} />
