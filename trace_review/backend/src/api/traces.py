@@ -29,6 +29,7 @@ from ..analyzers.extraction_timeline import (
 from .extraction_timeline_helpers import (
     build_evidence_revisions,
     build_extraction_timeline,
+    list_sibling_session_traces,
     load_extraction_timeline_context,
 )
 from ..utils.token_budget import create_lightweight_tool_call_summary
@@ -154,7 +155,7 @@ def _sibling_trace_ids(
     if not include_sibling_traces or not session_id:
         return [], None
     extractor = TraceExtractor(source=_effective_source(source))
-    session_listing = extractor.list_session_traces(session_id)
+    session_listing = list_sibling_session_traces(extractor, session_id, source=source)
     return [
         listed_trace["id"]
         for listed_trace in session_listing.get("traces", [])
