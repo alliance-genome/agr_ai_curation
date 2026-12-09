@@ -161,6 +161,8 @@ In the main chat, choose **Agent Studio** in a response's inline footer buttons 
 
 When available, AI Chat can inspect the linked run's prompts, tool activity, evidence, and validation timeline. Individual failed lookup attempts can precede a successful result, so ask about the final finding as well as the activity log.
 
+If a validator selected a database record without a visible search, ask “Which records did the validator receive, and why did it choose this one?” When background lookup is enabled, the system can fetch records while the extractor is still reading. The validator weighs those records against the paper and can leave the answer unresolved.
+
 Validation findings identify the affected record or field. Read unresolved or ambiguous results before export. A curator override or waiver is available only where the data type's policy allows it. A successful lookup does not, by itself, make a custom record ready for Alliance submission.
 
 Choose **Send feedback** in the AI Chat header for **AI-assisted** feedback or a **Manual** report. Include the expected behavior, the observed result, and any relevant group convention. For a main-chat extraction problem, the response's feedback action keeps the report linked to that interaction.

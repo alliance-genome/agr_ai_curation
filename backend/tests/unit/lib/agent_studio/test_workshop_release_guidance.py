@@ -106,6 +106,29 @@ def test_trace_workflow_points_fanout_runs_to_the_fanout_guide():
     assert "read studio guide topic `extraction_fanout`" in workflow["content"]
 
 
+@pytest.mark.parametrize("package", ["alliance", "core"])
+def test_prefetched_lookup_guidance_is_discoverable_for_each_package(package):
+    template = (ROOT / f"packages/{package}/config/agent_studio_system_prompt.md").read_text()
+    index = read_studio_guide(template=template, render_diagnostic_tools=str, query="missing lookup calls")
+    entry = next(item for item in index["topics"] if item["topic"] == "validator_inputs")
+    result = read_studio_guide(
+        template=template, render_diagnostic_tools=str, **entry["detail_call"]["arguments"],
+    )
+    assert result["complete"]
+    for anchor in ("VALIDATION_PREFETCH_ENABLED", "prefetched_lookups", "request_id", "lookup_ref",
+                   'get_trace_view(view_name="tool_calls", section="tool_calls")', 'source_kind="prefetch"'):
+        assert anchor in result["content"]
+
+
+def test_trace_workflow_points_to_lookup_provenance_and_provider_failure_fields():
+    workflow = _alliance_guide("trace_investigation")
+    assert "`validator_inputs`" in workflow
+    assert "`bounded_results_and_contracts`" in workflow
+    results = _alliance_guide("bounded_results_and_contracts")
+    for field in ("model_error", "provider_error_type", "provider_error_code", "http_status"):
+        assert field in results
+
+
 def test_fanout_guide_says_evidence_review_and_completion_are_skipped_by_instruction():
     template = (ROOT / "packages/alliance/config/agent_studio_system_prompt.md").read_text()
     guide = read_studio_guide(template=template, render_diagnostic_tools=str, topic="extraction_fanout")["content"]

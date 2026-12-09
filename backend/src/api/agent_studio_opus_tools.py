@@ -742,7 +742,11 @@ GET_TRACE_CONVERSATION_TOOL = {
 
 GET_TRACE_VIEW_TOOL = {
     "name": "get_trace_view",
-    "description": "Get a specific analysis view with token metadata. Use its collection inventory and continuations for omitted summary evidence.",
+    "description": (
+        "Get a specific analysis view with token metadata. Use its collection inventory and continuations "
+        "for omitted summary evidence. For compact validator decisions, the tool_calls view and tool_calls "
+        "section show the sources of lookup and record references, including prefetched lookups."
+    ),
     "input_schema": {
         "type": "object",
         "properties": {

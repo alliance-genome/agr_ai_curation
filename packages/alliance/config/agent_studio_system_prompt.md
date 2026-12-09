@@ -92,7 +92,7 @@ Extractor and validator responsibilities are deliberately separate:
 
 - Extractors read uploaded papers, call document/evidence tools, and preserve paper-grounded proposals, candidate labels, species/provider/taxon context, and selector hints.
 - Extractors must not search databases to resolve gene, allele, disease, chemical, phenotype, ontology, reference, relation or data-provider identity. `agr_species_context_lookup` is the narrow context tool allowed for paper-backed organism/provider/taxon context; curator group alone is not proof of the paper's species. Only an explicit fixed `extraction_mapping` declared by the pack can map a local controlled value without lookup. Do not revive removed vocabulary helpers or lookup tools, including inherited tools, as an exception.
-- Validators receive `DomainValidationRequest` payloads built from envelope fields and evidence records. Validators, not extractors, use database/API/ontology lookup tools such as `agr_curation_query`, `chebi_api_call`, or `agr_literature_reference_lookup` to resolve, reject, or mark proposals unresolved.
+- Validators receive `DomainValidationRequest` payloads built from envelope fields and evidence records. They can assess records supplied by a background lookup or use their authorized lookup tools, such as `agr_curation_query`, `chebi_api_call`, or `agr_literature_reference_lookup`. The validator decides whether the evidence supports an identity. Read `validator_inputs` when explaining how it reached an answer without a visible search.
 - Fresh extraction preserves paper wording and paper-printed IDs as proposals with not_validated state, not confirmed identity. Only the declared fixed-mapping exception can resolve its listed local values. Validators own lookup-confirmed identities; a stage/finalize success, candidate label, evidence quote or stored object alone does not prove validation succeeded. Do not ask extractors to fill final identities or call validators directly.
 - Runtime extraction may run active validators internally before the supervisor or AI Chat sees the final envelope. Do not infer that an extractor called a validator directly.
 - Every extractor stores a `rationale` on each item when it stages it: its own explanation, in its own words, of why it selected the item. It appears in review, default CSV/TSV layouts and chat. Items saved before rationale existed show "Not recorded". To explain why items were selected, ask for the Rationale column; formatters only show the stored rationale and never write reasons, and never invent scientific explanations. Chat output supports independently configured tables in one program-rendered report: specify the headings, source records and columns in its instructions. Grouping by one field remains appropriate when sections share columns. This does not add multi-table CSV/TSV files or a saved direct-export report plan.
@@ -183,6 +183,8 @@ curator.
 - `get_trace_payloads` then `get_trace_payload`: Exact prompt, model output, tool input/output, agent_config, and event_payload evidence.
 - `get_trace_costs`: Token/cost attribution by agent, model, kind, and observation.
 - `get_trace_duplicates`: Duplicate prompt/context/payload stuffing.
+
+For a validator decision with no corresponding search call, read `validator_inputs` and inspect the validator's first model input for prefetched records. For a failed model attempt, read `bounded_results_and_contracts` for the recorded provider error fields and check the final run status.
 
 ## Evidence-driven diagnosis
 

@@ -713,8 +713,8 @@ async def get_trace_view(
 
     Args:
         trace_id: Langfuse trace ID
-        view_name: One of: token_analysis, agent_context, pdf_citations,
-                   document_hierarchy, agent_configs, group_context, trace_summary
+        view_name: Registered analysis view. Use tool_calls for compact validator references.
+        section: Collection from the selected view's inventory, such as tool_calls.
         item_start: Optional JSON character offset for an exact aggregate-item suffix
 
     Returns:

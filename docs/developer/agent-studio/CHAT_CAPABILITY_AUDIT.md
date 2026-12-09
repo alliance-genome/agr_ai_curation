@@ -178,3 +178,8 @@ or notification bodies.
 - **Strict `search_traces` ISO 8601 timestamp validation:** TraceReview validates `from_timestamp` and `to_timestamp` strictly as ISO 8601 (`HTTP 400`), separating invalid timestamps from Langfuse `502`/`503` outages.
 - **Hidden built-in validator model (`gpt-6.1-terra`) and clone/template fallback:** Built-in validation and lookup agents run on `gpt-6.1-terra` (`curator_visible: false`, `medium` default and `high` for `experimental_condition_validation`); cloning or starting a Workshop draft from a built-in validator maps it to the curator-selectable default (`gpt-6.2-sol`) while preserving supported template reasoning, and explicit selection of `gpt-6.1-terra` on a custom agent is rejected.
 - **`inspect_saved_studio_resource` batch curation-handoff fields:** Surfaced `send_to_curation` on `recent_batches` and `batch` summaries and sanitized `curation_handoff` (`status`, `reason`, `error_code` extracted safely from `BatchDocument.review_details`) on per-paper `batch` rows so Studio can diagnose Batch → Review & Curate opt-in and skip/failure outcomes.
+
+## Release 0.14.1 updates
+
+- Studio can explain a compact validator's decision when the runtime supplied database records before its first turn. The `validator_inputs` topic directs it to the validator's exact generation input and to the annotated references in the `tool_calls` view of `get_trace_view`. The saved answer supplies the validator's judgment.
+- The shared results guide identifies the structured provider error fields available for a failed model attempt. The Alliance trace workflow directs Studio to that guide and to the final run status.
