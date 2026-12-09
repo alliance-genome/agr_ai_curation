@@ -4,8 +4,9 @@ import asyncio
 import logging
 from uuid import UUID
 
-from src.models.sql.database import SessionLocal
+from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.openai_agents.config import get_batch_recovery_max_concurrency
+from src.models.sql.database import SessionLocal
 
 from .processor import process_batch_task
 from .service import BatchService
@@ -26,9 +27,23 @@ def _finish_recovery_task(task: asyncio.Task[None]) -> None:
     _recovery_tasks.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         logger.error(
-            "Recovered batch worker failed",
-            exc_info=(type(error), error, error.__traceback__),
+            "Startup batch recovery worker failed (%s)",
+            type(error).__name__,
+            extra={"sentry_skip_event": True},
         )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Startup batch recovery worker failed"),
+                component="batch",
+                operation="startup_batch_recovery_worker",
+                context={"type": type(error).__name__},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report startup batch recovery worker failure to Sentry",
+                extra={"sentry_skip_event": True},
+            )
 
 
 def schedule_startup_batch_recovery() -> int:
