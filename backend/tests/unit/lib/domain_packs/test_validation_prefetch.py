@@ -317,12 +317,17 @@ def test_compact_runtime_seed_prefetched_lookup_enables_single_turn_assembly():
         )
 
 
-def test_non_cacheable_error_blocked_source_failed_and_all_transient_bulk_outcomes_are_skipped():
+def test_non_cacheable_error_blocked_source_failed_partial_attempts_and_all_transient_bulk_outcomes_are_skipped():
     calls: list[dict[str, Any]] = []
     runner = _fake_runner_factory(
         {
             "search_entity": {"status": "error", "lookup_status": "blocked", "message": "db down"},
-            "get_scope": {"status": "ok", "coverage": {"source_failed": True}, "data": []},
+            "get_scope": {
+                "status": "ok",
+                "lookup_status": "ok",
+                "data": [{"scope": "ORG_A"}],
+                "lookup_attempts": [{"stage": "taxon_b", "lookup_status": "transient"}],
+            },
             "search_entity_bulk": {
                 "status": "ok",
                 "data": {"items": [{"input": "A", "lookup_status": "transient"}, {"input": "B", "status": "detail_failure"}]},
@@ -358,7 +363,7 @@ def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_bounda
     r_scope = _req("r1", "scope_lookup", {"scope": "ORG_A"})
 
     def _deny_policy(_tool_ids):
-        raise RuntimeError("tool policy missing")
+        raise ValueError("Missing ToolPolicy for registered tool(s): fixture_lookup_tool")
 
     execute_prefetch_for_requests(
         [r_scope],
@@ -492,6 +497,8 @@ def test_attach_prefetched_lookups_does_not_duplicate_instructions_and_scopes_pa
     assert PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION in scoped_instruction
     assert "r1, r2" in scoped_instruction
     assert "r3" in scoped_instruction
+    assert "standard validation rules" in scoped_instruction
+    assert "still need to run" not in scoped_instruction
 
 
 def test_workspace_observer_fires_for_valid_candidates_and_skips_finalize_envelopes():
@@ -611,8 +618,18 @@ def test_drain_in_flight_cancels_queued_unstarted_futures_and_bounds_wait():
         coord.close()
 
 
-def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_open_registry():
-    # Build a workspace with generic_profile set and an unresolvable dict receipt.
+def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_open_registry(monkeypatch):
+    from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+
+    open_fallback_called = False
+
+    def _forbid_open_registry(*args, **kwargs):
+        nonlocal open_fallback_called
+        open_fallback_called = True
+        raise AssertionError("Closed profile must never fall back to open generic registry")
+
+    monkeypatch.setattr(DomainPackValidationRegistry, "from_domain_pack", classmethod(_forbid_open_registry))
+
     ws = ExtractionBuilderWorkspace(
         run_id="closed-profile-run",
         generic_profile=SimpleNamespace(profile_id="prof-1", require_candidate=lambda *a, **kw: None),
@@ -624,8 +641,6 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
         staged_fields={"domain_pack_id": "generic", "value": "Alpha"},
         status=CANDIDATE_STATUS_VALID,
     )
-
-    open_fallback_called = False
 
     class _FakePack:
         pack_id = "generic"
@@ -652,7 +667,6 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
             return _mat
 
         def get_domain_pack_by_id(self, pack_id):
-            nonlocal open_fallback_called
             return _FakePack()
 
     planned = _plan_requests_for_staged_candidates(
@@ -665,3 +679,125 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
     )
     assert planned == []
     assert open_fallback_called is False
+
+
+def test_discarding_one_owner_narrows_queued_bulk_call_to_surviving_live_input():
+    registry = _registry_with_fixture_planner()
+    planner = registry.get_validation_prefetch_planner(FIXTURE_PACKAGE_ID)
+    ws = ExtractionBuilderWorkspace(run_id="narrow-bulk-run")
+    coord = ValidationPrefetchCoordinator(
+        workspace=ws,
+        evidence_records_provider=lambda: [],
+        adapter_registry=registry,
+        tool_policy_checker=_allow_all_policies,
+        coalesce_ms=5000,
+    )
+    try:
+        coord.on_candidate_mutated("cand-a", 1)
+        coord.on_candidate_mutated("cand-b", 1)
+        items = [
+            PrefetchPlanItem(
+                "fixture_lookup_tool",
+                {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"},
+                "req-a",
+                FIXTURE_PACKAGE_ID,
+                bulk_family="entity_search",
+                bulk_group="ORG_A",
+                bulk_value="Alpha",
+                owner_revision=("cand-a", 1),
+            ),
+            PrefetchPlanItem(
+                "fixture_lookup_tool",
+                {"method": "search_entity", "symbol": "Beta", "scope": "ORG_A"},
+                "req-b",
+                FIXTURE_PACKAGE_ID,
+                bulk_family="entity_search",
+                bulk_group="ORG_A",
+                bulk_value="Beta",
+                owner_revision=("cand-b", 1),
+            ),
+        ]
+        # Attach source_items as planners do for bulk calls.
+        bulk_call = PrefetchCall(
+            "fixture_lookup_tool",
+            {"method": "search_entity_bulk", "symbols": ["Alpha", "Beta"], "scope": "ORG_A"},
+            FIXTURE_PACKAGE_ID,
+            is_bulk=True,
+            owner_revisions=frozenset({("cand-a", 1), ("cand-b", 1)}),
+            source_items=tuple(items),
+        )
+        # Discard cand-b before the queued bulk call runs.
+        coord.on_candidate_discarded("cand-b")
+        live_calls = coord._prepare_live_calls(bulk_call, registry=registry)
+        assert len(live_calls) == 1
+        assert live_calls[0].is_bulk is False
+        assert live_calls[0].arguments == {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"}
+    finally:
+        coord.close()
+
+
+def test_unexpected_materializer_and_policy_db_exceptions_report_sanitized_to_sentry(monkeypatch):
+    reported: list[dict[str, Any]] = []
+
+    def _fake_report(exc, *, component, operation, context=None, **kwargs):
+        reported.append(
+            {
+                "exc_message": str(exc),
+                "cause": exc.__cause__,
+                "component": component,
+                "operation": operation,
+                "context": context or {},
+            }
+        )
+
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", _fake_report)
+
+    # 1. Unexpected policy DB failure containing fake sensitive curator text must report sanitized.
+    secret_text = "CONFIDENTIAL_CURATOR_QUOTE_XYZ_999"
+
+    def _db_down(_tool_ids):
+        raise RuntimeError(f"OperationalError: connection refused while reading {secret_text}")
+
+    store = PrefetchStore()
+    registry = _registry_with_fixture_planner()
+    execute_prefetch_for_requests(
+        [_req("r1", "scope_lookup", {"scope": "ORG_A"})],
+        store=store,
+        runner=_fake_runner_factory({}, []),
+        registry=registry,
+        tool_policy_checker=_db_down,
+    )
+
+    # 2. Unexpected materializer crash containing fake sensitive text must report sanitized.
+    ws = ExtractionBuilderWorkspace(run_id="mat-crash-run")
+    c = ws.stage_candidate(
+        id_prefix="item",
+        pending_ref_id="p1",
+        staged_fields={"domain_pack_id": "fixture.pack", "symbol": "Alpha"},
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    class _CrashingRegistry:
+        def get_builder_candidate_materializer_by_id(self, pack_id):
+            def _boom(**kwargs):
+                raise RuntimeError(f"broken materializer on {secret_text}")
+            return _boom
+
+    _plan_requests_for_staged_candidates(
+        workspace=ws,
+        candidate_revisions=[(c.candidate_id, c.revision)],
+        evidence_records_provider=lambda: [],
+        authenticated_groups=None,
+        user_id=None,
+        adapter_registry=_CrashingRegistry(),
+    )
+
+    assert [r["operation"] for r in reported] == [
+        "prefetch_policy_check_failed",
+        "prefetch_materialization_failed",
+    ]
+    for entry in reported:
+        assert entry["component"] == "validation_prefetch"
+        assert entry["cause"] is None
+        assert secret_text not in entry["exc_message"]
+        assert secret_text not in str(entry["context"])

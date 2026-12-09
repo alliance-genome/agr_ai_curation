@@ -195,6 +195,24 @@ def test_compose_forwards_validation_prefetch_enabled_dark_launch_default(monkey
 
 
 @pytest.mark.parametrize(
+    "key,default",
+    [
+        ("AGR_BULK_SYMBOL_SOFT_CAP", "40"),
+        ("AGR_ALLELE_DISPLAY_LIMIT", "20"),
+        ("AGR_ONTOLOGY_SEARCH_MIN_LIMIT", "25"),
+    ],
+)
+def test_compose_forwards_alliance_lookup_cap_settings_to_consumers(key, default):
+    for compose in (_load_dev_compose(), _load_compose()):
+        for service in ("backend", "benchmark_worker"):
+            environment = compose["services"][service]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == f"${{{key}:-{default}}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == default
+
+
+@pytest.mark.parametrize(
     "key,compose_default,env_default,override,getter,expected_default,expected_override",
     [
         (

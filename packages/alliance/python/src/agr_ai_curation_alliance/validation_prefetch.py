@@ -106,15 +106,30 @@ def _is_curie(val: Any) -> bool:
     return isinstance(val, str) and bool(_CURIE_RE.match(val.strip()))
 
 
+def _attempts_have_failure(attempts: Any) -> bool:
+    if not isinstance(attempts, list):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping):
+            continue
+        for key in ("lookup_status", "status", "outcome"):
+            val = str(attempt.get(key) or "").strip().lower()
+            if val in _FAILED_ITEM_STATUSES:
+                return True
+    return False
+
+
 def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
+    """Resolve an unambiguous provider filter without overriding explicit unknown taxa."""
     for key in ("data_provider_hint", "data_provider", "provider_context"):
         val = str(inputs.get(key) or "").strip().upper()
-        if val in _KNOWN_PROVIDERS:
-            return val
+        if val:
+            return val if val in _KNOWN_PROVIDERS else None
     for key in ("taxon_hint", "taxon_id", "taxon", "proposed_taxon", "subject_taxon", "term_taxon_id"):
         val = str(inputs.get(key) or "").strip()
-        if val in _TAXON_TO_PROVIDER:
-            return _TAXON_TO_PROVIDER[val]
+        if val:
+            # An explicit unrecognized taxon must NOT fall through to free-text species guessing.
+            return _TAXON_TO_PROVIDER.get(val)
     species = " ".join(str(inputs.get("species") or inputs.get("organism") or "").strip().lower().split())
     if species in _SPECIES_TO_PROVIDER:
         return _SPECIES_TO_PROVIDER[species]
@@ -389,7 +404,9 @@ class AllianceValidationPrefetchPlanner:
                 items.append(PrefetchPlanItem("agr_curation_query", args, rid, pkg))
 
         elif agent_id == "reference_validation":
-            for key in ("reference_id", "curie", "pmid", "doi", "reference_mention", "title"):
+            # Use structured identifiers and title only; leave raw citation wording
+            # (reference_mention) to the validator LLM per reference/prompt.yaml.
+            for key in ("reference_id", "curie", "pmid", "doi", "title"):
                 val = str(inputs.get(key) or "").strip()
                 if val:
                     items.append(
@@ -492,11 +509,9 @@ class AllianceValidationPrefetchPlanner:
                 if len(unique_vals) >= 2:
                     for chunk in _chunked(unique_vals, cap):
                         chunk_set = set(chunk)
-                        chunk_owners = _collect_owners(
-                            [it for it in bulk_eligible if it.bulk_value in chunk_set]
-                        )
+                        chunk_items = [it for it in bulk_eligible if it.bulk_value in chunk_set]
                         if len(chunk) == 1:
-                            singles.extend(it for it in bulk_eligible if it.bulk_value in chunk_set)
+                            singles.extend(chunk_items)
                             continue
                         args: dict[str, Any] = {
                             "method": "search_genes_bulk",
@@ -512,7 +527,8 @@ class AllianceValidationPrefetchPlanner:
                                 args,
                                 ALLIANCE_PACKAGE_ID,
                                 is_bulk=True,
-                                owner_revisions=chunk_owners,
+                                owner_revisions=_collect_owners(chunk_items),
+                                source_items=tuple(chunk_items),
                             )
                         )
                     continue
@@ -524,11 +540,9 @@ class AllianceValidationPrefetchPlanner:
                 if family == "allele_search":
                     for chunk in _chunked(unique_vals, cap):
                         chunk_set = set(chunk)
-                        chunk_owners = _collect_owners(
-                            [it for it in group_items if it.bulk_value in chunk_set]
-                        )
+                        chunk_items = [it for it in group_items if it.bulk_value in chunk_set]
                         if len(chunk) == 1:
-                            singles.extend(it for it in group_items if it.bulk_value in chunk_set)
+                            singles.extend(chunk_items)
                             continue
                         args = {"method": "search_alleles_bulk", "allele_symbols": chunk}
                         if group:
@@ -539,18 +553,17 @@ class AllianceValidationPrefetchPlanner:
                                 args,
                                 ALLIANCE_PACKAGE_ID,
                                 is_bulk=True,
-                                owner_revisions=chunk_owners,
+                                owner_revisions=_collect_owners(chunk_items),
+                                source_items=tuple(chunk_items),
                             )
                         )
                     continue
                 if family == "ontology_curie":
                     for chunk in _chunked(unique_vals, cap):
                         chunk_set = set(chunk)
-                        chunk_owners = _collect_owners(
-                            [it for it in group_items if it.bulk_value in chunk_set]
-                        )
+                        chunk_items = [it for it in group_items if it.bulk_value in chunk_set]
                         if len(chunk) == 1:
-                            singles.extend(it for it in group_items if it.bulk_value in chunk_set)
+                            singles.extend(chunk_items)
                             continue
                         calls.append(
                             PrefetchCall(
@@ -558,7 +571,8 @@ class AllianceValidationPrefetchPlanner:
                                 {"method": "get_ontology_terms", "terms": chunk},
                                 ALLIANCE_PACKAGE_ID,
                                 is_bulk=True,
-                                owner_revisions=chunk_owners,
+                                owner_revisions=_collect_owners(chunk_items),
+                                source_items=tuple(chunk_items),
                             )
                         )
                     continue
@@ -577,6 +591,7 @@ class AllianceValidationPrefetchPlanner:
                     rep.package_id or ALLIANCE_PACKAGE_ID,
                     is_bulk=False,
                     owner_revisions=_collect_owners(grouped),
+                    source_items=tuple(grouped),
                 )
             )
 
@@ -614,10 +629,14 @@ class AllianceValidationPrefetchPlanner:
                 if entry.get("input") == target:
                     item_lookup = str(entry.get("lookup_status") or "").strip().lower()
                     item_status = str(entry.get("status") or "").strip().lower()
-                    return (
-                        item_lookup not in _FAILED_ITEM_STATUSES
-                        and item_status not in _FAILED_ITEM_STATUSES
-                    )
+                    if (
+                        item_lookup in _FAILED_ITEM_STATUSES
+                        or item_status in _FAILED_ITEM_STATUSES
+                        or _attempts_have_failure(entry.get("lookup_attempts"))
+                        or _attempts_have_failure(entry.get("attempts"))
+                    ):
+                        return False
+                    return True
             return False
 
         if item.bulk_family == "ontology_curie" and args.get("method") == "get_ontology_terms":
@@ -625,53 +644,89 @@ class AllianceValidationPrefetchPlanner:
 
         return False
 
-    def project_bulk_record(
+    def scope_bulk_record_for_request(
         self,
-        item: PrefetchPlanItem,
+        items: Sequence[PrefetchPlanItem],
         record: PrefetchRecord,
-    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Project flat bulk ``get_ontology_terms`` responses into isolated per-CURIE records.
+    ) -> dict[str, Any] | None:
+        """Return a request-scoped capture view of a bulk record without fabricating call provenance.
 
-        Preserves ``ontology_term_type`` filtering, prevents foreign ontology rows from
-        entering another request's ``validator_record_refs``, and ensures absent CURIEs
-        produce accurate ``count=0`` / ``lookup_status="not_found"`` attempts.
+        The lookup ledger still records the actual bulk call identity, arguments, and
+        unmodified source payload; this scoped payload ensures ``capture_lookup`` derives
+        records, ``result_count``, and ``outcome`` strictly from this request's planned input(s).
         """
-        if item.bulk_family != "ontology_curie" or record.arguments.get("method") != "get_ontology_terms":
-            return None
-        curie = item.bulk_value or ""
-        term_type = item.arguments.get("ontology_term_type")
-        rows = record.payload.get("data")
-        matched: dict[str, Any] | None = None
-        if isinstance(rows, list):
-            for row in rows:
-                if not isinstance(row, Mapping):
-                    continue
-                if row.get("curie") != curie:
-                    continue
-                if term_type and row.get("ontology_type") != term_type:
-                    continue
-                matched = deepcopy(dict(row))
-                break
+        method = record.arguments.get("method")
+        if method in {"search_genes_bulk", "search_alleles_bulk"}:
+            wanted_inputs = {
+                (it.bulk_value.strip() if method == "search_alleles_bulk" else it.bulk_value)
+                for it in items
+                if it.bulk_value
+            }
+            data = record.payload.get("data")
+            raw_items = data.get("items") if isinstance(data, Mapping) else None
+            if not isinstance(raw_items, list):
+                return None
+            scoped_items = [
+                deepcopy(entry)
+                for entry in raw_items
+                if isinstance(entry, Mapping) and entry.get("input") in wanted_inputs
+            ]
+            total_results = sum(
+                len(entry.get("results") or [])
+                for entry in scoped_items
+                if isinstance(entry, Mapping)
+            )
+            statuses = [
+                str(entry.get("lookup_status") or "").strip().lower()
+                for entry in scoped_items
+                if isinstance(entry, Mapping) and entry.get("lookup_status")
+            ]
+            scoped_status = (
+                statuses[0]
+                if len(statuses) == 1
+                else ("ok" if total_results > 0 else "not_found")
+            )
+            scoped_payload = deepcopy(dict(record.payload))
+            scoped_payload["data"] = {**(dict(data) if isinstance(data, Mapping) else {}), "items": scoped_items}
+            scoped_payload["returned_count"] = total_results
+            scoped_payload["count"] = total_results
+            scoped_payload["lookup_status"] = scoped_status
+            return scoped_payload
 
-        warnings: list[str] = []
-        if matched is not None and matched.get("curie_validated") is False:
-            warnings.append("invalid_curie_prefixes:1")
+        if method == "get_ontology_terms":
+            # Honor each planned item's CURIE and optional ontology_term_type filter.
+            expected_by_curie: dict[str, set[str | None]] = defaultdict(set)
+            for it in items:
+                if it.bulk_value:
+                    expected_by_curie[it.bulk_value].add(it.arguments.get("ontology_term_type"))
+            rows = record.payload.get("data")
+            matched_rows: list[dict[str, Any]] = []
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    curie = row.get("curie")
+                    if curie not in expected_by_curie:
+                        continue
+                    allowed_types = expected_by_curie[curie]
+                    if None in allowed_types or row.get("ontology_type") in allowed_types:
+                        matched_rows.append(deepcopy(dict(row)))
+            scoped_payload = deepcopy(dict(record.payload))
+            scoped_payload["data"] = matched_rows
+            scoped_payload["count"] = len(matched_rows)
+            scoped_payload["returned_count"] = len(matched_rows)
+            scoped_payload["lookup_status"] = "ok" if matched_rows else "not_found"
+            return scoped_payload
 
-        projected_args: dict[str, Any] = {"method": "get_ontology_term", "term": curie}
-        if term_type:
-            projected_args["ontology_term_type"] = term_type
+        return None
 
-        projected_payload: dict[str, Any] = {
-            "status": "ok",
-            "data": matched,
-            "count": 1 if matched is not None else 0,
-            "returned_count": 1 if matched is not None else 0,
-            "lookup_status": "ok" if matched is not None else "not_found",
-            "message": None if matched is not None else f"Ontology term not found: {curie}",
-            "warnings": warnings,
-            "attempted_query": dict(projected_args),
-        }
-        return projected_args, projected_payload
+    def scope_bulk_view(
+        self,
+        items: Sequence[PrefetchPlanItem],
+        record: PrefetchRecord,
+    ) -> dict[str, Any] | None:
+        """Return a model-view payload containing only rows relevant to this validator call."""
+        return self.scope_bulk_record_for_request(items, record)
 
 
 ALLIANCE_VALIDATION_PREFETCH_PLANNER = AllianceValidationPrefetchPlanner()

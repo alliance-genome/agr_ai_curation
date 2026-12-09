@@ -19,12 +19,13 @@ from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import threading
 import time
 from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Sequence
+from uuid import uuid4
 
 from src.lib.openai_agents.config import (
     get_validation_prefetch_coalesce_ms,
@@ -87,7 +88,8 @@ def build_prefetch_developer_grounding_instruction(
     return (
         f"{PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION} "
         f"In this batch, `prefetched_lookups` covers request_id(s) [{seeded_list}]; "
-        f"you still need to run live lookup tool call(s) for unseeded request_id(s) [{unseeded_list}]."
+        f"request_id(s) [{unseeded_list}] have no pre-seeded lookup results and should be "
+        f"handled under the standard validation rules (calling lookup tools when needed)."
     )
 
 
@@ -119,6 +121,7 @@ class PrefetchCall:
     package_id: str = ""
     is_bulk: bool = False
     owner_revisions: frozenset[tuple[str, int]] = frozenset()
+    source_items: tuple[PrefetchPlanItem, ...] = ()
 
 
 @dataclass
@@ -132,6 +135,7 @@ class PrefetchRecord:
     package_id: str = ""
     is_bulk: bool = False
     ok: bool = True
+    prefetch_id: str = field(default_factory=lambda: f"prefetch:{uuid4().hex}")
 
 
 class ValidationPrefetchPlanner(Protocol):
@@ -285,6 +289,22 @@ def _resolve_planner(
     return registry.get_validation_prefetch_planner(package_id)
 
 
+def _report_unexpected_prefetch_error(exc: Exception, *, operation: str) -> None:
+    try:
+        from src.lib.observability.runtime import (
+            report_runtime_exception,
+            sanitized_runtime_error,
+        )
+        report_runtime_exception(
+            sanitized_runtime_error(f"Background validation prefetch failed ({operation})"),
+            component="validation_prefetch",
+            operation=operation,
+            context={"error_type": type(exc).__name__},
+        )
+    except Exception:
+        LOGGER.debug("Background validation prefetch %s failed (%s)", operation, type(exc).__name__)
+
+
 def _default_tool_policy_checker(tool_ids: Collection[str]) -> None:
     from src.lib.agent_studio.tool_policy_service import require_registered_tool_policies
     require_registered_tool_policies(tool_ids)
@@ -298,9 +318,27 @@ def _is_tool_policy_allowed(
     try:
         checker((tool_id,))
         return True
-    except Exception:
+    except ValueError:
+        # Expected denial when a tool has no registered ToolPolicy row.
         LOGGER.debug("Prefetch tool %s denied by registered tool policy check", tool_id)
         return False
+    except Exception as exc:
+        # Unexpected DB/runtime failure checking tool policy must surface operationally.
+        _report_unexpected_prefetch_error(exc, operation="prefetch_policy_check_failed")
+        return False
+
+
+def _attempts_have_failure(attempts: Any) -> bool:
+    if not isinstance(attempts, list):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping):
+            continue
+        for key in ("lookup_status", "status", "outcome"):
+            val = str(attempt.get(key) or "").strip().lower()
+            if val in _NON_CACHEABLE_LOOKUP_STATUSES:
+                return True
+    return False
 
 
 def _is_cacheable_lookup_payload(payload: Mapping[str, Any]) -> bool:
@@ -312,6 +350,8 @@ def _is_cacheable_lookup_payload(payload: Mapping[str, Any]) -> bool:
         return False
     coverage = payload.get("coverage")
     if isinstance(coverage, Mapping) and bool(coverage.get("source_failed")):
+        return False
+    if _attempts_have_failure(payload.get("lookup_attempts")) or _attempts_have_failure(payload.get("attempts")):
         return False
     data = payload.get("data")
     if isinstance(data, Mapping) and isinstance(data.get("items"), list) and data["items"]:
@@ -325,6 +365,8 @@ def _is_cacheable_lookup_payload(payload: Mapping[str, Any]) -> bool:
             if (
                 item_lookup not in _NON_CACHEABLE_LOOKUP_STATUSES
                 and item_status not in _NON_CACHEABLE_LOOKUP_STATUSES
+                and not _attempts_have_failure(entry.get("lookup_attempts"))
+                and not _attempts_have_failure(entry.get("attempts"))
             ):
                 any_cacheable_item = True
                 break
@@ -340,69 +382,72 @@ def _execute_single_prefetch_call(
     runner: Any,
     timeout_seconds: float,
     tool_policy_checker: Callable[[Collection[str]], None] | None = None,
-    should_execute: Callable[[], bool] | None = None,
+    prepare_live_calls: Callable[[PrefetchCall], list[PrefetchCall]] | None = None,
 ) -> None:
-    if should_execute is not None and not should_execute():
+    effective_calls = prepare_live_calls(call) if prepare_live_calls is not None else [call]
+    if not effective_calls:
         store.record_stale_owner_skip()
         return
-    if not _is_tool_policy_allowed(call.tool_id, tool_policy_checker):
-        store.record_policy_skip()
-        return
-    if not store.try_claim_in_flight(call.tool_id, call.arguments):
-        return
-    try:
-        started = time.monotonic()
-        res = runner.execute_tool(
-            call.tool_id,
-            kwargs=call.arguments,
-            priority="prefetch",
-            timeout_seconds=timeout_seconds,
-        )
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        payload = res.result
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except ValueError:
-                payload = None
-        if res.ok and isinstance(payload, dict):
-            if _is_cacheable_lookup_payload(payload):
-                store.put(
-                    PrefetchRecord(
-                        tool_id=call.tool_id,
-                        arguments=dict(call.arguments),
-                        payload=payload,
-                        duration_ms=elapsed_ms,
-                        package_id=call.package_id,
-                        is_bulk=call.is_bulk,
-                        ok=True,
+
+    for active_call in effective_calls:
+        if not _is_tool_policy_allowed(active_call.tool_id, tool_policy_checker):
+            store.record_policy_skip()
+            continue
+        if not store.try_claim_in_flight(active_call.tool_id, active_call.arguments):
+            continue
+        try:
+            started = time.monotonic()
+            res = runner.execute_tool(
+                active_call.tool_id,
+                kwargs=active_call.arguments,
+                priority="prefetch",
+                timeout_seconds=timeout_seconds,
+            )
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            payload = res.result
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    payload = None
+            if res.ok and isinstance(payload, dict):
+                if _is_cacheable_lookup_payload(payload):
+                    store.put(
+                        PrefetchRecord(
+                            tool_id=active_call.tool_id,
+                            arguments=dict(active_call.arguments),
+                            payload=payload,
+                            duration_ms=elapsed_ms,
+                            package_id=active_call.package_id,
+                            is_bulk=active_call.is_bulk,
+                            ok=True,
+                        )
                     )
-                )
+                else:
+                    store.record_transient_skip()
+                    LOGGER.debug(
+                        "Prefetch %s(%s) returned non-cacheable status; skipped cache",
+                        active_call.tool_id,
+                        active_call.arguments.get("method"),
+                    )
             else:
                 store.record_transient_skip()
                 LOGGER.debug(
-                    "Prefetch %s(%s) returned non-cacheable status; skipped cache",
-                    call.tool_id,
-                    call.arguments.get("method"),
+                    "Prefetch %s(%s) did not succeed (ok=%s); skipped cache",
+                    active_call.tool_id,
+                    active_call.arguments.get("method"),
+                    getattr(res, "ok", False),
                 )
-        else:
+        except Exception:
             store.record_transient_skip()
             LOGGER.debug(
-                "Prefetch %s(%s) did not succeed (ok=%s); skipped cache",
-                call.tool_id,
-                call.arguments.get("method"),
-                getattr(res, "ok", False),
+                "Prefetch %s(%s) raised unexpectedly; skipped cache",
+                active_call.tool_id,
+                active_call.arguments.get("method"),
+                exc_info=True,
             )
-    except Exception:
-        store.record_transient_skip()
-        LOGGER.debug(
-            "Prefetch %s(%s) raised unexpectedly; skipped cache",
-            call.tool_id,
-            call.arguments.get("method"),
-            exc_info=True,
-        )
-    finally:
-        store.release_in_flight(call.tool_id, call.arguments)
+        finally:
+            store.release_in_flight(active_call.tool_id, active_call.arguments)
 
 
 def execute_prefetch_for_requests(
@@ -588,13 +633,10 @@ def _plan_requests_for_staged_candidates(
                 candidate_ids=[candidate_id],
                 evidence_records=evidence_snapshot,
             )
-        except Exception:
-            LOGGER.debug(
-                "Prefetch candidate materialization skipped for %s (%s)",
-                candidate_id,
-                domain_pack_id,
-                exc_info=True,
-            )
+        except Exception as exc:
+            # Expected validation/incomplete candidate issues return ok=False;
+            # an unhandled exception from a registered materializer is an operational defect.
+            _report_unexpected_prefetch_error(exc, operation="prefetch_materialization_failed")
             continue
 
         if not getattr(mat_result, "ok", False):
@@ -677,22 +719,6 @@ def _plan_requests_for_staged_candidates(
     return planned_requests
 
 
-def _report_unexpected_flush_error(exc: Exception) -> None:
-    try:
-        from src.lib.observability.runtime import (
-            report_runtime_exception,
-            sanitized_runtime_error,
-        )
-        report_runtime_exception(
-            sanitized_runtime_error("Background validation prefetch flush failed"),
-            component="validation_prefetch",
-            operation="prefetch_flush_failed",
-            context={"error_type": type(exc).__name__},
-        )
-    except Exception:
-        LOGGER.debug("Background validation prefetch flush failed (%s)", type(exc).__name__)
-
-
 class ValidationPrefetchCoordinator:
     """Run-scoped background coordinator attached to one ExtractionBuilderWorkspace."""
 
@@ -765,13 +791,42 @@ class ValidationPrefetchCoordinator:
                 self._pending.pop(cid, None)
                 self._live_revisions.pop(cid, None)
 
-    def _has_live_owner(self, owner_revisions: frozenset[tuple[str, int]]) -> bool:
-        if not owner_revisions:
-            return True
+    def _prepare_live_calls(
+        self,
+        call: PrefetchCall,
+        *,
+        registry: Any,
+    ) -> list[PrefetchCall]:
+        """Drop stale/discarded inputs from queued calls before executing against tools."""
         with self._lock:
             if self._closed or self._draining:
-                return False
-            return any(self._live_revisions.get(cid) == rev for cid, rev in owner_revisions)
+                return []
+            live_revisions = dict(self._live_revisions)
+
+        if call.source_items:
+            live_items = [
+                it
+                for it in call.source_items
+                if it.owner_revision is None
+                or live_revisions.get(it.owner_revision[0]) == it.owner_revision[1]
+            ]
+            if not live_items:
+                return []
+            if len(live_items) == len(call.source_items):
+                return [call]
+            # One or more candidates in a queued bulk call were discarded or patched;
+            # re-coalesce only the surviving live inputs so stale inputs are never queried.
+            planner = _resolve_planner(call.package_id, registry=registry)
+            if planner is None:
+                return []
+            uncached = [it for it in live_items if not self.store.has_cached_match(it, planner)]
+            return planner.coalesce(uncached) if uncached else []
+
+        if not call.owner_revisions:
+            return [call]
+        if any(live_revisions.get(cid) == rev for cid, rev in call.owner_revisions):
+            return [call]
+        return []
 
     def _schedule_flush_locked(self) -> None:
         if self._timer is not None:
@@ -854,11 +909,6 @@ class ValidationPrefetchCoordinator:
                     return
                 executor = self._get_executor_locked()
                 for call in calls:
-                    if call.owner_revisions and not any(
-                        self._live_revisions.get(cid) == rev for cid, rev in call.owner_revisions
-                    ):
-                        self.store.record_stale_owner_skip()
-                        continue
                     fut = executor.submit(
                         _execute_single_prefetch_call,
                         call,
@@ -866,18 +916,14 @@ class ValidationPrefetchCoordinator:
                         runner=runner,
                         timeout_seconds=self._timeout_seconds,
                         tool_policy_checker=self._tool_policy_checker,
-                        should_execute=(
-                            (lambda owners=call.owner_revisions: self._has_live_owner(owners))
-                            if call.owner_revisions
-                            else None
-                        ),
+                        prepare_live_calls=lambda c, reg=registry: self._prepare_live_calls(c, registry=reg),
                     )
                     self._futures.add(fut)
                     submitted.append(fut)
             for fut in submitted:
                 fut.add_done_callback(self._discard_future)
         except Exception as exc:
-            _report_unexpected_flush_error(exc)
+            _report_unexpected_prefetch_error(exc, operation="prefetch_flush_failed")
         finally:
             with self._lock:
                 self._flushing = False
@@ -969,6 +1015,10 @@ def attach_prefetched_lookups(
 ) -> list[str]:
     """Seed matching cached prefetch payloads into CompactValidatorRuntime and provider_payload.
 
+    Preserves the actual executed call identity (``record.prefetch_id``), arguments,
+    and raw response in the lookup ledger while scoping each request's captured
+    records/outcome/view to only the planned inputs belonging to that request.
+
     Returns the ordered list of ``request_id`` values that received at least one
     seeded prefetched lookup.
     """
@@ -988,15 +1038,16 @@ def attach_prefetched_lookups(
             policy_cache[tool_id] = cached
         return cached
 
-    # Group by (seed_key) -> (tool_id, arguments, payload, request_ids).
-    # Projected bulk records get isolated keys per projected query so foreign rows
-    # never leak across requests.
-    seed_buckets: dict[str, tuple[str, dict[str, Any], dict[str, Any], list[str]]] = {}
+    # Group by actual executed PrefetchRecord:
+    # record_id -> (record, planner, request_id -> [PrefetchPlanItem, ...], used_bulk)
+    record_buckets: dict[
+        int,
+        tuple[PrefetchRecord, ValidationPrefetchPlanner, dict[str, list[PrefetchPlanItem]], bool],
+    ] = {}
     for req in requests:
         planner = _resolve_planner(req.validator_agent.package_id, registry=registry)
         if planner is None:
             continue
-        project_fn = getattr(planner, "project_bulk_record", None)
         for item in planner.plan_request(req):
             if not _tool_allowed(item.tool_id):
                 continue
@@ -1008,41 +1059,58 @@ def attach_prefetched_lookups(
             if rec is None or not rec.ok:
                 continue
 
-            seed_args = rec.arguments
-            seed_payload = rec.payload
-            bucket_key = f"rec:{id(rec)}"
-            if used_bulk and callable(project_fn):
-                projected = project_fn(item, rec)
-                if projected is not None:
-                    seed_args, seed_payload = projected
-                    bucket_key = f"proj:{canonical_query_key(rec.tool_id, seed_args)}"
-
-            bucket = seed_buckets.get(bucket_key)
+            rec_key = id(rec)
+            bucket = record_buckets.get(rec_key)
             if bucket is None:
-                seed_buckets[bucket_key] = (rec.tool_id, seed_args, seed_payload, [req.request_id])
-            elif req.request_id not in bucket[3]:
-                bucket[3].append(req.request_id)
+                record_buckets[rec_key] = (rec, planner, {req.request_id: [item]}, used_bulk)
+            else:
+                req_map = bucket[2]
+                req_map.setdefault(req.request_id, []).append(item)
+                if used_bulk and not bucket[3]:
+                    record_buckets[rec_key] = (bucket[0], bucket[1], req_map, True)
 
-    if not seed_buckets:
+    if not record_buckets:
         return []
 
     seeded_views: list[dict[str, Any]] = []
     seeded_req_ids: set[str] = set()
-    for tool_id, seed_args, seed_payload, req_ids in seed_buckets.values():
+    for rec, planner, req_items_map, used_bulk in record_buckets.values():
+        req_ids = list(req_items_map.keys())
+        per_request_payloads: dict[str, Mapping[str, Any]] | None = None
+        view_payload: Mapping[str, Any] | None = None
+
+        if used_bulk or rec.is_bulk:
+            scope_req_fn = getattr(planner, "scope_bulk_record_for_request", None)
+            if callable(scope_req_fn):
+                scoped_map: dict[str, Mapping[str, Any]] = {}
+                for rid, r_items in req_items_map.items():
+                    scoped = scope_req_fn(r_items, rec)
+                    if scoped is not None:
+                        scoped_map[rid] = scoped
+                if scoped_map:
+                    per_request_payloads = scoped_map
+            scope_view_fn = getattr(planner, "scope_bulk_view", None)
+            if callable(scope_view_fn):
+                all_items = [it for r_items in req_items_map.values() for it in r_items]
+                view_payload = scope_view_fn(all_items, rec)
+
         try:
             view = compact_runtime.seed_prefetched_lookup(
                 req_ids,
-                tool_name=tool_id,
-                arguments=seed_args,
-                payload=seed_payload,
+                tool_name=rec.tool_id,
+                arguments=rec.arguments,
+                payload=rec.payload,
+                call_id=rec.prefetch_id,
+                per_request_payloads=per_request_payloads,
+                view_payload=view_payload,
             )
             seeded_views.append(view)
             seeded_req_ids.update(req_ids)
         except Exception as exc:
             LOGGER.warning(
                 "Skipping incompatible prefetched lookup %s(%s): %s",
-                tool_id,
-                seed_args.get("method"),
+                rec.tool_id,
+                rec.arguments.get("method"),
                 exc,
             )
 

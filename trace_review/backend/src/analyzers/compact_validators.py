@@ -31,28 +31,50 @@ def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _iter_prefetched_lookups(value: Any):
-    """Yield prefetched_lookups entries embedded in a validator invocation input."""
-    if isinstance(value, str):
-        if "prefetched_lookups" not in value:
-            return
-        parsed = _mapping(value)
-        if parsed:
-            yield from _iter_prefetched_lookups(parsed)
-        return
-    if isinstance(value, dict):
-        lookups = value.get("prefetched_lookups")
-        if isinstance(lookups, list):
-            for entry in lookups:
-                if isinstance(entry, dict):
-                    yield entry
-        for key, child in value.items():
-            if key != "prefetched_lookups":
-                yield from _iter_prefetched_lookups(child)
-        return
-    if isinstance(value, list):
-        for child in value:
-            yield from _iter_prefetched_lookups(child)
+def _top_level_prefetched_lookups_from_payload(value: Any) -> list[dict[str, Any]]:
+    """Extract only top-level ``prefetched_lookups`` from a validator request payload."""
+    payload = _mapping(value)
+    lookups = payload.get("prefetched_lookups")
+    if not isinstance(lookups, list):
+        return []
+    return [entry for entry in lookups if isinstance(entry, dict)]
+
+
+def _extract_generation_prefetched_lookups(obs: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract prefetched_lookups strictly from a GENERATION observation's request payload.
+
+    Does not inspect non-GENERATION spans or recurse into arbitrary nested document
+    fields (e.g. ``document.example``) so unrelated span content cannot forge provenance.
+    """
+    if str(obs.get("type") or "").upper() != "GENERATION":
+        return []
+    obs_input = obs.get("input")
+    if isinstance(obs_input, (dict, str)):
+        return _top_level_prefetched_lookups_from_payload(obs_input)
+    if not isinstance(obs_input, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    for message in obs_input:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, (str, dict)):
+            entries.extend(_top_level_prefetched_lookups_from_payload(content))
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in {"input_text", "text", None}:
+                    entries.extend(_top_level_prefetched_lookups_from_payload(part.get("text")))
+    return entries
+
+
+def _observation_scope_id(obs: dict[str, Any]) -> str | None:
+    parent = obs.get("parentObservationId") or obs.get("parent_observation_id")
+    if isinstance(parent, str) and parent:
+        return parent
+    obs_id = obs.get("id")
+    return obs_id if isinstance(obs_id, str) and obs_id else None
 
 
 def _index_catalog_payload(
@@ -101,34 +123,29 @@ def annotate_compact_validator_calls(
     catalogs remain explicit diagnostic gaps, never canonical scientific findings.
     Later lookups cannot retrospectively ground an earlier decision.
     """
-    prefetch_events: list[tuple[str, Any, dict[str, Any]]] = []
+    obs_scope_by_id: dict[str, str] = {}
+    # Scoped prefetch catalogs: scope_id -> list[(obs_time, obs_id, entry)]
+    prefetch_by_scope: dict[str | None, list[tuple[str, Any, dict[str, Any]]]] = {}
     if observations:
         for obs in observations:
             if not isinstance(obs, dict):
                 continue
-            obs_time = str(obs.get("startTime") or obs.get("start_time") or "")
             obs_id = obs.get("id")
-            for entry in _iter_prefetched_lookups(obs.get("input")):
-                prefetch_events.append((obs_time, obs_id, entry))
-        prefetch_events.sort(key=lambda item: item[0])
+            scope = _observation_scope_id(obs)
+            if isinstance(obs_id, str) and obs_id and scope is not None:
+                obs_scope_by_id[obs_id] = scope
+            entries = _extract_generation_prefetched_lookups(obs)
+            if not entries:
+                continue
+            obs_time = str(obs.get("startTime") or obs.get("start_time") or "")
+            bucket = prefetch_by_scope.setdefault(scope, [])
+            for entry in entries:
+                bucket.append((obs_time, obs_id, entry))
+        for bucket in prefetch_by_scope.values():
+            bucket.sort(key=lambda item: item[0])
 
-    prefetch_cursor = 0
     catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for call in tool_calls:
-        call_time = str(call.get("time") or "")
-        while prefetch_cursor < len(prefetch_events):
-            obs_time, obs_id, entry = prefetch_events[prefetch_cursor]
-            if call_time and obs_time and obs_time > call_time:
-                break
-            _index_catalog_payload(
-                catalogs,
-                _mapping(entry.get("result")),
-                source_call_id=entry.get("lookup_ref") or obs_id,
-                source_kind="prefetch",
-                source_observation_id=obs_id,
-            )
-            prefetch_cursor += 1
-
         parsed = _mapping(_mapping(call.get("tool_result")).get("parsed"))
         payload = _mapping(parsed.get("json_data", call.get("output")))
         _index_catalog_payload(
@@ -136,6 +153,36 @@ def annotate_compact_validator_calls(
             payload,
             source_call_id=call.get("call_id") or call.get("id"),
         )
+
+        # Build invocation-scoped prefetch catalog for this call (never leaking across
+        # unrelated invocations or future observations).
+        call_time = str(call.get("time") or "")
+        call_id = call.get("id")
+        call_scope: str | None = None
+        if isinstance(call_id, str) and call_id:
+            call_scope = obs_scope_by_id.get(call_id, call_id)
+        elif isinstance(call.get("parent_observation_id"), str) and call.get("parent_observation_id"):
+            call_scope = call["parent_observation_id"]
+
+        scoped_prefetch_catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        if prefetch_by_scope:
+            matching_buckets = (
+                [prefetch_by_scope.get(call_scope, [])]
+                if call_scope is not None
+                else (list(prefetch_by_scope.values()) if len(prefetch_by_scope) == 1 else [])
+            )
+            for bucket in matching_buckets:
+                for obs_time, obs_id, entry in bucket:
+                    if call_time and obs_time and obs_time > call_time:
+                        continue
+                    _index_catalog_payload(
+                        scoped_prefetch_catalogs,
+                        _mapping(entry.get("result")),
+                        source_call_id=entry.get("lookup_ref") or obs_id,
+                        source_kind="prefetch",
+                        source_observation_id=obs_id,
+                    )
+
         arguments = _mapping(call.get("input"))
         is_batch = isinstance(arguments.get("results"), list)
         decisions = arguments.get("results") if is_batch else [arguments.get("result")]
@@ -161,7 +208,15 @@ def annotate_compact_validator_calls(
                 )
             references = []
             for kind, reference, path in _references(decision):
-                sources = catalogs.get((request_id, kind, reference), []) if request_id is not None else []
+                key = (request_id, kind, reference) if request_id is not None else None
+                sources: list[dict[str, Any]] = []
+                if key is not None:
+                    for src in scoped_prefetch_catalogs.get(key, []):
+                        if src not in sources:
+                            sources.append(src)
+                    for src in catalogs.get(key, []):
+                        if src not in sources:
+                            sources.append(src)
                 # SDK generation and TOOL observations can expose the same
                 # catalog under different observation IDs. Keep both sources,
                 # but do not call identical facts conflicting.

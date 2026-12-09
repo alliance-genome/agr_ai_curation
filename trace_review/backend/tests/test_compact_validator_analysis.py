@@ -305,3 +305,43 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     annotate_compact_validator_calls([early_decision, foreign_decision], observations=observations)
     assert early_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
     assert foreign_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Unrelated SPAN observations, nested document.example fields, and other invocations
+    # must NEVER ground a validator decision.
+    unrelated_observations = [
+        {
+            "id": "span-doc",
+            "type": "SPAN",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": prefetched_payload,
+        },
+        {
+            "id": "gen-nested",
+            "type": "GENERATION",
+            "parentObservationId": "inv-1",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": [{"role": "user", "content": json.dumps({"document": {"example": prefetched_payload}})}],
+        },
+        {
+            "id": "gen-other-inv",
+            "type": "GENERATION",
+            "parentObservationId": "inv-other",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+        },
+    ]
+    scoped_decision = {
+        "id": "gen-nested",
+        "call_id": "finalize-scoped",
+        "time": "2026-09-22T00:00:05Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([scoped_decision], observations=unrelated_observations)
+    assert scoped_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"

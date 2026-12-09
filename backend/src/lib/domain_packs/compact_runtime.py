@@ -209,20 +209,25 @@ class CompactValidatorRuntime:
         arguments: Mapping[str, Any],
         payload: Mapping[str, Any],
         call_id: str | None = None,
+        per_request_payloads: Mapping[str, Mapping[str, Any]] | None = None,
+        view_payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Pre-seed a completed deterministic read-only lookup into this runtime's ledger."""
         if not isinstance(payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(payload):
             raise ValueError("Prefetched lookup payload is invalid or uses reserved fields")
         concrete_call_id = call_id or f"prefetch:{uuid4().hex}"
-        captures = {
-            request_id: self.adapter(
+        captures = {}
+        for request_id in request_ids:
+            scoped = per_request_payloads.get(request_id) if per_request_payloads else None
+            capture_payload = scoped if scoped is not None else payload
+            if not isinstance(capture_payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(capture_payload):
+                raise ValueError("Scoped prefetched lookup payload is invalid or uses reserved fields")
+            captures[request_id] = self.adapter(
                 self.contracts[request_id],
                 tool_name,
                 deepcopy(dict(arguments)),
-                deepcopy(dict(payload)),
+                deepcopy(dict(capture_payload)),
             )
-            for request_id in request_ids
-        }
         catalog = []
         for request_id, captured in captures.items():
             refs = self.workspace.record_lookup(
@@ -241,9 +246,12 @@ class CompactValidatorRuntime:
                     "source_path": record.source_path,
                     "available_fields": list(record.values),
                 })
+        model_payload = view_payload if view_payload is not None else payload
+        if not isinstance(model_payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(model_payload):
+            raise ValueError("Prefetched model view payload is invalid or uses reserved fields")
         stored = {
             "call_id": concrete_call_id,
-            "view": lookup_model_view(dict(payload)),
+            "view": lookup_model_view(dict(model_payload)),
             "catalog": catalog,
             "lookup_refs": [
                 {"request_id": request_id, "lookup_ref": concrete_call_id}
