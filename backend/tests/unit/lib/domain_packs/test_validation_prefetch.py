@@ -724,7 +724,6 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
 
 def test_discarding_one_owner_narrows_queued_bulk_call_to_surviving_live_input():
     registry = _registry_with_fixture_planner()
-    planner = registry.get_validation_prefetch_planner(FIXTURE_PACKAGE_ID)
     ws = ExtractionBuilderWorkspace(run_id="narrow-bulk-run")
     coord = ValidationPrefetchCoordinator(
         workspace=ws,
