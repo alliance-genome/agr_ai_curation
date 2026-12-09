@@ -9,7 +9,6 @@ from typing import Any
 from src.lib.chat_history_repository import ChatHistoryRepository, ChatMessageCursor, ChatMessageRecord
 from src.lib.chat_transcript import FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY
 from src.lib.openai_agents.config import (
-    get_max_transcript_turn_chars,
     get_transcript_excerpt_edge_turns,
     get_transcript_page_size,
 )
@@ -18,13 +17,12 @@ from src.lib.openai_agents.chat_compaction_session import CHAT_CONTEXT_COMPACTIO
 logger = logging.getLogger(__name__)
 
 
-# Env-configurable (defaults unchanged); see config.py getters and .env.example:
-#   TRANSCRIPT_PAGE_SIZE, TRANSCRIPT_EXCERPT_EDGE_TURNS, MAX_TRANSCRIPT_TURN_CHARS.
 TRANSCRIPT_PAGE_SIZE = get_transcript_page_size()
 TRANSCRIPT_EXCERPT_EDGE_TURNS = get_transcript_excerpt_edge_turns()
 # Derived from the edge turns (keep this relationship; not separately configurable).
 MAX_INLINE_TRANSCRIPT_TURNS = TRANSCRIPT_EXCERPT_EDGE_TURNS * 2
-MAX_TRANSCRIPT_TURN_CHARS = get_max_transcript_turn_chars()
+# Inline notification width per turn, including the ellipsis.
+_NOTIFICATION_TURN_CHARS = 500
 
 
 def capture_feedback_conversation_transcript(
@@ -232,9 +230,9 @@ def _display_role(role: str) -> str:
 
 def _truncate_for_notification(content: str) -> str:
     normalized = " ".join(content.split())
-    if len(normalized) <= MAX_TRANSCRIPT_TURN_CHARS:
+    if len(normalized) <= _NOTIFICATION_TURN_CHARS:
         return normalized
-    return f"{normalized[: MAX_TRANSCRIPT_TURN_CHARS - 3].rstrip()}..."
+    return f"{normalized[: _NOTIFICATION_TURN_CHARS - 3].rstrip()}..."
 
 
 def _format_turns(turns: list[dict[str, str]], *, start_index: int) -> list[str]:
@@ -246,7 +244,6 @@ def _format_turns(turns: list[dict[str, str]], *, start_index: int) -> list[str]
 
 __all__ = [
     "MAX_INLINE_TRANSCRIPT_TURNS",
-    "MAX_TRANSCRIPT_TURN_CHARS",
     "TRANSCRIPT_EXCERPT_EDGE_TURNS",
     "TRANSCRIPT_PAGE_SIZE",
     "capture_feedback_conversation_transcript",

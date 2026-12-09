@@ -42,6 +42,7 @@ from scripts.testing import dev_release_smoke as dev_smoke  # noqa: E402
 DEFAULT_BASE_URL = "https://stage-literature-rest.alliancegenome.org"
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_AWS_CLI_TIMEOUT_SECONDS = 30.0
+# Characters shown from redacted response and error text in smoke summaries.
 DEFAULT_ERROR_TEXT_LIMIT = 500
 DEFAULT_REFERENCE = "AGRKB:101000001304281"
 DEFAULT_MOD = "ZFIN"
@@ -657,13 +658,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--error-text-limit",
         type=int,
-        default=int(
-            _env_first(
-                "ABC_TET_WRITE_SMOKE_ERROR_TEXT_LIMIT",
-                default=str(DEFAULT_ERROR_TEXT_LIMIT),
-                local_env=local_env,
-            )
-        ),
+        default=DEFAULT_ERROR_TEXT_LIMIT,
     )
     parser.add_argument(
         "--reference",

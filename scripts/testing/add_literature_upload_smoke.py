@@ -318,14 +318,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--evidence-tail-limit",
         type=int,
-        default=int(
-            _env_first(
-                "ADD_LITERATURE_UPLOAD_SMOKE_EVIDENCE_TAIL_LIMIT",
-                "ABC_LITERATURE_READY_UPLOAD_SMOKE_EVIDENCE_TAIL_LIMIT",
-                "ABC_LITERATURE_SMOKE_EVIDENCE_TAIL_LIMIT",
-                default=str(live_smoke.DEFAULT_EVIDENCE_TAIL_LIMIT),
-            )
-        ),
+        default=live_smoke.DEFAULT_EVIDENCE_TAIL_LIMIT,
     )
     parser.add_argument(
         "--job-list-window-days",

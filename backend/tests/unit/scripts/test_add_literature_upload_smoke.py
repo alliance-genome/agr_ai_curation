@@ -55,6 +55,7 @@ def test_parse_args_loads_ready_upload_fake_curator_env(tmp_path, monkeypatch):
     assert args.curator_username == "fake@example.org"
     assert args.curator_password == "unit-password"
     assert args.backend_base_url == "http://backend.env"
+    assert args.evidence_tail_limit == 4000
 
 
 def test_parse_args_without_profile_has_no_named_fallback(monkeypatch):

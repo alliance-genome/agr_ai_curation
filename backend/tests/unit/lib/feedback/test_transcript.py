@@ -192,6 +192,19 @@ def test_format_feedback_transcript_section_uses_flow_assistant_memory_when_show
     assert "2. Assistant: flow reply" in section
 
 
+def test_notification_truncates_only_the_displayed_turn():
+    content = "x" * 501
+    transcript = {"messages": [{"role": "user", "content": content}]}
+
+    section = transcript_module.format_feedback_transcript_section(
+        transcript=transcript, feedback_id="feedback-123",
+    )
+
+    assert section is not None
+    assert section.splitlines()[-1] == "1. User: " + "x" * 497 + "..."
+    assert transcript["messages"][0]["content"] == content
+
+
 def test_format_feedback_transcript_section_includes_excerpt_for_long_transcript():
     transcript = {
         "messages": [

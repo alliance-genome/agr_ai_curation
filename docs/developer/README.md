@@ -143,18 +143,23 @@ See [ADDING_NEW_TOOL.md](guides/ADDING_NEW_TOOL.md) and
 ### Add or Change an Operational Limit
 
 Every operational limit MUST be env-configurable (with its current value as the
-default) and documented in `.env.example`. This keeps every knob discoverable,
-tunable in production without a code change, and self-documenting. **Never ship a
-bare hardcoded limit** — it is a review-blocking defect.
+default) and documented in `.env.example`. A hardcoded **operational** limit is
+a review-blocking defect.
 
 "Operational limit" covers agent/validator `max_turns`, tool-call budgets, batch
-sizes, parallelism caps, list/page/section caps, bulk/result caps, retry/attempt
-counts, timeouts, size/char/preview thresholds, and feature kill-switches. Pure
-internal plumbing waits (e.g. a 50 ms queue poll) are exempt.
+sizes, parallelism and database pool caps, list/page/section caps, bulk/result
+caps, retry counts, timeouts, and feature kill switches. Character or byte
+limits that bound model context or cost, payload or buffer size, or safety are
+operational even when the field is called a preview.
 
-- `backend/src/...`: add a getter in
-  `backend/src/lib/openai_agents/config.py` (use `_get_env_int_with_fallback` or
-  the bool helper) and call it; do not keep a bare module constant.
+Keep pure display formatting, UI previews, and log-snippet widths as documented
+module-level code constants. Trace each consumer to distinguish display-only
+truncation from an operational budget. Pure internal plumbing waits (e.g. a
+50 ms queue poll) are also exempt.
+
+- For an operational limit in `backend/src/...`, add a getter in
+  `backend/src/lib/openai_agents/config.py` using the existing environment
+  helpers.
 - Isolated package code (`packages/alliance/python/src/...`) runs in the
   `package_runner` subprocess (which inherits the parent env) and cannot import
   backend `config.py` — read `os.getenv("SAME_VAR_NAME", str(default))` directly,

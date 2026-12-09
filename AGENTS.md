@@ -155,11 +155,16 @@ as the default and documented in `.env.example`. Never introduce a bare
 hardcoded operational limit.
 
 Operational limits include agent/validator turn limits, tool-call budgets, batch
-sizes, parallelism caps, list/page/section caps, result caps, retry counts,
-timeouts, size/preview thresholds, and feature kill switches. Pure internal
-plumbing waits, such as a short queue poll, are exempt.
+sizes, parallelism and database pool caps, list/page/section/result caps, retry
+counts, timeouts, and feature kill switches. Keep thresholds configurable when
+they bound model context or cost, payload or buffer size, or safety.
 
-For backend code, add a getter in
+Keep pure display formatting, UI previews, and log-snippet widths as documented
+module-level code constants. Classify each limit by its consumers. For example,
+a preview sent to the model has an operational context budget. Pure internal
+plumbing waits, such as a short queue poll, are also exempt.
+
+For a backend operational limit, add a getter in
 `backend/src/lib/openai_agents/config.py` using the existing environment
 helpers. Isolated package code under
 `packages/alliance/python/src/agr_ai_curation_alliance/` cannot import the

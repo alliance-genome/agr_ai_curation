@@ -53,6 +53,7 @@ def test_parse_args_defaults_to_shared_stage_fixture(tmp_path, monkeypatch):
     args = smoke.parse_args([])
 
     assert args.backend_base_url == smoke.DEFAULT_BACKEND_BASE_URL
+    assert args.evidence_tail_limit == 4000
     assert args.aws_profile == "unit-profile"
     assert args.known_md5 == smoke.live_smoke.DEFAULT_KNOWN_MD5
     assert args.source_referencefile_id == smoke.live_smoke.DEFAULT_SOURCE_REFERENCEFILE_ID

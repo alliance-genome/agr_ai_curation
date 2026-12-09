@@ -6,7 +6,6 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import App, {
   ANSWER_READY_TITLE_PREFIX,
   AppContent,
-  getRunCompletionToastAutoHideMs,
   ProtectedRoutes,
   queryClient,
 } from './App';
@@ -150,27 +149,6 @@ describe('AppContent global notifications', () => {
     vi.useRealTimers();
   });
 
-  it('defaults the run completion toast duration to 6000 milliseconds', () => {
-    vi.stubEnv('VITE_RUN_COMPLETION_TOAST_AUTO_HIDE_MS', '');
-
-    expect(getRunCompletionToastAutoHideMs()).toBe(6000);
-  });
-
-  it('uses a valid run completion toast duration override', () => {
-    vi.stubEnv('VITE_RUN_COMPLETION_TOAST_AUTO_HIDE_MS', '8250');
-
-    expect(getRunCompletionToastAutoHideMs()).toBe(8250);
-  });
-
-  it.each(['not-a-number', '125.5', '0', '-1'])(
-    'falls back when the run completion toast duration is invalid (%s)',
-    (configuredDuration) => {
-      vi.stubEnv('VITE_RUN_COMPLETION_TOAST_AUTO_HIDE_MS', configuredDuration);
-
-      expect(getRunCompletionToastAutoHideMs()).toBe(6000);
-    },
-  );
-
   it('shows a global snackbar when a global toast event is emitted', async () => {
     vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -234,6 +212,23 @@ describe('AppContent global notifications', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open chat' }));
     expect(await screen.findByTestId('persistent-pdf-workspace-layout')).toBeInTheDocument();
     expect(screen.getByTestId('home-page')).toHaveTextContent('Home?session=session-finished');
+  });
+
+  it('dismisses the completion toast after six seconds', async () => {
+    vi.useFakeTimers();
+    renderAppContent('/agent-studio');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(CHAT_RUN_TERMINAL_EVENT, {
+        detail: { sessionId: 'finished', runKind: 'chat', status: 'completed', eventStreamVersion: 1 },
+      }));
+    });
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(5999); });
+    expect(screen.getByRole('button', { name: 'Open chat' })).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    // Let the snackbar finish its exit transition.
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(screen.queryByText('Curation chat finished.')).not.toBeInTheDocument();
   });
 
   it('shows a flow completion toast with a return action when a flow finishes off the chat page', async () => {

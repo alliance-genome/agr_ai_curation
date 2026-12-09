@@ -3362,7 +3362,7 @@ def get_list_recorded_evidence_limit() -> int:
     return max(1, _get_env_int_with_fallback("LIST_RECORDED_EVIDENCE_LIMIT", 100))
 
 
-# --- Display / truncation ---
+# --- Supervisor context and flow results ---
 
 def get_supervisor_text_preview_limit() -> int:
     """Char limit for short text previews in supervisor context tools (SUPERVISOR_TEXT_PREVIEW_LIMIT).
@@ -4116,15 +4116,6 @@ def get_transcript_excerpt_edge_turns() -> int:
     return max(1, _get_env_int_with_fallback("TRANSCRIPT_EXCERPT_EDGE_TURNS", 3))
 
 
-def get_max_transcript_turn_chars() -> int:
-    """Char truncation budget per transcript turn (MAX_TRANSCRIPT_TURN_CHARS).
-
-    Caps the stored length of any single turn in a feedback transcript snapshot.
-    Default 500.
-    """
-    return max(1, _get_env_int_with_fallback("MAX_TRANSCRIPT_TURN_CHARS", 500))
-
-
 def get_feedback_trace_snapshot_traces() -> int:
     """Max traces captured in a feedback trace snapshot (FEEDBACK_TRACE_SNAPSHOT_TRACES).
 
@@ -4142,19 +4133,8 @@ def get_feedback_trace_snapshot_items() -> int:
 
 
 def get_feedback_trace_preview_chars() -> int:
-    """Char truncation budget for a feedback trace preview (FEEDBACK_TRACE_PREVIEW_CHARS).
-
-    Caps preview text length in feedback trace snapshots. Default 500.
-    """
+    """Maximum redacted query or response characters retained per feedback trace preview."""
     return max(1, _get_env_int_with_fallback("FEEDBACK_TRACE_PREVIEW_CHARS", 500))
-
-
-def get_feedback_trace_error_chars() -> int:
-    """Char truncation budget for a feedback trace error string (FEEDBACK_TRACE_ERROR_CHARS).
-
-    Caps error text length in feedback trace snapshots. Default 300.
-    """
-    return max(1, _get_env_int_with_fallback("FEEDBACK_TRACE_ERROR_CHARS", 300))
 
 
 # --- Agent Studio domain-envelope diagnostic tools ---
@@ -4296,10 +4276,7 @@ def get_title_backfill_message_limit() -> int:
 
 
 def get_chat_title_max_length() -> int:
-    """Max character length of a generated chat title (CHAT_TITLE_MAX_LENGTH).
-
-    Default 80.
-    """
+    """Maximum generated title length in stored sessions and chat history tool results."""
     return max(1, _get_env_int_with_fallback("CHAT_TITLE_MAX_LENGTH", 80))
 
 
