@@ -27,6 +27,8 @@ class CurationAdapterRegistry:
         self._legacy_display_mappers_by_pack_id: dict[str, Any] = {}
         self._review_row_materializers: dict[str, Any] = {}
         self._review_row_materializers_by_domain_pack: dict[str, Any] = {}
+        self._builder_candidate_materializers_by_pack_id: dict[str, Any] = {}
+        self._validation_prefetch_planners_by_package_id: dict[str, Any] = {}
 
     def register_adapter(
         self,
@@ -40,6 +42,7 @@ class CurationAdapterRegistry:
         extraction_payload_normalizer: Any | None = None,
         review_row_materializer: Any | None = None,
         legacy_display_mapper: Any | None = None,
+        builder_candidate_materializer: Any | None = None,
     ) -> None:
         normalized_key = str(adapter_key).strip()
         if not normalized_key:
@@ -163,6 +166,51 @@ class CurationAdapterRegistry:
                 self._review_row_materializers_by_domain_pack[domain_pack_id] = (
                     review_row_materializer
                 )
+
+        if builder_candidate_materializer is not None:
+            if not callable(builder_candidate_materializer):
+                raise ValueError("builder_candidate_materializer must be callable")
+            domain_pack_id = _domain_pack_id(domain_pack)
+            if domain_pack_id is None:
+                raise ValueError(
+                    "builder_candidate_materializer requires a registered domain_pack"
+                )
+            existing_builder_mat = self._builder_candidate_materializers_by_pack_id.get(
+                domain_pack_id
+            )
+            if (
+                existing_builder_mat is not None
+                and existing_builder_mat is not builder_candidate_materializer
+            ):
+                raise ValueError(
+                    "Builder candidate materializer for domain pack "
+                    f"'{domain_pack_id}' is already registered"
+                )
+            self._builder_candidate_materializers_by_pack_id[domain_pack_id] = (
+                builder_candidate_materializer
+            )
+
+    def register_validation_prefetch_planner(
+        self,
+        *,
+        package_id: str,
+        planner: Any,
+    ) -> None:
+        normalized_pkg = str(package_id).strip()
+        if not normalized_pkg:
+            raise ValueError("package_id must not be blank")
+        existing = self._validation_prefetch_planners_by_package_id.get(normalized_pkg)
+        if existing is not None and existing is not planner:
+            raise ValueError(
+                f"Validation prefetch planner for package '{normalized_pkg}' is already registered"
+            )
+        self._validation_prefetch_planners_by_package_id[normalized_pkg] = planner
+
+    def get_validation_prefetch_planner(self, package_id: str) -> Any | None:
+        return self._validation_prefetch_planners_by_package_id.get(str(package_id).strip())
+
+    def get_builder_candidate_materializer_by_id(self, domain_pack_id: str) -> Any | None:
+        return self._builder_candidate_materializers_by_pack_id.get(str(domain_pack_id).strip())
 
     def get_candidate_normalizer(self, adapter_key: str) -> Any | None:
         return self._candidate_normalizers.get(str(adapter_key).strip())

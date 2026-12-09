@@ -1252,8 +1252,13 @@ class ToolCallAnalyzer:
 
         for obs in sorted_obs:
             obs_type = obs.get("type")
-            obs_id = obs.get("id")
-            parent_id = obs.get("parentObservationId")
+            obs_id = obs.get("id") or obs.get("observationId") or obs.get("observation_id")
+            parent_id = (
+                obs.get("parentObservationId")
+                or obs.get("parent_observation_id")
+                or obs.get("parentId")
+                or obs.get("parent_id")
+            )
 
             if obs_type == "GENERATION":
                 # Store this generation by ID (for parent-child relationship)
@@ -1409,7 +1414,7 @@ class ToolCallAnalyzer:
                     "duration": duration,
                     "model": model,
                     "agent": tool_agent,
-                    "id": obs.get("id"),
+                    "id": obs.get("id") or obs.get("observationId") or obs.get("observation_id"),
                     "name": obs.get("name"),
                     "url": url,
                     "method": method,
@@ -1490,7 +1495,7 @@ class ToolCallAnalyzer:
         annotate(tool_calls)
         from .review_assessments import annotate_review_assessments
         annotate_review_assessments(tool_calls)
-        annotate_compact_validator_calls(tool_calls)
+        annotate_compact_validator_calls(tool_calls, observations=observations)
 
         # Detect duplicates
         duplicates_info = ToolCallAnalyzer._detect_duplicates(tool_calls)

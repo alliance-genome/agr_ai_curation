@@ -3105,6 +3105,74 @@ def get_validator_max_tool_calls() -> int:
     return max(1, _get_env_int_with_fallback("VALIDATOR_MAX_TOOL_CALLS", 64))
 
 
+def get_validation_prefetch_enabled() -> bool:
+    """Kill switch for deterministic background validation prefetch (VALIDATION_PREFETCH_ENABLED).
+
+    When true, builder staging runs read-only first-pass DB/ontology/literature
+    lookups in the background and pre-seeds them into CompactValidatorRuntime.
+    Default false for dark-launch safety.
+    """
+    return _get_env_bool("VALIDATION_PREFETCH_ENABLED", False)
+
+
+def get_validation_prefetch_max_concurrency() -> int:
+    """Max concurrent background prefetch calls per extraction run (VALIDATION_PREFETCH_MAX_CONCURRENCY).
+
+    Prefetch calls yield behind live validator calls on PackageWorkerPool.
+    Default 2.
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_PREFETCH_MAX_CONCURRENCY", 2))
+
+
+def get_validation_prefetch_coalesce_ms() -> int:
+    """Short debounce window in ms to coalesce staged prefetch lookups into bulk calls.
+
+    Controlled by VALIDATION_PREFETCH_COALESCE_MS (minimum 0, default 200).
+    """
+    return max(0, _get_env_int_with_fallback("VALIDATION_PREFETCH_COALESCE_MS", 200))
+
+
+def get_validation_prefetch_timeout_seconds() -> float:
+    """Per-lookup timeout in seconds for background validation prefetch calls.
+
+    Controlled by VALIDATION_PREFETCH_TIMEOUT_SECONDS (default 15.0).
+    Non-finite or non-positive values fall back to default.
+    """
+    value = _get_env_float_with_fallback("VALIDATION_PREFETCH_TIMEOUT_SECONDS", 15.0)
+    if not math.isfinite(value) or value <= 0.0:
+        logger.warning(
+            "Invalid VALIDATION_PREFETCH_TIMEOUT_SECONDS=%r; using default 15.0",
+            value,
+        )
+        return 15.0
+    return value
+
+
+def get_validation_prefetch_drain_wait_seconds() -> float:
+    """Max seconds to await already-in-flight prefetch lookups at validator dispatch.
+
+    Controlled by VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS (default 2.0).
+    Non-finite or negative values fall back to default.
+    """
+    value = _get_env_float_with_fallback("VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS", 2.0)
+    if not math.isfinite(value) or value < 0.0:
+        logger.warning(
+            "Invalid VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS=%r; using default 2.0",
+            value,
+        )
+        return 2.0
+    return value
+
+
+def get_validation_prefetch_search_limit() -> int:
+    """Result cap for gene and controlled-vocabulary prefetch queries (VALIDATION_PREFETCH_SEARCH_LIMIT).
+
+    Allele and ontology searches omit limit so their own env-configured tool
+    defaults apply. Minimum 1, default 20.
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_PREFETCH_SEARCH_LIMIT", 20))
+
+
 # --- Structured finalization ---
 
 def get_structured_finalization_max_attempts() -> int:

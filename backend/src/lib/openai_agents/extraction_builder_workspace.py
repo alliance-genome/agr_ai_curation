@@ -178,8 +178,26 @@ class ExtractionBuilderWorkspace:
         self.validation_errors: list[dict[str, Any]] = []
         self.finalization: ExtractionBuilderFinalization | None = None
         self.finalized_candidate_ids: tuple[str, ...] = ()
+        self._mutation_observer: Any | None = None
         self.created_at = _now_iso()
         self.updated_at = self.created_at
+
+    def set_mutation_observer(self, observer: Any | None) -> None:
+        """Attach an optional non-blocking observer for candidate staging mutations."""
+        with self._mutation_lock:
+            self._mutation_observer = observer
+
+    def _notify_observer(self, method_name: str, *args: Any) -> None:
+        observer = self._mutation_observer
+        if observer is None:
+            return
+        callback = getattr(observer, method_name, None)
+        if not callable(callback):
+            return
+        try:
+            callback(*args)
+        except Exception:
+            logger.debug("Builder mutation observer %s failed", method_name, exc_info=True)
 
     @_synchronized_workspace
     def stage_candidate(
@@ -262,6 +280,8 @@ class ExtractionBuilderWorkspace:
                     "reason": reason,
                 },
             )
+        if removed:
+            self._notify_observer("on_candidates_removed", tuple(removed))
         return removed
 
     @_synchronized_workspace
@@ -302,6 +322,13 @@ class ExtractionBuilderWorkspace:
                 "candidate": candidate.snapshot(),
             },
         )
+        # Skip materialized finalize envelopes (they carry extracted_objects / curatable_objects).
+        # Note: builder staging tools legitimately stage accepted candidates with CANDIDATE_STATUS_VALID.
+        if (
+            "extracted_objects" not in candidate.staged_fields
+            and "curatable_objects" not in candidate.staged_fields
+        ):
+            self._notify_observer("on_candidate_mutated", candidate.candidate_id, candidate.revision)
         return candidate
 
     @_synchronized_workspace
@@ -332,6 +359,7 @@ class ExtractionBuilderWorkspace:
                 "reason": reason,
             },
         )
+        self._notify_observer("on_candidate_discarded", candidate.candidate_id)
 
     @_synchronized_workspace
     def record_validation_failure(

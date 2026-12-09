@@ -222,3 +222,283 @@ def test_single_request_joins_when_request_id_is_omitted_or_mistyped():
     batch_calls = [_lookup("a"), batch_call]
     annotate_compact_validator_calls(batch_calls)
     assert "compact_validation" not in batch_calls[1]
+
+
+def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_preserve_ordering():
+    prefetched_payload = {
+        "prefetched_lookups": [
+            {
+                "tool_name": "lookup_tool",
+                "query": {"method": "search"},
+                "lookup_ref": "prefetch:abc123",
+                "result": {
+                    "data": [{"id": "EX:42"}],
+                    "validator_record_refs": [
+                        {"request_id": "a", "record_ref": "vr:scope:0", "value": "EX:42"}
+                    ],
+                    "validator_lookup_refs": [
+                        {"request_id": "a", "lookup_ref": "prefetch:abc123"}
+                    ],
+                },
+            }
+        ]
+    }
+    observations = [
+        {
+            "id": "gen-val-1",
+            "type": "GENERATION",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "finalize-1",
+                    "name": "finalize_validator_result",
+                    "arguments": json.dumps(
+                        {
+                            "result": {
+                                "request_id": "a",
+                                "status": "resolved",
+                                "candidates": [{"record_ref": "vr:scope:0"}],
+                                "components": [{"lookup_ref": "prefetch:abc123"}],
+                            }
+                        }
+                    ),
+                }
+            ],
+        }
+    ]
+    analyzed = ToolCallAnalyzer.extract_tool_calls(observations)
+    summary = analyzed["tool_calls"][0]["compact_validation"][0]
+    assert summary["request_id"] == "a"
+    assert [row["status"] for row in summary["references"]] == ["matched", "matched"]
+    assert summary["references"][0]["sources"][0]["source_kind"] == "prefetch"
+    assert summary["references"][0]["sources"][0]["source_call_id"] == "prefetch:abc123"
+    assert summary["references"][0]["sources"][0]["source_observation_id"] == "gen-val-1"
+
+    # A later prefetch observation must NOT retrospectively ground an earlier decision,
+    # and a foreign request_id must remain unmatched.
+    early_decision = {
+        "call_id": "finalize-early",
+        "time": "2026-09-22T00:00:00Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    foreign_decision = {
+        "call_id": "finalize-foreign",
+        "time": "2026-09-22T00:00:02Z",
+        "input": {
+            "result": {
+                "request_id": "b",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([early_decision, foreign_decision], observations=observations)
+    assert early_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+    assert foreign_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Unrelated SPAN observations, nested document.example fields, and other invocations
+    # must NEVER ground a validator decision.
+    unrelated_observations = [
+        {
+            "id": "span-doc",
+            "type": "SPAN",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": prefetched_payload,
+        },
+        {
+            "id": "gen-nested",
+            "type": "GENERATION",
+            "parentObservationId": "inv-1",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": [{"role": "user", "content": json.dumps({"document": {"example": prefetched_payload}})}],
+        },
+        {
+            "id": "gen-other-inv",
+            "type": "GENERATION",
+            "parentObservationId": "inv-other",
+            "startTime": "2026-09-22T00:00:00Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+        },
+    ]
+    scoped_decision = {
+        "id": "gen-nested",
+        "call_id": "finalize-scoped",
+        "time": "2026-09-22T00:00:05Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([scoped_decision], observations=unrelated_observations)
+    assert scoped_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Child TOOL under GENERATION (agent_span -> GENERATION -> TOOL) must still ground
+    # prefetched references belonging to that same invocation.
+    child_tool_observations = [
+        {
+            "id": "gen-parent",
+            "type": "GENERATION",
+            "parentObservationId": "agent-span-1",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [],
+        },
+        {
+            "id": "tool-child",
+            "type": "TOOL",
+            "name": "finalize_validator_result",
+            "parentObservationId": "gen-parent",
+            "startTime": "2026-09-22T00:00:02Z",
+            "input": {
+                "result": {
+                    "request_id": "a",
+                    "status": "resolved",
+                    "candidates": [{"record_ref": "vr:scope:0"}],
+                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                }
+            },
+            "output": {"status": "accepted"},
+        },
+    ]
+    child_analyzed = ToolCallAnalyzer.extract_tool_calls(child_tool_observations)
+    child_summary = child_analyzed["tool_calls"][0]["compact_validation"][0]
+    assert [row["status"] for row in child_summary["references"]] == ["matched", "matched"]
+    assert child_summary["references"][0]["sources"][0]["source_kind"] == "prefetch"
+
+    # A nested inner validator without its own prefetch catalog must NOT inherit an outer invocation's catalog
+    # (including when the inner TOOL uses observationId or has unknown ownership).
+    nested_observations = [
+        {
+            "id": "outer-gen",
+            "type": "GENERATION",
+            "parentObservationId": "outer-span",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [],
+        },
+        {
+            "id": "inner-span",
+            "type": "SPAN",
+            "parentObservationId": "outer-span",
+            "startTime": "2026-09-22T00:00:02Z",
+        },
+        {
+            "id": "inner-gen",
+            "type": "GENERATION",
+            "parentObservationId": "inner-span",
+            "startTime": "2026-09-22T00:00:02Z",
+            "input": [{"role": "user", "content": json.dumps({"requests": []})}],
+            "output": [],
+        },
+        {
+            "observationId": "inner-tool",
+            "type": "TOOL",
+            "name": "finalize_validator_result",
+            "parentObservationId": "inner-gen",
+            "startTime": "2026-09-22T00:00:03Z",
+            "input": {
+                "result": {
+                    "request_id": "a",
+                    "status": "resolved",
+                    "candidates": [{"record_ref": "vr:scope:0"}],
+                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                }
+            },
+            "output": {"status": "accepted"},
+        },
+    ]
+    nested_analyzed = ToolCallAnalyzer.extract_tool_calls(nested_observations)
+    nested_summary = nested_analyzed["tool_calls"][0]["compact_validation"][0]
+    assert [row["status"] for row in nested_summary["references"]] == ["unmatched", "unmatched"]
+
+    # Unknown invocation ownership (no id/parent) must stay unmatched rather than falling back.
+    unknown_owner_decision = {
+        "call_id": "finalize-unknown",
+        "time": "2026-09-22T00:00:05Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([unknown_owner_decision], observations=observations)
+    assert unknown_owner_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Supported observation ID and parent ID aliases (observationId, observation_id, parentId, parent_id).
+    for id_key in ("id", "observationId", "observation_id"):
+        gen_alias = [
+            {
+                id_key: "gen-alias",
+                "type": "GENERATION",
+                "parentObservationId": "inv-alias",
+                "startTime": "2026-09-22T00:00:01Z",
+                "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "finalize-alias",
+                        "name": "finalize_validator_result",
+                        "arguments": json.dumps(
+                            {
+                                "result": {
+                                    "request_id": "a",
+                                    "status": "resolved",
+                                    "candidates": [{"record_ref": "vr:scope:0"}],
+                                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                                }
+                            }
+                        ),
+                    }
+                ],
+            }
+        ]
+        res = ToolCallAnalyzer.extract_tool_calls(gen_alias)["tool_calls"][0]
+        assert res["id"] == "gen-alias"
+        assert [row["status"] for row in res["compact_validation"][0]["references"]] == ["matched", "matched"]
+
+    for parent_key in ("parentObservationId", "parentId", "parent_id"):
+        sib_alias = [
+            {
+                "id": "g-sib",
+                "type": "GENERATION",
+                parent_key: "inv-sib",
+                "startTime": "2026-09-22T00:00:01Z",
+                "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+                "output": [],
+            },
+            {
+                "id": "t-sib",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                parent_key: "inv-sib",
+                "startTime": "2026-09-22T00:00:02Z",
+                "input": {
+                    "result": {
+                        "request_id": "a",
+                        "status": "resolved",
+                        "candidates": [{"record_ref": "vr:scope:0"}],
+                        "components": [{"lookup_ref": "prefetch:abc123"}],
+                    }
+                },
+                "output": {"status": "accepted"},
+            },
+        ]
+        sib_res = ToolCallAnalyzer.extract_tool_calls(sib_alias)["tool_calls"][0]
+        assert [row["status"] for row in sib_res["compact_validation"][0]["references"]] == ["matched", "matched"]

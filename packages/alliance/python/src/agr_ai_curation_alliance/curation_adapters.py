@@ -5,22 +5,29 @@ from __future__ import annotations
 from agr_ai_curation_alliance.domain_packs.allele import (
     AllelePaperEvidenceExportAdapter,
     AllelePaperEvidenceSubmissionAdapter,
+    materialize_allele_builder_state,
 )
 from agr_ai_curation_alliance.domain_packs.disease import (
     DiseaseAnnotationExportAdapter,
     DiseaseAnnotationSubmissionBlockerAdapter,
+    materialize_disease_builder_state,
 )
 from agr_ai_curation_alliance.domain_packs.disease.legacy import (
     DiseaseReviewRowMaterializer,
     legacy_display_payload as disease_legacy_display_payload,
     validate_disease_envelope,
 )
-from agr_ai_curation_alliance.domain_packs.gene import GeneMentionEvidenceExportAdapter
+from agr_ai_curation_alliance.domain_packs.gene import (
+    GeneMentionEvidenceExportAdapter,
+    materialize_gene_builder_state,
+)
 from agr_ai_curation_alliance.domain_packs.generic import (
     GENERIC_DOMAIN_PACK_ID,
     get_generated_generic_domain_pack,
+    materialize_generic_builder_state,
 )
 from agr_ai_curation_alliance.domain_packs.loader import get_alliance_domain_pack
+from agr_ai_curation_alliance.domain_packs.go import materialize_go_builder_state
 from agr_ai_curation_alliance.domain_packs.go.legacy import (
     GOReviewRowMaterializer,
     legacy_display_payload as go_legacy_display_payload,
@@ -29,6 +36,7 @@ from agr_ai_curation_alliance.domain_packs.go.legacy import (
 from agr_ai_curation_alliance.domain_packs.gene_expression import (
     GeneExpressionExportAdapter,
     GeneExpressionSubmissionAdapter,
+    materialize_gene_expression_builder_state,
     validate_pending_gene_expression_envelope,
 )
 from agr_ai_curation_alliance.domain_packs.gene_expression.legacy import (
@@ -38,7 +46,12 @@ from agr_ai_curation_alliance.domain_packs.gene_expression.legacy import (
 from agr_ai_curation_alliance.domain_packs.phenotype import (
     PhenotypeAnnotationExportAdapter,
     PhenotypeAnnotationSubmissionBlockerAdapter,
+    materialize_phenotype_builder_state,
     normalize_phenotype_extraction_payload,
+)
+from agr_ai_curation_alliance.validation_prefetch import (
+    ALLIANCE_PACKAGE_ID,
+    ALLIANCE_VALIDATION_PREFETCH_PLANNER,
 )
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
@@ -105,6 +118,15 @@ _REVIEW_ROW_MATERIALIZERS = {
 _EXTRACTION_PAYLOAD_NORMALIZERS = {
     "phenotype": normalize_phenotype_extraction_payload,
 }
+_BUILDER_CANDIDATE_MATERIALIZERS = {
+    "allele": materialize_allele_builder_state,
+    "disease": materialize_disease_builder_state,
+    "gene": materialize_gene_builder_state,
+    "generic": materialize_generic_builder_state,
+    "gene_expression": materialize_gene_expression_builder_state,
+    "go": materialize_go_builder_state,
+    "phenotype": materialize_phenotype_builder_state,
+}
 
 
 def register_curation_adapters(registry) -> None:
@@ -127,7 +149,13 @@ def register_curation_adapters(registry) -> None:
                 adapter_key, DomainPackMetadataReviewRowMaterializer
             )(metadata=domain_pack.metadata),
             legacy_display_mapper=_LEGACY_DISPLAY_MAPPERS.get(adapter_key),
+            builder_candidate_materializer=_BUILDER_CANDIDATE_MATERIALIZERS.get(adapter_key),
         )
+
+    registry.register_validation_prefetch_planner(
+        package_id=ALLIANCE_PACKAGE_ID,
+        planner=ALLIANCE_VALIDATION_PREFETCH_PLANNER,
+    )
 
     registry.register_adapter(
         adapter_key=REFERENCE_ADAPTER_KEY,

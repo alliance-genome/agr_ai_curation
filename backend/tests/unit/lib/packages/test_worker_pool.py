@@ -167,3 +167,67 @@ def test_real_entrypoint_does_not_retain_request_context(monkeypatch, tmp_path):
         assert "requires execution context" in missing.error.message
     finally:
         runner.close()
+
+
+def test_normal_priority_preempts_queued_prefetch_requests(command):
+    pool = PackageWorkerPool(capacity=1, response_max_bytes=100_000)
+    acquire_order: list[str] = []
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    prefetch_waiting = threading.Event()
+    normal_waiting = threading.Event()
+    real_exchange = pool._exchange
+
+    def tracked_exchange(worker, payload, deadline, timeout):
+        label = json.loads(payload).get("label")
+        acquire_order.append(label)
+        if label == "blocker":
+            blocker_started.set()
+            assert release_blocker.wait(timeout=5)
+        return real_exchange(worker, payload, deadline, timeout)
+
+    pool._exchange = tracked_exchange  # type: ignore[method-assign]
+    real_wait = pool._condition.wait
+
+    def tracked_wait(timeout=None):
+        name = threading.current_thread().name
+        if "prefetch" in name:
+            prefetch_waiting.set()
+        elif "normal" in name:
+            normal_waiting.set()
+        return real_wait(timeout)
+
+    pool._condition.wait = tracked_wait  # type: ignore[method-assign]
+
+    def run_call(label: str, priority: str):
+        return pool.execute(
+            key=("package",),
+            command=command,
+            payload=json.dumps({"label": label}),
+            timeout=5,
+            priority=priority,
+        )
+
+    try:
+        t_blocker = threading.Thread(target=run_call, args=("blocker", "prefetch"), name="blocker")
+        t_prefetch = threading.Thread(target=run_call, args=("queued-prefetch", "prefetch"), name="prefetch-waiter")
+        t_normal = threading.Thread(target=run_call, args=("live-normal", "normal"), name="normal-waiter")
+
+        t_blocker.start()
+        assert blocker_started.wait(timeout=5)
+
+        t_prefetch.start()
+        assert prefetch_waiting.wait(timeout=5)
+
+        t_normal.start()
+        assert normal_waiting.wait(timeout=5)
+
+        release_blocker.set()
+        for t in (t_blocker, t_normal, t_prefetch):
+            t.join(timeout=5)
+            assert not t.is_alive()
+
+        assert acquire_order == ["blocker", "live-normal", "queued-prefetch"]
+    finally:
+        release_blocker.set()
+        pool.close()

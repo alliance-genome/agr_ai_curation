@@ -1650,6 +1650,16 @@ async def _run_agent_with_owned_resources(
         execution_receipt=getattr(agent, "execution_receipt", None),
     )
     builder_workspace_token = set_active_extraction_builder_workspace(builder_workspace)
+    from src.lib.domain_packs.validation_prefetch import (
+        active_prefetch_store,
+        attach_validation_prefetch_coordinator,
+    )
+    prefetch_coordinator = attach_validation_prefetch_coordinator(
+        builder_workspace,
+        evidence_records_provider=lambda: list(evidence_records),
+        authenticated_groups=getattr(agent, "authenticated_groups", None),
+        user_id=user_id,
+    )
     evidence_summary_tool_names: List[str] = []
     structured_tool_calls: List[SpecialistToolCall] = []
 
@@ -1826,6 +1836,8 @@ async def _run_agent_with_owned_resources(
     except BaseException as exc:
         if sdk_session is not None:
             await sdk_session.release_run()
+        if prefetch_coordinator is not None:
+            prefetch_coordinator.close()
         reset_benchmark_invocation_route(benchmark_route_token)
         reset_active_evidence_records(evidence_workspace_token)
         reset_active_extraction_builder_workspace(builder_workspace_token)
@@ -2409,29 +2421,36 @@ async def _run_agent_with_owned_resources(
                 )
             # Use the same exact-profile validation boundary as supervisor
             # specialists while run context and validator event delivery remain active.
-            validated_output = await _dispatch_domain_envelope_validators_for_chat(
-                json.dumps(finalization.payload),
-                history_scope_id=builder_workspace.run_id,
-                producer_id=builder_workspace.builder_invocation_id,
-                expected_output_type=getattr(agent, "output_type", None),
-                specialist_name=current_agent,
-                tool_name=canonical_agent_key,
-                adapter_key=_agent_runtime_curation_adapter_key(agent),
-                source_agent_key=canonical_agent_key,
-                source_agent=agent,
-                source_max_turns=max_turns,
-                is_builder_envelope=True,
-                execution_receipt=builder_workspace.execution_receipt,
-                builder_finalization=finalization,
-                source_metadata={"execution_context": direct_execution_context.model_dump(mode="json") if direct_execution_context else None,
-                                 "trace_id": trace_id,
-                                 "specialist_explanation": authored_explanation},
-                runtime_context=_validator_runtime_context_for_chat(
-                    document_id=document_id,
-                    user_id=user_id,
-                    authenticated_groups=getattr(agent, "authenticated_groups", None),
-                ),
-            )
+            prefetch_store = None
+            if prefetch_coordinator is not None:
+                try:
+                    prefetch_store = await asyncio.to_thread(prefetch_coordinator.drain_in_flight)
+                finally:
+                    prefetch_coordinator.close()
+            with active_prefetch_store(prefetch_store):
+                validated_output = await _dispatch_domain_envelope_validators_for_chat(
+                    json.dumps(finalization.payload),
+                    history_scope_id=builder_workspace.run_id,
+                    producer_id=builder_workspace.builder_invocation_id,
+                    expected_output_type=getattr(agent, "output_type", None),
+                    specialist_name=current_agent,
+                    tool_name=canonical_agent_key,
+                    adapter_key=_agent_runtime_curation_adapter_key(agent),
+                    source_agent_key=canonical_agent_key,
+                    source_agent=agent,
+                    source_max_turns=max_turns,
+                    is_builder_envelope=True,
+                    execution_receipt=builder_workspace.execution_receipt,
+                    builder_finalization=finalization,
+                    source_metadata={"execution_context": direct_execution_context.model_dump(mode="json") if direct_execution_context else None,
+                                     "trace_id": trace_id,
+                                     "specialist_explanation": authored_explanation},
+                    runtime_context=_validator_runtime_context_for_chat(
+                        document_id=document_id,
+                        user_id=user_id,
+                        authenticated_groups=getattr(agent, "authenticated_groups", None),
+                    ),
+                )
             validated_payload = json.loads(validated_output)
             if not isinstance(validated_payload, dict):
                 raise ValueError("Builder validator dispatch must return a JSON object")
@@ -2501,6 +2520,8 @@ async def _run_agent_with_owned_resources(
                 trace_id=trace_id,
                 user_id=user_id,
             )
+            if prefetch_coordinator is not None:
+                prefetch_coordinator.close()
             _safe_reset_run_context_token(
                 label="extraction_builder_workspace",
                 reset_fn=reset_active_extraction_builder_workspace,

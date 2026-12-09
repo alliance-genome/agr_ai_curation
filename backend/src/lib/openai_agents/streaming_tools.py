@@ -5083,6 +5083,17 @@ async def _stream_specialist(
         execution_receipt=getattr(runtime_agent, "execution_receipt", None),
     )
     builder_workspace_token = set_active_extraction_builder_workspace(builder_workspace)
+    from src.lib.domain_packs.validation_prefetch import (
+        active_prefetch_store,
+        attach_validation_prefetch_coordinator,
+    )
+    prefetch_coordinator = attach_validation_prefetch_coordinator(
+        builder_workspace,
+        evidence_records_provider=lambda: list(live_evidence_records),
+        authenticated_groups=getattr(agent, "authenticated_groups", None),
+        user_id=get_current_user_id(),
+    )
+    prefetch_store = None
     logger.info(
         "%s bound extraction builder workspace before run start (run_id=%s, "
         "document_id=%s, domain_pack_id=%s, trace_run_present=%s)",
@@ -5184,6 +5195,8 @@ async def _stream_specialist(
                     "severity": "error",
                 },
             })
+        if prefetch_coordinator is not None:
+            prefetch_coordinator.close()
         reset_active_evidence_records(evidence_workspace_token)
         reset_active_extraction_builder_workspace(builder_workspace_token)
         raise
@@ -5357,6 +5370,8 @@ async def _stream_specialist(
                 specialist_name,
             )
         finally:
+            if prefetch_coordinator is not None:
+                prefetch_coordinator.close()
             sentry_span_context_manager.__exit__(None, None, None)
             conversation_context_manager.__exit__(None, None, None)
             reset_active_evidence_records(evidence_workspace_token)
@@ -5859,6 +5874,8 @@ async def _stream_specialist(
         phase_timings_ms["stream_consume_ms"] = _elapsed_ms(
             stream_consume_started_at
         )
+        if prefetch_coordinator is not None and builder_workspace.finalization is not None:
+            prefetch_store = await asyncio.to_thread(prefetch_coordinator.drain_in_flight)
 
     except asyncio.CancelledError:
         sentry_stream_finalization_status = "cancelled"
@@ -5975,6 +5992,8 @@ async def _stream_specialist(
                     ],
                 },
             )
+        if prefetch_coordinator is not None:
+            prefetch_coordinator.close()
         sentry_span_context_manager.__exit__(None, None, None)
         conversation_context_manager.__exit__(None, None, None)
         reset_active_evidence_records(evidence_workspace_token)
@@ -6735,31 +6754,32 @@ async def _stream_specialist(
         # envelope (DomainEnvelope shape, with findings embedded) back into the
         # finalization so the supervisor summary + persistence carry the validated result.
         try:
-            validated_builder_output = await _dispatch_domain_envelope_validators_for_chat(
-                json.dumps(builder_finalization.payload),
-                history_scope_id=builder_workspace.run_id,
-                producer_id=builder_workspace.builder_invocation_id,
-                source_agent=agent,
-                source_max_turns=max_turns,
-                files_read_scope=_files_read_scope(runtime_agent, fanout),
-                expected_output_type=expected_output_type,
-                specialist_name=specialist_name,
-                tool_name=tool_name,
-                adapter_key=runtime_curation_adapter_key,
-                source_agent_key=runtime_canonical_agent_key,
-                is_builder_envelope=True,
-                execution_receipt=builder_workspace.execution_receipt,
-                builder_finalization=builder_finalization,
-                source_metadata={"execution_context": execution_context.model_dump(mode="json") if execution_context else None,
-                                 "specialist_explanation": specialist_explanation},
-                runtime_context=_validator_runtime_context_for_chat(
-                    document_id=builder_workspace.document_id,
-                    user_id=get_current_user_id(),
-                    authenticated_groups=getattr(
-                        agent, "authenticated_groups", None
+            with active_prefetch_store(prefetch_store):
+                validated_builder_output = await _dispatch_domain_envelope_validators_for_chat(
+                    json.dumps(builder_finalization.payload),
+                    history_scope_id=builder_workspace.run_id,
+                    producer_id=builder_workspace.builder_invocation_id,
+                    source_agent=agent,
+                    source_max_turns=max_turns,
+                    files_read_scope=_files_read_scope(runtime_agent, fanout),
+                    expected_output_type=expected_output_type,
+                    specialist_name=specialist_name,
+                    tool_name=tool_name,
+                    adapter_key=runtime_curation_adapter_key,
+                    source_agent_key=runtime_canonical_agent_key,
+                    is_builder_envelope=True,
+                    execution_receipt=builder_workspace.execution_receipt,
+                    builder_finalization=builder_finalization,
+                    source_metadata={"execution_context": execution_context.model_dump(mode="json") if execution_context else None,
+                                     "specialist_explanation": specialist_explanation},
+                    runtime_context=_validator_runtime_context_for_chat(
+                        document_id=builder_workspace.document_id,
+                        user_id=get_current_user_id(),
+                        authenticated_groups=getattr(
+                            agent, "authenticated_groups", None
+                        ),
                     ),
-                ),
-            )
+                )
         except SpecialistOutputError as exc:
             dispatch_errors = [
                 {

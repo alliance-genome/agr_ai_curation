@@ -1,0 +1,761 @@
+"""Alliance package unit tests for validation prefetch planner and builder materialization."""
+
+from __future__ import annotations
+
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+from agr_ai_curation_alliance.tools.gene_builder_tools import (
+    _patch_gene_mention_evidence_impl,
+    _stage_gene_mention_evidence_impl,
+)
+from agr_ai_curation_alliance.validation_prefetch import (
+    ALLIANCE_PACKAGE_ID,
+    ALLIANCE_VALIDATION_PREFETCH_PLANNER,
+)
+from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
+from src.lib.domain_packs.validation_prefetch import (
+    PrefetchRecord,
+    PrefetchStore,
+    ValidationPrefetchCoordinator,
+    active_prefetch_store,
+    attach_prefetched_lookups,
+    execute_prefetch_for_requests,
+)
+from src.lib.openai_agents.tools.evidence_workspace import (
+    reset_active_evidence_records,
+    set_active_evidence_records,
+)
+from src.lib.openai_agents.extraction_builder_workspace import (
+    ExtractionBuilderWorkspace,
+    reset_active_extraction_builder_workspace,
+    set_active_extraction_builder_workspace,
+)
+from src.schemas.domain_validator import DomainValidationRequest
+
+
+def _allow_all_policies(_tool_ids) -> None:
+    return None
+
+
+def _req(
+    request_id: str,
+    agent_id: str,
+    *,
+    selected_inputs: dict[str, Any] | None = None,
+    input_values: dict[str, Any] | None = None,
+) -> DomainValidationRequest:
+    return DomainValidationRequest(
+        request_id=request_id,
+        validator_binding_id=f"binding_{agent_id}",
+        validator_agent={"package_id": ALLIANCE_PACKAGE_ID, "agent_id": agent_id},
+        target={
+            "domain_pack_id": "gene",
+            "object_id": f"obj_{request_id}",
+            "input_values": input_values or {},
+        },
+        selected_inputs=selected_inputs or {},
+        expected_result_fields={"identifier": "id"},
+    )
+
+
+def _fake_runner_factory(responses: dict[str, Any], calls: list[dict[str, Any]]):
+    lock = threading.Lock()
+
+    class _FakeRunner:
+        def execute_tool(
+            self,
+            tool_id: str,
+            *,
+            kwargs: dict[str, Any] | None = None,
+            priority: str = "normal",
+            timeout_seconds: float | None = None,
+        ):
+            args = dict(kwargs or {})
+            with lock:
+                calls.append(
+                    {
+                        "tool_id": tool_id,
+                        "kwargs": args,
+                        "priority": priority,
+                        "timeout_seconds": timeout_seconds,
+                    }
+                )
+            method = str(args.get("method") or "")
+            payload = responses.get(method, {"status": "ok", "data": []})
+            if callable(payload):
+                payload = payload(args)
+            return SimpleNamespace(ok=True, result=payload)
+
+    return _FakeRunner()
+
+
+def test_alliance_adapter_registry_registers_prefetch_planner_and_all_seven_materializers():
+    registry = load_curation_adapter_registry()
+    assert registry.get_validation_prefetch_planner(ALLIANCE_PACKAGE_ID) is ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    for pack_id in (
+        "agr.alliance.allele",
+        "agr.alliance.disease",
+        "gene",
+        "generic",
+        "agr.alliance.gene_expression",
+        "agr.alliance.go",
+        "agr.alliance.phenotype",
+    ):
+        assert callable(registry.get_builder_candidate_materializer_by_id(pack_id)), (
+            f"Missing builder candidate materializer for {pack_id}"
+        )
+
+
+def test_alliance_planner_covers_all_eight_validator_families_and_biological_scope_safety(monkeypatch):
+    monkeypatch.setenv("VALIDATION_PREFETCH_SEARCH_LIMIT", "15")
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+
+    # 1. gene_validation (CURIE, structured provider/taxon coalescing, and NO free-text species mapping)
+    g_curie = planner.plan_request(_req("g1", "gene_validation", selected_inputs={"proposed_gene_id": "MGI:98297"}))
+    assert g_curie[0].arguments == {"method": "get_gene_by_id", "gene_id": "MGI:98297"}
+    g_sym1 = planner.plan_request(
+        _req("g2", "gene_validation", selected_inputs={"mention": "Shh", "data_provider_hint": "MGI"})
+    )
+    g_sym2 = planner.plan_request(
+        _req("g3", "gene_validation", selected_inputs={"mention": "Ptch1", "taxon_id": "NCBITaxon:10090"})
+    )
+    assert g_sym1[0].arguments["limit"] == 15
+    assert g_sym1[0].bulk_family == "gene_search" and g_sym1[0].bulk_group == "MGI"
+    assert g_sym2[0].bulk_family == "gene_search" and g_sym2[0].bulk_group == "MGI"
+
+    # Free-text species/organism strings and unrecognized taxa must NOT guess a data_provider filter.
+    g_species_only = planner.plan_request(
+        _req("g_species_only", "gene_validation", selected_inputs={"mention": "Shh", "species": "Mus musculus"})
+    )
+    assert "data_provider" not in g_species_only[0].arguments
+    assert g_species_only[0].bulk_group == ""
+    g_fission = planner.plan_request(
+        _req("g_pombe", "gene_validation", selected_inputs={"mention": "cdc2", "species": "fission yeast"})
+    )
+    assert "data_provider" not in g_fission[0].arguments
+    g_unknown_taxon = planner.plan_request(
+        _req(
+            "g_unk_taxon",
+            "gene_validation",
+            selected_inputs={"mention": "wg", "taxon_id": "NCBITaxon:999999", "species": "Drosophila"},
+        )
+    )
+    assert "data_provider" not in g_unknown_taxon[0].arguments
+
+    # 2. allele_validation (normalized_hint CURIE, mention CURIE, symbols omit limit)
+    a_hint = planner.plan_request(
+        _req("a0", "allele_validation", selected_inputs={"mention": "w[1118]", "normalized_hint": "FB:FBal0018186"})
+    )
+    assert a_hint[0].arguments == {"method": "get_allele_by_id", "allele_id": "FB:FBal0018186"}
+    a_curie = planner.plan_request(_req("a1", "allele_validation", selected_inputs={"mention": "FB:FBal0001"}))
+    assert a_curie[0].arguments == {"method": "get_allele_by_id", "allele_id": "FB:FBal0001"}
+    a_sym1 = planner.plan_request(
+        _req("a2", "allele_validation", selected_inputs={"mention": "w[1118]", "data_provider_hint": "FB"})
+    )
+    a_sym2 = planner.plan_request(
+        _req("a3", "allele_validation", selected_inputs={"mention": "y[1]", "taxon_id": "NCBITaxon:7227"})
+    )
+    a_species_only = planner.plan_request(
+        _req("a_species", "allele_validation", selected_inputs={"mention": "y[1]", "species": "Drosophila melanogaster"})
+    )
+    assert "limit" not in a_sym1[0].arguments
+    assert a_sym1[0].bulk_group == "FB" and a_sym2[0].bulk_group == "FB"
+    assert "data_provider" not in a_species_only[0].arguments and a_species_only[0].bulk_group == ""
+
+    # 3. ontology_term_validation (CURIE, anatomy, life_stage, GO, phenotype mapping, repeated terms; omit limit)
+    o_curie = planner.plan_request(
+        _req("o1", "ontology_term_validation", selected_inputs={"curie": "DOID:162", "ontology_term_type": "DOTerm"})
+    )
+    o_anat = planner.plan_request(
+        _req(
+            "o2",
+            "ontology_term_validation",
+            selected_inputs={"label": "wing disc", "ontology_family": "anatomy", "data_provider": "FB"},
+        )
+    )
+    assert o_anat[0].arguments["method"] == "search_anatomy_terms"
+    assert "limit" not in o_anat[0].arguments
+    o_stage = planner.plan_request(
+        _req(
+            "o3",
+            "ontology_term_validation",
+            selected_inputs={"label": "adult", "ontology_family": "life_stage", "data_provider": "WB"},
+        )
+    )
+    assert o_stage[0].arguments["method"] == "search_life_stage_terms"
+    o_go = planner.plan_request(
+        _req(
+            "o4",
+            "ontology_term_validation",
+            selected_inputs={"label": "kinase activity", "ontology_family": "go", "go_aspect": "molecular_function"},
+        )
+    )
+    assert o_go[0].arguments["method"] == "search_go_terms"
+    assert o_go[0].arguments["go_aspect"] == "molecular_function"
+    o_pheno = planner.plan_request(
+        _req(
+            "o5",
+            "ontology_term_validation",
+            selected_inputs={
+                "label": "embryonic lethality",
+                "ontology_family": "phenotype",
+                "data_provider": "MGI",
+                "provider_taxon_ontology_mappings": [{"data_provider": "MGI", "ontology_term_type": "MPTerm"}],
+            },
+        )
+    )
+    assert o_pheno[0].arguments["method"] == "search_ontology_terms"
+    assert o_pheno[0].arguments["ontology_term_type"] == "MPTerm"
+    o_multi = planner.plan_request(
+        _req("o6", "ontology_term_validation", selected_inputs={"terms": ["GO:0003674", "GO:0005515"]})
+    )
+    assert len(o_multi) == 2 and all(it.bulk_family == "ontology_curie" for it in o_multi)
+
+    # 4. controlled_vocabulary_validation
+    cv = planner.plan_request(
+        _req(
+            "cv1",
+            "controlled_vocabulary_validation",
+            selected_inputs={"vocabulary": "DiseaseRelation", "term_name": "is_model_of", "subset": "disease"},
+        )
+    )
+    assert cv[0].arguments["method"] == "get_vocabulary_term"
+    assert cv[0].arguments["limit"] == 15
+    assert cv[0].arguments["subset"] == "disease"
+
+    # 5. data_provider_validation
+    dp = planner.plan_request(_req("dp1", "data_provider_validation", selected_inputs={"abbreviation": "MGI"}))
+    assert dp[0].arguments == {"method": "get_data_provider", "abbreviation": "MGI"}
+
+    # 6. agm_validation
+    agm_c = planner.plan_request(_req("agm1", "agm_validation", selected_inputs={"subject_identifier": "MGI:12345"}))
+    assert agm_c[0].arguments["method"] == "map_entity_curies_to_info"
+    agm_l = planner.plan_request(
+        _req("agm2", "agm_validation", selected_inputs={"subject_label": "C57BL/6J", "taxon": "NCBITaxon:10090"})
+    )
+    assert agm_l[0].arguments["method"] == "map_entity_names_to_curies"
+
+    # 7. reference_validation: structured identifiers + title only; raw reference_mention left to validator LLM.
+    ref = planner.plan_request(_req("ref1", "reference_validation", selected_inputs={"pmid": "PMID:12345678"}))
+    assert ref[0].tool_id == "agr_literature_reference_lookup"
+    assert ref[0].arguments == {"method": "get_literature_reference", "identifier": "PMID:12345678"}
+    assert (
+        planner.plan_request(
+            _req("ref_raw", "reference_validation", selected_inputs={"reference_mention": "Smith et al., 2024"})
+        )
+        == []
+    )
+
+    # 8. composite experimental_condition_validation: CURIEs + CHEBITerm + data_provider,
+    #    NO ZECOTerm guess for name-only class and NO unverified Unit/Quantity CV lookup.
+    cond = planner.plan_request(
+        _req(
+            "ec1",
+            "experimental_condition_validation",
+            selected_inputs={
+                "condition_components": {
+                    "condition_class_curie": "ZECO:0000104",
+                    "condition_class_name": "chemical treatment",
+                    "condition_chemical_name": "ethanol",
+                    "condition_unit": "mM",
+                    "condition_quantity": "concentration",
+                    "data_provider": "ZFIN",
+                }
+            },
+        )
+    )
+    cond_methods = [it.arguments["method"] for it in cond]
+    assert cond_methods == ["get_ontology_term", "search_ontology_terms", "get_data_provider"]
+    assert cond[1].arguments["ontology_term_type"] == "CHEBITerm"
+
+    # Bulk coalescing combines genes, alleles, and single-target ontology CURIEs
+    # (composite experimental_condition CURIEs stay separate for per-component outcomes).
+    coalesced = planner.coalesce(g_sym1 + g_sym2 + a_sym1 + a_sym2 + o_curie + o_multi + cond)
+    bulk_methods = {c.arguments["method"]: c for c in coalesced if c.is_bulk}
+    assert bulk_methods["search_genes_bulk"].arguments["gene_symbols"] == ["Shh", "Ptch1"]
+    assert bulk_methods["search_genes_bulk"].arguments["limit"] == 15
+    assert bulk_methods["search_alleles_bulk"].arguments["allele_symbols"] == ["w[1118]", "y[1]"]
+    assert "limit" not in bulk_methods["search_alleles_bulk"].arguments
+    assert bulk_methods["get_ontology_terms"].arguments["terms"] == [
+        "DOID:162",
+        "GO:0003674",
+        "GO:0005515",
+    ]
+    assert cond[0].bulk_family is None
+
+
+def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejection(monkeypatch):
+    monkeypatch.setenv("AGR_BULK_SYMBOL_SOFT_CAP", "2")
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+
+    # 3 distinct MGI genes + 1 case variant ("SHH") -> 1 bulk chunk of 2 + 2 singles.
+    items = (
+        planner.plan_request(_req("r1", "gene_validation", selected_inputs={"mention": "Shh", "data_provider": "MGI"}))
+        + planner.plan_request(_req("r2", "gene_validation", selected_inputs={"mention": "Gli1", "data_provider": "MGI"}))
+        + planner.plan_request(_req("r3", "gene_validation", selected_inputs={"mention": "Ptch1", "data_provider": "MGI"}))
+        + planner.plan_request(_req("r4", "gene_validation", selected_inputs={"mention": "SHH", "data_provider": "MGI"}))
+    )
+    calls = planner.coalesce(items)
+    bulk_calls = [c for c in calls if c.is_bulk]
+    single_calls = [c for c in calls if not c.is_bulk]
+    assert len(bulk_calls) == 1
+    assert bulk_calls[0].arguments["gene_symbols"] == ["Shh", "Gli1"]
+    assert {c.arguments["gene_symbol"] for c in single_calls} == {"Ptch1", "SHH"}
+
+    # matches_bulk_record inspects actual data.items + input_cap_skipped + per-item status.
+    bulk_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_alleles_bulk", "allele_symbols": ["a1", "a2", "a3"], "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "coverage": {"input_cap_skipped": ["a3"]},
+            "data": {
+                "items": [
+                    {"input": "a1", "lookup_status": "ok", "results": []},
+                    {"input": "a2", "lookup_status": "transient", "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    it_a1 = planner.plan_request(_req("ra1", "allele_validation", selected_inputs={"mention": "a1", "data_provider": "FB"}))[0]
+    it_a2 = planner.plan_request(_req("ra2", "allele_validation", selected_inputs={"mention": "a2", "data_provider": "FB"}))[0]
+    it_a3 = planner.plan_request(_req("ra3", "allele_validation", selected_inputs={"mention": "a3", "data_provider": "FB"}))[0]
+    assert planner.matches_bulk_record(it_a1, bulk_rec) is True
+    assert planner.matches_bulk_record(it_a2, bulk_rec) is False
+    assert planner.matches_bulk_record(it_a3, bulk_rec) is False
+
+    # Partially failed gene bulk item (ok top-level with transient attempt) must be rejected.
+    partial_gene_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["Shh", "Gli1"], "data_provider": "MGI"},
+        payload={
+            "status": "ok",
+            "data": {
+                "items": [
+                    {
+                        "input": "Shh",
+                        "lookup_status": "ok",
+                        "lookup_attempts": [{"stage": "secondary_taxon", "lookup_status": "transient"}],
+                        "results": [{"curie": "MGI:98297", "symbol": "Shh"}],
+                    },
+                    {"input": "Gli1", "lookup_status": "ok", "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    it_shh = planner.plan_request(_req("rg1", "gene_validation", selected_inputs={"mention": "Shh", "data_provider": "MGI"}))[0]
+    it_gli = planner.plan_request(_req("rg2", "gene_validation", selected_inputs={"mention": "Gli1", "data_provider": "MGI"}))[0]
+    assert planner.matches_bulk_record(it_shh, partial_gene_rec) is False
+    assert planner.matches_bulk_record(it_gli, partial_gene_rec) is True
+
+    # Display-cap truncated bulk group (match_total_before_cap > len(results)) must be rejected.
+    capped_gene_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["Shh", "Gli1"], "data_provider": "MGI"},
+        payload={
+            "status": "ok",
+            "data": {
+                "items": [
+                    {"input": "Shh", "lookup_status": "ok", "results": [{"curie": "MGI:98297", "symbol": "Shh"}]},
+                    {"input": "Gli1", "lookup_status": "ok", "match_total_before_cap": 1, "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    assert planner.matches_bulk_record(it_shh, capped_gene_rec) is True
+    assert planner.matches_bulk_record(it_gli, capped_gene_rec) is False
+
+    # Scoped allele view derives BOTH lookup_status and failure_classification from retained items.
+    allele_bulk_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_alleles_bulk", "allele_symbols": ["a1", "a2"], "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "failure_classification": "ambiguous",
+            "data": {
+                "items": [
+                    {"input": "a1", "lookup_status": "ambiguous", "results": [{"curie": "FB:FBal1"}, {"curie": "FB:FBal2"}]},
+                    {"input": "a2", "lookup_status": "not_found", "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    scoped_a2_view = planner.scope_bulk_view([it_a2], allele_bulk_rec)
+    assert scoped_a2_view is not None
+    assert scoped_a2_view["lookup_status"] == "not_found"
+    assert scoped_a2_view["failure_classification"] == "not_found"
+
+
+def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
+    from src.lib.config.schema_discovery import discover_agent_schemas
+    GeneResultEnvelope = discover_agent_schemas()["GeneResultEnvelope"]
+
+    registry = load_curation_adapter_registry()
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory(
+        {
+            "search_genes_bulk": {
+                "status": "ok",
+                "lookup_status": "ok",
+                "returned_count": 1,
+                "data": {
+                    "total_matches": 1,
+                    "resolved_count": 1,
+                    "items": [
+                        {"input": "GeneA", "lookup_status": "not_found", "results": []},
+                        {
+                            "input": "GeneB",
+                            "lookup_status": "ok",
+                            "results": [
+                                {
+                                    "curie": "MGI:200000",
+                                    "symbol": "GeneB",
+                                    "name": "gene beta",
+                                    "taxon_curie": "NCBITaxon:10090",
+                                    "data_provider": "MGI",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            }
+        },
+        calls,
+    )
+    store = PrefetchStore()
+    # Request A mentions GeneA (0 matches) AND carries proposed_symbol="GeneB" in selected_inputs;
+    # it must NEVER pick up GeneB's record or report result_count=1/success!
+    r_a = _req(
+        "r_a",
+        "gene_validation",
+        selected_inputs={"mention": "GeneA", "proposed_symbol": "GeneB", "data_provider": "MGI"},
+    )
+    r_b = _req(
+        "r_b",
+        "gene_validation",
+        selected_inputs={"mention": "GeneB", "data_provider": "MGI"},
+    )
+    execute_prefetch_for_requests(
+        [r_a, r_b],
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+    compact_runtime = build_compact_validator_runtime([r_a, r_b], result_schema=GeneResultEnvelope)
+    payload: dict[str, Any] = {}
+    seeded = attach_prefetched_lookups(
+        compact_runtime,
+        payload,
+        [r_a, r_b],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert seeded == ["r_a", "r_b"]
+    # Exactly one real bulk lookup seeded.
+    assert len(payload["prefetched_lookups"]) == 1
+    assert payload["prefetched_lookups"][0]["query"]["method"] == "search_genes_bulk"
+    refs = payload["prefetched_lookups"][0]["result"]["validator_record_refs"]
+    assert [row["request_id"] for row in refs] == ["r_b"]
+    # Verify source_path aligns with index 1 in BOTH view_payload and raw bulk ledger!
+    assert refs[0]["source_path"] == "/data/items/1/results/0"
+    ledger_ref = refs[0]["record_ref"]
+    assert compact_runtime.workspace._records[ledger_ref][2].source_path == "/data/items/1/results/0"
+    # Check ledger lookup_attempts per request: r_a is not_found (0), r_b is success (1),
+    # sharing the exact real bulk call_id.
+    call_id_a, rec_a = compact_runtime.workspace._lookups["r_a"][0]
+    call_id_b, rec_b = compact_runtime.workspace._lookups["r_b"][0]
+    assert call_id_a == call_id_b == payload["prefetched_lookups"][0]["lookup_ref"]
+    assert rec_a.method == "search_genes_bulk"
+    assert rec_a.outcome == "not_found" and rec_a.result_count == 0
+    assert rec_b.method == "search_genes_bulk"
+    assert rec_b.outcome == "success" and rec_b.result_count == 1
+    # Scoped gene view must NOT carry contradictory bulk-wide summary fields (total_matches / resolved_count).
+    assert "total_matches" not in payload["prefetched_lookups"][0]["result"]["data"]
+    assert "resolved_count" not in payload["prefetched_lookups"][0]["result"]["data"]
+
+
+def test_bulk_ontology_projection_isolates_requests_enforces_term_type_and_preserves_not_found():
+    from src.lib.config.schema_discovery import discover_agent_schemas
+    OntologyTermValidationResult = discover_agent_schemas()["OntologyTermValidationResult"]
+
+    registry = load_curation_adapter_registry()
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory(
+        {
+            "get_ontology_terms": {
+                "status": "ok",
+                "count": 2,
+                "returned_count": 2,
+                "candidate_count": 2,
+                "explanation": "Bulk query matched 2 terms.",
+                "lookup_attempts": [{"lookup_status": "ok"}],
+                "data": [
+                    {"curie": "DOID:162", "name": "cancer", "ontology_type": "DOTerm", "is_obsolete": False},
+                    {"curie": "ECO:0000314", "name": "direct assay evidence", "ontology_type": "ECOTerm", "is_obsolete": False},
+                ],
+            }
+        },
+        calls,
+    )
+    store = PrefetchStore()
+
+    r_found = _req("r_found", "ontology_term_validation", selected_inputs={"curie": "DOID:162", "ontology_term_type": "DOTerm"})
+    r_missing = _req("r_missing", "ontology_term_validation", selected_inputs={"curie": "DOID:9999999", "ontology_term_type": "DOTerm"})
+    r_wrong_type = _req("r_wrong", "ontology_term_validation", selected_inputs={"curie": "ECO:0000314", "ontology_term_type": "DOTerm"})
+
+    execute_prefetch_for_requests(
+        [r_found, r_missing, r_wrong_type],
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+    # Single bulk DB call executed for all 3 CURIEs.
+    assert len(calls) == 1
+    assert calls[0]["kwargs"]["method"] == "get_ontology_terms"
+
+    # Seed through REAL Alliance CompactValidatorRuntime + capture_lookup.
+    compact_runtime = build_compact_validator_runtime(
+        [r_found, r_missing, r_wrong_type],
+        result_schema=OntologyTermValidationResult,
+    )
+    payload: dict[str, Any] = {}
+    seeded = attach_prefetched_lookups(
+        compact_runtime,
+        payload,
+        [r_found, r_missing, r_wrong_type],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert seeded == ["r_found", "r_missing", "r_wrong"]
+    # Single real bulk get_ontology_terms lookup preserved in ledger (no fabricated get_ontology_term calls).
+    assert len(payload["prefetched_lookups"]) == 1
+    entry = payload["prefetched_lookups"][0]
+    assert entry["query"]["method"] == "get_ontology_terms"
+    assert [r["request_id"] for r in entry["result"]["validator_record_refs"]] == ["r_found"]
+    # Contradictory bulk-wide diagnostics are omitted from the scoped model view.
+    assert "candidate_count" not in entry["result"]
+    assert "explanation" not in entry["result"]
+    assert "lookup_attempts" not in entry["result"]
+    # Verify ontology source_path aligns when a second item is selected (index 1 in raw, index 0 in filtered view).
+    r_eco = _req("r_eco", "ontology_term_validation", selected_inputs={"curie": "ECO:0000314", "ontology_term_type": "ECOTerm"})
+    rt_eco = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
+    eco_payload: dict[str, Any] = {}
+    attach_prefetched_lookups(
+        rt_eco,
+        eco_payload,
+        [r_eco],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    eco_ref = eco_payload["prefetched_lookups"][0]["result"]["validator_record_refs"][0]
+    assert eco_ref["source_path"] == "/data/0"  # index 0 in filtered 1-item view
+    assert rt_eco.workspace._records[eco_ref["record_ref"]][2].source_path == "/data/1"  # index 1 in raw bulk ledger
+
+    # Malformed cached bulk ontology payloads (None, [None], "not-a-list") are never matched or seeded.
+    for malformed_data in (None, [None], "not-a-list"):
+        bad_store = PrefetchStore()
+        bad_store.put(
+            PrefetchRecord(
+                tool_id="agr_curation_query",
+                arguments={"method": "get_ontology_terms", "terms": ["DOID:162", "ECO:0000314"]},
+                payload={"status": "ok", "data": malformed_data},
+                duration_ms=1.0,
+                is_bulk=True,
+            )
+        )
+        rt_bad = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
+        bad_payload: dict[str, Any] = {}
+        assert (
+            attach_prefetched_lookups(
+                rt_bad,
+                bad_payload,
+                [r_eco],
+                store=bad_store,
+                registry=registry,
+                allowed_tool_names={"agr_curation_query"},
+                tool_policy_checker=_allow_all_policies,
+            )
+            == []
+        )
+        assert "prefetched_lookups" not in bad_payload
+    # Per-request ledger records actual bulk method & single call_id while accurately reflecting outcome/count.
+    cid_f, att_found = compact_runtime.workspace._lookups["r_found"][0]
+    cid_m, att_missing = compact_runtime.workspace._lookups["r_missing"][0]
+    cid_w, att_wrong = compact_runtime.workspace._lookups["r_wrong"][0]
+    assert cid_f == cid_m == cid_w == entry["lookup_ref"]
+    assert att_found.method == "get_ontology_terms" and att_found.outcome == "success" and att_found.result_count == 1
+    assert att_missing.method == "get_ontology_terms" and att_missing.outcome == "not_found" and att_missing.result_count == 0
+    assert att_wrong.method == "get_ontology_terms" and att_wrong.outcome == "not_found" and att_wrong.result_count == 0
+
+
+def test_real_gene_builder_stage_and_patch_trigger_prefetch_and_seed_real_compact_runtime():
+    from src.lib.config.schema_discovery import discover_agent_schemas
+    GeneResultEnvelope = discover_agent_schemas()["GeneResultEnvelope"]
+
+    registry = load_curation_adapter_registry()
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory(
+        {
+            "search_genes_bulk": {
+                "status": "ok",
+                "lookup_status": "ok",
+                "returned_count": 2,
+                "data": {
+                    "total_matches": 1,
+                    "resolved_count": 1,
+                    "items": [
+                        {
+                            "input": "Shh",
+                            "lookup_status": "ok",
+                            "results": [
+                                {
+                                    "curie": "MGI:98297",
+                                    "symbol": "Shh",
+                                    "name": "sonic hedgehog",
+                                    "taxon_curie": "NCBITaxon:10090",
+                                    "data_provider": "MGI",
+                                }
+                            ],
+                        },
+                        {
+                            "input": "Gli1",
+                            "lookup_status": "ok",
+                            "results": [
+                                {
+                                    "curie": "MGI:95727",
+                                    "symbol": "Gli1",
+                                    "name": "GLI-Kruppel family member GLI1",
+                                    "taxon_curie": "NCBITaxon:10090",
+                                    "data_provider": "MGI",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            },
+            "get_data_provider": {"status": "ok", "data": [{"abbreviation": "MGI"}]},
+        },
+        calls,
+    )
+
+    ws = ExtractionBuilderWorkspace(run_id="real-gene-builder-run", document_id="doc-1")
+    evidence = [
+        {
+            "evidence_record_id": "ev-1",
+            "entity": "Shh",
+            "verified_quote": "Shh and Gli1 were analyzed in mouse embryos.",
+            "page": 2,
+            "section": "Results",
+            "chunk_id": "chunk-1",
+        }
+    ]
+    coord = ValidationPrefetchCoordinator(
+        workspace=ws,
+        evidence_records_provider=lambda: evidence,
+        runner_provider=lambda: runner,
+        adapter_registry=registry,
+        tool_policy_checker=_allow_all_policies,
+        coalesce_ms=80,
+        max_concurrency=2,
+    )
+    ws.set_mutation_observer(coord)
+
+    ws_token = set_active_extraction_builder_workspace(ws)
+    ev_token = set_active_evidence_records(evidence)
+    try:
+        # Exercise the REAL Alliance gene builder stage + patch entry points (which use CANDIDATE_STATUS_VALID).
+        res1 = _stage_gene_mention_evidence_impl(
+            pending_ref_id="g-shh",
+            mention="Shh",
+            evidence_record_ids=["ev-1"],
+            identity_resolution_notes=["Mouse symbol stated in Results."],
+            confidence="high",
+            rationale="Shh is explicitly studied in the paper.",
+            species="Mus musculus",
+            taxon_hint="NCBITaxon:10090",
+            data_provider_hint="MGI",
+        )
+        assert res1.status == "ok"
+        res2 = _stage_gene_mention_evidence_impl(
+            pending_ref_id="g-gli",
+            mention="Gli2",
+            evidence_record_ids=["ev-1"],
+            identity_resolution_notes=["Mouse symbol stated in Results."],
+            confidence="high",
+            rationale="Initial staged symbol before patch.",
+            species="Mus musculus",
+            taxon_hint="NCBITaxon:10090",
+            data_provider_hint="MGI",
+        )
+        assert res2.status == "ok"
+        res2_patch = _patch_gene_mention_evidence_impl(
+            candidate_id=res2.data["candidate_id"],
+            pending_ref_id="g-gli",
+            updates=[
+                {"field_path": "mention", "string_value": "Gli1"},
+                {"field_path": "rationale", "string_value": "Corrected to Gli1 via patch."},
+            ],
+        )
+        assert res2_patch.status == "ok"
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if any(c["kwargs"].get("method") == "search_genes_bulk" for c in calls):
+                break
+            time.sleep(0.02)
+
+        store = coord.drain_in_flight(timeout_seconds=2.0)
+        bulk_calls = [c for c in calls if c["kwargs"].get("method") == "search_genes_bulk"]
+        assert len(bulk_calls) == 1
+        assert bulk_calls[0]["priority"] == "prefetch"
+        assert set(bulk_calls[0]["kwargs"]["gene_symbols"]) == {"Shh", "Gli1"}
+        assert "Gli2" not in bulk_calls[0]["kwargs"]["gene_symbols"]
+
+        # Verify seeding through REAL Alliance CompactValidatorRuntime + capture_lookup.
+        req_shh = _req("req-shh", "gene_validation", selected_inputs={"mention": "Shh", "data_provider_hint": "MGI"})
+        req_gli1 = _req("req-gli1", "gene_validation", selected_inputs={"mention": "Gli1", "data_provider_hint": "MGI"})
+        compact_runtime = build_compact_validator_runtime(
+            [req_shh, req_gli1],
+            result_schema=GeneResultEnvelope,
+        )
+        provider_payload: dict[str, Any] = {}
+        with active_prefetch_store(store):
+            seeded = attach_prefetched_lookups(
+                compact_runtime,
+                provider_payload,
+                [req_shh, req_gli1],
+                registry=registry,
+                allowed_tool_names={"agr_curation_query"},
+                tool_policy_checker=_allow_all_policies,
+            )
+        assert seeded == ["req-shh", "req-gli1"]
+        refs = {
+            row["request_id"]: row["value"]
+            for row in provider_payload["prefetched_lookups"][0]["result"]["validator_record_refs"]
+        }
+        assert refs == {"req-shh": "MGI:98297", "req-gli1": "MGI:95727"}
+    finally:
+        reset_active_evidence_records(ev_token)
+        reset_active_extraction_builder_workspace(ws_token)
+        coord.close()
