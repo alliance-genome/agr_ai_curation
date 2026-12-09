@@ -17,7 +17,7 @@ _OPERATIONS = frozenset({
     "analysis", "feedback_transport", "feedback_http", "feedback_json",
     "feedback_payload", "session_missing_trace_id",
     "auth_configuration", "auth_validation", "auth_login", "auth_callback",
-    "auth_callback_invalid_client", "auth_logout",
+    "auth_callback_invalid_client", "auth_logout", "auth_proactive_refresh",
 })
 
 

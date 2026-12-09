@@ -9,6 +9,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from auth_runtime.base import TokenSet
+from auth_runtime.browser import encrypt_refresh_token
 from fastapi import HTTPException, Response
 from jwt.exceptions import PyJWKClientConnectionError
 
@@ -183,6 +184,27 @@ async def test_provider_outage_is_unavailable(provider, monkeypatch):
         await auth._get_user_from_cookie_impl(request(cookies={"auth_token": token}))
     assert exc.value.status_code == 503
     assert "private" not in exc.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_proactive_refresh_outage_preserves_current_user(provider, monkeypatch, caplog, report_fails):
+    p, token, _ = provider
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    monkeypatch.setenv("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "600")
+    monkeypatch.setattr(p, "refresh_tokens", AsyncMock(side_effect=RuntimeError("private-provider-response")))
+    report = Mock(side_effect=RuntimeError("private-reporter-error") if report_fails else None)
+    monkeypatch.setattr(auth, "report_failure", report)
+    req = request(cookies={"auth_token": token, "auth_refresh": encrypt_refresh_token("private-refresh")})
+    req.state = SimpleNamespace()
+
+    user = await auth._get_user_from_cookie_impl(req)
+
+    assert user["sub"] == "curator"
+    assert user["groups"] == ["curators"]
+    assert vars(req.state) == {}
+    report.assert_called_once_with("auth_proactive_refresh")
+    assert "private-" not in caplog.text
 
 
 @pytest.mark.asyncio

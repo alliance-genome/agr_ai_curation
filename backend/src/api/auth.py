@@ -7,7 +7,6 @@ import os
 import secrets
 import threading
 
-import httpx
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -25,7 +24,7 @@ from jwt.exceptions import (
 )
 
 from auth_runtime.base import AuthProvider
-from auth_runtime.oidc import OIDCProviderResponseError
+from auth_runtime.oidc import is_operational_auth_failure, is_unknown_signing_key_error
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from auth_runtime.browser import (
     REFRESH_COOKIE_NAME,
@@ -61,11 +60,6 @@ class _InvalidAuthTokenError(InvalidTokenError):
     """Raised when authenticated claims are structurally invalid."""
 
 
-def is_unknown_signing_key_error(exc: PyJWKClientError) -> bool:
-    """Return whether PyJWT rejected the token because its key ID is unknown."""
-    return str(exc).startswith("Unable to find a signing key that matches:")
-
-
 def expected_token_failure_reason(exc: Exception) -> str:
     """Return a non-sensitive category for expected credential rejection."""
     if isinstance(exc, _InvalidAuthTokenError):
@@ -98,7 +92,7 @@ def _get_provider_or_503() -> AuthProvider:
                     _provider = None
                     _provider_failed = True
                     logger.error("Failed to initialize auth provider", extra={"sentry_skip_event": True})
-                    _capture_auth_failure("auth_configuration", exc, include_request=False)
+                    _capture_auth_failure("auth_configuration", type(exc).__name__, include_request=False)
 
     if _provider is None:
         raise HTTPException(status_code=503, detail="Authentication not configured")
@@ -107,26 +101,16 @@ def _get_provider_or_503() -> AuthProvider:
 
 def _report_auth_failure(operation: str, exc: Exception) -> None:
     """Capture outages without promoting expected credential rejection or secrets."""
-    if isinstance(exc, httpx.HTTPStatusError):
-        # The shared OIDC runtime classifies configured-client and discovery
-        # failures before other HTTP errors reach this status check.
-        operational = exc.response.status_code >= 500 or exc.response.status_code == 429
-    elif isinstance(exc, (OIDCProviderResponseError, httpx.RequestError, PyJWKClientConnectionError)):
-        operational = True
-    elif isinstance(exc, PyJWKClientError) and is_unknown_signing_key_error(exc):
-        operational = False
-    else:
-        operational = not isinstance(exc, (InvalidTokenError, ValueError))
-    if operational:
-        _capture_auth_failure(operation, exc, include_request=operation != "callback")
+    if is_operational_auth_failure(exc):
+        _capture_auth_failure(operation, type(exc).__name__, include_request=operation != "callback")
 
 
-def _capture_auth_failure(operation: str, exc: Exception, *, include_request: bool) -> None:
+def _capture_auth_failure(operation: str, failure_type: str, *, include_request: bool) -> None:
     try:
         report_runtime_exception(
             sanitized_runtime_error("Authentication provider operation failed"),
             component="authentication", operation=operation, level="error",
-            context={"type": type(exc).__name__},
+            context={"type": failure_type},
             include_request=include_request,
         )
     except Exception:
@@ -297,7 +281,12 @@ async def _get_user_from_cookie_impl(
 
     provider = _get_provider_or_503()
     try:
-        claims, principal = await validate_or_refresh_browser_session(request, provider)
+        claims, principal = await validate_or_refresh_browser_session(
+            request, provider,
+            report_proactive_failure=lambda failure_type: _capture_auth_failure(
+                "auth_proactive_refresh", failure_type, include_request=False,
+            ),
+        )
         if not principal.subject:
             raise _InvalidAuthTokenError("Authenticated principal missing subject")
 
