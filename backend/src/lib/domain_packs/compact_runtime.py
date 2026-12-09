@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import sys
 import importlib
@@ -211,10 +211,19 @@ class CompactValidatorRuntime:
         call_id: str | None = None,
         per_request_payloads: Mapping[str, Mapping[str, Any]] | None = None,
         view_payload: Mapping[str, Any] | None = None,
+        per_request_ledger_path_remaps: Mapping[str, Mapping[str, str]] | None = None,
+        per_request_view_path_remaps: Mapping[str, Mapping[str, str]] | None = None,
     ) -> dict[str, Any]:
-        """Pre-seed a completed deterministic read-only lookup into this runtime's ledger."""
+        """Pre-seed a completed deterministic read-only lookup into this runtime's ledger.
+
+        All validation, adapter capture, and model-view construction happen before any
+        workspace mutation so a rejected seed never leaves a partial lookup in the ledger.
+        """
         if not isinstance(payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(payload):
             raise ValueError("Prefetched lookup payload is invalid or uses reserved fields")
+        model_payload = view_payload if view_payload is not None else payload
+        if not isinstance(model_payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(model_payload):
+            raise ValueError("Prefetched model view payload is invalid or uses reserved fields")
         concrete_call_id = call_id or f"prefetch:{uuid4().hex}"
         captures = {}
         for request_id in request_ids:
@@ -228,30 +237,61 @@ class CompactValidatorRuntime:
                 deepcopy(dict(arguments)),
                 deepcopy(dict(capture_payload)),
             )
+        # Build the model view BEFORE mutating the workspace ledger so failures stay atomic.
+        model_view = lookup_model_view(dict(model_payload))
+
+        def _remap_path(path: str | None, mapping: Mapping[str, str] | None) -> str | None:
+            if not path or not mapping:
+                return path
+            if path in mapping:
+                return mapping[path]
+            for old_prefix, new_prefix in mapping.items():
+                if old_prefix.endswith("/") and path.startswith(old_prefix):
+                    return new_prefix + path[len(old_prefix):]
+            return path
+
         catalog = []
         for request_id, captured in captures.items():
+            ledger_map = (
+                per_request_ledger_path_remaps.get(request_id)
+                if per_request_ledger_path_remaps
+                else None
+            )
+            view_map = (
+                per_request_view_path_remaps.get(request_id)
+                if per_request_view_path_remaps
+                else None
+            )
+            ledger_records = [
+                replace(record, source_path=_remap_path(record.source_path, ledger_map))
+                if ledger_map
+                else record
+                for record in captured.records
+            ]
             refs = self.workspace.record_lookup(
                 request_id,
                 call_id=concrete_call_id,
                 attempt=captured.attempt,
-                records=captured.records,
+                records=ledger_records,
                 source_payload=payload,
             )
-            for reference, record in zip(refs, captured.records):
+            for reference, orig_record, ledger_record in zip(refs, captured.records, ledger_records):
+                view_path = (
+                    _remap_path(orig_record.source_path, view_map)
+                    if view_map
+                    else ledger_record.source_path
+                )
                 catalog.append({
                     "request_id": request_id,
                     "record_ref": reference,
-                    "value": record.candidate.value,
-                    "label": record.candidate.label,
-                    "source_path": record.source_path,
-                    "available_fields": list(record.values),
+                    "value": ledger_record.candidate.value,
+                    "label": ledger_record.candidate.label,
+                    "source_path": view_path,
+                    "available_fields": list(ledger_record.values),
                 })
-        model_payload = view_payload if view_payload is not None else payload
-        if not isinstance(model_payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(model_payload):
-            raise ValueError("Prefetched model view payload is invalid or uses reserved fields")
         stored = {
             "call_id": concrete_call_id,
-            "view": lookup_model_view(dict(model_payload)),
+            "view": model_view,
             "catalog": catalog,
             "lookup_refs": [
                 {"request_id": request_id, "lookup_ref": concrete_call_id}

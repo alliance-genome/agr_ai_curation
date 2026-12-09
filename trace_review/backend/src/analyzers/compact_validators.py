@@ -163,6 +163,20 @@ def annotate_compact_validator_calls(
             call_scope = obs_scope_by_id.get(call_id, call_id)
         elif isinstance(call.get("parent_observation_id"), str) and call.get("parent_observation_id"):
             call_scope = call["parent_observation_id"]
+        # Resolve child TOOL -> GENERATION -> agent_span hierarchies by walking
+        # parent links until reaching a scope present in prefetch_by_scope (or root).
+        if call_scope is not None and call_scope not in prefetch_by_scope:
+            seen_hops = {call_scope}
+            cur = call_scope
+            while cur in obs_scope_by_id:
+                nxt = obs_scope_by_id[cur]
+                if not nxt or nxt in seen_hops:
+                    break
+                seen_hops.add(nxt)
+                cur = nxt
+                if cur in prefetch_by_scope:
+                    call_scope = cur
+                    break
 
         scoped_prefetch_catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         if prefetch_by_scope:

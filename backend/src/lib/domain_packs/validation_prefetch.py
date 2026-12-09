@@ -383,61 +383,90 @@ def _execute_single_prefetch_call(
     timeout_seconds: float,
     tool_policy_checker: Callable[[Collection[str]], None] | None = None,
     prepare_live_calls: Callable[[PrefetchCall], list[PrefetchCall]] | None = None,
+    is_call_unchanged_and_live: Callable[[PrefetchCall], bool] | None = None,
 ) -> None:
-    effective_calls = prepare_live_calls(call) if prepare_live_calls is not None else [call]
-    if not effective_calls:
+    queue: list[PrefetchCall] = (
+        prepare_live_calls(call) if prepare_live_calls is not None else [call]
+    )
+    if not queue:
         store.record_stale_owner_skip()
         return
 
-    for active_call in effective_calls:
+    replan_guard = 0
+    while queue and replan_guard < 4:
+        replan_guard += 1
+        active_call = queue.pop(0)
         if not _is_tool_policy_allowed(active_call.tool_id, tool_policy_checker):
             store.record_policy_skip()
             continue
+        # Recheck ownership after the policy check so candidates discarded during
+        # policy resolution never reach the database.
+        if prepare_live_calls is not None and is_call_unchanged_and_live is not None:
+            if not is_call_unchanged_and_live(active_call):
+                replanned = prepare_live_calls(active_call)
+                if not replanned:
+                    store.record_stale_owner_skip()
+                else:
+                    queue[:0] = replanned
+                continue
         if not store.try_claim_in_flight(active_call.tool_id, active_call.arguments):
             continue
+        aborted_for_owner_change = False
         try:
             started = time.monotonic()
-            res = runner.execute_tool(
-                active_call.tool_id,
-                kwargs=active_call.arguments,
-                priority="prefetch",
-                timeout_seconds=timeout_seconds,
-            )
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            payload = res.result
-            if isinstance(payload, str):
-                try:
-                    payload = json.loads(payload)
-                except ValueError:
-                    payload = None
-            if res.ok and isinstance(payload, dict):
-                if _is_cacheable_lookup_payload(payload):
-                    store.put(
-                        PrefetchRecord(
-                            tool_id=active_call.tool_id,
-                            arguments=dict(active_call.arguments),
-                            payload=payload,
-                            duration_ms=elapsed_ms,
-                            package_id=active_call.package_id,
-                            is_bulk=active_call.is_bulk,
-                            ok=True,
-                        )
+            exec_kwargs: dict[str, Any] = {
+                "kwargs": active_call.arguments,
+                "priority": "prefetch",
+                "timeout_seconds": timeout_seconds,
+            }
+            if is_call_unchanged_and_live is not None:
+                import inspect
+                if "before_exchange" in inspect.signature(runner.execute_tool).parameters:
+                    exec_kwargs["before_exchange"] = (
+                        lambda c=active_call: is_call_unchanged_and_live(c)
                     )
+            res = runner.execute_tool(active_call.tool_id, **exec_kwargs)
+            if (
+                not getattr(res, "ok", False)
+                and getattr(getattr(res, "error", None), "code", None) == "execution_aborted"
+            ):
+                aborted_for_owner_change = True
+            else:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                payload = res.result
+                if isinstance(payload, str):
+                    try:
+                        payload = json.loads(payload)
+                    except ValueError:
+                        payload = None
+                if res.ok and isinstance(payload, dict):
+                    if _is_cacheable_lookup_payload(payload):
+                        store.put(
+                            PrefetchRecord(
+                                tool_id=active_call.tool_id,
+                                arguments=dict(active_call.arguments),
+                                payload=payload,
+                                duration_ms=elapsed_ms,
+                                package_id=active_call.package_id,
+                                is_bulk=active_call.is_bulk,
+                                ok=True,
+                            )
+                        )
+                    else:
+                        store.record_transient_skip()
+                        LOGGER.debug(
+                            "Prefetch %s(%s) returned non-cacheable status; skipped cache",
+                            active_call.tool_id,
+                            active_call.arguments.get("method"),
+                        )
                 else:
                     store.record_transient_skip()
                     LOGGER.debug(
-                        "Prefetch %s(%s) returned non-cacheable status; skipped cache",
+                        "Prefetch %s(%s) did not succeed (ok=%s); skipped cache",
                         active_call.tool_id,
                         active_call.arguments.get("method"),
+                        getattr(res, "ok", False),
                     )
-            else:
-                store.record_transient_skip()
-                LOGGER.debug(
-                    "Prefetch %s(%s) did not succeed (ok=%s); skipped cache",
-                    active_call.tool_id,
-                    active_call.arguments.get("method"),
-                    getattr(res, "ok", False),
-                )
         except Exception:
             store.record_transient_skip()
             LOGGER.debug(
@@ -448,6 +477,13 @@ def _execute_single_prefetch_call(
             )
         finally:
             store.release_in_flight(active_call.tool_id, active_call.arguments)
+
+        if aborted_for_owner_change and prepare_live_calls is not None:
+            replanned = prepare_live_calls(active_call)
+            if not replanned:
+                store.record_stale_owner_skip()
+            else:
+                queue[:0] = replanned
 
 
 def execute_prefetch_for_requests(
@@ -791,6 +827,22 @@ class ValidationPrefetchCoordinator:
                 self._pending.pop(cid, None)
                 self._live_revisions.pop(cid, None)
 
+    def _is_call_unchanged_and_live(self, call: PrefetchCall) -> bool:
+        """Return True only when every owner revision in this call is still live."""
+        with self._lock:
+            if self._closed or self._draining:
+                return False
+            live_revisions = dict(self._live_revisions)
+        if call.source_items:
+            return all(
+                it.owner_revision is None
+                or live_revisions.get(it.owner_revision[0]) == it.owner_revision[1]
+                for it in call.source_items
+            )
+        if not call.owner_revisions:
+            return True
+        return all(live_revisions.get(cid) == rev for cid, rev in call.owner_revisions)
+
     def _prepare_live_calls(
         self,
         call: PrefetchCall,
@@ -917,6 +969,7 @@ class ValidationPrefetchCoordinator:
                         timeout_seconds=self._timeout_seconds,
                         tool_policy_checker=self._tool_policy_checker,
                         prepare_live_calls=lambda c, reg=registry: self._prepare_live_calls(c, registry=reg),
+                        is_call_unchanged_and_live=self._is_call_unchanged_and_live,
                     )
                     self._futures.add(fut)
                     submitted.append(fut)
@@ -933,6 +986,10 @@ class ValidationPrefetchCoordinator:
     def _discard_future(self, fut: Future[Any]) -> None:
         with self._lock:
             self._futures.discard(fut)
+        if not fut.cancelled():
+            exc = fut.exception()
+            if isinstance(exc, Exception):
+                _report_unexpected_prefetch_error(exc, operation="prefetch_worker_failed")
 
     def drain_in_flight(self, *, timeout_seconds: float | None = None) -> PrefetchStore:
         """Cancel queued unstarted work and briefly wait for already-running calls."""
@@ -1076,25 +1133,43 @@ def attach_prefetched_lookups(
     seeded_req_ids: set[str] = set()
     for rec, planner, req_items_map, used_bulk in record_buckets.values():
         req_ids = list(req_items_map.keys())
-        per_request_payloads: dict[str, Mapping[str, Any]] | None = None
-        view_payload: Mapping[str, Any] | None = None
-
-        if used_bulk or rec.is_bulk:
-            scope_req_fn = getattr(planner, "scope_bulk_record_for_request", None)
-            if callable(scope_req_fn):
-                scoped_map: dict[str, Mapping[str, Any]] = {}
-                for rid, r_items in req_items_map.items():
-                    scoped = scope_req_fn(r_items, rec)
-                    if scoped is not None:
-                        scoped_map[rid] = scoped
-                if scoped_map:
-                    per_request_payloads = scoped_map
-            scope_view_fn = getattr(planner, "scope_bulk_view", None)
-            if callable(scope_view_fn):
-                all_items = [it for r_items in req_items_map.values() for it in r_items]
-                view_payload = scope_view_fn(all_items, rec)
-
         try:
+            per_request_payloads: dict[str, Mapping[str, Any]] | None = None
+            per_request_ledger_remaps: dict[str, Mapping[str, str]] | None = None
+            per_request_view_remaps: dict[str, Mapping[str, str]] | None = None
+            view_payload: Mapping[str, Any] | None = None
+
+            if used_bulk or rec.is_bulk:
+                all_items = [it for r_items in req_items_map.values() for it in r_items]
+                scope_view_fn = getattr(planner, "scope_bulk_view", None)
+                if callable(scope_view_fn):
+                    view_payload = scope_view_fn(all_items, rec)
+
+                scope_req_fn = getattr(planner, "scope_bulk_record_for_request", None)
+                if callable(scope_req_fn):
+                    scoped_map: dict[str, Mapping[str, Any]] = {}
+                    ledger_map: dict[str, Mapping[str, str]] = {}
+                    view_map: dict[str, Mapping[str, str]] = {}
+                    for rid, r_items in req_items_map.items():
+                        result = scope_req_fn(r_items, rec, view_payload=view_payload)
+                        if result is None:
+                            continue
+                        if isinstance(result, tuple):
+                            scoped_payload, l_remap, v_remap = result
+                            scoped_map[rid] = scoped_payload
+                            if l_remap:
+                                ledger_map[rid] = l_remap
+                            if v_remap:
+                                view_map[rid] = v_remap
+                        else:
+                            scoped_map[rid] = result
+                    if scoped_map:
+                        per_request_payloads = scoped_map
+                    if ledger_map:
+                        per_request_ledger_remaps = ledger_map
+                    if view_map:
+                        per_request_view_remaps = view_map
+
             view = compact_runtime.seed_prefetched_lookup(
                 req_ids,
                 tool_name=rec.tool_id,
@@ -1103,6 +1178,8 @@ def attach_prefetched_lookups(
                 call_id=rec.prefetch_id,
                 per_request_payloads=per_request_payloads,
                 view_payload=view_payload,
+                per_request_ledger_path_remaps=per_request_ledger_remaps,
+                per_request_view_path_remaps=per_request_view_remaps,
             )
             seeded_views.append(view)
             seeded_req_ids.update(req_ids)

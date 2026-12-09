@@ -434,6 +434,9 @@ class AllianceValidationPrefetchPlanner:
                 v = str(merged.get(k) or "").strip()
                 if _is_curie(v) and v not in curies:
                     curies.append(v)
+            # Keep distinct component CURIE lookups separate (no bulk_family="ontology_curie")
+            # so each component gets its own component-specific lookup_ref and outcome in the
+            # composite experimental-condition ledger.
             for curie_val in curies:
                 items.append(
                     PrefetchPlanItem(
@@ -441,9 +444,6 @@ class AllianceValidationPrefetchPlanner:
                         {"method": "get_ontology_term", "term": curie_val},
                         rid,
                         pkg,
-                        bulk_family="ontology_curie",
-                        bulk_group="",
-                        bulk_value=curie_val,
                     )
                 )
             # Note: name-only condition_class_name may belong to ZECO, XCO, or MMO, so
@@ -636,6 +636,16 @@ class AllianceValidationPrefetchPlanner:
                         or _attempts_have_failure(entry.get("attempts"))
                     ):
                         return False
+                    results_list = entry.get("results")
+                    if not isinstance(results_list, list):
+                        return False
+                    # Reject bulk groups truncated by a cross-group display cap so a
+                    # database hit cannot turn into an empty not_found result.
+                    before_cap = entry.get("match_total_before_cap")
+                    if before_cap is None and isinstance(entry.get("coverage"), Mapping):
+                        before_cap = entry["coverage"].get("match_total_before_cap")
+                    if isinstance(before_cap, int) and before_cap > len(results_list):
+                        return False
                     return True
             return False
 
@@ -648,12 +658,15 @@ class AllianceValidationPrefetchPlanner:
         self,
         items: Sequence[PrefetchPlanItem],
         record: PrefetchRecord,
-    ) -> dict[str, Any] | None:
-        """Return a request-scoped capture view of a bulk record without fabricating call provenance.
+        *,
+        view_payload: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, str]] | None:
+        """Return ``(scoped_payload, ledger_path_remap, view_path_remap)`` for a bulk record.
 
-        The lookup ledger still records the actual bulk call identity, arguments, and
-        unmodified source payload; this scoped payload ensures ``capture_lookup`` derives
-        records, ``result_count``, and ``outcome`` strictly from this request's planned input(s).
+        The lookup ledger retains the actual bulk call identity, arguments, unmodified
+        source payload, and true indices in ``record.payload`` (``ledger_path_remap``),
+        while the model-view catalog uses exact indices into ``view_payload``
+        (``view_path_remap``) so paged views and JSON pointers stay consistent.
         """
         method = record.arguments.get("method")
         if method in {"search_genes_bulk", "search_alleles_bulk"}:
@@ -666,43 +679,73 @@ class AllianceValidationPrefetchPlanner:
             raw_items = data.get("items") if isinstance(data, Mapping) else None
             if not isinstance(raw_items, list):
                 return None
-            scoped_items = [
-                deepcopy(entry)
-                for entry in raw_items
-                if isinstance(entry, Mapping) and entry.get("input") in wanted_inputs
-            ]
-            total_results = sum(
-                len(entry.get("results") or [])
-                for entry in scoped_items
-                if isinstance(entry, Mapping)
-            )
+
+            view_index_by_input: dict[str, int] = {}
+            view_data = view_payload.get("data") if isinstance(view_payload, Mapping) else None
+            view_items = view_data.get("items") if isinstance(view_data, Mapping) else None
+            if isinstance(view_items, list):
+                for v_idx, v_entry in enumerate(view_items):
+                    if isinstance(v_entry, Mapping) and isinstance(v_entry.get("input"), str):
+                        view_index_by_input.setdefault(v_entry["input"], v_idx)
+
+            scoped_items: list[dict[str, Any]] = []
+            ledger_remap: dict[str, str] = {}
+            view_remap: dict[str, str] = {}
+            total_results = 0
+            for orig_idx, entry in enumerate(raw_items):
+                if not isinstance(entry, Mapping):
+                    continue
+                entry_input = entry.get("input")
+                if entry_input not in wanted_inputs:
+                    continue
+                results_val = entry.get("results")
+                if not isinstance(results_val, list):
+                    raise ValueError("Bulk item results must be a list")
+                scoped_idx = len(scoped_items)
+                scoped_items.append(deepcopy(dict(entry)))
+                total_results += len(results_val)
+                ledger_remap[f"/data/items/{scoped_idx}/"] = f"/data/items/{orig_idx}/"
+                v_idx = view_index_by_input.get(entry_input, orig_idx)
+                view_remap[f"/data/items/{scoped_idx}/"] = f"/data/items/{v_idx}/"
+
             statuses = [
                 str(entry.get("lookup_status") or "").strip().lower()
                 for entry in scoped_items
-                if isinstance(entry, Mapping) and entry.get("lookup_status")
+                if entry.get("lookup_status")
             ]
             scoped_status = (
                 statuses[0]
                 if len(statuses) == 1
                 else ("ok" if total_results > 0 else "not_found")
             )
-            scoped_payload = deepcopy(dict(record.payload))
+            scoped_payload = self._clean_bulk_diagnostics(record.payload)
             scoped_payload["data"] = {**(dict(data) if isinstance(data, Mapping) else {}), "items": scoped_items}
             scoped_payload["returned_count"] = total_results
             scoped_payload["count"] = total_results
             scoped_payload["lookup_status"] = scoped_status
-            return scoped_payload
+            return scoped_payload, ledger_remap, view_remap
 
         if method == "get_ontology_terms":
-            # Honor each planned item's CURIE and optional ontology_term_type filter.
             expected_by_curie: dict[str, set[str | None]] = defaultdict(set)
             for it in items:
                 if it.bulk_value:
                     expected_by_curie[it.bulk_value].add(it.arguments.get("ontology_term_type"))
             rows = record.payload.get("data")
+            if rows is not None and not isinstance(rows, list):
+                raise ValueError("Bulk ontology response data must be a list")
+
+            view_index_by_curie: dict[str, int] = {}
+            view_rows = view_payload.get("data") if isinstance(view_payload, Mapping) else None
+            if isinstance(view_rows, list):
+                for v_idx, v_row in enumerate(view_rows):
+                    if isinstance(v_row, Mapping) and isinstance(v_row.get("curie"), str):
+                        view_index_by_curie.setdefault(v_row["curie"], v_idx)
+
             matched_rows: list[dict[str, Any]] = []
+            ledger_remap = {}
+            view_remap = {}
             if isinstance(rows, list):
-                for row in rows:
+                for orig_idx, row in enumerate(rows):
                     if not isinstance(row, Mapping):
                         continue
                     curie = row.get("curie")
@@ -710,15 +753,35 @@ class AllianceValidationPrefetchPlanner:
                         continue
                     allowed_types = expected_by_curie[curie]
                     if None in allowed_types or row.get("ontology_type") in allowed_types:
+                        scoped_idx = len(matched_rows)
                         matched_rows.append(deepcopy(dict(row)))
-            scoped_payload = deepcopy(dict(record.payload))
+                        ledger_remap[f"/data/{scoped_idx}"] = f"/data/{orig_idx}"
+                        v_idx = view_index_by_curie.get(curie, orig_idx)
+                        view_remap[f"/data/{scoped_idx}"] = f"/data/{v_idx}"
+
+            scoped_payload = self._clean_bulk_diagnostics(record.payload)
             scoped_payload["data"] = matched_rows
             scoped_payload["count"] = len(matched_rows)
             scoped_payload["returned_count"] = len(matched_rows)
             scoped_payload["lookup_status"] = "ok" if matched_rows else "not_found"
-            return scoped_payload
+            return scoped_payload, ledger_remap, view_remap
 
         return None
+
+    @staticmethod
+    def _clean_bulk_diagnostics(payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Copy payload without bulk-wide diagnostics that could contradict a scoped view."""
+        cleaned = deepcopy(dict(payload))
+        for key in (
+            "lookup_attempts",
+            "attempts",
+            "candidate_count",
+            "explanation",
+            "message",
+            "warnings",
+        ):
+            cleaned.pop(key, None)
+        return cleaned
 
     def scope_bulk_view(
         self,
@@ -726,7 +789,10 @@ class AllianceValidationPrefetchPlanner:
         record: PrefetchRecord,
     ) -> dict[str, Any] | None:
         """Return a model-view payload containing only rows relevant to this validator call."""
-        return self.scope_bulk_record_for_request(items, record)
+        result = self.scope_bulk_record_for_request(items, record)
+        if result is None:
+            return None
+        return result[0]
 
 
 ALLIANCE_VALIDATION_PREFETCH_PLANNER = AllianceValidationPrefetchPlanner()

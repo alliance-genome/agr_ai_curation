@@ -345,3 +345,36 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     }
     annotate_compact_validator_calls([scoped_decision], observations=unrelated_observations)
     assert scoped_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Child TOOL under GENERATION (agent_span -> GENERATION -> TOOL) must still ground
+    # prefetched references belonging to that same invocation.
+    child_tool_observations = [
+        {
+            "id": "gen-parent",
+            "type": "GENERATION",
+            "parentObservationId": "agent-span-1",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [],
+        },
+        {
+            "id": "tool-child",
+            "type": "TOOL",
+            "name": "finalize_validator_result",
+            "parentObservationId": "gen-parent",
+            "startTime": "2026-09-22T00:00:02Z",
+            "input": {
+                "result": {
+                    "request_id": "a",
+                    "status": "resolved",
+                    "candidates": [{"record_ref": "vr:scope:0"}],
+                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                }
+            },
+            "output": {"status": "accepted"},
+        },
+    ]
+    child_analyzed = ToolCallAnalyzer.extract_tool_calls(child_tool_observations)
+    child_summary = child_analyzed["tool_calls"][0]["compact_validation"][0]
+    assert [row["status"] for row in child_summary["references"]] == ["matched", "matched"]
+    assert child_summary["references"][0]["sources"][0]["source_kind"] == "prefetch"

@@ -263,7 +263,8 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
     assert cond_methods == ["get_ontology_term", "search_ontology_terms", "get_data_provider"]
     assert cond[1].arguments["ontology_term_type"] == "CHEBITerm"
 
-    # Bulk coalescing combines genes, alleles, and ontology CURIEs.
+    # Bulk coalescing combines genes, alleles, and single-target ontology CURIEs
+    # (composite experimental_condition CURIEs stay separate for per-component outcomes).
     coalesced = planner.coalesce(g_sym1 + g_sym2 + a_sym1 + a_sym2 + o_curie + o_multi + cond)
     bulk_methods = {c.arguments["method"]: c for c in coalesced if c.is_bulk}
     assert bulk_methods["search_genes_bulk"].arguments["gene_symbols"] == ["Shh", "Ptch1"]
@@ -274,8 +275,8 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
         "DOID:162",
         "GO:0003674",
         "GO:0005515",
-        "ZECO:0000104",
     ]
+    assert cond[0].bulk_family is None
 
 
 def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejection(monkeypatch):
@@ -345,6 +346,25 @@ def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejecti
     it_gli = planner.plan_request(_req("rg2", "gene_validation", selected_inputs={"mention": "Gli1", "data_provider": "MGI"}))[0]
     assert planner.matches_bulk_record(it_shh, partial_gene_rec) is False
     assert planner.matches_bulk_record(it_gli, partial_gene_rec) is True
+
+    # Display-cap truncated bulk group (match_total_before_cap > len(results)) must be rejected.
+    capped_gene_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["Shh", "Gli1"], "data_provider": "MGI"},
+        payload={
+            "status": "ok",
+            "data": {
+                "items": [
+                    {"input": "Shh", "lookup_status": "ok", "results": [{"curie": "MGI:98297", "symbol": "Shh"}]},
+                    {"input": "Gli1", "lookup_status": "ok", "match_total_before_cap": 1, "results": []},
+                ]
+            },
+        },
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    assert planner.matches_bulk_record(it_shh, capped_gene_rec) is True
+    assert planner.matches_bulk_record(it_gli, capped_gene_rec) is False
 
 
 def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
@@ -418,6 +438,10 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
     assert payload["prefetched_lookups"][0]["query"]["method"] == "search_genes_bulk"
     refs = payload["prefetched_lookups"][0]["result"]["validator_record_refs"]
     assert [row["request_id"] for row in refs] == ["r_b"]
+    # Verify source_path aligns with index 1 in BOTH view_payload and raw bulk ledger!
+    assert refs[0]["source_path"] == "/data/items/1/results/0"
+    ledger_ref = refs[0]["record_ref"]
+    assert compact_runtime.workspace._records[ledger_ref][2].source_path == "/data/items/1/results/0"
     # Check ledger lookup_attempts per request: r_a is not_found (0), r_b is success (1),
     # sharing the exact real bulk call_id.
     call_id_a, rec_a = compact_runtime.workspace._lookups["r_a"][0]
@@ -441,6 +465,9 @@ def test_bulk_ontology_projection_isolates_requests_enforces_term_type_and_prese
                 "status": "ok",
                 "count": 2,
                 "returned_count": 2,
+                "candidate_count": 2,
+                "explanation": "Bulk query matched 2 terms.",
+                "lookup_attempts": [{"lookup_status": "ok"}],
                 "data": [
                     {"curie": "DOID:162", "name": "cancer", "ontology_type": "DOTerm", "is_obsolete": False},
                     {"curie": "ECO:0000314", "name": "direct assay evidence", "ontology_type": "ECOTerm", "is_obsolete": False},
@@ -487,6 +514,53 @@ def test_bulk_ontology_projection_isolates_requests_enforces_term_type_and_prese
     entry = payload["prefetched_lookups"][0]
     assert entry["query"]["method"] == "get_ontology_terms"
     assert [r["request_id"] for r in entry["result"]["validator_record_refs"]] == ["r_found"]
+    # Contradictory bulk-wide diagnostics are omitted from the scoped model view.
+    assert "candidate_count" not in entry["result"]
+    assert "explanation" not in entry["result"]
+    assert "lookup_attempts" not in entry["result"]
+    # Verify ontology source_path aligns when a second item is selected (index 1 in raw, index 0 in filtered view).
+    r_eco = _req("r_eco", "ontology_term_validation", selected_inputs={"curie": "ECO:0000314", "ontology_term_type": "ECOTerm"})
+    rt_eco = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
+    eco_payload: dict[str, Any] = {}
+    attach_prefetched_lookups(
+        rt_eco,
+        eco_payload,
+        [r_eco],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    eco_ref = eco_payload["prefetched_lookups"][0]["result"]["validator_record_refs"][0]
+    assert eco_ref["source_path"] == "/data/0"  # index 0 in filtered 1-item view
+    assert rt_eco.workspace._records[eco_ref["record_ref"]][2].source_path == "/data/1"  # index 1 in raw bulk ledger
+
+    # Malformed cached bulk payload is skipped cleanly without aborting foreground validation.
+    bad_store = PrefetchStore()
+    bad_store.put(
+        PrefetchRecord(
+            tool_id="agr_curation_query",
+            arguments={"method": "get_ontology_terms", "terms": ["DOID:162", "ECO:0000314"]},
+            payload={"status": "ok", "data": "not-a-list"},
+            duration_ms=1.0,
+            is_bulk=True,
+        )
+    )
+    rt_bad = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
+    bad_payload: dict[str, Any] = {}
+    assert (
+        attach_prefetched_lookups(
+            rt_bad,
+            bad_payload,
+            [r_eco],
+            store=bad_store,
+            registry=registry,
+            allowed_tool_names={"agr_curation_query"},
+            tool_policy_checker=_allow_all_policies,
+        )
+        == []
+    )
+    assert "prefetched_lookups" not in bad_payload
     # Per-request ledger records actual bulk method & single call_id while accurately reflecting outcome/count.
     cid_f, att_found = compact_runtime.workspace._lookups["r_found"][0]
     cid_m, att_missing = compact_runtime.workspace._lookups["r_missing"][0]

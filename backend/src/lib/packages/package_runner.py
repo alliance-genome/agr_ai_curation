@@ -8,7 +8,7 @@ import os
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .env_manager import (
     PackageEnvironmentBootstrapError,
@@ -21,7 +21,7 @@ from .runner_protocol import (
     encode_request,
 )
 from .tool_registry import ToolRegistry, load_tool_registry
-from .worker_pool import InvalidWorkerResponse, PackageWorkerPool
+from .worker_pool import InvalidWorkerResponse, PackageWorkerPool, WorkerExecutionAborted
 
 
 @dataclass(frozen=True)
@@ -92,6 +92,7 @@ class PackageToolRunner:
         context: Mapping[str, Any] | None = None,
         priority: str = "normal",
         timeout_seconds: float | None = None,
+        before_exchange: Callable[[], bool] | None = None,
     ) -> PackageToolExecutionResult:
         """Execute one package tool and return a structured success or failure."""
         binding = self._tool_registry.get(tool_id)
@@ -162,13 +163,24 @@ class PackageToolRunner:
                 if timeout_seconds is None
                 else timeout_seconds
             )
-            completed = self._worker_pool.execute(
-                key=(package.package_id, package.version, str(package.package_path),
-                     environment.fingerprint, environment_hash),
-                command=[str(environment.python_executable), str(self._entrypoint_path)],
-                payload=encode_request(request),
-                timeout=effective_timeout,
-                priority=priority,
+            pool_kwargs: dict[str, Any] = {
+                "key": (
+                    package.package_id, package.version, str(package.package_path),
+                    environment.fingerprint, environment_hash,
+                ),
+                "command": [str(environment.python_executable), str(self._entrypoint_path)],
+                "payload": encode_request(request),
+                "timeout": effective_timeout,
+                "priority": priority,
+            }
+            if before_exchange is not None:
+                pool_kwargs["before_exchange"] = before_exchange
+            completed = self._worker_pool.execute(**pool_kwargs)
+        except WorkerExecutionAborted as exc:
+            return PackageToolExecutionResult(
+                ok=False,
+                error=PackageRunnerError(code="execution_aborted", message=str(exc)),
+                environment_reused=environment.reused,
             )
         except subprocess.TimeoutExpired:
             return PackageToolExecutionResult(

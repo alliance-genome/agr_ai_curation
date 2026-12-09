@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 from .runner_protocol import (
     RunnerErrorResponse,
@@ -31,6 +32,10 @@ class InvalidWorkerResponse(ValueError):
         super().__init__(str(error))
         self.stdout = stdout
         self.stderr = stderr
+
+
+class WorkerExecutionAborted(Exception):
+    """Caller aborted execution after slot acquisition and before worker exchange."""
 
 
 @dataclass(eq=False)
@@ -75,6 +80,7 @@ class PackageWorkerPool:
     def execute(
         self, *, key: tuple[str, ...], command: list[str], payload: str, timeout: float,
         priority: str = "normal",
+        before_exchange: Callable[[], bool] | None = None,
     ) -> WorkerReply:
         from opentelemetry import trace
 
@@ -94,6 +100,9 @@ class PackageWorkerPool:
                 trace.get_current_span().set_attribute(
                     "langfuse.observation.metadata.worker_pool_wait_ms", wait_ms,
                 )
+            if before_exchange is not None and not before_exchange():
+                healthy = True
+                raise WorkerExecutionAborted("Execution aborted before worker exchange")
             stdout, stderr = self._exchange(worker, payload, deadline, timeout)
             try:
                 response = decode_response(stdout)

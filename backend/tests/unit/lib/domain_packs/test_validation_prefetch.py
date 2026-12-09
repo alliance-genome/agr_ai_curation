@@ -316,6 +316,28 @@ def test_compact_runtime_seed_prefetched_lookup_enables_single_turn_assembly():
             payload={"validator_record_refs": []},
         )
 
+    # Atomicity: an invalid view_payload must fail BEFORE mutating the workspace ledger,
+    # allowing a subsequent valid seed with the same call_id to succeed cleanly.
+    atomic_runtime = CompactValidatorRuntime([_contract("r1")], _adapter)
+    with pytest.raises(ValueError, match="reserved"):
+        atomic_runtime.seed_prefetched_lookup(
+            ["r1"],
+            tool_name="fixture_lookup_tool",
+            arguments={"method": "search_entity"},
+            payload={"data": [{"request": "r1", "id": "EX:1", "symbol": "Alpha"}]},
+            view_payload={"validator_record_refs": []},
+            call_id="prefetch:atomic",
+        )
+    assert atomic_runtime.workspace._lookups["r1"] == []
+    atomic_view = atomic_runtime.seed_prefetched_lookup(
+        ["r1"],
+        tool_name="fixture_lookup_tool",
+        arguments={"method": "search_entity"},
+        payload={"data": [{"request": "r1", "id": "EX:1", "symbol": "Alpha"}]},
+        call_id="prefetch:atomic",
+    )
+    assert atomic_view["lookup_ref"] == "prefetch:atomic"
+
 
 def test_non_cacheable_error_blocked_source_failed_partial_attempts_and_all_transient_bulk_outcomes_are_skipped():
     calls: list[dict[str, Any]] = []
@@ -732,6 +754,72 @@ def test_discarding_one_owner_narrows_queued_bulk_call_to_surviving_live_input()
         assert len(live_calls) == 1
         assert live_calls[0].is_bulk is False
         assert live_calls[0].arguments == {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"}
+    finally:
+        coord.close()
+
+
+def test_discard_during_policy_check_narrows_call_before_runner_executes():
+    from src.lib.domain_packs.validation_prefetch import _execute_single_prefetch_call
+
+    registry = _registry_with_fixture_planner()
+    ws = ExtractionBuilderWorkspace(run_id="policy-race-run")
+    coord = ValidationPrefetchCoordinator(
+        workspace=ws,
+        evidence_records_provider=lambda: [],
+        adapter_registry=registry,
+        coalesce_ms=5000,
+    )
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory({"search_entity": {"status": "ok", "data": []}}, calls)
+    try:
+        coord.on_candidate_mutated("cand-a", 1)
+        coord.on_candidate_mutated("cand-b", 1)
+        items = (
+            PrefetchPlanItem(
+                "fixture_lookup_tool",
+                {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"},
+                "req-a",
+                FIXTURE_PACKAGE_ID,
+                bulk_family="entity_search",
+                bulk_group="ORG_A",
+                bulk_value="Alpha",
+                owner_revision=("cand-a", 1),
+            ),
+            PrefetchPlanItem(
+                "fixture_lookup_tool",
+                {"method": "search_entity", "symbol": "Beta", "scope": "ORG_A"},
+                "req-b",
+                FIXTURE_PACKAGE_ID,
+                bulk_family="entity_search",
+                bulk_group="ORG_A",
+                bulk_value="Beta",
+                owner_revision=("cand-b", 1),
+            ),
+        )
+        bulk_call = PrefetchCall(
+            "fixture_lookup_tool",
+            {"method": "search_entity_bulk", "symbols": ["Alpha", "Beta"], "scope": "ORG_A"},
+            FIXTURE_PACKAGE_ID,
+            is_bulk=True,
+            owner_revisions=frozenset({("cand-a", 1), ("cand-b", 1)}),
+            source_items=items,
+        )
+
+        # Simulate cand-b getting discarded while the policy check is executing.
+        def _policy_discarding_b(_tool_ids):
+            coord.on_candidate_discarded("cand-b")
+
+        _execute_single_prefetch_call(
+            bulk_call,
+            store=coord.store,
+            runner=runner,
+            timeout_seconds=5.0,
+            tool_policy_checker=_policy_discarding_b,
+            prepare_live_calls=lambda c: coord._prepare_live_calls(c, registry=registry),
+            is_call_unchanged_and_live=coord._is_call_unchanged_and_live,
+        )
+        assert len(calls) == 1
+        assert calls[0]["kwargs"] == {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"}
     finally:
         coord.close()
 
