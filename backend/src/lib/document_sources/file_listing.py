@@ -285,6 +285,15 @@ def report_download_outage(*, component: str, operation: str, message: str, coun
         logger.warning("Download outage reporting unavailable", extra={"sentry_skip_event": True})
 
 
+def report_page_provenance_outage(unavailable_count: int) -> None:
+    report_download_outage(
+        component="document_files",
+        operation="supplement_page_provenance_download_unavailable",
+        message="Document source unavailable while downloading supplement page provenance",
+        counts={"unavailable_count": unavailable_count},
+    )
+
+
 def _report_drained_check_failure(exc: Exception) -> None:
     """Report one unexpected sibling check failure drained alongside another error without blocking re-raise."""
     from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error

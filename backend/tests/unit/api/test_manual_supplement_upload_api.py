@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import openpyxl
@@ -25,6 +25,7 @@ from src.lib.document_files import supplement_upload as upload_mod
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileCheckLimits
 from src.lib.document_sources.models import (
+    DocumentSourceAccessDenied,
     DocumentSourceLoginExpired,
     DocumentSourceUnavailable,
     DocumentSourceUploadRejected,
@@ -42,6 +43,7 @@ from src.lib.document_sources.models import (
     SourceSupplementUploadResult,
     SupplementFileCategory,
 )
+from src.lib.observability.runtime import report_runtime_exception
 from src.schemas.pdf_jobs import PdfJobResponse
 from src.schemas.viewer_files import ViewerFileRef
 
@@ -602,6 +604,10 @@ def provider_upload(monkeypatch, tmp_path):
     doc_id = uuid4()
     file_id = uuid4()
     job_id = uuid4()
+    monkeypatch.setattr(
+        "src.lib.observability.cost_context.execution_context",
+        lambda **_: {"activity": "background", "run_id": str(job_id)},
+    )
 
     converted_md = b"# Table_S1\n\n## Sheet1\n\n| ColA | ColB |\n| --- | --- |\n| X | 1 |\n"
     source_artifact = SourceArtifact(
@@ -818,6 +824,138 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
     assert len(provider_upload.marked_ready) == 1
     assert provider_upload.request.file_id in provider_upload.marked_ready[0]
     assert provider_upload.after_add_calls == [provider_upload.request.document_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "phase", "reason"), [
+    ("request_conversion", "conversion_request", "source_unavailable"),
+    ("resolve_reference", "reference_lookup", "source_unavailable"),
+    ("check_conversion_status", "conversion_status", "source_unavailable"),
+    ("list_artifacts", "artifact_listing", "source_unavailable"),
+    ("download_artifact", "converted_text_download", "source_unavailable"),
+    ("download_provider_file", "converted_text_download", "source_download_failed"),
+])
+async def test_terminal_provider_outage_reports_phase(provider_upload, monkeypatch, method, phase, reason):
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
+
+    private = "https://private.example/paper.pdf?token=fake-secret"
+    provider = provider_upload.provider
+    if method == "check_conversion_status":
+        provider.publish_on_read = None
+    target = upload_mod if method == "download_provider_file" else provider
+    monkeypatch.setattr(target, method, AsyncMock(side_effect=DocumentSourceUnavailable(private)))
+
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report_runtime_exception)
+    with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
+        await provider_upload.run(resuming=method != "request_conversion")
+
+    assert [f["metadata"]["error_code"] for f in provider_upload.failures] == [reason]
+    assert not provider_upload.marked_ready
+    (event,) = events
+    assert event["tags"]["runtime_component"] == "document_files"
+    assert event["level"] == "warning"
+    operation = (
+        "manual_supplement_provider_unavailable" if phase in {"conversion_request", "converted_text_download"}
+        else "manual_supplement_conversion_poll_unavailable"
+    )
+    assert event["tags"]["operation"] == operation
+    assert event["fingerprint"] == [operation]
+    assert event["tags"]["phase"] == phase
+    assert len(event["exception"]["values"]) == 1
+    assert "request" not in event
+    for sensitive in ("private.example", "paper.pdf", "fake-secret", "/private/upload/request",
+                      provider_upload.request.display_name, provider.expected_token):
+        assert sensitive not in repr(event)
+
+
+@pytest.mark.asyncio
+async def test_conversion_outage_with_failing_reporter_preserves_reason(provider_upload, monkeypatch):
+    report = Mock(side_effect=RuntimeError("reporting unavailable"))
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(provider_upload.provider, "request_conversion", AsyncMock(side_effect=DocumentSourceUnavailable()))
+
+    await provider_upload.run(resuming=False)
+
+    report.assert_called_once()
+    (failure,) = provider_upload.failures
+    assert failure["metadata"]["error_code"] == "source_unavailable"
+    assert failure["metadata"]["supplements"][0]["reason_code"] == "source_unavailable"
+    assert not provider_upload.marked_ready
+
+
+@pytest.mark.asyncio
+async def test_recovered_reference_outage_is_quiet(provider_upload, monkeypatch):
+    provider = provider_upload.provider
+    reference = await provider.resolve_reference("REF:101")
+    lookup = AsyncMock(side_effect=[DocumentSourceUnavailable(), reference])
+    monkeypatch.setattr(provider, "resolve_reference", lookup)
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "2")
+
+    await provider_upload.run()
+
+    assert lookup.await_count == 2
+    assert provider_upload.marked_ready and not provider_upload.failures
+    assert not provider_upload.reports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["request_conversion", "resolve_reference", "list_artifacts", "download_artifact"])
+async def test_manual_upload_provider_refusals_are_quiet(provider_upload, monkeypatch, method):
+    monkeypatch.setattr(provider_upload.provider, method, AsyncMock(side_effect=DocumentSourceAccessDenied()))
+
+    await provider_upload.run(resuming=False)
+
+    assert len(provider_upload.failures) == 1
+    assert not provider_upload.reports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_fails", [False, True])
+async def test_pdf_sidecar_outage_reports_count_and_attaches_pdf(provider_upload, monkeypatch, tmp_path, reporter_fails):
+    provider = provider_upload.provider
+    source, converted = await provider.list_artifacts(None)
+    source = replace(source, artifact_format=SourceArtifactFormat.PDF, role=SourceArtifactRole.SOURCE_PDF)
+    sidecar = replace(
+        converted, artifact_id="private-sidecar", artifact_format=SourceArtifactFormat.JSON,
+        role=SourceArtifactRole.PAGE_PROVENANCE,
+    )
+    monkeypatch.setattr(provider, "list_artifacts", AsyncMock(return_value=[source, converted, sidecar]))
+    monkeypatch.setattr(provider, "page_provenance_artifact_for_converted_text", lambda **kw: sidecar, raising=False)
+    original_download = provider.download_artifact
+
+    async def download(artifact_id, **kwargs):
+        if artifact_id == sidecar.artifact_id:
+            raise DocumentSourceUnavailable("https://private.example/provenance?token=fake-secret")
+        return await original_download(artifact_id, **kwargs)
+
+    def report(exc, **event):
+        provider_upload.reports.append((exc, event))
+        if reporter_fails:
+            raise RuntimeError("reporter unavailable")
+
+    monkeypatch.setattr(provider, "download_artifact", download)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(upload_mod, "_clean_provider_upload_spool", lambda job_id: None)
+    pdf = _make_pdf_bytes(1)
+    spool = tmp_path / "upload.pdf"
+    spool.write_bytes(pdf)
+    request = replace(
+        provider_upload.request, spooled_pdf_path=spool, pdf_sha256=hashlib.sha256(pdf).hexdigest(),
+        pdf_size=len(pdf), pdf_page_count=1, file_extension="pdf",
+    )
+    await provider_upload.run(job_request=request)
+
+    assert not provider_upload.failures
+    assert request.file_id in provider_upload.marked_ready[0]
+    assert (tmp_path / provider_upload.inserted_rows[0].file_path).read_bytes() == pdf
+    assert all(chunk.page_number is None for chunk in provider_upload.stored_pieces[0].chunks)
+    (error, event), = provider_upload.reports
+    assert event["operation"] == "supplement_page_provenance_download_unavailable"
+    assert event["level"] == "warning"
+    assert event["include_request"] is False
+    assert event["context"] == {"unavailable_count": 1}
+    assert error.__context__ is None and error.__cause__ is None
+    assert "private" not in repr(provider_upload.reports)
 
 
 @pytest.mark.asyncio
