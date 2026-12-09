@@ -3110,9 +3110,9 @@ def get_validation_prefetch_enabled() -> bool:
 
     When true, builder staging runs read-only first-pass DB/ontology/literature
     lookups in the background and pre-seeds them into CompactValidatorRuntime.
-    Default true.
+    Default false for dark-launch safety.
     """
-    return _get_env_bool("VALIDATION_PREFETCH_ENABLED", True)
+    return _get_env_bool("VALIDATION_PREFETCH_ENABLED", False)
 
 
 def get_validation_prefetch_max_concurrency() -> int:
@@ -3162,6 +3162,15 @@ def get_validation_prefetch_drain_wait_seconds() -> float:
         )
         return 2.0
     return value
+
+
+def get_validation_prefetch_search_limit() -> int:
+    """Result cap for gene and controlled-vocabulary prefetch queries (VALIDATION_PREFETCH_SEARCH_LIMIT).
+
+    Allele and ontology searches omit limit so their own env-configured tool
+    defaults apply. Minimum 1, default 20.
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_PREFETCH_SEARCH_LIMIT", 20))
 
 
 # --- Structured finalization ---

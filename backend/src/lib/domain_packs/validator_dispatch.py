@@ -1933,14 +1933,40 @@ def run_package_scoped_validator_agent(
     )
 
     provider_payload = validator_request_payload_for_agent(request)
-    from src.lib.domain_packs.validation_prefetch import (
-        PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION,
-        attach_prefetched_lookups,
+    from src.lib.validation_review.validator_adapter import (
+        RECONSIDERATION_INPUT,
+        attach_reconsideration_context,
     )
-    if attach_prefetched_lookups(compact_runtime, provider_payload, [request]) > 0:
-        from src.lib.openai_agents.stable_prompts import append_run_developer_context
-        append_run_developer_context(agent, PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION)
-    from src.lib.validation_review.validator_adapter import attach_reconsideration_context
+    if RECONSIDERATION_INPUT.get() is None and compact_runtime is not None:
+        from src.lib.domain_packs.validation_prefetch import (
+            attach_prefetched_lookups,
+            build_prefetch_developer_grounding_instruction,
+        )
+        bound_tool_names = {
+            getattr(tool, "name", "")
+            for tool in (getattr(agent, "tools", None) or ())
+            if getattr(tool, "name", "")
+        }
+        allowed_tools = (
+            bound_tool_names.intersection(compact_runtime.lookup_tool_names)
+            if compact_runtime.lookup_tool_names
+            else bound_tool_names
+        )
+        seeded_ids = attach_prefetched_lookups(
+            compact_runtime,
+            provider_payload,
+            [request],
+            allowed_tool_names=allowed_tools,
+        )
+        if seeded_ids:
+            from src.lib.openai_agents.stable_prompts import append_run_developer_context
+            append_run_developer_context(
+                agent,
+                build_prefetch_developer_grounding_instruction(
+                    seeded_ids,
+                    all_request_ids=[request.request_id],
+                ),
+            )
     provider_payload = attach_reconsideration_context(agent, provider_payload)
     validator_model = str(getattr(agent, "model", "") or "")
     provider_context_preflight(
@@ -2188,14 +2214,41 @@ def run_package_scoped_validator_agent_batch(
     provider_payload = validator_batch_payload_for_agent(
         [job.request for job in jobs], compact_runtime=compact_runtime is not None,
     )
-    from src.lib.domain_packs.validation_prefetch import (
-        PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION,
-        attach_prefetched_lookups,
+    from src.lib.validation_review.validator_adapter import (
+        RECONSIDERATION_INPUT,
+        attach_reconsideration_context,
     )
-    if attach_prefetched_lookups(compact_runtime, provider_payload, [job.request for job in jobs]) > 0:
-        from src.lib.openai_agents.stable_prompts import append_run_developer_context
-        append_run_developer_context(agent, PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION)
-    from src.lib.validation_review.validator_adapter import attach_reconsideration_context
+    if RECONSIDERATION_INPUT.get() is None and compact_runtime is not None:
+        from src.lib.domain_packs.validation_prefetch import (
+            attach_prefetched_lookups,
+            build_prefetch_developer_grounding_instruction,
+        )
+        bound_tool_names = {
+            getattr(tool, "name", "")
+            for tool in (getattr(agent, "tools", None) or ())
+            if getattr(tool, "name", "")
+        }
+        allowed_tools = (
+            bound_tool_names.intersection(compact_runtime.lookup_tool_names)
+            if compact_runtime.lookup_tool_names
+            else bound_tool_names
+        )
+        batch_requests = [job.request for job in jobs]
+        seeded_ids = attach_prefetched_lookups(
+            compact_runtime,
+            provider_payload,
+            batch_requests,
+            allowed_tool_names=allowed_tools,
+        )
+        if seeded_ids:
+            from src.lib.openai_agents.stable_prompts import append_run_developer_context
+            append_run_developer_context(
+                agent,
+                build_prefetch_developer_grounding_instruction(
+                    seeded_ids,
+                    all_request_ids=[req.request_id for req in batch_requests],
+                ),
+            )
     provider_payload = attach_reconsideration_context(agent, provider_payload)
     validator_model = str(getattr(agent, "model", "") or "")
     provider_context_preflight(

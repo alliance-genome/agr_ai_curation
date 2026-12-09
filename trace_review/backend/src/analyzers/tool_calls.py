@@ -1490,7 +1490,7 @@ class ToolCallAnalyzer:
         annotate(tool_calls)
         from .review_assessments import annotate_review_assessments
         annotate_review_assessments(tool_calls)
-        annotate_compact_validator_calls(tool_calls)
+        annotate_compact_validator_calls(tool_calls, observations=observations)
 
         # Detect duplicates
         duplicates_info = ToolCallAnalyzer._detect_duplicates(tool_calls)

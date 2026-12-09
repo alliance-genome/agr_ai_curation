@@ -10,6 +10,8 @@ calls for ``ValidationPrefetchCoordinator``.
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
+import os
 import re
 from typing import Any, Mapping, Sequence
 
@@ -27,11 +29,12 @@ _CURIE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
 
 _KNOWN_PROVIDERS = frozenset({"MGI", "FB", "WB", "HGNC", "ZFIN", "RGD", "SGD"})
 
+# Exact normalized species names only — never substring-match (e.g., avoid
+# conflating "fission yeast" with Saccharomyces cerevisiae / SGD).
 _SPECIES_TO_PROVIDER = {
     "mouse": "MGI",
     "mus musculus": "MGI",
     "m. musculus": "MGI",
-    "murine": "MGI",
     "fly": "FB",
     "drosophila": "FB",
     "drosophila melanogaster": "FB",
@@ -40,7 +43,6 @@ _SPECIES_TO_PROVIDER = {
     "worm": "WB",
     "caenorhabditis elegans": "WB",
     "c. elegans": "WB",
-    "nematode": "WB",
     "human": "HGNC",
     "homo sapiens": "HGNC",
     "h. sapiens": "HGNC",
@@ -50,7 +52,8 @@ _SPECIES_TO_PROVIDER = {
     "rat": "RGD",
     "rattus norvegicus": "RGD",
     "r. norvegicus": "RGD",
-    "yeast": "SGD",
+    "budding yeast": "SGD",
+    "baker's yeast": "SGD",
     "saccharomyces cerevisiae": "SGD",
     "s. cerevisiae": "SGD",
 }
@@ -66,6 +69,38 @@ _TAXON_TO_PROVIDER = {
     "NCBITaxon:4932": "SGD",
 }
 
+_FAILED_ITEM_STATUSES = frozenset(
+    {
+        "transient",
+        "error",
+        "upstream_error",
+        "blocked",
+        "detail_failure",
+        "under_development",
+        "invalid_input",
+        "unsupported_identifier",
+    }
+)
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return max(1, parsed)
+
+
+def _prefetch_search_limit() -> int:
+    return _env_positive_int("VALIDATION_PREFETCH_SEARCH_LIMIT", 20)
+
+
+def _bulk_symbol_soft_cap() -> int:
+    return _env_positive_int("AGR_BULK_SYMBOL_SOFT_CAP", 40)
+
 
 def _is_curie(val: Any) -> bool:
     return isinstance(val, str) and bool(_CURIE_RE.match(val.strip()))
@@ -80,12 +115,18 @@ def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
         val = str(inputs.get(key) or "").strip()
         if val in _TAXON_TO_PROVIDER:
             return _TAXON_TO_PROVIDER[val]
-    species = str(inputs.get("species") or inputs.get("organism") or "").strip().lower()
-    if species:
-        for kw, prov in _SPECIES_TO_PROVIDER.items():
-            if kw in species:
-                return prov
+    species = " ".join(str(inputs.get("species") or inputs.get("organism") or "").strip().lower().split())
+    if species in _SPECIES_TO_PROVIDER:
+        return _SPECIES_TO_PROVIDER[species]
     return None
+
+
+def _collect_owners(items: Sequence[PrefetchPlanItem]) -> frozenset[tuple[str, int]]:
+    return frozenset(it.owner_revision for it in items if it.owner_revision is not None)
+
+
+def _chunked(values: Sequence[str], size: int) -> list[list[str]]:
+    return [list(values[i : i + size]) for i in range(0, len(values), size)]
 
 
 class AllianceValidationPrefetchPlanner:
@@ -96,6 +137,7 @@ class AllianceValidationPrefetchPlanner:
         inputs = {**(request.target.input_values or {}), **(request.selected_inputs or {})}
         rid = request.request_id
         pkg = request.validator_agent.package_id or ALLIANCE_PACKAGE_ID
+        search_limit = _prefetch_search_limit()
         items: list[PrefetchPlanItem] = []
 
         if agent_id == "gene_validation":
@@ -113,7 +155,7 @@ class AllianceValidationPrefetchPlanner:
                     "method": "search_genes",
                     "gene_symbol": symbol,
                     "include_synonyms": True,
-                    "limit": 20,
+                    "limit": search_limit,
                 }
                 if provider:
                     args["data_provider"] = provider
@@ -130,12 +172,18 @@ class AllianceValidationPrefetchPlanner:
                 )
 
         elif agent_id == "allele_validation":
+            normalized_hint = str(inputs.get("normalized_hint") or "").strip()
             mention = str(inputs.get("mention") or inputs.get("allele_symbol") or "").strip()
             provider = _infer_provider(inputs)
-            if _is_curie(mention):
+            if _is_curie(normalized_hint):
+                items.append(
+                    PrefetchPlanItem("agr_curation_query", {"method": "get_allele_by_id", "allele_id": normalized_hint}, rid, pkg)
+                )
+            elif _is_curie(mention):
                 items.append(PrefetchPlanItem("agr_curation_query", {"method": "get_allele_by_id", "allele_id": mention}, rid, pkg))
             elif mention:
-                args = {"method": "search_alleles", "allele_symbol": mention, "limit": 20}
+                # Omit limit so agr_curation_query's AGR_ALLELE_DISPLAY_LIMIT applies natively.
+                args = {"method": "search_alleles", "allele_symbol": mention}
                 if provider:
                     args["data_provider"] = provider
                 items.append(
@@ -207,6 +255,8 @@ class AllianceValidationPrefetchPlanner:
                         )
                     )
                     return
+                # Omit limit on ontology searches so agr_curation_query honors
+                # AGR_ONTOLOGY_SEARCH_MIN_LIMIT natively.
                 if lookup_method == "search_anatomy_terms" or (family == "anatomy" and provider):
                     if provider:
                         items.append(
@@ -218,7 +268,6 @@ class AllianceValidationPrefetchPlanner:
                                     "data_provider": provider,
                                     "include_synonyms": True,
                                     "exact_match": exact_match,
-                                    "limit": 25,
                                 },
                                 rid,
                                 pkg,
@@ -235,7 +284,6 @@ class AllianceValidationPrefetchPlanner:
                                     "data_provider": provider,
                                     "include_synonyms": True,
                                     "exact_match": exact_match,
-                                    "limit": 25,
                                 },
                                 rid,
                                 pkg,
@@ -247,7 +295,6 @@ class AllianceValidationPrefetchPlanner:
                         "term": t_label,
                         "include_synonyms": True,
                         "exact_match": exact_match,
-                        "limit": 25,
                     }
                     if go_aspect:
                         a["go_aspect"] = go_aspect
@@ -262,7 +309,6 @@ class AllianceValidationPrefetchPlanner:
                                 "ontology_term_type": term_type,
                                 "include_synonyms": True,
                                 "exact_match": exact_match,
-                                "limit": 25,
                             },
                             rid,
                             pkg,
@@ -300,7 +346,7 @@ class AllianceValidationPrefetchPlanner:
                     "term_name": term_name,
                     "include_synonyms": True,
                     "include_obsolete": True,
-                    "limit": 20,
+                    "limit": search_limit,
                 }
                 if subset:
                     args["subset"] = subset
@@ -343,7 +389,7 @@ class AllianceValidationPrefetchPlanner:
                 items.append(PrefetchPlanItem("agr_curation_query", args, rid, pkg))
 
         elif agent_id == "reference_validation":
-            for key in ("reference_id", "curie", "pmid", "doi", "title"):
+            for key in ("reference_id", "curie", "pmid", "doi", "reference_mention", "title"):
                 val = str(inputs.get(key) or "").strip()
                 if val:
                     items.append(
@@ -383,24 +429,9 @@ class AllianceValidationPrefetchPlanner:
                         bulk_value=curie_val,
                     )
                 )
-            if not _is_curie(merged.get("condition_class_curie")):
-                cname = str(merged.get("condition_class_name") or "").strip()
-                if cname:
-                    items.append(
-                        PrefetchPlanItem(
-                            "agr_curation_query",
-                            {
-                                "method": "search_ontology_terms",
-                                "term": cname,
-                                "ontology_term_type": "ZECOTerm",
-                                "include_synonyms": True,
-                                "exact_match": False,
-                                "limit": 25,
-                            },
-                            rid,
-                            pkg,
-                        )
-                    )
+            # Note: name-only condition_class_name may belong to ZECO, XCO, or MMO, so
+            # we leave ambiguous class-name search to the validator rather than guessing
+            # a single ontology_term_type. Chemical names cleanly map to CHEBITerm.
             if not _is_curie(merged.get("condition_chemical_curie")):
                 chem = str(merged.get("condition_chemical_name") or merged.get("chemical_name") or "").strip()
                 if chem:
@@ -413,25 +444,6 @@ class AllianceValidationPrefetchPlanner:
                                 "ontology_term_type": "CHEBITerm",
                                 "include_synonyms": True,
                                 "exact_match": False,
-                                "limit": 25,
-                            },
-                            rid,
-                            pkg,
-                        )
-                    )
-            for k, vocab in (("condition_unit", "Unit"), ("condition_quantity", "Quantity")):
-                v = str(merged.get(k) or "").strip()
-                if v:
-                    items.append(
-                        PrefetchPlanItem(
-                            "agr_curation_query",
-                            {
-                                "method": "get_vocabulary_term",
-                                "vocabulary": vocab,
-                                "term_name": v,
-                                "include_synonyms": True,
-                                "include_obsolete": True,
-                                "limit": 20,
                             },
                             rid,
                             pkg,
@@ -456,45 +468,117 @@ class AllianceValidationPrefetchPlanner:
                 singles.append(item)
 
         calls: list[PrefetchCall] = []
-        seen_keys: set[str] = set()
+        cap = _bulk_symbol_soft_cap()
+        search_limit = _prefetch_search_limit()
 
         for (family, group), group_items in by_bulk.items():
+            if family == "gene_search":
+                # search_genes_bulk deduplicates case-insensitively on the provider side,
+                # so keep conflicting case variants (e.g. "Shh" vs "SHH") separate so
+                # every request's exact input string appears in data.items[].input.
+                primary_by_lower: dict[str, str] = {}
+                bulk_eligible: list[PrefetchPlanItem] = []
+                for it in group_items:
+                    val = it.bulk_value or ""
+                    low = val.lower()
+                    if low not in primary_by_lower:
+                        primary_by_lower[low] = val
+                        bulk_eligible.append(it)
+                    elif primary_by_lower[low] == val:
+                        bulk_eligible.append(it)
+                    else:
+                        singles.append(it)
+                unique_vals = list(dict.fromkeys(it.bulk_value for it in bulk_eligible if it.bulk_value))
+                if len(unique_vals) >= 2:
+                    for chunk in _chunked(unique_vals, cap):
+                        chunk_set = set(chunk)
+                        chunk_owners = _collect_owners(
+                            [it for it in bulk_eligible if it.bulk_value in chunk_set]
+                        )
+                        if len(chunk) == 1:
+                            singles.extend(it for it in bulk_eligible if it.bulk_value in chunk_set)
+                            continue
+                        args: dict[str, Any] = {
+                            "method": "search_genes_bulk",
+                            "gene_symbols": chunk,
+                            "include_synonyms": True,
+                            "limit": search_limit,
+                        }
+                        if group:
+                            args["data_provider"] = group
+                        calls.append(
+                            PrefetchCall(
+                                "agr_curation_query",
+                                args,
+                                ALLIANCE_PACKAGE_ID,
+                                is_bulk=True,
+                                owner_revisions=chunk_owners,
+                            )
+                        )
+                    continue
+                singles.extend(bulk_eligible)
+                continue
+
             unique_vals = list(dict.fromkeys(it.bulk_value for it in group_items if it.bulk_value))
             if len(unique_vals) >= 2:
-                if family == "gene_search":
-                    args: dict[str, Any] = {
-                        "method": "search_genes_bulk",
-                        "gene_symbols": unique_vals,
-                        "include_synonyms": True,
-                        "limit": 20,
-                    }
-                    if group:
-                        args["data_provider"] = group
-                    calls.append(PrefetchCall("agr_curation_query", args, ALLIANCE_PACKAGE_ID, is_bulk=True))
-                    continue
                 if family == "allele_search":
-                    args = {"method": "search_alleles_bulk", "allele_symbols": unique_vals, "limit": 20}
-                    if group:
-                        args["data_provider"] = group
-                    calls.append(PrefetchCall("agr_curation_query", args, ALLIANCE_PACKAGE_ID, is_bulk=True))
+                    for chunk in _chunked(unique_vals, cap):
+                        chunk_set = set(chunk)
+                        chunk_owners = _collect_owners(
+                            [it for it in group_items if it.bulk_value in chunk_set]
+                        )
+                        if len(chunk) == 1:
+                            singles.extend(it for it in group_items if it.bulk_value in chunk_set)
+                            continue
+                        args = {"method": "search_alleles_bulk", "allele_symbols": chunk}
+                        if group:
+                            args["data_provider"] = group
+                        calls.append(
+                            PrefetchCall(
+                                "agr_curation_query",
+                                args,
+                                ALLIANCE_PACKAGE_ID,
+                                is_bulk=True,
+                                owner_revisions=chunk_owners,
+                            )
+                        )
                     continue
                 if family == "ontology_curie":
-                    calls.append(
-                        PrefetchCall(
-                            "agr_curation_query",
-                            {"method": "get_ontology_terms", "terms": unique_vals},
-                            ALLIANCE_PACKAGE_ID,
-                            is_bulk=True,
+                    for chunk in _chunked(unique_vals, cap):
+                        chunk_set = set(chunk)
+                        chunk_owners = _collect_owners(
+                            [it for it in group_items if it.bulk_value in chunk_set]
                         )
-                    )
+                        if len(chunk) == 1:
+                            singles.extend(it for it in group_items if it.bulk_value in chunk_set)
+                            continue
+                        calls.append(
+                            PrefetchCall(
+                                "agr_curation_query",
+                                {"method": "get_ontology_terms", "terms": chunk},
+                                ALLIANCE_PACKAGE_ID,
+                                is_bulk=True,
+                                owner_revisions=chunk_owners,
+                            )
+                        )
                     continue
             singles.extend(group_items)
 
+        single_groups: dict[str, list[PrefetchPlanItem]] = {}
         for it in singles:
             key = canonical_query_key(it.tool_id, it.arguments)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                calls.append(PrefetchCall(it.tool_id, dict(it.arguments), it.package_id or ALLIANCE_PACKAGE_ID, is_bulk=False))
+            single_groups.setdefault(key, []).append(it)
+        for grouped in single_groups.values():
+            rep = grouped[0]
+            calls.append(
+                PrefetchCall(
+                    rep.tool_id,
+                    dict(rep.arguments),
+                    rep.package_id or ALLIANCE_PACKAGE_ID,
+                    is_bulk=False,
+                    owner_revisions=_collect_owners(grouped),
+                )
+            )
 
         return calls
 
@@ -502,17 +586,92 @@ class AllianceValidationPrefetchPlanner:
         if not item.bulk_family or not item.bulk_value:
             return False
         args = record.arguments
-        if item.bulk_family == "gene_search" and args.get("method") == "search_genes_bulk":
-            return (args.get("data_provider") or "") == (item.bulk_group or "") and item.bulk_value in (
-                args.get("gene_symbols") or []
-            )
-        if item.bulk_family == "allele_search" and args.get("method") == "search_alleles_bulk":
-            return (args.get("data_provider") or "") == (item.bulk_group or "") and item.bulk_value in (
-                args.get("allele_symbols") or []
-            )
+        payload = record.payload
+        if not isinstance(payload, Mapping):
+            return False
+        if str(payload.get("status") or "").strip().lower() == "error":
+            return False
+
+        if item.bulk_family in {"gene_search", "allele_search"}:
+            expected_method = "search_genes_bulk" if item.bulk_family == "gene_search" else "search_alleles_bulk"
+            if args.get("method") != expected_method:
+                return False
+            if (args.get("data_provider") or "") != (item.bulk_group or ""):
+                return False
+            target = item.bulk_value.strip() if item.bulk_family == "allele_search" else item.bulk_value
+            coverage = payload.get("coverage")
+            if isinstance(coverage, Mapping):
+                skipped = coverage.get("input_cap_skipped") or []
+                if target in skipped or item.bulk_value in skipped:
+                    return False
+            data = payload.get("data")
+            items_list = data.get("items") if isinstance(data, Mapping) else None
+            if not isinstance(items_list, list):
+                return False
+            for entry in items_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("input") == target:
+                    item_lookup = str(entry.get("lookup_status") or "").strip().lower()
+                    item_status = str(entry.get("status") or "").strip().lower()
+                    return (
+                        item_lookup not in _FAILED_ITEM_STATUSES
+                        and item_status not in _FAILED_ITEM_STATUSES
+                    )
+            return False
+
         if item.bulk_family == "ontology_curie" and args.get("method") == "get_ontology_terms":
             return item.bulk_value in (args.get("terms") or [])
+
         return False
+
+    def project_bulk_record(
+        self,
+        item: PrefetchPlanItem,
+        record: PrefetchRecord,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Project flat bulk ``get_ontology_terms`` responses into isolated per-CURIE records.
+
+        Preserves ``ontology_term_type`` filtering, prevents foreign ontology rows from
+        entering another request's ``validator_record_refs``, and ensures absent CURIEs
+        produce accurate ``count=0`` / ``lookup_status="not_found"`` attempts.
+        """
+        if item.bulk_family != "ontology_curie" or record.arguments.get("method") != "get_ontology_terms":
+            return None
+        curie = item.bulk_value or ""
+        term_type = item.arguments.get("ontology_term_type")
+        rows = record.payload.get("data")
+        matched: dict[str, Any] | None = None
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                if row.get("curie") != curie:
+                    continue
+                if term_type and row.get("ontology_type") != term_type:
+                    continue
+                matched = deepcopy(dict(row))
+                break
+
+        warnings: list[str] = []
+        if matched is not None and matched.get("curie_validated") is False:
+            warnings.append("invalid_curie_prefixes:1")
+
+        projected_args: dict[str, Any] = {"method": "get_ontology_term", "term": curie}
+        if term_type:
+            projected_args["ontology_term_type"] = term_type
+
+        projected_payload: dict[str, Any] = {
+            "status": "ok",
+            "data": matched,
+            "count": 1 if matched is not None else 0,
+            "returned_count": 1 if matched is not None else 0,
+            "lookup_status": "ok" if matched is not None else "not_found",
+            "message": None if matched is not None else f"Ontology term not found: {curie}",
+            "warnings": warnings,
+            "attempted_query": dict(projected_args),
+        }
+        return projected_args, projected_payload
 
 
 ALLIANCE_VALIDATION_PREFETCH_PLANNER = AllianceValidationPrefetchPlanner()

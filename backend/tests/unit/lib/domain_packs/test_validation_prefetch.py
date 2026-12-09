@@ -19,9 +19,11 @@ from src.lib.domain_packs.validation_prefetch import (
     PrefetchRecord,
     PrefetchStore,
     ValidationPrefetchCoordinator,
+    _plan_requests_for_staged_candidates,
     active_prefetch_store,
     attach_prefetched_lookups,
     attach_validation_prefetch_coordinator,
+    build_prefetch_developer_grounding_instruction,
     canonical_query_key,
     execute_prefetch_for_requests,
     get_active_prefetch_store,
@@ -31,6 +33,7 @@ from src.lib.openai_agents.config import (
     get_validation_prefetch_drain_wait_seconds,
     get_validation_prefetch_enabled,
     get_validation_prefetch_max_concurrency,
+    get_validation_prefetch_search_limit,
     get_validation_prefetch_timeout_seconds,
 )
 from src.lib.openai_agents.extraction_builder_workspace import (
@@ -47,6 +50,10 @@ from src.schemas.domain_validator import (
 )
 
 FIXTURE_PACKAGE_ID = "org.fixture"
+
+
+def _allow_all_policies(_tool_ids) -> None:
+    return None
 
 
 class _FixturePrefetchPlanner:
@@ -96,19 +103,37 @@ class _FixturePrefetchPlanner:
         calls: list[PrefetchCall] = []
         for grp, grp_items in grouped.items():
             vals = list(dict.fromkeys(it.bulk_value for it in grp_items if it.bulk_value))
+            owners = frozenset(it.owner_revision for it in grp_items if it.owner_revision is not None)
             if len(vals) >= 2:
                 args: dict[str, Any] = {"method": "search_entity_bulk", "symbols": vals}
                 if grp:
                     args["scope"] = grp
-                calls.append(PrefetchCall("fixture_lookup_tool", args, FIXTURE_PACKAGE_ID, is_bulk=True))
+                calls.append(
+                    PrefetchCall(
+                        "fixture_lookup_tool",
+                        args,
+                        FIXTURE_PACKAGE_ID,
+                        is_bulk=True,
+                        owner_revisions=owners,
+                    )
+                )
             else:
                 singles.extend(grp_items)
-        seen: set[str] = set()
+        by_key: dict[str, list[PrefetchPlanItem]] = {}
         for it in singles:
-            key = canonical_query_key(it.tool_id, it.arguments)
-            if key not in seen:
-                seen.add(key)
-                calls.append(PrefetchCall(it.tool_id, dict(it.arguments), FIXTURE_PACKAGE_ID, is_bulk=False))
+            by_key.setdefault(canonical_query_key(it.tool_id, it.arguments), []).append(it)
+        for grouped_singles in by_key.values():
+            rep = grouped_singles[0]
+            owners = frozenset(it.owner_revision for it in grouped_singles if it.owner_revision is not None)
+            calls.append(
+                PrefetchCall(
+                    rep.tool_id,
+                    dict(rep.arguments),
+                    FIXTURE_PACKAGE_ID,
+                    is_bulk=False,
+                    owner_revisions=owners,
+                )
+            )
         return calls
 
     def matches_bulk_record(self, item: PrefetchPlanItem, record: PrefetchRecord) -> bool:
@@ -181,30 +206,34 @@ def test_validation_prefetch_config_defaults_and_env_overrides(monkeypatch):
         "VALIDATION_PREFETCH_COALESCE_MS",
         "VALIDATION_PREFETCH_TIMEOUT_SECONDS",
         "VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS",
+        "VALIDATION_PREFETCH_SEARCH_LIMIT",
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert get_validation_prefetch_enabled() is True
+    assert get_validation_prefetch_enabled() is False
     assert get_validation_prefetch_max_concurrency() == 2
     assert get_validation_prefetch_coalesce_ms() == 200
     assert get_validation_prefetch_timeout_seconds() == 15.0
     assert get_validation_prefetch_drain_wait_seconds() == 2.0
+    assert get_validation_prefetch_search_limit() == 20
 
-    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "false")
+    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "true")
     monkeypatch.setenv("VALIDATION_PREFETCH_MAX_CONCURRENCY", "4")
     monkeypatch.setenv("VALIDATION_PREFETCH_COALESCE_MS", "0")
     monkeypatch.setenv("VALIDATION_PREFETCH_TIMEOUT_SECONDS", "nan")
     monkeypatch.setenv("VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS", "-5")
+    monkeypatch.setenv("VALIDATION_PREFETCH_SEARCH_LIMIT", "12")
 
-    assert get_validation_prefetch_enabled() is False
+    assert get_validation_prefetch_enabled() is True
     assert get_validation_prefetch_max_concurrency() == 4
     assert get_validation_prefetch_coalesce_ms() == 0
     assert get_validation_prefetch_timeout_seconds() == 15.0
     assert get_validation_prefetch_drain_wait_seconds() == 2.0
+    assert get_validation_prefetch_search_limit() == 12
 
 
 def test_attach_validation_prefetch_coordinator_respects_kill_switch(monkeypatch):
-    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "false")
+    monkeypatch.delenv("VALIDATION_PREFETCH_ENABLED", raising=False)
     ws = ExtractionBuilderWorkspace(run_id="run-disabled")
     assert attach_validation_prefetch_coordinator(ws, evidence_records_provider=lambda: []) is None
 
@@ -288,12 +317,16 @@ def test_compact_runtime_seed_prefetched_lookup_enables_single_turn_assembly():
         )
 
 
-def test_transient_and_error_outcomes_are_skipped_and_cached_items_are_deduped():
+def test_non_cacheable_error_blocked_source_failed_and_all_transient_bulk_outcomes_are_skipped():
     calls: list[dict[str, Any]] = []
     runner = _fake_runner_factory(
         {
-            "search_entity": {"lookup_status": "transient", "error": "temporary outage"},
-            "get_scope": {"status": "ok", "data": [{"scope": "ORG_A"}]},
+            "search_entity": {"status": "error", "lookup_status": "blocked", "message": "db down"},
+            "get_scope": {"status": "ok", "coverage": {"source_failed": True}, "data": []},
+            "search_entity_bulk": {
+                "status": "ok",
+                "data": {"items": [{"input": "A", "lookup_status": "transient"}, {"input": "B", "status": "detail_failure"}]},
+            },
         },
         calls,
     )
@@ -303,24 +336,89 @@ def test_transient_and_error_outcomes_are_skipped_and_cached_items_are_deduped()
     reqs = [
         _req("r1", "entity_lookup", {"symbol": "Alpha", "scope": "ORG_A"}),
         _req("r2", "scope_lookup", {"scope": "ORG_A"}),
+        _req("r3", "entity_lookup", {"symbol": "A", "scope": "ORG_B"}),
+        _req("r4", "entity_lookup", {"symbol": "B", "scope": "ORG_B"}),
     ]
-    summary = execute_prefetch_for_requests(reqs, store=store, runner=runner, registry=registry)
-    assert summary["planned_items"] == 2
-    assert all(c["priority"] == "prefetch" for c in calls)
-    assert store.get("fixture_lookup_tool", {"method": "get_scope", "scope": "ORG_A"}) is not None
-    assert (
-        store.get("fixture_lookup_tool", {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"})
-        is None
+    execute_prefetch_for_requests(
+        reqs,
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
     )
-    assert store.snapshot_stats()["skipped_transient"] == 1
-
-    # Second run skips cached scope_lookup and retries previously transient entity_lookup.
-    calls.clear()
-    execute_prefetch_for_requests(reqs, store=store, runner=runner, registry=registry)
-    assert [c["kwargs"]["method"] for c in calls] == ["search_entity"]
+    assert store.snapshot_stats()["skipped_transient"] == 3
+    assert store.snapshot_stats()["executed_calls"] == 0
 
 
-def test_attach_prefetched_lookups_seeds_bulk_record_once_for_multiple_requests():
+def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_boundaries():
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory({"get_scope": {"status": "ok", "data": [{"scope": "ORG_A"}]}}, calls)
+    store = PrefetchStore()
+    registry = _registry_with_fixture_planner()
+    r_scope = _req("r1", "scope_lookup", {"scope": "ORG_A"})
+
+    def _deny_policy(_tool_ids):
+        raise RuntimeError("tool policy missing")
+
+    execute_prefetch_for_requests(
+        [r_scope],
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_deny_policy,
+    )
+    assert calls == []
+    assert store.snapshot_stats()["skipped_policy"] == 1
+
+    # Now allow execution, then verify attach_prefetched_lookups rejects tools not bound to the validator.
+    execute_prefetch_for_requests(
+        [r_scope],
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert len(calls) == 1
+
+    def _adapter(contract, name, arguments, payload):
+        return CapturedValidatorLookup(
+            attempt=ValidatorLookupAttempt(
+                provider=name, method=arguments["method"], query=arguments, result_count=1, outcome="success",
+            ),
+            records=[],
+        )
+
+    compact_runtime = CompactValidatorRuntime([DecisionContract(r_scope, profile_mapped=True)], _adapter)
+    payload: dict[str, Any] = {}
+    assert (
+        attach_prefetched_lookups(
+            compact_runtime,
+            payload,
+            [r_scope],
+            store=store,
+            registry=registry,
+            allowed_tool_names={"different_tool"},
+            tool_policy_checker=_allow_all_policies,
+        )
+        == []
+    )
+    assert "prefetched_lookups" not in payload
+    assert (
+        attach_prefetched_lookups(
+            compact_runtime,
+            payload,
+            [r_scope],
+            store=store,
+            registry=registry,
+            allowed_tool_names={"fixture_lookup_tool"},
+            tool_policy_checker=_deny_policy,
+        )
+        == []
+    )
+    assert "prefetched_lookups" not in payload
+
+
+def test_attach_prefetched_lookups_does_not_duplicate_instructions_and_scopes_partial_batches():
     calls: list[dict[str, Any]] = []
     runner = _fake_runner_factory(
         {
@@ -338,18 +436,21 @@ def test_attach_prefetched_lookups_seeds_bulk_record_once_for_multiple_requests(
     registry = _registry_with_fixture_planner()
     r1 = _req("r1", "entity_lookup", {"symbol": "Alpha", "scope": "ORG_A"})
     r2 = _req("r2", "entity_lookup", {"symbol": "Beta", "scope": "ORG_A"})
-    execute_prefetch_for_requests([r1, r2], store=store, runner=runner, registry=registry)
-    assert len(calls) == 1 and calls[0]["kwargs"]["method"] == "search_entity_bulk"
+    r3 = _req("r3", "entity_lookup", {"symbol": "Gamma", "scope": "ORG_A"})
+    execute_prefetch_for_requests(
+        [r1, r2],
+        store=store,
+        runner=runner,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
 
     def _adapter(contract, name, arguments, payload):
         wanted = contract.request.selected_inputs["symbol"]
         return CapturedValidatorLookup(
             attempt=ValidatorLookupAttempt(
-                provider=name,
-                method=arguments["method"],
-                query=arguments,
-                result_count=len(payload["data"]),
-                outcome="success",
+                provider=name, method=arguments["method"], query=arguments,
+                result_count=len(payload["data"]), outcome="success",
             ),
             records=[
                 CanonicalValidatorRecord(
@@ -362,21 +463,38 @@ def test_attach_prefetched_lookups_seeds_bulk_record_once_for_multiple_requests(
         )
 
     compact_runtime = CompactValidatorRuntime(
-        [DecisionContract(r1, profile_mapped=True), DecisionContract(r2, profile_mapped=True)],
+        [
+            DecisionContract(r1, profile_mapped=True),
+            DecisionContract(r2, profile_mapped=True),
+            DecisionContract(r3, profile_mapped=True),
+        ],
         _adapter,
     )
     provider_payload: dict[str, Any] = {"instructions": "Base."}
     with active_prefetch_store(store):
         assert get_active_prefetch_store() is store
-        seeded = attach_prefetched_lookups(compact_runtime, provider_payload, [r1, r2], registry=registry)
+        seeded = attach_prefetched_lookups(
+            compact_runtime,
+            provider_payload,
+            [r1, r2, r3],
+            registry=registry,
+            allowed_tool_names={"fixture_lookup_tool"},
+            tool_policy_checker=_allow_all_policies,
+        )
     assert get_active_prefetch_store() is None
-    assert seeded == 1
+    assert seeded == ["r1", "r2"]
+    assert provider_payload["instructions"] == "Base."
     assert len(provider_payload["prefetched_lookups"]) == 1
-    assert PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION in provider_payload["instructions"]
-    assert store.snapshot_stats()["seeded_requests"] == 2
+    scoped_instruction = build_prefetch_developer_grounding_instruction(
+        seeded,
+        all_request_ids=["r1", "r2", "r3"],
+    )
+    assert PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION in scoped_instruction
+    assert "r1, r2" in scoped_instruction
+    assert "r3" in scoped_instruction
 
 
-def test_workspace_observer_skips_finalize_envelopes_and_notifies_mutations():
+def test_workspace_observer_fires_for_valid_candidates_and_skips_finalize_envelopes():
     events: list[tuple[str, Any]] = []
 
     class _Observer:
@@ -394,15 +512,18 @@ def test_workspace_observer_skips_finalize_envelopes_and_notifies_mutations():
 
     owner_token = set_staging_owner("writer-1")
     try:
+        # Real builders stage accepted candidates with CANDIDATE_STATUS_VALID.
         c1 = ws.stage_candidate(
             id_prefix="item",
             pending_ref_id="p1",
             staged_fields={"domain_pack_id": "fixture.pack", "symbol": "Alpha"},
+            status=CANDIDATE_STATUS_VALID,
         )
         c2 = ws.stage_candidate(
             id_prefix="item",
             pending_ref_id="p2",
             staged_fields={"domain_pack_id": "fixture.pack", "symbol": "Beta"},
+            status=CANDIDATE_STATUS_DRAFT,
         )
     finally:
         reset_staging_owner(owner_token)
@@ -410,7 +531,7 @@ def test_workspace_observer_skips_finalize_envelopes_and_notifies_mutations():
     ws.discard_candidate(c1.candidate_id, reason="duplicate")
     ws.remove_candidates_staged_by("writer-1", reason="retry")
 
-    # Finalize envelopes must NOT trigger prefetch.
+    # Finalize envelopes carrying extracted_objects / curatable_objects must NOT trigger prefetch.
     ws.upsert_candidate(
         candidate_id="finalize-1",
         staged_fields={"domain_pack_id": "fixture.pack", "extracted_objects": []},
@@ -419,7 +540,7 @@ def test_workspace_observer_skips_finalize_envelopes_and_notifies_mutations():
     ws.upsert_candidate(
         candidate_id="finalize-2",
         staged_fields={"domain_pack_id": "fixture.pack", "curatable_objects": []},
-        status=CANDIDATE_STATUS_DRAFT,
+        status=CANDIDATE_STATUS_VALID,
     )
 
     assert events == [
@@ -430,30 +551,117 @@ def test_workspace_observer_skips_finalize_envelopes_and_notifies_mutations():
     ]
 
 
-def test_drain_in_flight_drops_pending_and_bounds_wait():
-    registry = _registry_with_fixture_planner()
-    calls: list[dict[str, Any]] = []
-    runner = _fake_runner_factory({"search_entity": {"status": "ok", "data": []}}, calls, delay=0.35)
-    ws = ExtractionBuilderWorkspace(run_id="drain-run")
+def test_drain_in_flight_cancels_queued_unstarted_futures_and_bounds_wait():
+    started_first = threading.Event()
+    release_first = threading.Event()
+    executed_symbols: list[str] = []
+
+    class _BlockingRunner:
+        def execute_tool(self, tool_id, *, kwargs=None, priority="normal", timeout_seconds=None):
+            sym = (kwargs or {}).get("symbol")
+            executed_symbols.append(str(sym))
+            if sym == "First":
+                started_first.set()
+                release_first.wait(timeout=3.0)
+            return SimpleNamespace(ok=True, result={"status": "ok", "data": []})
+
+    ws = ExtractionBuilderWorkspace(run_id="drain-queue-run")
     coord = ValidationPrefetchCoordinator(
         workspace=ws,
         evidence_records_provider=lambda: [],
-        runner_provider=lambda: runner,
-        adapter_registry=registry,
-        coalesce_ms=5000,
+        runner_provider=lambda: _BlockingRunner(),
+        adapter_registry=_registry_with_fixture_planner(),
+        tool_policy_checker=_allow_all_policies,
+        coalesce_ms=0,
+        max_concurrency=1,
     )
-    ws.set_mutation_observer(coord)
     try:
-        ws.stage_candidate(
-            id_prefix="item",
-            pending_ref_id="p1",
-            staged_fields={"domain_pack_id": "fixture.pack", "symbol": "Alpha"},
-        )
-        started = time.monotonic()
-        store = coord.drain_in_flight(timeout_seconds=0.1)
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.25
-        assert calls == []
-        assert store is coord.store
+        # Submit 2 calls to a 1-worker executor: First starts running, Second stays queued.
+        with coord._lock:
+            ex = coord._get_executor_locked()
+            from src.lib.domain_packs.validation_prefetch import _execute_single_prefetch_call
+            f1 = ex.submit(
+                _execute_single_prefetch_call,
+                PrefetchCall("fixture_lookup_tool", {"method": "search_entity", "symbol": "First"}),
+                store=coord.store,
+                runner=_BlockingRunner(),
+                timeout_seconds=5.0,
+                tool_policy_checker=_allow_all_policies,
+            )
+            f2 = ex.submit(
+                _execute_single_prefetch_call,
+                PrefetchCall("fixture_lookup_tool", {"method": "search_entity", "symbol": "Second"}),
+                store=coord.store,
+                runner=_BlockingRunner(),
+                timeout_seconds=5.0,
+                tool_policy_checker=_allow_all_policies,
+            )
+            coord._futures.update({f1, f2})
+
+        assert started_first.wait(timeout=2.0)
+        t0 = time.monotonic()
+        coord.drain_in_flight(timeout_seconds=0.05)
+        assert time.monotonic() - t0 < 0.5
+        assert f2.cancelled()
+        release_first.set()
+        f1.result(timeout=2.0)
+        assert executed_symbols == ["First"]
     finally:
+        release_first.set()
         coord.close()
+
+
+def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_open_registry():
+    # Build a workspace with generic_profile set and an unresolvable dict receipt.
+    ws = ExtractionBuilderWorkspace(
+        run_id="closed-profile-run",
+        generic_profile=SimpleNamespace(profile_id="prof-1", require_candidate=lambda *a, **kw: None),
+        execution_receipt={"invalid": "receipt"},
+    )
+    c = ws.stage_candidate(
+        id_prefix="rec",
+        pending_ref_id="p1",
+        staged_fields={"domain_pack_id": "generic", "value": "Alpha"},
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    open_fallback_called = False
+
+    class _FakePack:
+        pack_id = "generic"
+        version = "1.0.0"
+
+    class _FakeRegistry:
+        def get_builder_candidate_materializer_by_id(self, pack_id):
+            def _mat(**kwargs):
+                return SimpleNamespace(
+                    ok=True,
+                    payload={
+                        "domain_envelope": {
+                            "envelope_id": "env-1",
+                            "domain_pack_id": "generic",
+                            "domain_pack_version": "1.0.0",
+                            "status": "extracted",
+                            "schema_ref": {"schema_id": "s", "schema_version": "1.0.0"},
+                            "extracted_objects": [],
+                            "history": [],
+                            "metadata": {},
+                        }
+                    },
+                )
+            return _mat
+
+        def get_domain_pack_by_id(self, pack_id):
+            nonlocal open_fallback_called
+            return _FakePack()
+
+    planned = _plan_requests_for_staged_candidates(
+        workspace=ws,
+        candidate_revisions=[(c.candidate_id, c.revision)],
+        evidence_records_provider=lambda: [],
+        authenticated_groups=None,
+        user_id=None,
+        adapter_registry=_FakeRegistry(),
+    )
+    assert planned == []
+    assert open_fallback_called is False

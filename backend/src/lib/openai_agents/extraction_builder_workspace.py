@@ -323,9 +323,9 @@ class ExtractionBuilderWorkspace:
             },
         )
         # Skip materialized finalize envelopes (they carry extracted_objects / curatable_objects).
+        # Note: builder staging tools legitimately stage accepted candidates with CANDIDATE_STATUS_VALID.
         if (
-            status != CANDIDATE_STATUS_VALID
-            and "extracted_objects" not in candidate.staged_fields
+            "extracted_objects" not in candidate.staged_fields
             and "curatable_objects" not in candidate.staged_fields
         ):
             self._notify_observer("on_candidate_mutated", candidate.candidate_id, candidate.revision)

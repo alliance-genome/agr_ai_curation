@@ -37,6 +37,12 @@ from src.lib.openai_agents.config import (
     get_stable_prompts_layout_u_enabled,
     get_tool_page_default_limit,
     get_tool_page_max_limit,
+    get_validation_prefetch_coalesce_ms,
+    get_validation_prefetch_drain_wait_seconds,
+    get_validation_prefetch_enabled,
+    get_validation_prefetch_max_concurrency,
+    get_validation_prefetch_search_limit,
+    get_validation_prefetch_timeout_seconds,
     get_weaviate_chunk_fetch_page_size,
     get_weaviate_import_verify_interval_seconds,
     get_weaviate_import_verify_timeout_seconds,
@@ -150,6 +156,11 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
          get_connections_health_snapshot_ttl_seconds, ("backend",)),
         ("TOOL_PAGE_DEFAULT_LIMIT", 20, 7, get_tool_page_default_limit, ("backend",)),
         ("TOOL_PAGE_MAX_LIMIT", 50, 25, get_tool_page_max_limit, ("backend",)),
+        ("VALIDATION_PREFETCH_MAX_CONCURRENCY", 2, 4, get_validation_prefetch_max_concurrency, ("backend", "benchmark_worker")),
+        ("VALIDATION_PREFETCH_COALESCE_MS", 200, 100, get_validation_prefetch_coalesce_ms, ("backend", "benchmark_worker")),
+        ("VALIDATION_PREFETCH_TIMEOUT_SECONDS", 15.0, 7.5, get_validation_prefetch_timeout_seconds, ("backend", "benchmark_worker")),
+        ("VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS", 2.0, 0.5, get_validation_prefetch_drain_wait_seconds, ("backend", "benchmark_worker")),
+        ("VALIDATION_PREFETCH_SEARCH_LIMIT", 20, 12, get_validation_prefetch_search_limit, ("backend", "benchmark_worker")),
     ],
 )
 def test_compose_forwards_operational_settings_to_consumers(
@@ -166,6 +177,21 @@ def test_compose_forwards_operational_settings_to_consumers(
     assert getter() == default
     monkeypatch.setenv(key, str(override))
     assert getter() == override
+
+
+def test_compose_forwards_validation_prefetch_enabled_dark_launch_default(monkeypatch):
+    key = "VALIDATION_PREFETCH_ENABLED"
+    for compose in (_load_dev_compose(), _load_compose()):
+        for service in ("backend", "benchmark_worker"):
+            environment = compose["services"][service]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == f"${{{key}:-false}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "false"
+    monkeypatch.delenv(key, raising=False)
+    assert get_validation_prefetch_enabled() is False
+    monkeypatch.setenv(key, "true")
+    assert get_validation_prefetch_enabled() is True
 
 
 @pytest.mark.parametrize(

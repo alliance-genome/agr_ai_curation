@@ -222,3 +222,86 @@ def test_single_request_joins_when_request_id_is_omitted_or_mistyped():
     batch_calls = [_lookup("a"), batch_call]
     annotate_compact_validator_calls(batch_calls)
     assert "compact_validation" not in batch_calls[1]
+
+
+def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_preserve_ordering():
+    prefetched_payload = {
+        "prefetched_lookups": [
+            {
+                "tool_name": "lookup_tool",
+                "query": {"method": "search"},
+                "lookup_ref": "prefetch:abc123",
+                "result": {
+                    "data": [{"id": "EX:42"}],
+                    "validator_record_refs": [
+                        {"request_id": "a", "record_ref": "vr:scope:0", "value": "EX:42"}
+                    ],
+                    "validator_lookup_refs": [
+                        {"request_id": "a", "lookup_ref": "prefetch:abc123"}
+                    ],
+                },
+            }
+        ]
+    }
+    observations = [
+        {
+            "id": "gen-val-1",
+            "type": "GENERATION",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "finalize-1",
+                    "name": "finalize_validator_result",
+                    "arguments": json.dumps(
+                        {
+                            "result": {
+                                "request_id": "a",
+                                "status": "resolved",
+                                "candidates": [{"record_ref": "vr:scope:0"}],
+                                "components": [{"lookup_ref": "prefetch:abc123"}],
+                            }
+                        }
+                    ),
+                }
+            ],
+        }
+    ]
+    analyzed = ToolCallAnalyzer.extract_tool_calls(observations)
+    summary = analyzed["tool_calls"][0]["compact_validation"][0]
+    assert summary["request_id"] == "a"
+    assert [row["status"] for row in summary["references"]] == ["matched", "matched"]
+    assert summary["references"][0]["sources"][0]["source_kind"] == "prefetch"
+    assert summary["references"][0]["sources"][0]["source_call_id"] == "prefetch:abc123"
+    assert summary["references"][0]["sources"][0]["source_observation_id"] == "gen-val-1"
+
+    # A later prefetch observation must NOT retrospectively ground an earlier decision,
+    # and a foreign request_id must remain unmatched.
+    early_decision = {
+        "call_id": "finalize-early",
+        "time": "2026-09-22T00:00:00Z",
+        "input": {
+            "result": {
+                "request_id": "a",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    foreign_decision = {
+        "call_id": "finalize-foreign",
+        "time": "2026-09-22T00:00:02Z",
+        "input": {
+            "result": {
+                "request_id": "b",
+                "status": "resolved",
+                "candidates": [{"record_ref": "vr:scope:0"}],
+            }
+        },
+        "output": {"status": "accepted"},
+    }
+    annotate_compact_validator_calls([early_decision, foreign_decision], observations=observations)
+    assert early_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"
+    assert foreign_decision["compact_validation"][0]["references"][0]["status"] == "unmatched"

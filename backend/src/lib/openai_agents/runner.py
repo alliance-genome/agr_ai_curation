@@ -2421,11 +2421,12 @@ async def _run_agent_with_owned_resources(
                 )
             # Use the same exact-profile validation boundary as supervisor
             # specialists while run context and validator event delivery remain active.
-            prefetch_store = (
-                await asyncio.to_thread(prefetch_coordinator.drain_in_flight)
-                if prefetch_coordinator is not None
-                else None
-            )
+            prefetch_store = None
+            if prefetch_coordinator is not None:
+                try:
+                    prefetch_store = await asyncio.to_thread(prefetch_coordinator.drain_in_flight)
+                finally:
+                    prefetch_coordinator.close()
             with active_prefetch_store(prefetch_store):
                 validated_output = await _dispatch_domain_envelope_validators_for_chat(
                     json.dumps(finalization.payload),
