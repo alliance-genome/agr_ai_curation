@@ -502,3 +502,252 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
         ]
         sib_res = ToolCallAnalyzer.extract_tool_calls(sib_alias)["tool_calls"][0]
         assert [row["status"] for row in sib_res["compact_validation"][0]["references"]] == ["matched", "matched"]
+
+
+def test_langfuse_messages_wrapper_and_openinference_turn_agent_scoping():
+    """Real Langfuse observations_v2 GENERATION inputs serialize as JSON strings wrapping
+    ``{"messages": [{"role": "user", "content": "..."}], "tools": [...]}`` under
+    ``AGENT -> CHAIN(name="turn") -> GENERATION / TOOL`` spans."""
+    prefetched_payload = {
+        "prefetched_lookups": [
+            {
+                "tool_name": "lookup_tool",
+                "query": {"method": "search_genes_bulk"},
+                "lookup_ref": "prefetch:live123",
+                "result": {
+                    "validator_record_refs": [
+                        {"request_id": "req-1", "record_ref": "vr:live:0", "value": "FB:FBgn0000370"}
+                    ],
+                    "validator_lookup_refs": [
+                        {"request_id": "req-1", "lookup_ref": "prefetch:live123"}
+                    ],
+                },
+            }
+        ]
+    }
+    wrapped_input = {
+        "messages": [
+            {"role": "user", "content": json.dumps(prefetched_payload)},
+            {"role": "developer", "content": "Slot contracts"},
+        ],
+        "tools": [],
+    }
+
+    # Test both JSON-encoded string (live Langfuse observations_v2) and parsed dict forms,
+    # with observations supplied in reverse order (TOOL/GENERATION before turn/AGENT) to
+    # prove graph construction is order-independent, across both 1-turn and 2-turn runs,
+    # while sibling AGENT spans under the same outer workflow remain strictly isolated.
+    for gen_input in (json.dumps(wrapped_input), wrapped_input):
+        observations = [
+            {
+                "id": "tool-turn1",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                "parentObservationId": "turn-1",
+                "startTime": "2026-12-09T04:04:06Z",
+                "input": json.dumps(
+                    {
+                        "result": {
+                            "request_id": "req-1",
+                            "status": "resolved",
+                            "candidates": [{"record_ref": "vr:live:0"}],
+                            "components": [{"lookup_ref": "prefetch:live123"}],
+                        }
+                    }
+                ),
+                "output": json.dumps({"status": "accepted", "request_id": "req-1"}),
+            },
+            {
+                "id": "tool-turn2",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                "parentObservationId": "turn-2",
+                "startTime": "2026-12-09T04:04:10Z",
+                "input": json.dumps(
+                    {
+                        "result": {
+                            "request_id": "req-1",
+                            "status": "resolved",
+                            "candidates": [{"record_ref": "vr:live:0"}],
+                            "components": [{"lookup_ref": "prefetch:live123"}],
+                        }
+                    }
+                ),
+                "output": json.dumps({"status": "accepted", "request_id": "req-1"}),
+            },
+            {
+                "id": "tool-sibling-agent",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                "parentObservationId": "turn-other",
+                "startTime": "2026-12-09T04:04:11Z",
+                "input": json.dumps(
+                    {
+                        "result": {
+                            "request_id": "req-1",
+                            "status": "resolved",
+                            "candidates": [{"record_ref": "vr:live:0"}],
+                        }
+                    }
+                ),
+                "output": json.dumps({"status": "accepted", "request_id": "req-1"}),
+            },
+            {
+                "id": "gen-turn1",
+                "type": "GENERATION",
+                "name": "response",
+                "parentObservationId": "turn-1",
+                "startTime": "2026-12-09T04:04:05.250Z",
+                "input": gen_input,
+                "output": [],
+            },
+            {"id": "turn-1", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-1"},
+            {"id": "turn-2", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-1"},
+            {"id": "agent-1", "type": "AGENT", "name": "Gene Validation Agent", "parentObservationId": "workflow-1"},
+            {"id": "turn-other", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-2"},
+            {"id": "agent-2", "type": "AGENT", "name": "Gene Validation Agent", "parentObservationId": "workflow-1"},
+            {"id": "workflow-1", "type": "CHAIN", "name": "Agent workflow"},
+        ]
+        analyzed = ToolCallAnalyzer.extract_tool_calls(observations)["tool_calls"]
+        by_id = {tc["id"]: tc for tc in analyzed}
+
+        for matched_id in ("tool-turn1", "tool-turn2"):
+            matched = by_id[matched_id]["compact_validation"][0]
+            assert [row["status"] for row in matched["references"]] == ["matched", "matched"]
+            assert matched["references"][0]["sources"][0]["source_kind"] == "prefetch"
+            assert matched["references"][0]["sources"][0]["source_call_id"] == "prefetch:live123"
+            assert matched["references"][0]["sources"][0]["source_observation_id"] == "gen-turn1"
+
+        # Sibling AGENT under the same Agent workflow must NOT inherit agent-1's prefetch catalog.
+        sibling = by_id["tool-sibling-agent"]["compact_validation"][0]
+        assert sibling["references"][0]["status"] == "unmatched"
+        assert sibling["references"][0]["sources"] == []
+
+    # Fractional later timestamp ("04:04:10.500Z" > "04:04:10Z") and undated cross-turn
+    # generation must NOT retrospectively ground an earlier decision.
+    for future_ts in ("2026-12-09T04:04:10.500Z", ""):
+        future_obs = [
+            {
+                "id": "tool-early",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                "parentObservationId": "turn-a",
+                "startTime": "2026-12-09T04:04:10Z",
+                "input": json.dumps(
+                    {"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}
+                ),
+                "output": json.dumps({"status": "accepted", "request_id": "req-1"}),
+            },
+            {
+                "id": "gen-later",
+                "type": "GENERATION",
+                "name": "response",
+                "parentObservationId": "turn-b",
+                "startTime": future_ts,
+                "input": json.dumps(wrapped_input),
+                "output": [],
+            },
+            {"id": "turn-a", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-t"},
+            {"id": "turn-b", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-t"},
+            {"id": "agent-t", "type": "AGENT", "name": "Gene Validation Agent"},
+        ]
+        future_res = ToolCallAnalyzer.extract_tool_calls(future_obs)["tool_calls"][0]
+        assert future_res["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Promotion guardrails:
+    # (a) CHAIN(name="turn") under non-AGENT parent must NOT promote across sibling turns;
+    # (b) non-"turn" CHAIN under AGENT must NOT promote into AGENT;
+    # (c) malformed JSON string input degrades cleanly to unmatched;
+    # (d) non-user messages inside {"messages": [...]} must not forge provenance.
+    negative_cases = [
+        # (a) turn under workflow CHAIN (not AGENT)
+        [
+            {"id": "gen-wf", "type": "GENERATION", "parentObservationId": "turn-wf-1",
+             "startTime": "2026-12-09T04:04:05Z", "input": json.dumps(wrapped_input), "output": []},
+            {"id": "tool-wf", "type": "TOOL", "name": "finalize_validator_result", "parentObservationId": "turn-wf-2",
+             "startTime": "2026-12-09T04:04:06Z",
+             "input": json.dumps({"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}),
+             "output": json.dumps({"status": "accepted", "request_id": "req-1"})},
+            {"id": "turn-wf-1", "type": "CHAIN", "name": "turn", "parentObservationId": "wf-chain"},
+            {"id": "turn-wf-2", "type": "CHAIN", "name": "turn", "parentObservationId": "wf-chain"},
+            {"id": "wf-chain", "type": "CHAIN", "name": "Agent workflow"},
+        ],
+        # (b) arbitrary non-"turn" CHAIN under AGENT
+        [
+            {"id": "gen-sub", "type": "GENERATION", "parentObservationId": "subchain-1",
+             "startTime": "2026-12-09T04:04:05Z", "input": json.dumps(wrapped_input), "output": []},
+            {"id": "tool-sub", "type": "TOOL", "name": "finalize_validator_result", "parentObservationId": "subchain-2",
+             "startTime": "2026-12-09T04:04:06Z",
+             "input": json.dumps({"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}),
+             "output": json.dumps({"status": "accepted", "request_id": "req-1"})},
+            {"id": "subchain-1", "type": "CHAIN", "name": "subchain", "parentObservationId": "agent-sub"},
+            {"id": "subchain-2", "type": "CHAIN", "name": "subchain", "parentObservationId": "agent-sub"},
+            {"id": "agent-sub", "type": "AGENT", "name": "Gene Validation Agent"},
+        ],
+        # (c) malformed JSON string input
+        [
+            {"id": "gen-bad", "type": "GENERATION", "parentObservationId": "turn-bad",
+             "startTime": "2026-12-09T04:04:05Z", "input": "{not-json", "output": []},
+            {"id": "tool-bad", "type": "TOOL", "name": "finalize_validator_result", "parentObservationId": "turn-bad",
+             "startTime": "2026-12-09T04:04:06Z",
+             "input": json.dumps({"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}),
+             "output": json.dumps({"status": "accepted", "request_id": "req-1"})},
+            {"id": "turn-bad", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-bad"},
+            {"id": "agent-bad", "type": "AGENT", "name": "Gene Validation Agent"},
+        ],
+        # (d) assistant message inside {"messages": [...]}
+        [
+            {"id": "gen-dev", "type": "GENERATION", "parentObservationId": "turn-dev",
+             "startTime": "2026-12-09T04:04:05Z",
+             "input": json.dumps({"messages": [{"role": "assistant", "content": json.dumps(prefetched_payload)}]}),
+             "output": []},
+            {"id": "tool-dev", "type": "TOOL", "name": "finalize_validator_result", "parentObservationId": "turn-dev",
+             "startTime": "2026-12-09T04:04:06Z",
+             "input": json.dumps({"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}),
+             "output": json.dumps({"status": "accepted", "request_id": "req-1"})},
+            {"id": "turn-dev", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-dev"},
+            {"id": "agent-dev", "type": "AGENT", "name": "Gene Validation Agent"},
+        ],
+    ]
+    for case_obs in negative_cases:
+        res = ToolCallAnalyzer.extract_tool_calls(case_obs)["tool_calls"][0]
+        assert res["compact_validation"][0]["references"][0]["status"] == "unmatched"
+
+    # Native datetime timestamps (as emitted by TraceExtractor._normalize_v2_observation):
+    # earlier cross-turn matches; 500ms-later same-turn stays unmatched.
+    from datetime import datetime, timezone
+
+    dt_earlier = datetime(2026, 12, 9, 4, 4, 5, tzinfo=timezone.utc)
+    dt_tool = datetime(2026, 12, 9, 4, 4, 10, tzinfo=timezone.utc)
+    dt_later = datetime(2026, 12, 9, 4, 4, 10, 500_000, tzinfo=timezone.utc)
+    for gen_parent, gen_dt, expected_status in (
+        ("turn-dt-1", dt_earlier, "matched"),
+        ("turn-dt-2", dt_later, "unmatched"),
+    ):
+        dt_obs = [
+            {"id": "agent-dt", "type": "AGENT", "name": "Gene Validation Agent", "startTime": dt_earlier},
+            {"id": "turn-dt-1", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-dt", "startTime": dt_earlier},
+            {"id": "turn-dt-2", "type": "CHAIN", "name": "turn", "parentObservationId": "agent-dt", "startTime": dt_tool},
+            {
+                "id": "gen-dt",
+                "type": "GENERATION",
+                "name": "response",
+                "parentObservationId": gen_parent,
+                "startTime": gen_dt,
+                "input": json.dumps(wrapped_input),
+                "output": [],
+            },
+            {
+                "id": "tool-dt",
+                "type": "TOOL",
+                "name": "finalize_validator_result",
+                "parentObservationId": "turn-dt-2",
+                "startTime": dt_tool,
+                "input": json.dumps(
+                    {"result": {"request_id": "req-1", "status": "resolved", "candidates": [{"record_ref": "vr:live:0"}]}}
+                ),
+                "output": json.dumps({"status": "accepted", "request_id": "req-1"}),
+            },
+        ]
+        dt_res = ToolCallAnalyzer.extract_tool_calls(dt_obs)["tool_calls"][0]
+        assert dt_res["compact_validation"][0]["references"][0]["status"] == expected_status
