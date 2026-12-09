@@ -22,7 +22,7 @@ import logging
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
@@ -493,8 +493,18 @@ def _source_unavailable() -> _ConversionFailure:
     )
 
 
-def _uploaded_pdf_unavailable() -> _ConversionFailure:
-    return _ConversionFailure("source_unavailable", "The uploaded PDF is unavailable.")
+def _report_uploaded_pdf_unavailable(
+    failure_type: Literal["read_failed", "digest_mismatch"],
+) -> _ConversionFailure:
+    failure = _ConversionFailure("source_unavailable", "The uploaded PDF is unavailable.")
+    operation = "document_conversion_read_uploaded_pdf"
+    _report(
+        operation, failure,
+        context={"type": failure_type},
+        fingerprint=[operation, failure_type],
+        include_request=False,
+    )
+    return failure
 
 
 def _extraction_failed() -> _ConversionFailure:
@@ -776,9 +786,9 @@ class DocumentConversionService:
                 max_bytes=self._max_input_bytes(),
             )
         except BenchmarkSnapshotError:
-            raise _uploaded_pdf_unavailable() from None
+            raise _report_uploaded_pdf_unavailable("read_failed") from None
         if _sha256(content) != job.source_digest:
-            raise _uploaded_pdf_unavailable()
+            raise _report_uploaded_pdf_unavailable("digest_mismatch")
         return content
 
     def _materialize(
@@ -1059,14 +1069,15 @@ def freeze_snapshot_bundle(
         return receipt
 
 
-def _report(operation: str, exc: BaseException) -> None:
-    """Report only the operation and exception type, never provider or SQL text."""
+def _report(operation: str, exc: BaseException, **capture_options: Any) -> None:
+    """Report the exception type and source-owned categories, never provider or SQL text."""
 
     try:
         report_runtime_exception(
             sanitized_benchmark_error(operation, type(exc).__name__),
             component="benchmark_document_conversion",
             operation=operation,
+            **capture_options,
         )
     except Exception:
         logger.warning(

@@ -775,6 +775,13 @@ exception chains are omitted. Unmarked invalid-input/empty-document parsing
 errors and cancellation remain quiet. Terminal `extraction_failed` results are
 preserved even when capture fails, and companion warnings skip event promotion.
 
+If an accepted benchmark PDF cannot be read or its SHA-256 digest has changed,
+`benchmark_document_conversion` reports `document_conversion_read_uploaded_pdf`.
+The `runtime_exception.type` field distinguishes `read_failed` from
+`digest_mismatch`. Events omit request data, storage paths, blob references,
+digests, and PDF content. The job records `source_unavailable` before parsing,
+including when reporting fails.
+
 When benchmark document preparation fails, the worker owns the original error.
 Preparation attempts the file and paper failure updates independently. Each rejected
 update reports under `benchmark_document_preparation` with operation
