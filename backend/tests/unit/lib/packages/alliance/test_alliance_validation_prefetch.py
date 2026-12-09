@@ -114,11 +114,11 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
     monkeypatch.setenv("VALIDATION_PREFETCH_SEARCH_LIMIT", "15")
     planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
 
-    # 1. gene_validation (CURIE, symbols, and NO substring guessing for fission yeast)
+    # 1. gene_validation (CURIE, structured provider/taxon coalescing, and NO free-text species mapping)
     g_curie = planner.plan_request(_req("g1", "gene_validation", selected_inputs={"proposed_gene_id": "MGI:98297"}))
     assert g_curie[0].arguments == {"method": "get_gene_by_id", "gene_id": "MGI:98297"}
     g_sym1 = planner.plan_request(
-        _req("g2", "gene_validation", selected_inputs={"mention": "Shh", "species": "Mus musculus"})
+        _req("g2", "gene_validation", selected_inputs={"mention": "Shh", "data_provider_hint": "MGI"})
     )
     g_sym2 = planner.plan_request(
         _req("g3", "gene_validation", selected_inputs={"mention": "Ptch1", "taxon_id": "NCBITaxon:10090"})
@@ -127,8 +127,12 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
     assert g_sym1[0].bulk_family == "gene_search" and g_sym1[0].bulk_group == "MGI"
     assert g_sym2[0].bulk_family == "gene_search" and g_sym2[0].bulk_group == "MGI"
 
-    # "fission yeast" must NOT substring-match budding yeast (SGD), and an explicit
-    # unrecognized taxon must NOT fall back to species guessing!
+    # Free-text species/organism strings and unrecognized taxa must NOT guess a data_provider filter.
+    g_species_only = planner.plan_request(
+        _req("g_species_only", "gene_validation", selected_inputs={"mention": "Shh", "species": "Mus musculus"})
+    )
+    assert "data_provider" not in g_species_only[0].arguments
+    assert g_species_only[0].bulk_group == ""
     g_fission = planner.plan_request(
         _req("g_pombe", "gene_validation", selected_inputs={"mention": "cdc2", "species": "fission yeast"})
     )
@@ -153,9 +157,14 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
         _req("a2", "allele_validation", selected_inputs={"mention": "w[1118]", "data_provider_hint": "FB"})
     )
     a_sym2 = planner.plan_request(
-        _req("a3", "allele_validation", selected_inputs={"mention": "y[1]", "species": "Drosophila melanogaster"})
+        _req("a3", "allele_validation", selected_inputs={"mention": "y[1]", "taxon_id": "NCBITaxon:7227"})
+    )
+    a_species_only = planner.plan_request(
+        _req("a_species", "allele_validation", selected_inputs={"mention": "y[1]", "species": "Drosophila melanogaster"})
     )
     assert "limit" not in a_sym1[0].arguments
+    assert a_sym1[0].bulk_group == "FB" and a_sym2[0].bulk_group == "FB"
+    assert "data_provider" not in a_species_only[0].arguments and a_species_only[0].bulk_group == ""
 
     # 3. ontology_term_validation (CURIE, anatomy, life_stage, GO, phenotype mapping, repeated terms; omit limit)
     o_curie = planner.plan_request(

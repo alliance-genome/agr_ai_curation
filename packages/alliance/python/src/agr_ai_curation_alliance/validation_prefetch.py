@@ -29,35 +29,6 @@ _CURIE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
 
 _KNOWN_PROVIDERS = frozenset({"MGI", "FB", "WB", "HGNC", "ZFIN", "RGD", "SGD"})
 
-# Exact normalized species names only — never substring-match (e.g., avoid
-# conflating "fission yeast" with Saccharomyces cerevisiae / SGD).
-_SPECIES_TO_PROVIDER = {
-    "mouse": "MGI",
-    "mus musculus": "MGI",
-    "m. musculus": "MGI",
-    "fly": "FB",
-    "drosophila": "FB",
-    "drosophila melanogaster": "FB",
-    "d. melanogaster": "FB",
-    "fruit fly": "FB",
-    "worm": "WB",
-    "caenorhabditis elegans": "WB",
-    "c. elegans": "WB",
-    "human": "HGNC",
-    "homo sapiens": "HGNC",
-    "h. sapiens": "HGNC",
-    "zebrafish": "ZFIN",
-    "danio rerio": "ZFIN",
-    "d. rerio": "ZFIN",
-    "rat": "RGD",
-    "rattus norvegicus": "RGD",
-    "r. norvegicus": "RGD",
-    "budding yeast": "SGD",
-    "baker's yeast": "SGD",
-    "saccharomyces cerevisiae": "SGD",
-    "s. cerevisiae": "SGD",
-}
-
 _TAXON_TO_PROVIDER = {
     "NCBITaxon:10090": "MGI",
     "NCBITaxon:7227": "FB",
@@ -120,7 +91,7 @@ def _attempts_have_failure(attempts: Any) -> bool:
 
 
 def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
-    """Resolve an unambiguous provider filter without overriding explicit unknown taxa."""
+    """Resolve an unambiguous provider filter from structured provider/taxon fields only."""
     for key in ("data_provider_hint", "data_provider", "provider_context"):
         val = str(inputs.get(key) or "").strip().upper()
         if val:
@@ -128,11 +99,7 @@ def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
     for key in ("taxon_hint", "taxon_id", "taxon", "proposed_taxon", "subject_taxon", "term_taxon_id"):
         val = str(inputs.get(key) or "").strip()
         if val:
-            # An explicit unrecognized taxon must NOT fall through to free-text species guessing.
             return _TAXON_TO_PROVIDER.get(val)
-    species = " ".join(str(inputs.get("species") or inputs.get("organism") or "").strip().lower().split())
-    if species in _SPECIES_TO_PROVIDER:
-        return _SPECIES_TO_PROVIDER[species]
     return None
 
 
