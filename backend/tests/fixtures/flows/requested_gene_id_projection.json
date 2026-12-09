@@ -1,0 +1,38 @@
+{
+  "trace_id": "d5d65f1ac0331624d0ff342951e3d75c",
+  "candidate": "eb3825b884ff6f8930228cc9cc69247cf9cd0dfd",
+  "formatter_span_id": "038a90421a024809",
+  "request_tool_span_id": "fe41f9594c814c70",
+  "request": "Save a compact JSON file named batch_extraction_smoke_result using the structured flow artifacts preserved by runtime. Include only the retained crb/Crumbs gene, its retained gene identifiers and organism when available, and exactly one available verified evidence record with its actual evidence_record_id. Preserve the supporting evidence from the artifact. Do not invent evidence IDs or include unrelated genes. Produce the saved file.",
+  "catalog_tool_span_id": "c3da59ecd9178c1e",
+  "catalog_request": {"catalog_query": "evidence", "limit": 30},
+  "available_fields_excerpt": [
+    {"ref": "object.pack.gene_mention_evidence.gene_symbol", "examples": ["crb"]},
+    {"ref": "object.pack.gene_mention_evidence.primary_external_id", "label": "Gene ID", "non_empty_count": 1, "examples": ["FB:FBgn0259685"]},
+    {"ref": "object.pack.gene_mention_evidence.resolution_state", "examples": ["resolved"]},
+    {"ref": "object.pack.gene_mention_evidence.species", "examples": ["Drosophila melanogaster"]},
+    {"ref": "object.evidence_record_ids", "examples": ["[\"evidence-b48263608150a201\"]"]}
+  ],
+  "chosen_plan": {
+    "format": "json", "row_source": "object", "json_shape": "rows",
+    "columns": [
+      {"key": "gene", "field_ref": "object.pack.gene_mention_evidence.gene_symbol"},
+      {"key": "organism", "field_ref": "object.pack.gene_mention_evidence.species"},
+      {"key": "evidence_record_ids", "field_ref": "object.evidence_record_ids"},
+      {"key": "quote", "field_ref": "object.pack.gene_mention_evidence.verified_quote"},
+      {"key": "page", "field_ref": "object.pack.gene_mention_evidence.page"},
+      {"key": "subsection", "field_ref": "object.pack.gene_mention_evidence.subsection"}
+    ],
+    "filters": [{"op": "is_not_empty", "field_ref": "object.evidence_record_ids"}]
+  },
+  "validation_tool_span_id": "2629ff903499f959", "validation_status": "ok", "validation_errors": [],
+  "preview_tool_span_id": "e90b4f96979f2e0e", "save_tool_span_id": "21211e8ae023ca73",
+  "actual_output": [{
+    "gene": "crb", "organism": "Drosophila melanogaster", "evidence_record_ids": ["evidence-b48263608150a201"],
+    "quote": "Molar abundance of Crb corroborated our expectations for the different genetic lesions: crb 11A22 is a protein null allele and, accordingly, the protein was not detected (Figure 5E).",
+    "page": 6, "subsection": "2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins"
+  }],
+  "output_sha256": "36d23df3258a9c0ba223e086ff1f31b81428e26871675181940452db06b50074",
+  "omitted_requested_field": "object.pack.gene_mention_evidence.primary_external_id",
+  "interpretation": "The available Gene ID was returned to the formatter. Its chosen plan omitted the requested field; deterministic rendering followed that plan. Canonical identity remains intact. This fixture is not a selected-fields contract failure."
+}

@@ -259,6 +259,15 @@ Removed raw file writers such as `save_csv_file(data_json=...)` are hidden from
 curator attachment and rejected by catalog resolution; formatter agents must not
 receive model-authored row arrays or file bytes.
 
+For guided file exports, the formatter maps identifiers the curator explicitly
+asks to retain to saved catalog fields and passes their refs to
+`finalize_and_save` in `requested_identifier_refs`. An empty list means the
+request has no such fields. A direct column, a split or joined list, or a grouped
+JSON key can carry an identifier. Finalization checks included rows after cell
+overrides and reports any identifier that the layout drops or replaces.
+A required identifier without a source field goes through
+`formatter_cannot_complete`. Direct export uses its fixed field selection.
+
 On successful `finalize_and_save`, specialist streaming returns a deterministic
 `{status: "ok", saved_file: true, file: {...}}` handoff to the supervisor using
 the same safe FileInfo fields as `FILE_READY`. Metadata is invocation-local.

@@ -282,7 +282,7 @@ async def test_saved_file_ends_the_run_without_another_model_call():
     model = _ScriptedFormatterModel(
         [
             ("build_default_projection_plan", {}),
-            ("finalize_and_save", {"plan_json": "", "filename_hint": "export"}),
+            ("finalize_and_save", {"plan_json": "", "filename_hint": "export", "requested_identifier_refs": []}),
         ]
     )
 
@@ -302,8 +302,8 @@ async def test_failed_save_lets_the_model_retry_then_stops_at_the_saved_file(rep
     saver = _Saver(failures=1)
     model = _ScriptedFormatterModel(
         [
-            ("finalize_and_save", {"plan_json": "", "filename_hint": "export"}),
-            ("finalize_and_save", {"plan_json": "", "filename_hint": "export"}),
+            ("finalize_and_save", {"plan_json": "", "filename_hint": "export", "requested_identifier_refs": []}),
+            ("finalize_and_save", {"plan_json": "", "filename_hint": "export", "requested_identifier_refs": []}),
         ]
     )
 
@@ -337,7 +337,7 @@ async def test_failed_save_lets_the_model_explain_why_it_cannot_complete(reporte
     saver = _Saver(failures=1)
     model = _ScriptedFormatterModel(
         [
-            ("finalize_and_save", {"plan_json": "", "filename_hint": "export"}),
+            ("finalize_and_save", {"plan_json": "", "filename_hint": "export", "requested_identifier_refs": []}),
             ("formatter_cannot_complete", {"reason": "File storage is unavailable."}),
         ]
     )
@@ -357,8 +357,8 @@ async def test_rejected_plan_is_repaired_before_the_run_stops():
     saver = _Saver()
     model = _ScriptedFormatterModel(
         [
-            ("finalize_and_save", {"plan_json": json.dumps({"format": "csv", "columns": []})}),
-            ("finalize_and_save", {"plan_json": "", "filename_hint": "export"}),
+            ("finalize_and_save", {"plan_json": json.dumps({"format": "csv", "columns": []}), "requested_identifier_refs": []}),
+            ("finalize_and_save", {"plan_json": "", "filename_hint": "export", "requested_identifier_refs": []}),
         ]
     )
 

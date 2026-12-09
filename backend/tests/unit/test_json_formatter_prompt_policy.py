@@ -34,6 +34,7 @@ def test_json_formatter_prompt_uses_runtime_tool_contract(relative_path: str):
         "validate_output_projection",
         "preview_output_projection",
         "finalize_and_save",
+        "requested_identifier_refs",
         "formatter_cannot_complete",
         "source-backed",
         "JSON-shape",

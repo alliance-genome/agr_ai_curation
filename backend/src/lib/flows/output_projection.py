@@ -318,6 +318,15 @@ class FlowOutputColumnSpec(BaseModel):
     source_node_id: str | None = None
     split_list: FlowOutputSplitListSpec | None = None
 
+    @property
+    def retained_field_ref(self) -> str | None:
+        """Source whose values the column emits directly, split across cells, or joined."""
+        if self.transform is None:
+            return self.field_ref
+        if self.transform.type == "join_list":
+            return self.transform.field_ref
+        return None
+
 
 class FlowOutputFilterSpec(BaseModel):
     field_ref: str
@@ -2928,15 +2937,15 @@ def _split_list_headers(column: FlowOutputColumnSpec, count: int) -> list[str]:
 def _expand_split_columns(
     columns: Sequence[FlowOutputColumnSpec],
     rows: Sequence[Mapping[str, Any]],
-) -> tuple[list[FlowOutputColumnSpec], dict[str, tuple[FlowOutputColumnSpec, int]]]:
+) -> tuple[list[FlowOutputColumnSpec], dict[str, int]]:
     """Output columns with split lists expanded, sized by the longest list in ``rows``.
 
-    Returns the output columns and, per expanded key, its source column and item
-    index. Fails explicitly rather than dropping items or inventing names.
+    Returns the output columns and the source item index for each expanded key.
+    Fails explicitly rather than dropping items or inventing names.
     """
 
     output: list[FlowOutputColumnSpec] = []
-    items: dict[str, tuple[FlowOutputColumnSpec, int]] = {}
+    items: dict[str, int] = {}
     ceiling = get_flow_output_split_list_max_columns()
     for column in columns:
         split = column.split_list
@@ -2970,7 +2979,7 @@ def _expand_split_columns(
             key = f"{column.key}_{number}"
             output.append(FlowOutputColumnSpec(key=key, header=header, field_ref=column.field_ref,
                                                source_node_id=column.source_node_id))
-            items[key] = (column, number - 1)
+            items[key] = number - 1
     headers = [column.header or column.key for column in output]
     duplicates = sorted({header for header in headers if headers.count(header) > 1})
     if items and duplicates:
@@ -3434,11 +3443,20 @@ def _project_row(
     preserve_empty: bool = False,
     render: ValueRenderer | None = None,
     value_key: ValueKey = _generic_value_key,
+    split_positions: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     output: dict[str, Any] = {}
     for column in columns:
+        position = split_positions.get(column.key) if split_positions else None
         if column.source_node_id and row.get("artifact.node_id") != column.source_node_id:
             value = None
+        elif position is not None:
+            ref = column.field_ref or ""
+            source = row.get(ref)
+            items = _split_items(source)
+            value = items[position] if position < len(items) else None
+            if render is not None and not _is_empty(value):
+                value = render(ref, value, position, nested=isinstance(source, list))
         elif column.transform is not None:
             value = _transform_value(
                 row, column.transform, missing_value=missing_value, render=render, value_key=value_key,
@@ -3450,7 +3468,8 @@ def _project_row(
                 rendered = render(column.field_ref or "", value, None)
                 if not isinstance(value, (int, float, bool)) or rendered != display_text(value):
                     value = rendered
-        if render is not None and value is not None and not isinstance(value, (str, int, float, bool)):
+        if (position is None and render is not None and value is not None
+                and not isinstance(value, (str, int, float, bool))):
             value = display_text(value)
         if value is None or (not preserve_empty and _is_empty(value)):
             value = missing_value
@@ -3666,12 +3685,53 @@ def _group_projected_rows(
     return list(groups.values())
 
 
+def _check_identifier_cells(
+    requested_refs: Sequence[str],
+    *,
+    group_keys: Sequence[str],
+    render_display: bool,
+    columns: Sequence[FlowOutputColumnSpec],
+    split_positions: Mapping[str, int],
+    source_rows: Sequence[Mapping[str, Any]],
+    projected_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Check the actual cells after overrides, using only the rows included in the file."""
+    plain_render = _display_renderer({}) if render_display else None
+    for ref in dict.fromkeys(requested_refs):
+        retained = [column for column in columns if column.retained_field_ref == ref]
+        for index, (source, output) in enumerate(zip(source_rows, projected_rows, strict=True), 1):
+            # Grouped JSON copies keys straight from the source. Otherwise at least
+            # one column must apply to this row's source when it holds an identifier.
+            if ref not in group_keys and not _is_empty(source.get(ref)) and not any(
+                not column.source_node_id or column.source_node_id == source.get("artifact.node_id")
+                for column in retained
+            ):
+                raise ValueError(
+                    f"Requested identifier '{ref}' has no output column for the source of row {index}. "
+                    "Check source_node_id on the identifier column."
+                )
+            # Use the same projection mechanics without labels, substitutions or overrides.
+            expected = _project_row(
+                source, retained, missing_value=None, render=plain_render, split_positions=split_positions,
+            )
+            for key, value in expected.items():
+                actual = output[key]
+                if _is_empty(value) and _is_empty(actual):
+                    continue
+                if type(actual) is not type(value) or actual != value:
+                    raise ValueError(
+                        f"Requested identifier '{ref}' in column '{key}' on output row {index} "
+                        "must retain its saved value. Check cell overrides, missing_value and column formatting."
+                    )
+
+
 def apply_projection_plan(
     bundle: FlowOutputArtifactBundle,
     plan: FlowOutputProjectionPlan,
     *, preview_limit: int | None = None,
     render_display: bool = True,
     _allow_retired_snapshot: bool = True,
+    requested_identifier_refs: Sequence[str] = (),
 ) -> FlowOutputProjectionResult:
     """Project rows; non-JSON cells become display text (``value_display``).
 
@@ -3743,46 +3803,19 @@ def apply_projection_plan(
 
     render = _display_renderer(specs) if display else None
     # Split lists are sized by the longest list across all filtered rows.
-    output_columns, split_items = (
+    columns, split_positions = (
         _expand_split_columns(columns, rows)
         if any(column.split_list is not None for column in columns)
         else (list(columns), {})
     )
-    base_columns = [column for column in columns if column.split_list is None]
-    preserve_empty = plan.selection_mode == "selected_fields"
-    projected_rows = []
-    for row in limited_rows:
-        base = _project_row(
-            row,
-            base_columns,
-            missing_value=plan.missing_value,
-            preserve_empty=preserve_empty,
-            render=render,
-            value_key=value_key,
+    projected_rows = [
+        _project_row(
+            row, columns, missing_value=plan.missing_value,
+            preserve_empty=plan.selection_mode == "selected_fields",
+            render=render, value_key=value_key, split_positions=split_positions,
         )
-        if not split_items:
-            projected_rows.append(base)
-            continue
-        projected: dict[str, Any] = {}
-        for column in output_columns:
-            if column.key not in split_items:
-                projected[column.key] = base[column.key]
-                continue
-            source_column, position = split_items[column.key]
-            source_value = row.get(source_column.field_ref or "")
-            values = _split_items(source_value)
-            item = values[position] if position < len(values) else None
-            if source_column.source_node_id and row.get("artifact.node_id") != source_column.source_node_id:
-                item = None
-            if not _is_empty(item) and render is not None:
-                item = render(
-                    source_column.field_ref or "", item, position, nested=isinstance(source_value, list),
-                )
-            if item is None or (not preserve_empty and _is_empty(item)):
-                item = plan.missing_value
-            projected[column.key] = _jsonable(item)
-        projected_rows.append(projected)
-    columns = output_columns
+        for row in limited_rows
+    ]
     cell_overrides = [override for override in plan.overrides if not override.exclude]
     if cell_overrides:
         position_by_ref = {ref: position for position, ref in enumerate(row_refs)}
@@ -3804,6 +3837,13 @@ def apply_projection_plan(
             position = position_by_ref.get(override.row_ref)
             if position is not None and override.column_key is not None:
                 projected_rows[position][override.column_key] = _jsonable(override.value)
+
+    if requested_identifier_refs:
+        _check_identifier_cells(
+            requested_identifier_refs, group_keys=plan.group_by if plan.format == "json" and plan.json_shape == "grouped" else (),
+            render_display=display, columns=columns, split_positions=split_positions,
+            source_rows=limited_rows, projected_rows=projected_rows,
+        )
 
     json_data: Any = None
     chat_output: str | None = None
@@ -4009,6 +4049,8 @@ def preview_output_projection(
 def finalize_output_projection(
     bundle: FlowOutputArtifactBundle,
     plan: FlowOutputProjectionPlan,
+    *,
+    requested_identifier_refs: Sequence[str] = (),
 ) -> FlowOutputProjectionResult:
     """Project every requested row, or fail when an operational ceiling cuts rows.
 
@@ -4063,6 +4105,7 @@ def finalize_output_projection(
             plan,
             render_display=True,
             _allow_retired_snapshot=False,
+            requested_identifier_refs=requested_identifier_refs,
         )
     result.selection_manifests = [
         dict(artifact.selected_projection) for artifact in selected_artifacts

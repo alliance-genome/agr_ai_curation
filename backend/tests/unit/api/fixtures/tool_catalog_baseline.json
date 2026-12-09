@@ -1748,6 +1748,12 @@
           "name": "filename_hint",
           "required": false,
           "type": "string"
+        },
+        {
+          "description": "Catalog field refs for identifiers the curator explicitly asks to retain. Required for guided files, with [] for none. Fixed layouts may omit this argument.",
+          "name": "requested_identifier_refs",
+          "required": false,
+          "type": "array"
         }
       ],
       "summary": "Finalize a source-backed projection and save exactly one CSV, TSV, or JSON file for the bound formatter."

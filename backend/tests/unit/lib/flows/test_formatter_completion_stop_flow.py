@@ -319,7 +319,7 @@ def _without_timestamps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 async def test_output_step_returns_the_same_receipt_without_a_model_call_after_saving(run_output_step):
-    steps = [("finalize_and_save", {"plan_json": "", "filename_hint": "expression"})]
+    steps = [("finalize_and_save", {"plan_json": "", "filename_hint": "expression", "requested_identifier_refs": []})]
 
     result, model, events = await run_output_step(steps)
     baseline_result, baseline_model, baseline_events = await run_output_step(

@@ -1462,10 +1462,29 @@ def build_output_formatter_tools(
             require_evidence=require_evidence,
         )
 
-    def final_plan_errors(plan: FlowOutputProjectionPlan) -> tuple[list[str], list[str]]:
+    def final_plan_errors(
+        plan: FlowOutputProjectionPlan,
+        requested_identifier_refs: list[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
         errors, warnings, columns = validate_projection_plan(bundle, plan)
         if not errors:
             errors.extend(_formatter_plan_constraint_errors(plan, columns, require_evidence=require_evidence))
+        if not is_chat and locked_plan is None and requested_identifier_refs is None:
+            errors.append(
+                "Supply requested_identifier_refs from the curator's request. Use [] when "
+                "the request names no identifier to retain."
+            )
+        if requested_identifier_refs:
+            retained = {column.retained_field_ref for column in columns}
+            if plan.format == "json" and plan.json_shape == "grouped":
+                retained.update(plan.group_by)
+            for ref in dict.fromkeys(requested_identifier_refs):
+                if ref not in retained:
+                    errors.append(
+                        f"Requested identifier '{ref}' is missing from the output. "
+                        "Include its saved field or use formatter_cannot_complete if the "
+                        "source or fixed layout cannot support the request."
+                    )
         if (
             not errors
             and not bundle.rows_for_source(plan.row_source)
@@ -2096,6 +2115,11 @@ def build_output_formatter_tools(
         name_override="finalize_and_save",
         description_override=(
             "Finalize a projection over all saved bundle rows and save one CSV/TSV/JSON file. "
+            "For guided files, map identifiers requested as saved values to their catalog "
+            "field refs and pass them in requested_identifier_refs ([] if none). Each must be "
+            "a source-backed column (direct, split_list, or join_list) or JSON group key. "
+            "Keep identifier values intact and missing IDs empty. If a required ID has no source field, "
+            "call formatter_cannot_complete. Fixed layouts need only the saved plan. "
             "Empty plan_json uses the validated default projection. Returns a compact "
             "receipt with measured export_accounting and export_details.read for full saved diagnostics. "
             "The supervisor explains applied filters from these counts; this tool never accepts "
@@ -2103,7 +2127,11 @@ def build_output_formatter_tools(
         ),
         strict_mode=False,
     )
-    async def _finalize_and_save(plan_json: str = "", filename_hint: str = "") -> str:
+    async def _finalize_and_save(
+        plan_json: str = "",
+        filename_hint: str = "",
+        requested_identifier_refs: list[str] | None = None,
+    ) -> str:
         nonlocal finalized_file_info
         async with finalization_lock:
             if finalized_file_info is not None:
@@ -2128,7 +2156,7 @@ def build_output_formatter_tools(
 
             try:
                 plan = resolve_final_plan(plan_json)
-                errors, warnings = final_plan_errors(plan)
+                errors, warnings = final_plan_errors(plan, requested_identifier_refs)
                 if errors:
                     return _tool_json(
                         {
@@ -2140,7 +2168,9 @@ def build_output_formatter_tools(
                             ],
                         },
                     )
-                projection = finalize_output_projection(bundle, plan)
+                projection = finalize_output_projection(
+                    bundle, plan, requested_identifier_refs=(requested_identifier_refs or ()) if locked_plan is None else (),
+                )
                 if (projection.total_count < 1 and locked_plan is None
                         and not _is_intentional_empty_projection(projection)):
                     return _tool_json(

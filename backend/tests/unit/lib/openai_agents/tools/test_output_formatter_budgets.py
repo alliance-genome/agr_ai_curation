@@ -335,7 +335,7 @@ async def test_file_finalize_fails_explicitly_above_operational_row_ceiling(monk
         save_projected_output=save,
     )
     plan = {**_NAME_PLAN, "format": "csv"}
-    failed, _ = await _call(_tool(tools, "finalize_and_save"), {"plan_json": json.dumps(plan)})
+    failed, _ = await _call(_tool(tools, "finalize_and_save"), {"plan_json": json.dumps(plan), "requested_identifier_refs": []})
     assert failed["code"] == "operational_ceiling_exceeded"
     assert failed["saved_file"] is False
     assert saved == []
@@ -581,7 +581,7 @@ async def test_committed_receipt_preserves_complete_output_identity(monkeypatch,
         save_projected_output=save,
     )
     payload, raw = await _call(
-        _tool(tools, "finalize_and_save"), {"plan_json": json.dumps({**_NAME_PLAN, "format": "csv"})}
+        _tool(tools, "finalize_and_save"), {"plan_json": json.dumps({**_NAME_PLAN, "format": "csv"}), "requested_identifier_refs": []}
     )
     assert payload["status"] == "ok"
     assert payload["file_id"] == "file-1"

@@ -3024,7 +3024,7 @@ class TestGetAllAgentToolsStepOrderRuntime:
                     tool_ctx = tool_context("finalize_and_save")
                     return await finalize_tool.on_invoke_tool(
                         tool_ctx,
-                        json.dumps({"plan_json": "", "filename_hint": ""}),
+                        json.dumps({"plan_json": "", "filename_hint": "", "requested_identifier_refs": []}),
                     )
                 return json.dumps(
                     {
