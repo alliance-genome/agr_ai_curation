@@ -380,6 +380,8 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
                 "lookup_status": "ok",
                 "returned_count": 1,
                 "data": {
+                    "total_matches": 1,
+                    "resolved_count": 1,
                     "items": [
                         {"input": "GeneA", "lookup_status": "not_found", "results": []},
                         {
@@ -451,6 +453,9 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
     assert rec_a.outcome == "not_found" and rec_a.result_count == 0
     assert rec_b.method == "search_genes_bulk"
     assert rec_b.outcome == "success" and rec_b.result_count == 1
+    # Scoped gene view must NOT carry contradictory bulk-wide summary fields (total_matches / resolved_count).
+    assert "total_matches" not in payload["prefetched_lookups"][0]["result"]["data"]
+    assert "resolved_count" not in payload["prefetched_lookups"][0]["result"]["data"]
 
 
 def test_bulk_ontology_projection_isolates_requests_enforces_term_type_and_preserves_not_found():
@@ -535,32 +540,33 @@ def test_bulk_ontology_projection_isolates_requests_enforces_term_type_and_prese
     assert eco_ref["source_path"] == "/data/0"  # index 0 in filtered 1-item view
     assert rt_eco.workspace._records[eco_ref["record_ref"]][2].source_path == "/data/1"  # index 1 in raw bulk ledger
 
-    # Malformed cached bulk payload is skipped cleanly without aborting foreground validation.
-    bad_store = PrefetchStore()
-    bad_store.put(
-        PrefetchRecord(
-            tool_id="agr_curation_query",
-            arguments={"method": "get_ontology_terms", "terms": ["DOID:162", "ECO:0000314"]},
-            payload={"status": "ok", "data": "not-a-list"},
-            duration_ms=1.0,
-            is_bulk=True,
+    # Malformed cached bulk ontology payloads (None, [None], "not-a-list") are never matched or seeded.
+    for malformed_data in (None, [None], "not-a-list"):
+        bad_store = PrefetchStore()
+        bad_store.put(
+            PrefetchRecord(
+                tool_id="agr_curation_query",
+                arguments={"method": "get_ontology_terms", "terms": ["DOID:162", "ECO:0000314"]},
+                payload={"status": "ok", "data": malformed_data},
+                duration_ms=1.0,
+                is_bulk=True,
+            )
         )
-    )
-    rt_bad = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
-    bad_payload: dict[str, Any] = {}
-    assert (
-        attach_prefetched_lookups(
-            rt_bad,
-            bad_payload,
-            [r_eco],
-            store=bad_store,
-            registry=registry,
-            allowed_tool_names={"agr_curation_query"},
-            tool_policy_checker=_allow_all_policies,
+        rt_bad = build_compact_validator_runtime([r_eco], result_schema=OntologyTermValidationResult)
+        bad_payload: dict[str, Any] = {}
+        assert (
+            attach_prefetched_lookups(
+                rt_bad,
+                bad_payload,
+                [r_eco],
+                store=bad_store,
+                registry=registry,
+                allowed_tool_names={"agr_curation_query"},
+                tool_policy_checker=_allow_all_policies,
+            )
+            == []
         )
-        == []
-    )
-    assert "prefetched_lookups" not in bad_payload
+        assert "prefetched_lookups" not in bad_payload
     # Per-request ledger records actual bulk method & single call_id while accurately reflecting outcome/count.
     cid_f, att_found = compact_runtime.workspace._lookups["r_found"][0]
     cid_m, att_missing = compact_runtime.workspace._lookups["r_missing"][0]
@@ -584,6 +590,8 @@ def test_real_gene_builder_stage_and_patch_trigger_prefetch_and_seed_real_compac
                 "lookup_status": "ok",
                 "returned_count": 2,
                 "data": {
+                    "total_matches": 1,
+                    "resolved_count": 1,
                     "items": [
                         {
                             "input": "Shh",

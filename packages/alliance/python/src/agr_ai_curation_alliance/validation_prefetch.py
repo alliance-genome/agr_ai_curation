@@ -650,6 +650,11 @@ class AllianceValidationPrefetchPlanner:
             return False
 
         if item.bulk_family == "ontology_curie" and args.get("method") == "get_ontology_terms":
+            rows = payload.get("data")
+            if not isinstance(rows, list):
+                return False
+            if any(not isinstance(r, Mapping) or not isinstance(r.get("curie"), str) or not r["curie"].strip() for r in rows):
+                return False
             return item.bulk_value in (args.get("terms") or [])
 
         return False
@@ -719,7 +724,8 @@ class AllianceValidationPrefetchPlanner:
                 else ("ok" if total_results > 0 else "not_found")
             )
             scoped_payload = self._clean_bulk_diagnostics(record.payload)
-            scoped_payload["data"] = {**(dict(data) if isinstance(data, Mapping) else {}), "items": scoped_items}
+            # Emit only scoped items (dropping bulk-wide summary fields like total_matches / resolved_count).
+            scoped_payload["data"] = {"items": scoped_items}
             scoped_payload["returned_count"] = total_results
             scoped_payload["count"] = total_results
             scoped_payload["lookup_status"] = scoped_status
@@ -731,8 +737,11 @@ class AllianceValidationPrefetchPlanner:
                 if it.bulk_value:
                     expected_by_curie[it.bulk_value].add(it.arguments.get("ontology_term_type"))
             rows = record.payload.get("data")
-            if rows is not None and not isinstance(rows, list):
+            if not isinstance(rows, list):
                 raise ValueError("Bulk ontology response data must be a list")
+            for row in rows:
+                if not isinstance(row, Mapping) or not isinstance(row.get("curie"), str) or not row["curie"].strip():
+                    raise ValueError("Bulk ontology response rows must be ontology mappings with curie")
 
             view_index_by_curie: dict[str, int] = {}
             view_rows = view_payload.get("data") if isinstance(view_payload, Mapping) else None

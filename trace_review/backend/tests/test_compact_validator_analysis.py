@@ -378,3 +378,48 @@ def test_prefetched_lookups_in_validator_input_ground_single_turn_decisions_and_
     child_summary = child_analyzed["tool_calls"][0]["compact_validation"][0]
     assert [row["status"] for row in child_summary["references"]] == ["matched", "matched"]
     assert child_summary["references"][0]["sources"][0]["source_kind"] == "prefetch"
+
+    # A nested inner validator without its own prefetch catalog must NOT inherit an outer invocation's catalog.
+    nested_observations = [
+        {
+            "id": "outer-gen",
+            "type": "GENERATION",
+            "parentObservationId": "outer-span",
+            "startTime": "2026-09-22T00:00:01Z",
+            "input": [{"role": "user", "content": json.dumps(prefetched_payload)}],
+            "output": [],
+        },
+        {
+            "id": "inner-span",
+            "type": "SPAN",
+            "parentObservationId": "outer-span",
+            "startTime": "2026-09-22T00:00:02Z",
+        },
+        {
+            "id": "inner-gen",
+            "type": "GENERATION",
+            "parentObservationId": "inner-span",
+            "startTime": "2026-09-22T00:00:02Z",
+            "input": [{"role": "user", "content": json.dumps({"requests": []})}],
+            "output": [],
+        },
+        {
+            "id": "inner-tool",
+            "type": "TOOL",
+            "name": "finalize_validator_result",
+            "parentObservationId": "inner-gen",
+            "startTime": "2026-09-22T00:00:03Z",
+            "input": {
+                "result": {
+                    "request_id": "a",
+                    "status": "resolved",
+                    "candidates": [{"record_ref": "vr:scope:0"}],
+                    "components": [{"lookup_ref": "prefetch:abc123"}],
+                }
+            },
+            "output": {"status": "accepted"},
+        },
+    ]
+    nested_analyzed = ToolCallAnalyzer.extract_tool_calls(nested_observations)
+    nested_summary = nested_analyzed["tool_calls"][0]["compact_validation"][0]
+    assert [row["status"] for row in nested_summary["references"]] == ["unmatched", "unmatched"]

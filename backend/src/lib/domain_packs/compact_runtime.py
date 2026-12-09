@@ -237,8 +237,12 @@ class CompactValidatorRuntime:
                 deepcopy(dict(arguments)),
                 deepcopy(dict(capture_payload)),
             )
-        # Build the model view BEFORE mutating the workspace ledger so failures stay atomic.
+        # Build the model view and pre-check duplicate call_id registration BEFORE
+        # mutating the workspace ledger so failures stay completely atomic.
         model_view = lookup_model_view(dict(model_payload))
+        for request_id in request_ids:
+            if any(existing == concrete_call_id for existing, _ in self.workspace._lookups[request_id]):
+                raise ValueError("Lookup call already registered for this request")
 
         def _remap_path(path: str | None, mapping: Mapping[str, str] | None) -> str | None:
             if not path or not mapping:

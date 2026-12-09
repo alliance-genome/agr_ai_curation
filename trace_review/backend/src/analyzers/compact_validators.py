@@ -123,7 +123,8 @@ def annotate_compact_validator_calls(
     catalogs remain explicit diagnostic gaps, never canonical scientific findings.
     Later lookups cannot retrospectively ground an earlier decision.
     """
-    obs_scope_by_id: dict[str, str] = {}
+    obs_type_by_id: dict[str, str] = {}
+    obs_parent_by_id: dict[str, str] = {}
     # Scoped prefetch catalogs: scope_id -> list[(obs_time, obs_id, entry)]
     prefetch_by_scope: dict[str | None, list[tuple[str, Any, dict[str, Any]]]] = {}
     if observations:
@@ -131,18 +132,34 @@ def annotate_compact_validator_calls(
             if not isinstance(obs, dict):
                 continue
             obs_id = obs.get("id")
-            scope = _observation_scope_id(obs)
-            if isinstance(obs_id, str) and obs_id and scope is not None:
-                obs_scope_by_id[obs_id] = scope
+            if isinstance(obs_id, str) and obs_id:
+                obs_type_by_id[obs_id] = str(obs.get("type") or "").upper()
+                parent = obs.get("parentObservationId") or obs.get("parent_observation_id")
+                if isinstance(parent, str) and parent:
+                    obs_parent_by_id[obs_id] = parent
             entries = _extract_generation_prefetched_lookups(obs)
             if not entries:
                 continue
+            scope = _observation_scope_id(obs)
             obs_time = str(obs.get("startTime") or obs.get("start_time") or "")
             bucket = prefetch_by_scope.setdefault(scope, [])
             for entry in entries:
                 bucket.append((obs_time, obs_id, entry))
         for bucket in prefetch_by_scope.values():
             bucket.sort(key=lambda item: item[0])
+
+    def _resolve_call_invocation_scope(call: dict[str, Any]) -> str | None:
+        """Resolve a call's owning invocation scope without climbing into outer invocations."""
+        call_id = call.get("id")
+        if isinstance(call_id, str) and call_id:
+            obs_type = obs_type_by_id.get(call_id)
+            parent = obs_parent_by_id.get(call_id)
+            if obs_type == "TOOL" and parent and obs_type_by_id.get(parent) == "GENERATION":
+                # Child TOOL -> parent GENERATION -> owning invocation span (or GENERATION itself); stop there.
+                return obs_parent_by_id.get(parent, parent)
+            return parent or call_id
+        parent = call.get("parent_observation_id")
+        return parent if isinstance(parent, str) and parent else None
 
     catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for call in tool_calls:
@@ -155,28 +172,9 @@ def annotate_compact_validator_calls(
         )
 
         # Build invocation-scoped prefetch catalog for this call (never leaking across
-        # unrelated invocations or future observations).
+        # unrelated or outer invocations, or future observations).
         call_time = str(call.get("time") or "")
-        call_id = call.get("id")
-        call_scope: str | None = None
-        if isinstance(call_id, str) and call_id:
-            call_scope = obs_scope_by_id.get(call_id, call_id)
-        elif isinstance(call.get("parent_observation_id"), str) and call.get("parent_observation_id"):
-            call_scope = call["parent_observation_id"]
-        # Resolve child TOOL -> GENERATION -> agent_span hierarchies by walking
-        # parent links until reaching a scope present in prefetch_by_scope (or root).
-        if call_scope is not None and call_scope not in prefetch_by_scope:
-            seen_hops = {call_scope}
-            cur = call_scope
-            while cur in obs_scope_by_id:
-                nxt = obs_scope_by_id[cur]
-                if not nxt or nxt in seen_hops:
-                    break
-                seen_hops.add(nxt)
-                cur = nxt
-                if cur in prefetch_by_scope:
-                    call_scope = cur
-                    break
+        call_scope = _resolve_call_invocation_scope(call)
 
         scoped_prefetch_catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         if prefetch_by_scope:

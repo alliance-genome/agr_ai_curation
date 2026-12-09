@@ -338,6 +338,25 @@ def test_compact_runtime_seed_prefetched_lookup_enables_single_turn_assembly():
     )
     assert atomic_view["lookup_ref"] == "prefetch:atomic"
 
+    # Overlapping batch seed: duplicate call_id on r2 must fail BEFORE mutating r1!
+    overlap_rt = CompactValidatorRuntime([_contract("r1"), _contract("r2")], _adapter)
+    overlap_rt.seed_prefetched_lookup(
+        ["r2"],
+        tool_name="fixture_lookup_tool",
+        arguments={"method": "search_entity"},
+        payload={"data": [{"request": "r2", "id": "EX:2", "symbol": "Beta"}]},
+        call_id="prefetch:shared",
+    )
+    with pytest.raises(ValueError, match="already registered"):
+        overlap_rt.seed_prefetched_lookup(
+            ["r1", "r2"],
+            tool_name="fixture_lookup_tool",
+            arguments={"method": "search_entity"},
+            payload={"data": [{"request": "r1", "id": "EX:1", "symbol": "Alpha"}]},
+            call_id="prefetch:shared",
+        )
+    assert overlap_rt.workspace._lookups["r1"] == []
+
 
 def test_non_cacheable_error_blocked_source_failed_partial_attempts_and_all_transient_bulk_outcomes_are_skipped():
     calls: list[dict[str, Any]] = []
@@ -820,6 +839,22 @@ def test_discard_during_policy_check_narrows_call_before_runner_executes():
         )
         assert len(calls) == 1
         assert calls[0]["kwargs"] == {"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"}
+
+        # Draining >4 valid replanned calls must execute all of them (no hardcoded 4-iteration cap).
+        calls.clear()
+        six_calls = [
+            PrefetchCall("fixture_lookup_tool", {"method": "search_entity", "symbol": f"G{i}", "scope": "ORG_A"})
+            for i in range(6)
+        ]
+        _execute_single_prefetch_call(
+            six_calls[0],
+            store=PrefetchStore(),
+            runner=runner,
+            timeout_seconds=5.0,
+            tool_policy_checker=_allow_all_policies,
+            prepare_live_calls=lambda _c: list(six_calls),
+        )
+        assert len(calls) == 6
     finally:
         coord.close()
 

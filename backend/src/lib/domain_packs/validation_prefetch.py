@@ -392,9 +392,8 @@ def _execute_single_prefetch_call(
         store.record_stale_owner_skip()
         return
 
-    replan_guard = 0
-    while queue and replan_guard < 4:
-        replan_guard += 1
+    seen_replan_states: set[tuple[str, frozenset[tuple[str, int]]]] = set()
+    while queue:
         active_call = queue.pop(0)
         if not _is_tool_policy_allowed(active_call.tool_id, tool_policy_checker):
             store.record_policy_skip()
@@ -403,6 +402,14 @@ def _execute_single_prefetch_call(
         # policy resolution never reach the database.
         if prepare_live_calls is not None and is_call_unchanged_and_live is not None:
             if not is_call_unchanged_and_live(active_call):
+                state_key = (
+                    canonical_query_key(active_call.tool_id, active_call.arguments),
+                    active_call.owner_revisions,
+                )
+                if state_key in seen_replan_states:
+                    store.record_stale_owner_skip()
+                    continue
+                seen_replan_states.add(state_key)
                 replanned = prepare_live_calls(active_call)
                 if not replanned:
                     store.record_stale_owner_skip()
@@ -479,11 +486,19 @@ def _execute_single_prefetch_call(
             store.release_in_flight(active_call.tool_id, active_call.arguments)
 
         if aborted_for_owner_change and prepare_live_calls is not None:
-            replanned = prepare_live_calls(active_call)
-            if not replanned:
+            state_key = (
+                canonical_query_key(active_call.tool_id, active_call.arguments),
+                active_call.owner_revisions,
+            )
+            if state_key in seen_replan_states:
                 store.record_stale_owner_skip()
             else:
-                queue[:0] = replanned
+                seen_replan_states.add(state_key)
+                replanned = prepare_live_calls(active_call)
+                if not replanned:
+                    store.record_stale_owner_skip()
+                else:
+                    queue[:0] = replanned
 
 
 def execute_prefetch_for_requests(
@@ -1184,11 +1199,12 @@ def attach_prefetched_lookups(
             seeded_views.append(view)
             seeded_req_ids.update(req_ids)
         except Exception as exc:
+            _report_unexpected_prefetch_error(exc, operation="prefetch_seed_failed")
             LOGGER.warning(
-                "Skipping incompatible prefetched lookup %s(%s): %s",
+                "Skipping incompatible prefetched lookup %s(%s) (%s)",
                 rec.tool_id,
                 rec.arguments.get("method"),
-                exc,
+                type(exc).__name__,
             )
 
     if not seeded_views:
