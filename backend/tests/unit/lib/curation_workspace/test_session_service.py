@@ -4607,7 +4607,6 @@ def test_build_submission_execute_payload_sanitizes_adapter_errors(caplog, monke
             target_key="target-1",
             ready_candidates=[],
             session_validation=None,
-            adapter_key=REFERENCE_ADAPTER_KEY,
         )
 
     assert exc.value.status_code == 400
