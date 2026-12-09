@@ -258,7 +258,7 @@ def test_compose_forwards_table_header_rule_to_every_chunking_service(
 def test_model_retry_backoff_deployment_contract(monkeypatch, key, default, override):
     from src.lib.openai_agents.config import get_model_retry_backoff
 
-    reference = f"${{{key}:-{default}}}"
+    reference = f"${{{key}-{default}}}"
     for compose in (_load_compose(), _load_dev_compose()):
         for service in ("backend", "benchmark_worker"):
             env = compose["services"][service]["environment"]

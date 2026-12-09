@@ -1648,6 +1648,36 @@ async def test_cancellation_drains_settlement_and_publishes_before_owner_exit(mo
 
 
 @pytest.mark.asyncio
+async def test_model_error_preserves_sse_error_fields_without_provider_text(monkeypatch):
+    from unittest.mock import AsyncMock
+    import httpx2
+    from agents.models.interface import ModelTracing
+    from openai import APIError
+
+    def stream_error(request):
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"},
+            text='data: {"error":{"type":"server_error","code":"stream_failed","message":"PRIVATE BODY"}}\n\n',
+        )
+
+    archive = AsyncMock()
+    monkeypatch.setattr("src.lib.openai_agents.run_history.record_model_history", archive)
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(stream_error))
+    async with AsyncOpenAI(api_key="test", http_client=http) as client:
+        model = OpenAIResponsesModel(model="gpt-test", openai_client=client)
+        measured = measurement_module.MeasuredModel(model, agent=None, provider_hint="openai")
+        stream = measured.stream_response("policy", "input", ModelSettings(), [], None, [], ModelTracing.DISABLED)
+        with pytest.raises(APIError):
+            await anext(stream)
+    archive.assert_awaited_once_with(None, "model_error", {
+        "error_type": "APIError",
+        "provider_error_type": "server_error",
+        "provider_error_code": "stream_failed",
+        "http_status": None,
+    }, outcome="raised")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["http", "malformed_http_fields", "websocket_handshake"])
 async def test_model_error_preserves_wrapped_http_status_without_provider_text(monkeypatch, failure):
     from unittest.mock import AsyncMock

@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 
 from agents.models.openai_responses import ResponsesWebSocketError
-from openai import APIStatusError
+from openai import APIError, APIStatusError
 from websockets.exceptions import InvalidStatus
 
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
@@ -39,8 +39,11 @@ def provider_error_fields(error: BaseException) -> dict[str, str | int | None]:
     for cause in _exception_chain(error):
         if isinstance(cause, ResponsesWebSocketError):
             provider_type, code = cause.error_type, cause.code
+            frame_status = cause.payload.get("status")
+            if type(frame_status) is int:
+                status = frame_status
             break
-        if isinstance(cause, APIStatusError):
+        if isinstance(cause, APIError):
             # The SDK stringifies arbitrary body["code"] values, including objects.
             if isinstance(cause.body, dict):
                 raw_type = cause.body.get("type")
@@ -48,8 +51,10 @@ def provider_error_fields(error: BaseException) -> dict[str, str | int | None]:
                 provider_type = raw_type if isinstance(raw_type, str) else None
                 if isinstance(raw_code, str) or type(raw_code) is int:
                     code = raw_code
-            status = cause.status_code
-            break
+            if isinstance(cause, APIStatusError):
+                status = cause.status_code
+            if status is not None or provider_type is not None or code is not None:
+                break
         if isinstance(cause, InvalidStatus):
             status = cause.response.status_code
             break

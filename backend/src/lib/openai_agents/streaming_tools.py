@@ -146,6 +146,7 @@ from src.lib.context import (
     set_current_active_groups,
 )
 from src.lib.observability.sentry import (
+    exception_chain_already_captured,
     gen_ai_conversation_scope,
     gen_ai_invoke_agent_span,
     set_redacted_ai_span_data,
@@ -5913,7 +5914,8 @@ async def _stream_specialist(
             total_event_count,
             event_type_counts,
             extra={**error_fields, "sentry_skip_event": (
-                terminal_failure_capture_owned() or provider_policy_error(e) is not None
+                terminal_failure_capture_owned() or exception_chain_already_captured(e)
+                or provider_policy_error(e) is not None
                 or reported_group_refusal(e) is not None
                 or paper_run_budget_error(e) is not None
             )},

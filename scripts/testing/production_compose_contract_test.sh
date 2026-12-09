@@ -560,23 +560,25 @@ PYTHON
   done
 done
 
-# Explicitly empty integer limits must reach the getters for validation.
+# Explicitly empty numeric limits must reach the getters for validation.
 empty_limits_env="${temp_dir}/empty-limits.env"
 empty_limits_prod="${temp_dir}/empty-limits-prod.json"
 empty_limits_dev="${temp_dir}/empty-limits-dev.json"
-sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES)=[0-9.]+$/\1=/' \
+sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+|OPENAI_MODEL_RETRY_[A-Z_]+|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES)=[0-9.]+$/\1=/' \
   "${env_file}" >"${empty_limits_env}"
 docker compose --env-file "${empty_limits_env}" -f "${compose_file}" config --format json >"${empty_limits_prod}"
 AGR_DEV_ENV_FILE="${empty_limits_env}" docker compose --env-file "${empty_limits_env}" \
   -f "${repo_root}/docker-compose.yml" config --format json >"${empty_limits_dev}"
-python3 - "${fanout_contract}" "${empty_limits_prod}" "${empty_limits_dev}" <<'PY'
+python3 - "${fanout_contract}" "${model_retry_contract}" "${empty_limits_prod}" "${empty_limits_dev}" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 settings = [line.split("|") for line in Path(sys.argv[1]).read_text().splitlines()
             if line and not line.startswith("#")]
-for path in sys.argv[2:]:
+retry_floats = [line.split("|")[0] for line in Path(sys.argv[2]).read_text().splitlines()
+                if line.startswith("OPENAI_MODEL_RETRY_")]
+for path in sys.argv[3:]:
     services = json.loads(Path(path).read_text())["services"]
     assert services["backend"]["environment"]["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"] == "", path
     assert services["backend"]["environment"]["DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"] == "", path
@@ -584,6 +586,8 @@ for path in sys.argv[2:]:
     assert services["backend"]["environment"]["PAPER_RUN_MAX_COST_USD"] == "", path
     for service in ("backend", "benchmark_worker"):
         assert services[service]["environment"]["BUILDER_PATCH_MAX_UPDATES"] == "", (path, service)
+        for key in retry_floats:
+            assert services[service]["environment"][key] == "", (path, service, key)
     for key, default, _ in settings:
         if default.isdigit():
             for service in ("backend", "benchmark_worker"):
