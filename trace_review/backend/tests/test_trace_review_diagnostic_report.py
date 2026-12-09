@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 
+from src.analyzers.conversation import ConversationAnalyzer
 from src.analyzers.extraction_timeline import ExtractionTimelineAnalyzer
 from src.api import claude, traces
 from src.api.extraction_timeline_helpers import load_extraction_timeline_context
@@ -39,7 +40,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                             RuntimeError("private-capture-error") if capture_fails else None
                         )
                         target = (
-                            claude.ConversationAnalyzer if stage == "analyzer"
+                            ConversationAnalyzer if stage == "analyzer"
                             else request.app.state.cache_manager
                         )
                         method = "extract_conversation" if stage == "analyzer" else "set"
@@ -200,6 +201,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
 
     def _make_trace_data(self, trace_id="trace-extraction-123"):
         return {
+            "domain_envelope_analysis": {"found": False, "summary": {}},
             "raw_trace": {
                 "id": trace_id,
                 "name": "gene expression extraction",
@@ -325,17 +327,17 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("trace-extraction-123", captured.output[0])
         self.assertIn("trace-sibling-456", captured.output[0])
 
-    @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
-    @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
+    @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.traces.TraceSummaryAnalyzer.analyze",
+        "src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze",
         return_value={"has_errors": False, "domain_envelope": {"found": False, "summary": {}}},
     )
-    @patch("src.api.traces.AgentContextAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TokenAnalysisAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.traces.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.traces.TraceExtractor")
     async def test_trace_review_endpoint_renders_extraction_timeline_and_refreshes_stale_cache(
         self,
@@ -586,14 +588,14 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.claude.TraceSummaryAnalyzer.analyze",
+        "src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze",
         return_value={"has_errors": False, "domain_envelope": {"found": False, "summary": {}}},
     )
     @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
     @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
     @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.claude.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.claude.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.claude.TraceExtractor")
     async def test_claude_diagnostic_report_endpoint_returns_token_metadata(
         self,
@@ -634,14 +636,14 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.claude.TraceSummaryAnalyzer.analyze",
+        "src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze",
         return_value={"has_errors": False, "domain_envelope": {"found": False, "summary": {}}},
     )
     @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
     @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
     @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.claude.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.claude.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.claude.TraceExtractor")
     async def test_claude_evidence_revisions_endpoint_returns_token_metadata(
         self,
@@ -730,14 +732,14 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.claude.TraceSummaryAnalyzer.analyze",
+        "src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze",
         return_value={"has_errors": False, "domain_envelope": {"found": False, "summary": {}}},
     )
     @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
     @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
     @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.claude.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.claude.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.claude.TraceExtractor")
     async def test_claude_generic_view_renders_evidence_revisions(
         self,
@@ -806,14 +808,14 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
     @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.claude.TraceSummaryAnalyzer.analyze",
+        "src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze",
         return_value={"has_errors": False, "domain_envelope": {"found": False, "summary": {}}},
     )
     @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
     @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
     @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
     @patch(
-        "src.api.claude.ToolCallAnalyzer.extract_tool_calls",
+        "src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls",
         return_value={
             "total_count": 1,
             "unique_tools": ["inspect_results"],
@@ -831,7 +833,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
             ],
         },
     )
-    @patch("src.api.claude.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.claude.TraceExtractor")
     async def test_claude_tool_calls_summary_handles_missing_status(
         self,

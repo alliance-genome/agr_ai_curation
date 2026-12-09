@@ -12,6 +12,7 @@ from ..observability import report_failure, session_failure_scope
 from ..config import get_transient_cache_ttl_seconds
 from ..models.requests import AnalyzeTraceRequest, TraceSource
 from ..models.responses import SessionTraceExportResponse
+from ..services.trace_analysis import build_trace_cache_entry
 from ..services.trace_extractor import TraceExtractor, TraceNotFoundError, ScoreProviderError
 from ..services.langfuse_run_reconstruction import (
     build_cost_summary,
@@ -22,17 +23,8 @@ from ..services.langfuse_run_reconstruction import (
     find_payload,
     paginate_payloads,
 )
-from ..analyzers.conversation import ConversationAnalyzer
-from ..analyzers.tool_calls import ToolCallAnalyzer
-from ..analyzers.pdf_citations import PDFCitationsAnalyzer
-from ..analyzers.token_analysis import TokenAnalysisAnalyzer
-from ..analyzers.agent_context import AgentContextAnalyzer
-from ..analyzers.trace_summary import TraceSummaryAnalyzer
-from ..analyzers.document_hierarchy import DocumentHierarchyAnalyzer
-from ..analyzers.agent_config import AgentConfigAnalyzer
 from ..analyzers.extraction_timeline import (
     ANALYZER_SCHEMA_VERSION as EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
-    ExtractionTimelineAnalyzer,
 )
 from .extraction_timeline_helpers import (
     build_evidence_revisions,
@@ -40,11 +32,9 @@ from .extraction_timeline_helpers import (
     load_extraction_timeline_context,
 )
 from ..utils.token_budget import create_lightweight_tool_call_summary
-from ..utils.group_context import group_context_from_metadata
 from ..utils.trace_output import is_trace_output_cacheable
 from .trace_search import parse_optional_datetime, search_provider
 from .auth import get_auth_dependency
-from .domain_envelope_responses import domain_envelope_response_views
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -76,100 +66,6 @@ def _effective_source(source: TraceSource) -> str:
 
 def _cache_schema_is_current(cache_data: Dict[str, Any]) -> bool:
     return cache_data.get("analyzer_schema_version") == EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION
-
-
-def _build_trace_cache_data(
-    trace_id: str,
-    trace_data: Dict[str, Any],
-    *,
-    effective_source: Optional[str] = None,
-) -> Dict[str, Any]:
-    raw_trace = trace_data["raw_trace"]
-    observations = trace_data["observations"]
-    scores = trace_data.get("scores")
-    domain_envelope_analysis = trace_data.get("domain_envelope_analysis")
-    if domain_envelope_analysis is None:
-        from ..analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
-        root_obs_id = raw_trace.get("rootObservationId") if isinstance(raw_trace, dict) else None
-        domain_envelope_analysis = DomainEnvelopeTraceAnalyzer.analyze(
-            raw_trace,
-            observations,
-            scores=scores if isinstance(scores, list) else None,
-            skip_observation_ids=[str(root_obs_id)] if root_obs_id else None,
-        )
-
-    conversation = ConversationAnalyzer.extract_conversation(
-        raw_trace,
-        observations,
-        domain_envelope=domain_envelope_analysis,
-    )
-    tool_calls = ToolCallAnalyzer.extract_tool_calls(observations)
-    pdf_citations = PDFCitationsAnalyzer.analyze(observations)
-    token_analysis = TokenAnalysisAnalyzer.analyze(trace_data, observations)
-    agent_context = AgentContextAnalyzer.analyze(
-        trace_data,
-        observations,
-        domain_envelope=domain_envelope_analysis,
-    )
-    trace_summary = TraceSummaryAnalyzer.analyze(
-        trace_data,
-        observations,
-        tool_calls_analysis=tool_calls,
-        conversation=conversation,
-        domain_envelope=domain_envelope_analysis,
-    )
-    domain_envelope, compact_domain_envelope = domain_envelope_response_views(trace_summary)
-    document_hierarchy = DocumentHierarchyAnalyzer.analyze(trace_data, observations)
-    agent_configs = AgentConfigAnalyzer.extract_agent_configs(observations)
-    extraction_timeline = ExtractionTimelineAnalyzer.analyze(
-        trace_id=trace_id,
-        raw_trace=raw_trace,
-        observations=observations,
-        tool_calls_analysis=tool_calls,
-    )
-
-    metadata = raw_trace.get("metadata") or {}
-    system_domain = metadata.get("destination", "unknown")
-
-    summary = {
-        "trace_id": trace_id,
-        "trace_id_short": trace_data["trace_id_short"],
-        "trace_name": trace_data["metadata"]["trace_name"],
-        "duration_seconds": trace_data["metadata"]["duration_seconds"],
-        "total_cost": trace_data["metadata"]["total_cost"],
-        "total_tokens": trace_data["metadata"]["total_tokens"],
-        "observation_count": trace_data["metadata"]["observation_count"],
-        "score_count": trace_data["metadata"]["score_count"],
-        "timestamp": trace_data["metadata"]["timestamp"],
-        "system_domain": system_domain,
-        "domain_envelope": compact_domain_envelope,
-    }
-
-    cache_entry: Dict[str, Any] = {
-        "analyzer_schema_version": EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
-        "raw_trace": raw_trace,
-        "observations": observations,
-        "scores": trace_data["scores"],
-        "trace_id_short": trace_data.get("trace_id_short"),
-        "metadata": trace_data.get("metadata") or {},
-        "analysis": {
-            "summary": summary,
-            "conversation": conversation,
-            "tool_calls": tool_calls,
-            "pdf_citations": pdf_citations,
-            "token_analysis": token_analysis,
-            "agent_context": agent_context,
-            "trace_summary": trace_summary,
-            "domain_envelope": domain_envelope,
-            "document_hierarchy": document_hierarchy,
-            "agent_configs": agent_configs,
-            "extraction_timeline": extraction_timeline,
-            "group_context": group_context_from_metadata(metadata)
-        }
-    }
-    if effective_source is not None:
-        cache_entry["source"] = effective_source
-    return cache_entry
 
 
 def _store_trace_cache(
@@ -230,7 +126,7 @@ def _get_or_analyze_trace_export(
         ) from exc
 
     try:
-        cache_data = _build_trace_cache_data(
+        cache_data = build_trace_cache_entry(
             trace_id,
             trace_data,
             effective_source=effective_source,

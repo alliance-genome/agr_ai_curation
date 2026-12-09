@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from src.analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
 from src.api import auth, traces
 from src.models.requests import AnalyzeTraceRequest
 from src.services.cache_manager import CacheManager
@@ -303,7 +304,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         name="chat: Example",
         timestamp="2026-03-26T00:00:00Z",
     ):
-        return {
+        data = {
             "raw_trace": {
                 "id": trace_id,
                 "name": name,
@@ -326,15 +327,17 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
                 "timestamp": timestamp,
             },
         }
+        data["domain_envelope_analysis"] = DomainEnvelopeTraceAnalyzer.analyze(data["raw_trace"], data["observations"])
+        return data
 
-    @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
-    @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
-    @patch("src.api.traces.AgentContextAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TokenAnalysisAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.traces.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
+    @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
+    @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.traces.TraceExtractor")
     async def test_analyze_trace_transient_cache_supports_immediate_view_fetch(
         self,
@@ -374,14 +377,14 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary_view["trace_id"], "trace-inflight-1234")
         self.assertEqual(summary_view["data"]["trace_id"], "trace-inflight-1234")
 
-    @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
-    @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
-    @patch("src.api.traces.AgentContextAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TokenAnalysisAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.traces.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "Final answer"})
+    @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
+    @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
+    @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "Final answer"})
     @patch("src.api.traces.TraceExtractor")
     async def test_analyze_trace_caches_nested_final_output_as_stable(
         self,
@@ -409,14 +412,14 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["cache_status"], "miss")
         self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234", source="local"), "stable")
 
-    @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
-    @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
-    @patch("src.api.traces.AgentContextAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TokenAnalysisAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.traces.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
+    @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
+    @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.traces.TraceExtractor")
     async def test_analyze_trace_keeps_placeholder_output_transient(
         self,
@@ -444,14 +447,14 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["cache_status"], "transient")
         self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234", source="local"), "transient")
 
-    @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
-    @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
-    @patch("src.api.traces.AgentContextAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.TokenAnalysisAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.PDFCitationsAnalyzer.analyze", return_value={})
-    @patch("src.api.traces.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
-    @patch("src.api.traces.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
+    @patch("src.analyzers.agent_config.AgentConfigAnalyzer.extract_agent_configs", return_value={})
+    @patch("src.analyzers.document_hierarchy.DocumentHierarchyAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.trace_summary.TraceSummaryAnalyzer.analyze", return_value=EMPTY_TRACE_SUMMARY)
+    @patch("src.analyzers.agent_context.AgentContextAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.token_analysis.TokenAnalysisAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.pdf_citations.PDFCitationsAnalyzer.analyze", return_value={})
+    @patch("src.analyzers.tool_calls.ToolCallAnalyzer.extract_tool_calls", return_value={"total_count": 0, "unique_tools": [], "tool_calls": [], "duplicates": {}})
+    @patch("src.analyzers.conversation.ConversationAnalyzer.extract_conversation", return_value={"user_input": "Question", "assistant_response": "N/A"})
     @patch("src.api.traces.TraceExtractor")
     async def test_analyze_trace_preserves_transient_status_on_cached_hit(
         self,
