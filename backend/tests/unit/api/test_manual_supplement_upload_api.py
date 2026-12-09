@@ -30,6 +30,7 @@ from agr_ai_curation_alliance.literature.client import (
     ABCLiteratureHTTPError,
 )
 from src.api import documents as documents_api
+from src.lib.config import groups_loader
 from src.lib.document_files import supplement_upload as upload_mod
 from src.lib.document_sources import access
 from src.lib.document_sources.access import DocumentSourceRequestContext
@@ -230,9 +231,24 @@ def _patch_provider_env(monkeypatch, *, supported: bool = True, enabled: bool = 
     )
 
 
-def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkeypatch) -> None:
+@pytest.fixture
+def upload_groups(tmp_path):
+    groups_path = tmp_path / "groups.yaml"
+    groups_path.write_text(
+        "identity_provider: {type: oidc, group_claim: groups}\n"
+        "groups:\n"
+        "  ORG_A: {provider_groups: [org-a-curators]}\n"
+        "  ORG_B: {provider_groups: [org-b-curators]}\n",
+        encoding="utf-8",
+    )
+    groups_loader.load_groups(groups_path, force_reload=True)
+    yield
+    groups_loader.reset_cache()
+
+
+def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkeypatch, upload_groups) -> None:
     monkeypatch.setenv("DEV_MODE", "false")
-    client = _build_test_client(monkeypatch, groups=("MGICurator",))
+    client = _build_test_client(monkeypatch, groups=("org-a-curators",))
     client.cookies.set("auth_token", "curator-jwt")
     doc_id = uuid4()
     _patch_provider_env(monkeypatch)
@@ -254,7 +270,7 @@ def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkey
     assert body["can_upload"] is True
     assert body["provider_upload"]["available"] is True
     assert body["provider_upload"]["default_checked"] is True
-    assert body["provider_upload"]["default_group"] == "MGI"
+    assert body["provider_upload"]["default_group"] == "ORG_A"
     assert body["provider_upload"]["reference_curie"] == "REF:2002"
     assert body["provider_upload"]["reference_source"] == "curator_link"
     assert ".xlsx" in body["allowed_extensions"]
@@ -275,14 +291,14 @@ def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkey
     # 3. Multiple active groups -> available=True, default_group=None, default_checked=False.
     monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
 
-    multi_client = _build_test_client(monkeypatch, groups=("MGICurator", "zfin-curators"))
+    multi_client = _build_test_client(monkeypatch, groups=("org-a-curators", "org-b-curators"))
     multi_client.cookies.set("auth_token", "curator-jwt")
     resp_multi = multi_client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
     assert resp_multi.status_code == 200
     assert resp_multi.json()["provider_upload"]["available"] is True
     assert resp_multi.json()["provider_upload"]["default_group"] is None
     assert resp_multi.json()["provider_upload"]["default_checked"] is False
-    assert resp_multi.json()["provider_upload"]["eligible_groups"] == ["MGI", "ZFIN"]
+    assert resp_multi.json()["provider_upload"]["eligible_groups"] == ["ORG_A", "ORG_B"]
 
 
 def test_upload_endpoint_rejects_legacy_xls_doc_ownership_and_incomplete_paper(monkeypatch) -> None:
@@ -358,12 +374,12 @@ async def test_upload_checks_ownership_and_readiness_before_reading_upload_bytes
 
 
 @pytest.fixture
-def login_free_upload_client(monkeypatch):
+def login_free_upload_client(monkeypatch, upload_groups):
     monkeypatch.setenv("DEV_MODE", "true")
     monkeypatch.setattr("src.config._ec2_detection_cache", False)
     monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_ENABLED", "true")
     monkeypatch.setenv("DOCUMENT_SOURCE_PROVIDER", "example_literature")
-    monkeypatch.setenv("DEV_USER_GROUPS", "MGI")
+    monkeypatch.setenv("DEV_USER_GROUPS", "ORG_A")
     _patch_provider_env(monkeypatch)
     reader = AsyncMock(side_effect=AssertionError("Unexpected machine-reader credential lookup"))
     monkeypatch.setattr(access, "get_development_reader_credentials", reader)
@@ -384,14 +400,14 @@ def test_login_free_upload_options_and_provider_write_require_curator(monkeypatc
     assert options.status_code == 200
     assert options.json()["can_upload"] is True
     provider = options.json()["provider_upload"]
-    assert provider["eligible_groups"] == ["MGI"]
+    assert provider["eligible_groups"] == ["ORG_A"]
     assert provider["available"] is False
     assert provider["unavailable_reason"] == "curator_token_unavailable"
 
     refused = client.post(
         f"{files_url}/upload",
         files={"file": ("counts.csv", b"id,count\n1,1\n", "text/csv")},
-        data={"save_to_provider": "true", "group_id": "MGI"},
+        data={"save_to_provider": "true", "group_id": "ORG_A"},
     )
     assert refused.status_code == 401
     assert refused.json()["detail"]["code"] == "document_source_curator_token_unavailable"
@@ -470,10 +486,10 @@ def test_login_free_upload_endpoint_local_xlsx_returns_201_ready_and_local_pdf_r
 
 
 def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_formats(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, upload_groups
 ) -> None:
     monkeypatch.setenv("DEV_MODE", "false")
-    client = _build_test_client(monkeypatch, groups=("MGICurator",))
+    client = _build_test_client(monkeypatch, groups=("org-a-curators",))
     client.cookies.set("auth_token", "curator-jwt")
     doc_id = uuid4()
     _patch_provider_env(monkeypatch)
@@ -484,7 +500,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     unauthorized = client.post(
         f"/api/weaviate/documents/{doc_id}/files/upload",
         files={"file": ("counts.csv", b"id,count\n1,1\n", "text/csv")},
-        data={"save_to_provider": "true", "group_id": "ZFIN"},
+        data={"save_to_provider": "true", "group_id": "ORG_B"},
     )
     assert unauthorized.status_code == 403
     assert unauthorized.json()["detail"]["code"] == "unauthorized_group"
@@ -569,7 +585,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert scheduled[0][0] is upload_mod.run_provider_uploaded_supplement_job
     assert scheduled[0][1].provider_file_id == "77001"
     assert scheduled[0][1].context.curator_token == "curator-jwt"
-    assert scheduled[0][1].context.authorized_group_ids == ("MGI",)
+    assert scheduled[0][1].context.authorized_group_ids == ("ORG_A",)
     original_md5 = hashlib.md5(original_upload).hexdigest()
     assert scheduled[0][1].uploaded_md5 == original_md5
     assert updated_jobs[-1]["metadata"]["uploaded_supplement"]["uploaded_md5"] == original_md5
@@ -603,7 +619,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     resp_csv = client.post(
         f"/api/weaviate/documents/{doc_id}/files/upload",
         files={"file": ("Counts.csv", b"ID,Val\n1,10\n2,20\n", "text/csv")},
-        data={"save_to_provider": "true", "group_id": "MGI"},
+        data={"save_to_provider": "true", "group_id": "ORG_A"},
     )
     assert resp_csv.status_code == 201
     csv_body = resp_csv.json()
@@ -625,7 +641,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     resp_text_limit = client.post(
         f"/api/weaviate/documents/{doc_id}/files/upload",
         files={"file": ("Big.csv", b"ID,Val\n1,100000\n2,200000\n", "text/csv")},
-        data={"save_to_provider": "true", "group_id": "MGI"},
+        data={"save_to_provider": "true", "group_id": "ORG_A"},
     )
     assert resp_text_limit.status_code == 422
     assert resp_text_limit.json()["detail"]["code"] == "paper_text_limit"
