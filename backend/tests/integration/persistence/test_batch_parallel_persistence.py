@@ -8,12 +8,13 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 
 from src.lib.batch import processor
 from src.lib.batch.cancellation import current_document
@@ -451,3 +452,41 @@ def test_graceful_shutdown_releases_lease_for_immediate_restart_recovery_in_post
             BatchDocumentStatus.INTERRUPTED,
             BatchDocumentStatus.PENDING,
         ]
+
+
+def test_failed_shutdown_release_delays_restart_recovery_until_expiry_in_postgres(
+    parallel_batch_fixture, monkeypatch,
+) -> None:
+    doc_id, file_id = parallel_batch_fixture.papers[0]
+    batch_id = _create_persisted_batch(
+        parallel_batch_fixture,
+        [BatchDocumentInput(document_id=doc_id, selected_file_ids=[file_id])],
+    )
+    owner, next_owner = uuid4(), uuid4()
+    with SessionLocal() as db:
+        batch = BatchService(db).claim_recoverable_batch(batch_id, owner, 120)
+        assert batch is not None
+        original_expiry = batch.lease_expires_at
+
+    capture = Mock()
+    monkeypatch.setattr(processor, "report_runtime_exception", capture)
+    with SessionLocal() as release_db:
+        release_db.execute(text("SET TRANSACTION READ ONLY"))
+        monkeypatch.setattr(processor, "SessionLocal", lambda: release_db)
+        processor._release_batch_lease_on_shutdown(batch_id, owner)
+    capture.assert_called_once()
+
+    with SessionLocal() as db:
+        service = BatchService(db)
+        batch = db.get(Batch, batch_id)
+        assert batch is not None
+        assert batch.lease_owner == owner
+        assert batch.lease_expires_at == original_expiry
+        assert batch_id not in service.list_recoverable_batch_ids()
+        assert service.claim_recoverable_batch(batch_id, next_owner, 120) is None
+
+        # Move the persisted deadline into the past without sleeping for the TTL.
+        batch.lease_expires_at = batch.lease_heartbeat_at
+        db.commit()
+        assert batch_id in service.list_recoverable_batch_ids()
+        assert service.claim_recoverable_batch(batch_id, next_owner, 120) is not None

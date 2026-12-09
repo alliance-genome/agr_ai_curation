@@ -969,6 +969,12 @@ the same alert, even if the local timer has yet to run. The event omits request 
 identifiers and database error details. Retry warnings stay in the logs.
 User cancellation and confirmed ownership transfer do not emit this alert.
 
+If graceful shutdown raises an exception while releasing a batch lease, the
+worker reports one `batch` / `release_batch_lease_on_shutdown` event with a
+fixed error message. It omits request data, identifiers and database error
+details. The shutdown warning records that the lease is retained until expiry.
+A release rejected because ownership has changed stays quiet.
+
 Batch ZIP downloads report recoverable member write/compression failures with
 component `batch_zip` and operation `entry_write_failed`. A failed construction
 whose requesting coroutine was cancelled reports `abandoned_build_failed` when
