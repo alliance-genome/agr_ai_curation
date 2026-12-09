@@ -1933,6 +1933,13 @@ def run_package_scoped_validator_agent(
     )
 
     provider_payload = validator_request_payload_for_agent(request)
+    from src.lib.domain_packs.validation_prefetch import (
+        PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION,
+        attach_prefetched_lookups,
+    )
+    if attach_prefetched_lookups(compact_runtime, provider_payload, [request]) > 0:
+        from src.lib.openai_agents.stable_prompts import append_run_developer_context
+        append_run_developer_context(agent, PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION)
     from src.lib.validation_review.validator_adapter import attach_reconsideration_context
     provider_payload = attach_reconsideration_context(agent, provider_payload)
     validator_model = str(getattr(agent, "model", "") or "")
@@ -2181,6 +2188,13 @@ def run_package_scoped_validator_agent_batch(
     provider_payload = validator_batch_payload_for_agent(
         [job.request for job in jobs], compact_runtime=compact_runtime is not None,
     )
+    from src.lib.domain_packs.validation_prefetch import (
+        PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION,
+        attach_prefetched_lookups,
+    )
+    if attach_prefetched_lookups(compact_runtime, provider_payload, [job.request for job in jobs]) > 0:
+        from src.lib.openai_agents.stable_prompts import append_run_developer_context
+        append_run_developer_context(agent, PREFETCH_DEVELOPER_GROUNDING_INSTRUCTION)
     from src.lib.validation_review.validator_adapter import attach_reconsideration_context
     provider_payload = attach_reconsideration_context(agent, provider_payload)
     validator_model = str(getattr(agent, "model", "") or "")

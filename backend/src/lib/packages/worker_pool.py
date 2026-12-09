@@ -56,6 +56,7 @@ class PackageWorkerPool:
         self._response_max_bytes = response_max_bytes
         self._condition = threading.Condition()
         self._workers: list[_Worker] = []
+        self._normal_waiters = 0
         self._closed = False
 
     def close(self) -> None:
@@ -73,6 +74,7 @@ class PackageWorkerPool:
 
     def execute(
         self, *, key: tuple[str, ...], command: list[str], payload: str, timeout: float,
+        priority: str = "normal",
     ) -> WorkerReply:
         from opentelemetry import trace
 
@@ -82,7 +84,10 @@ class PackageWorkerPool:
         healthy = False
         try:
             try:
-                worker = self._acquire(key, command, deadline, timeout)
+                if priority == "normal":
+                    worker = self._acquire(key, command, deadline, timeout)
+                else:
+                    worker = self._acquire(key, command, deadline, timeout, priority=priority)
             finally:
                 wait_ms = (time.monotonic() - started) * 1000
                 # asyncio.to_thread carries the invoking tool span into this thread.
@@ -105,36 +110,46 @@ class PackageWorkerPool:
                         self._workers.remove(worker)
                     self._condition.notify_all()
 
-    def _acquire(self, key, command, deadline, timeout) -> _Worker:
+    def _acquire(self, key, command, deadline, timeout, *, priority: str = "normal") -> _Worker:
         with self._condition:
-            while True:
-                if self._closed:
-                    raise RuntimeError("Package worker pool is closed")
-                for worker in list(self._workers):
-                    if not worker.busy and worker.process.poll() is not None:
-                        worker.close()
-                        self._workers.remove(worker)
-                for worker in self._workers:
-                    if not worker.busy and worker.key == key:
-                        worker.busy = True
-                        return worker
-                if len(self._workers) >= self._capacity:
-                    idle = next((w for w in self._workers if not w.busy), None)
-                    if idle is not None:
-                        idle.close()
-                        self._workers.remove(idle)
-                if len(self._workers) < self._capacity:
-                    process = subprocess.Popen(
-                        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE, bufsize=0,
-                    )
-                    worker = _Worker(key, process, busy=True)
-                    self._workers.append(worker)
-                    return worker
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
-                self._condition.wait(remaining)
+            is_normal = priority != "prefetch"
+            if is_normal:
+                self._normal_waiters += 1
+            try:
+                while True:
+                    if self._closed:
+                        raise RuntimeError("Package worker pool is closed")
+                    for worker in list(self._workers):
+                        if not worker.busy and worker.process.poll() is not None:
+                            worker.close()
+                            self._workers.remove(worker)
+                    if is_normal or self._normal_waiters == 0:
+                        for worker in self._workers:
+                            if not worker.busy and worker.key == key:
+                                worker.busy = True
+                                return worker
+                        if len(self._workers) >= self._capacity:
+                            idle = next((w for w in self._workers if not w.busy), None)
+                            if idle is not None:
+                                idle.close()
+                                self._workers.remove(idle)
+                        if len(self._workers) < self._capacity:
+                            process = subprocess.Popen(
+                                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, bufsize=0,
+                            )
+                            worker = _Worker(key, process, busy=True)
+                            self._workers.append(worker)
+                            return worker
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    self._condition.wait(remaining)
+            finally:
+                if is_normal:
+                    self._normal_waiters -= 1
+                    if self._normal_waiters == 0:
+                        self._condition.notify_all()
 
     def _exchange(self, worker, payload, deadline, timeout) -> tuple[str, str]:
         process = worker.process

@@ -90,6 +90,8 @@ class PackageToolRunner:
         args: Sequence[Any] | None = None,
         kwargs: Mapping[str, Any] | None = None,
         context: Mapping[str, Any] | None = None,
+        priority: str = "normal",
+        timeout_seconds: float | None = None,
     ) -> PackageToolExecutionResult:
         """Execute one package tool and return a structured success or failure."""
         binding = self._tool_registry.get(tool_id)
@@ -155,12 +157,18 @@ class PackageToolRunner:
             environment_hash = hashlib.sha256(
                 repr(sorted(os.environ.items())).encode()
             ).hexdigest()
+            effective_timeout = (
+                self._timeout_seconds
+                if timeout_seconds is None
+                else timeout_seconds
+            )
             completed = self._worker_pool.execute(
                 key=(package.package_id, package.version, str(package.package_path),
                      environment.fingerprint, environment_hash),
                 command=[str(environment.python_executable), str(self._entrypoint_path)],
                 payload=encode_request(request),
-                timeout=self._timeout_seconds,
+                timeout=effective_timeout,
+                priority=priority,
             )
         except subprocess.TimeoutExpired:
             return PackageToolExecutionResult(
@@ -168,7 +176,7 @@ class PackageToolRunner:
                 error=PackageRunnerError(
                     code="execution_failure",
                     message=f"Timed out while executing package tool '{tool_id}'",
-                    details={"timeout_seconds": self._timeout_seconds},
+                    details={"timeout_seconds": effective_timeout},
                 ),
                 environment_reused=environment.reused,
             )

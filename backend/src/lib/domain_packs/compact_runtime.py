@@ -201,6 +201,63 @@ class CompactValidatorRuntime:
         wrapped.on_invoke_tool = invoke
         return wrapped
 
+    def seed_prefetched_lookup(
+        self,
+        request_ids: list[str],
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Pre-seed a completed deterministic read-only lookup into this runtime's ledger."""
+        if not isinstance(payload, Mapping) or _RESERVED_VIEW_FIELDS.intersection(payload):
+            raise ValueError("Prefetched lookup payload is invalid or uses reserved fields")
+        concrete_call_id = call_id or f"prefetch:{uuid4().hex}"
+        captures = {
+            request_id: self.adapter(
+                self.contracts[request_id],
+                tool_name,
+                deepcopy(dict(arguments)),
+                deepcopy(dict(payload)),
+            )
+            for request_id in request_ids
+        }
+        catalog = []
+        for request_id, captured in captures.items():
+            refs = self.workspace.record_lookup(
+                request_id,
+                call_id=concrete_call_id,
+                attempt=captured.attempt,
+                records=captured.records,
+                source_payload=payload,
+            )
+            for reference, record in zip(refs, captured.records):
+                catalog.append({
+                    "request_id": request_id,
+                    "record_ref": reference,
+                    "value": record.candidate.value,
+                    "label": record.candidate.label,
+                    "source_path": record.source_path,
+                    "available_fields": list(record.values),
+                })
+        stored = {
+            "call_id": concrete_call_id,
+            "view": lookup_model_view(dict(payload)),
+            "catalog": catalog,
+            "lookup_refs": [
+                {"request_id": request_id, "lookup_ref": concrete_call_id}
+                for request_id in request_ids
+            ],
+        }
+        self._lookup_views[concrete_call_id] = stored
+        return {
+            "tool_name": tool_name,
+            "query": deepcopy(dict(arguments)),
+            "lookup_ref": concrete_call_id,
+            "result": self._bounded_lookup_view(stored, {}),
+        }
+
     def _bounded_lookup_view(self, stored: Mapping[str, Any],
                              view: Mapping[str, Any]) -> dict[str, Any]:
         """Serve a captured lookup's model view whole for the requested selection.
