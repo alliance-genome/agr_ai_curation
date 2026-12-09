@@ -748,7 +748,13 @@ non-ready files stay quiet, and the document `/content` route keeps serving
 existing non-ready main PDFs without reporting missing bytes for them. The
 per-file attachment route uses the same reporting policy for a missing ready
 PDF or converted Markdown artifact, with operation
-`paper_download_artifact_missing` and HTTP 404.
+`paper_download_artifact_missing` and HTTP 404. The Documents dialog's
+`/download-info` and `/download/{file_type}` routes use this operation when
+a ready local main file loses its PDF, a text main file loses its source
+Markdown, or a ready local PDF loses Markdown recorded on its file row.
+The availability check marks the artifact unavailable and the download returns
+404, including when Sentry delivery fails. Optional PDFX and processed JSON
+downloads stay quiet.
 
 Canonical agent history reports failed writes, searches, reads and integrity
 checks with component `agent_history` and operations `write_failed`,
