@@ -3266,6 +3266,20 @@ describe('CurationWorkspacePage', () => {
 
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
     serviceMocks.fetchSubmissionPreview.mockResolvedValue({
+      confirmation_summary: {
+        groups: [
+          { fields: [{ label: 'Reference CURIE', value: previewPayload.reference_curie, appearance: 'identifier' }] },
+          {
+            fields: [
+              { label: 'Topic', value: previewPayload.tags[0].topic, appearance: 'identifier' },
+              { label: 'MOD', value: previewPayload.tags[0].mod_abbreviation, appearance: 'identifier' },
+              { label: 'Verdict', value: 'Has data', appearance: 'success' },
+              { label: 'Note', value: previewPayload.tags[0].note },
+            ],
+          },
+        ],
+        ready_context: 'In corpus',
+      },
       submission: {
         submission_id: 'sub-preview-tet-1',
         session_id: 'session-1',
