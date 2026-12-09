@@ -967,6 +967,14 @@ shared identifier hash function. Tool, source, and error classification remain
 tags; raw application trace/session/curator IDs are omitted from custom Sentry
 payloads. Sentry SDK tracing identifiers and the separate SNS payload are unchanged.
 
+A startup batch recovery worker that exits with an uncaught exception, including
+a failed initial lease claim, reports one `batch` / `startup_batch_recovery_worker`
+event. The event contains a fixed message and the exception class. It omits
+request data, batch IDs, SQL and exception text. The companion error log and
+any warning about a reporting failure skip Sentry log promotion. The callback
+discards every completed task, even if reporting fails. Successful and cancelled
+tasks stay quiet.
+
 When a batch worker reaches its local lease deadline without a confirmed renewal,
 it fences active papers and reports one `batch` / `renew_batch_lease` event with
 `failure_category=local_lease_expired`. A rejected heartbeat or a document
