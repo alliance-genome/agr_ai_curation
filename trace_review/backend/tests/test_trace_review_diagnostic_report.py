@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 
+from src import observability
 from src.analyzers.conversation import ConversationAnalyzer
 from src.analyzers.extraction_timeline import ExtractionTimelineAnalyzer
 from src.api import claude, traces
@@ -19,6 +20,49 @@ from src.services.cache_manager import CacheManager
 
 
 class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
+    @patch("src.api.claude._ensure_trace_analyzed", new_callable=AsyncMock)
+    @patch("src.api.traces._get_or_analyze_trace_export", return_value=({}, "cached", True))
+    @patch("src.observability._client")
+    async def test_sibling_listing_failure_reports_once_and_propagates(self, client, _cached, _analyze):
+        session_id = "private-session"
+        failure = RuntimeError("private-provider-body")
+        options: dict[str, Any] = dict(
+            source="remote", session_id=session_id, include_sibling_traces=True,
+            feedback_id=None, tool_name="private-query", user={"sub": "private-user"},
+        )
+        for api in (traces, claude):
+            for reporter_raises in (False, True):
+                with (
+                    self.subTest(api=api.__name__, reporter_raises=reporter_raises),
+                    patch.object(api, "TraceExtractor") as extractor_cls,
+                    patch.object(observability, "report_failure", wraps=observability.report_failure) as report,
+                ):
+                    listing = extractor_cls.return_value.list_session_traces
+                    listing.side_effect = failure
+                    client.reset_mock()
+                    if reporter_raises:
+                        report.side_effect = RuntimeError("private-reporter-error")
+                    with self.assertRaises(RuntimeError) as raised:
+                        if api is traces:
+                            await traces.get_trace_view(
+                                "private-trace", "extraction_timeline", self._make_request(), **options,
+                            )
+                        else:
+                            await claude.get_extraction_diagnostic_report(
+                                "private-trace", self._make_request(), **options,
+                            )
+                    self.assertIs(raised.exception, failure)
+                    listing.assert_called_once_with(session_id)
+                    report.assert_called_once_with("session_listing", source="remote", session_id=session_id)
+                    if not reporter_raises:
+                        client.capture_event.assert_called_once()
+                        event = client.capture_event.call_args.args[0]
+                        self.assertEqual(event["tags"]["operation"], "session_listing")
+                        self.assertEqual(event["contexts"]["trace_review"], {
+                            "session_id_hash": hashlib.sha256(session_id.encode()).hexdigest(),
+                        })
+                        self.assertNotIn("private-", str(event))
+
     @patch("src.observability._client")
     @patch("src.api.claude.TraceExtractor")
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events", return_value=[])
@@ -137,10 +181,11 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cached["analysis"]["group_context"], expected_context)
                     self.assertEqual(cached["analysis"]["trace_summary"]["group_context"], expected_context)
 
+    @patch("src.observability._client")
     @patch("src.api.claude._ensure_trace_analyzed", new_callable=AsyncMock)
     @patch("src.api.claude.TraceExtractor")
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events", return_value=[])
-    async def test_claude_sibling_views_propagate_partial_discovery(self, _events, extractor_cls, analyze):
+    async def test_claude_sibling_views_propagate_partial_discovery(self, _events, extractor_cls, analyze, client):
         analyze.return_value = self._make_trace_data()
         meta = {"complete": False, "truncated": True, "stop_reason": "observation_limit"}
         extractor_cls.return_value.list_session_traces.return_value = {
@@ -165,6 +210,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                 response = await endpoint("trace-extraction-123", self._make_request(), **kwargs)
                 self.assertEqual(response.data["filters"]["session_discovery"], meta)
                 self.assertEqual([call.args[0] for call in analyze.call_args_list], ["trace-extraction-123", "allowed-sibling"])
+                client.capture_event.assert_not_called()
 
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events", return_value=[])
     async def test_both_apis_honor_transient_ttl_without_changing_stable_cache(self, _events):
@@ -511,10 +557,12 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
             ["trace-extraction-123", "trace-sibling-456"],
         )
 
+    @patch("src.observability._client")
     @patch("src.api.traces.TraceExtractor")
     async def test_trace_review_endpoint_expands_sibling_langfuse_observations(
         self,
         extractor_cls: Mock,
+        client: Mock,
     ):
         request = self._make_request()
 
@@ -579,6 +627,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["view"], "extraction_timeline")
         self.assertFalse(response["data"]["query"]["session_discovery"]["complete"])
         self.assertEqual(response["data"]["query"]["session_discovery"]["stop_reason"], "request_limit")
+        client.capture_event.assert_not_called()
         self.assertEqual(response["data"]["sibling_trace_ids"], ["trace-sibling-456"])
         self.assertEqual(response["data"]["observation_event_count"], 1)
         self.assertEqual(response["data"]["timeline"][0]["event_trace_id"], "trace-sibling-456")

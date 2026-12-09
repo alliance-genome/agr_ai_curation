@@ -6,11 +6,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 
+from .. import observability
 from ..analyzers.extraction_timeline import (
     ExtractionTimelineAnalyzer,
     feedback_trace_sibling_ids,
 )
 from ..services.feedback_artifacts import fetch_feedback_trace_artifacts
+from ..services.trace_extractor import TraceExtractor
 
 
 TraceCacheLoader = Callable[[], Awaitable[Dict[str, Any]]]
@@ -28,6 +30,20 @@ class ExtractionTimelineContext:
     sibling_cached_data_by_trace_id: Dict[str, Dict[str, Any]]
     feedback_artifacts: Optional[Dict[str, Any]]
     session_discovery: Optional[Dict[str, Any]]
+
+
+def list_sibling_session_traces(
+    extractor: TraceExtractor, session_id: str, *, source: str,
+) -> Dict[str, Any]:
+    """Report a failed sibling listing and propagate the original provider error."""
+    try:
+        return extractor.list_session_traces(session_id)
+    except Exception:
+        try:
+            observability.report_failure("session_listing", source=source, session_id=session_id)
+        except Exception:
+            logger.warning("TraceReview sibling listing failure could not be reported")
+        raise
 
 
 def _feedback_trace_data(

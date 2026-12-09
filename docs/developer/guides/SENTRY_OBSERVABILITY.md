@@ -1595,8 +1595,10 @@ state/verifier rejections (4xx) remain quiet. Session exports aggregate failures
 one event with category counts and a hashed session ID. Ordinary missing traces,
 feedback 4xx responses, absent optional feedback configuration, and health probes
 remain quiet. A listed trace that disappears during a session export is counted
-as an incomplete-export failure. Intentional discovery budget stops retain their
-existing partial response and do not generate outage alerts.
+as an incomplete-export failure. A failed Langfuse listing during sibling discovery
+on either TraceReview API emits one `session_listing` event with a hashed session
+ID and propagates the original listing error. Intentional discovery budget stops
+retain their existing partial response and do not generate outage alerts.
 
 Events contain fixed operation/source tags, SHA-256 identifier hashes, and category
 counts. They contain no raw exceptions, stack locals, prompts, trace payloads,
