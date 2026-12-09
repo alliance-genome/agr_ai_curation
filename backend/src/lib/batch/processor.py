@@ -2164,7 +2164,8 @@ async def _execute_flow_for_document(
                         logger.warning(
                             "FILE_READY event ignored - file %s not owned by user %s "
                             "(possible race condition or event routing bug)",
-                            file_id, cognito_sub
+                            file_id, cognito_sub,
+                            extra={"sentry_skip_event": True},
                         )
                     continue
 

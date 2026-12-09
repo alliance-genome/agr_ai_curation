@@ -14,6 +14,7 @@ import pytest
 from src.lib.batch import processor
 from src.lib.document_files.readable import SelectedFilesScope, current_reading_scope
 from src.lib.batch.service import BatchService
+from src.lib.observability.sentry import before_send
 from src.models.sql.batch import BatchDocumentStatus, BatchStatus
 
 _maintain_batch_lease = processor._maintain_batch_lease
@@ -1240,7 +1241,7 @@ def test_execute_flow_for_document_fails_if_flow_error_follows_handoff(monkeypat
     ]
 
 
-def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypatch):
+def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypatch, caplog):
     async def _fake_execute_flow(**_kwargs):
         yield {
             "type": "FILE_READY",
@@ -1277,6 +1278,11 @@ def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypat
 
     assert result == ([], [], "none", [], None, None)
     assert published_events == []
+    [denial_warning] = [
+        record for record in caplog.records if record.getMessage().startswith("FILE_READY event ignored")
+    ]
+    assert denial_warning.levelno == logging.WARNING
+    assert before_send({"message": denial_warning.getMessage()}, {"log_record": denial_warning}) is None
 
 
 def test_execute_flow_for_document_fails_malformed_file_ready_details(monkeypatch):
