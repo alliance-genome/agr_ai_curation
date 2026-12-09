@@ -1035,8 +1035,21 @@ export interface CurationSubmissionPreviewRequest {
   expected_envelope_revisions?: Record<string, number>
 }
 
+export interface SubmissionConfirmationSummary {
+  groups: {
+    heading?: string | null
+    fields: {
+      label: string
+      value: string
+      appearance?: 'text' | 'identifier' | 'warning' | 'success'
+    }[]
+  }[]
+  ready_context?: string | null
+}
+
 export interface CurationSubmissionPreviewResponse {
   submission: CurationSubmissionRecord
+  confirmation_summary?: SubmissionConfirmationSummary | null
   session_validation?: CurationValidationSnapshot | null
 }
 

@@ -17,7 +17,11 @@ from src.lib.document_files.historical_evidence import display_evidence_record
 from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
 from src.schemas.curation_workspace import (
     CurationExportPayloadContext,
+    SubmissionConfirmationField,
+    SubmissionConfirmationGroup,
+    SubmissionConfirmationSummary,
     SubmissionMode,
+    SubmissionPayloadContract,
     SubmissionTargetKey,
 )
 from src.schemas.domain_envelope import DefinitionState
@@ -127,6 +131,30 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
             filename=f"{self.adapter_key}-{export_context.session_id}.tsv",
         )
 
+    def build_confirmation_summary(
+        self, *, payload: SubmissionPayloadContract, submission_state: Mapping[str, Any]
+    ) -> SubmissionConfirmationSummary:
+        body = payload.payload_json
+        if not isinstance(body, dict):
+            raise ValueError("Expected a topic tag submission object")
+        reference = body["reference_curie"]
+        reference_field = SubmissionConfirmationField(
+            label="Reference CURIE",
+            value=reference if reference is not None else "Not linked",
+            appearance="identifier" if reference is not None else "warning",
+        )
+        groups = [SubmissionConfirmationGroup(fields=[reference_field])]
+        tags = body["tags"]
+        for index, tag in enumerate(tags, start=1):
+            groups.append(SubmissionConfirmationGroup(
+                heading=f"Tag {index}" if len(tags) > 1 else None,
+                fields=_confirmation_fields(tag),
+            ))
+        return SubmissionConfirmationSummary(
+            groups=groups,
+            ready_context="In corpus" if submission_state.get("in_corpus") is True else None,
+        )
+
     def _build_abc_validate_bundle(
         self,
         *,
@@ -169,6 +197,29 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
             payload_text=json.dumps(payload_json, indent=2, sort_keys=True),
             content_type="application/json",
         )
+
+
+def _confirmation_fields(tag: Mapping[str, Any]) -> list[SubmissionConfirmationField]:
+    fields = []
+    for key, label in (("topic", "Topic"), ("mod_abbreviation", "MOD")):
+        value = tag[key]
+        fields.append(SubmissionConfirmationField(
+            label=label,
+            value=value.strip() if isinstance(value, str) and value.strip() else "—",
+            appearance="identifier",
+        ))
+    negated = tag["negated"]
+    if negated is True:
+        verdict = SubmissionConfirmationField(label="Verdict", value="No data (negated)", appearance="warning")
+    elif negated is False:
+        verdict = SubmissionConfirmationField(label="Verdict", value="Has data", appearance="success")
+    else:
+        verdict = SubmissionConfirmationField(label="Verdict", value="—")
+    fields.append(verdict)
+    note = tag.get("note")
+    if isinstance(note, str):
+        fields.append(SubmissionConfirmationField(label="Note", value=note))
+    return fields
 
 
 def _abc_validate_tag_fields(fields: Mapping[str, Any]) -> dict[str, Any]:

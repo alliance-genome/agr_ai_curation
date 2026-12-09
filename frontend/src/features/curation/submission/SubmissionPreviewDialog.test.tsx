@@ -11,6 +11,7 @@ import type {
   CurationSubmissionReadinessBlocker,
   CurationSubmissionPreviewResponse,
   CurationSubmissionRecord,
+  SubmissionConfirmationSummary,
   SubmissionMode,
 } from '@/features/curation/types'
 import SubmissionPreviewDialog from './SubmissionPreviewDialog'
@@ -116,6 +117,10 @@ function buildResponse({
   readyCandidateIds = ['candidate-ready'],
   invalidCount = 0,
   payloadText = null,
+  payloadJson = {
+    candidate_count: readyCandidateIds.length,
+    candidates: readyCandidateIds,
+  },
   filename = null,
   readyCandidateBlockers = [],
   readyCandidateWarnings = [],
@@ -125,6 +130,7 @@ function buildResponse({
   readyCandidateIds?: string[]
   invalidCount?: number
   payloadText?: string | null
+  payloadJson?: Record<string, unknown>
   filename?: string | null
   readyCandidateBlockers?: CurationSubmissionReadinessBlocker[]
   readyCandidateWarnings?: string[]
@@ -163,10 +169,7 @@ function buildResponse({
         target_key: 'review_export_bundle',
         adapter_key: 'reference_adapter',
         candidate_ids: readyCandidateIds,
-        payload_json: {
-          candidate_count: readyCandidateIds.length,
-          candidates: readyCandidateIds,
-        },
+        payload_json: payloadJson,
         payload_text: payloadText,
         filename,
         content_type: payloadText ? 'application/json' : null,
@@ -207,6 +210,22 @@ function buildResponse({
       completed_at: '2026-03-21T12:00:01Z',
       warnings: [],
     },
+  }
+}
+
+function topicConfirmation(verdict: string, note?: string): SubmissionConfirmationSummary {
+  return {
+    groups: [
+      { fields: [{ label: 'Reference CURIE', value: 'AGRKB:101000000055784' }] },
+      {
+        fields: [
+          { label: 'Topic', value: 'ATP:0000005' },
+          { label: 'MOD', value: 'ORG1' },
+          { label: 'Verdict', value: verdict },
+          ...(note ? [{ label: 'Note', value: note }] : []),
+        ],
+      },
+    ],
   }
 }
 
@@ -653,6 +672,42 @@ describe('SubmissionPreviewDialog', () => {
     expect(await screen.findByText('Preview failed')).toBeInTheDocument()
   })
 
+  it('keeps generic readiness for an adapter with overlapping raw payload keys', async () => {
+    const response = buildResponse({
+      mode: 'direct_submit',
+      readyCandidateIds: ['candidate-ready', 'candidate-pending'],
+      payloadJson: { tags: ['reviewed'], reference_curie: 'catalog-1' },
+    })
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(response)
+
+    renderDialog({ initialMode: 'direct_submit', onSubmit: vi.fn() })
+
+    expect(await screen.findByText('2 ready')).toBeInTheDocument()
+    expect(screen.getByText('Object readiness')).toBeInTheDocument()
+    expect(screen.getByText(/Session validation summary/)).toBeInTheDocument()
+    expect(screen.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+    expect(screen.queryByText('Reference CURIE')).not.toBeInTheDocument()
+  })
+
+  it('renders adapter-defined groups and keeps blocked objects visible', async () => {
+    const response = buildResponse({ mode: 'direct_submit' })
+    response.confirmation_summary = {
+      groups: [{ heading: 'Archive entry', fields: [{ label: 'Collection', value: 'Manuscripts' }] }],
+      ready_context: 'Catalog verified',
+    }
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(response)
+
+    renderDialog({ initialMode: 'direct_submit', onSubmit: vi.fn() })
+
+    const summary = await screen.findByTestId('direct-submit-summary-card')
+    expect(summary).toHaveTextContent('Archive entry')
+    expect(summary).toHaveTextContent('Collection')
+    expect(summary).toHaveTextContent('Manuscripts')
+    expect(summary).toHaveTextContent('Blocked')
+    expect(screen.getByText('Object readiness')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+  })
+
   it('opens directly in direct_submit mode with a human-readable topic tag summary card and collapsible raw JSON', async () => {
     const user = userEvent.setup()
     const topicSession: CurationReviewSession = {
@@ -685,6 +740,10 @@ describe('SubmissionPreviewDialog', () => {
       ],
     }
     const previewResponse: CurationSubmissionPreviewResponse = {
+      confirmation_summary: {
+        ...topicConfirmation('Has data', 'Expression data confirmed in Fig 2.'),
+        ready_context: 'In corpus',
+      },
       submission: {
         submission_id: 'sub-preview-1',
         session_id: 'session-1',
@@ -753,13 +812,14 @@ describe('SubmissionPreviewDialog', () => {
     expect(summaryCard).toHaveTextContent('ATP:0000005')
     expect(summaryCard).toHaveTextContent('ORG1')
     expect(summaryCard).toHaveTextContent('Has data')
+    expect(summaryCard).toHaveTextContent('In corpus · Ready')
     expect(summaryCard).toHaveTextContent('Expression data confirmed in Fig 2.')
     expect(summaryCard).toHaveTextContent('Submitted under your authenticated login.')
     expect(summaryCard).not.toHaveTextContent('Internal rationale must not appear')
 
     // Raw JSON starts collapsed and expands on demand.
     expect(screen.queryByTestId('direct-submit-raw-payload')).not.toBeInTheDocument()
-    await user.click(screen.getByTestId('toggle-raw-payload-button'))
+    await user.click(screen.getByRole('button', { name: 'Show raw payload' }))
     expect(screen.getByTestId('direct-submit-raw-payload')).toHaveTextContent('"bundle_type": "alliance_topic_entity_tag_abc_validate"')
 
     // Submitting displays the accepted receipt with external_reference and outcome.
@@ -788,6 +848,7 @@ describe('SubmissionPreviewDialog', () => {
       tags: [{ topic: 'ATP:0000005', mod_abbreviation: 'ORG1', negated: true }],
     }
     const blockedPreview: CurationSubmissionPreviewResponse = {
+      confirmation_summary: topicConfirmation('No data (negated)'),
       submission: {
         submission_id: 'sub-blocked-1',
         session_id: 'session-1',
@@ -831,6 +892,7 @@ describe('SubmissionPreviewDialog', () => {
     }
     const readyPreview: CurationSubmissionPreviewResponse = {
       ...blockedPreview,
+      confirmation_summary: { ...topicConfirmation('No data (negated)'), ready_context: 'In corpus' },
       submission: {
         ...blockedPreview.submission,
         status: 'preview_ready',
@@ -958,6 +1020,7 @@ describe('SubmissionPreviewDialog', () => {
       tags: [{ topic: 'ATP:0000005', mod_abbreviation: 'ORG1', negated: false }],
     }
     const blockedDirectPreview: CurationSubmissionPreviewResponse = {
+      confirmation_summary: topicConfirmation('Has data'),
       submission: {
         submission_id: 'sub-recheck-1',
         session_id: 'session-1',
@@ -996,6 +1059,7 @@ describe('SubmissionPreviewDialog', () => {
     }
     const readyDirectPreview: CurationSubmissionPreviewResponse = {
       ...blockedDirectPreview,
+      confirmation_summary: { ...topicConfirmation('Has data'), ready_context: 'In corpus' },
       submission: {
         ...blockedDirectPreview.submission,
         status: 'preview_ready',

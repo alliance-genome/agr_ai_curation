@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from src.schemas.domain_envelope import DefinitionState
 from src.schemas.curation_workspace import (
     CurationExportPayloadContext,
     CurationSubmissionReadinessBlocker,
+    SubmissionConfirmationSummary,
     SubmissionMode,
     SubmissionPayloadContract,
     SubmissionTargetKey,
@@ -25,6 +26,15 @@ class ExportBundleArtifact:
     content_type: str | None = None
     filename: str | None = None
     warnings: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class SubmissionConfirmationProvider(Protocol):
+    """Optional payload-builder capability used only for direct-submit previews."""
+
+    def build_confirmation_summary(
+        self, *, payload: SubmissionPayloadContract, submission_state: Mapping[str, Any]
+    ) -> SubmissionConfirmationSummary | None: ...
 
 
 class DeterministicExportAdapter(ABC):
