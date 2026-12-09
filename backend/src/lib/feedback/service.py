@@ -30,6 +30,7 @@ from src.lib.feedback.transcript import capture_feedback_conversation_transcript
 from src.lib.agent_studio.models import TraceContext
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.openai_agents.config import (
+    get_feedback_trace_preview_chars,
     get_feedback_trace_snapshot_items,
     get_feedback_trace_snapshot_traces,
 )
@@ -39,8 +40,8 @@ logger = logging.getLogger(__name__)
 
 MAX_TRACE_SNAPSHOT_TRACES = get_feedback_trace_snapshot_traces()
 MAX_TRACE_SNAPSHOT_ITEMS = get_feedback_trace_snapshot_items()
-# Characters shown before the truncation marker in redacted feedback excerpts.
-MAX_TRACE_PREVIEW_CHARS = 500
+MAX_TRACE_PREVIEW_CHARS = get_feedback_trace_preview_chars()
+# Characters shown before the truncation marker in redacted feedback errors.
 MAX_TRACE_ERROR_CHARS = 300
 
 _EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)

@@ -4132,6 +4132,11 @@ def get_feedback_trace_snapshot_items() -> int:
     return max(1, _get_env_int_with_fallback("FEEDBACK_TRACE_SNAPSHOT_ITEMS", 20))
 
 
+def get_feedback_trace_preview_chars() -> int:
+    """Maximum redacted query or response characters retained per feedback trace preview."""
+    return max(1, _get_env_int_with_fallback("FEEDBACK_TRACE_PREVIEW_CHARS", 500))
+
+
 # --- Agent Studio domain-envelope diagnostic tools ---
 
 def get_domain_envelope_default_limit() -> int:
@@ -4268,6 +4273,11 @@ def get_title_backfill_message_limit() -> int:
     Default 20.
     """
     return max(1, _get_env_int_with_fallback("TITLE_BACKFILL_MESSAGE_LIMIT", 20))
+
+
+def get_chat_title_max_length() -> int:
+    """Maximum generated title length in stored sessions and chat history tool results."""
+    return max(1, _get_env_int_with_fallback("CHAT_TITLE_MAX_LENGTH", 80))
 
 
 def get_chat_session_page_size_max() -> int:
