@@ -271,6 +271,16 @@ def test_compose_forwards_topic_tag_submission_settings_to_backend(
     assert getter() == expected_override
 
 
+def test_compose_forwards_topic_tag_source_ids_to_backend():
+    key = "ABC_TOPIC_TAG_SOURCE_IDS_JSON"
+    for compose in (_load_dev_compose(), _load_compose()):
+        environment = compose["services"]["backend"]["environment"]
+        if isinstance(environment, list):
+            environment = _list_environment(environment)
+        assert environment[key] == f"${{{key}:-}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == ""
+
+
 @pytest.mark.parametrize(
     "key,default,configured,expected,getter",
     [
