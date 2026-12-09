@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
+import json
 import logging
 import math
 import os
@@ -132,12 +133,40 @@ def abc_topic_tag_submission_timeout_seconds() -> float:
     return value
 
 
+def _topic_tag_source_ids() -> dict[str, int]:
+    raw = os.getenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", "").strip()
+    if not raw:
+        return {}
+
+    try:
+        # Keep object pairs distinct from JSON arrays and preserve duplicate keys.
+        pairs = json.loads(raw, object_pairs_hook=tuple)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("expected a valid JSON object mapping MODs to positive integers.") from exc
+    if not isinstance(pairs, tuple):
+        raise ValueError("expected a JSON object mapping MODs to positive integers.")
+
+    source_ids: dict[str, int] = {}
+    valid_mods = _valid_topic_tag_mods()
+    for key, source_id in pairs:
+        mod = key.strip().upper()
+        if mod not in valid_mods:
+            raise ValueError(f"MOD keys must be one of {', '.join(sorted(valid_mods))}.")
+        if mod in source_ids:
+            raise ValueError(f"duplicate MOD key for {mod}.")
+        if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id <= 0:
+            raise ValueError(f"source ID for {mod} must be a positive integer.")
+        source_ids[mod] = source_id
+    return source_ids
+
+
 @dataclass(frozen=True)
 class _CanonicalTopicTagSubmission:
     reference_curie: str
     topic: str
     mod_abbreviation: str
     negated: bool
+    tag_source_id: int | None
     note: str | None = None
 
     def to_abc_request_body(self) -> dict[str, Any]:
@@ -149,6 +178,8 @@ class _CanonicalTopicTagSubmission:
         }
         if self.note is not None:
             body["note"] = self.note
+        if self.tag_source_id is not None:
+            body["tag_source_id"] = self.tag_source_id
         return body
 
 
@@ -870,6 +901,11 @@ def _extract_canonical_submission(
     if errors or reference_curie is None or topic is None or mod_abbreviation is None:
         return None, errors
 
+    try:
+        source_ids = _topic_tag_source_ids()
+    except ValueError as exc:
+        return None, [f"Invalid ABC_TOPIC_TAG_SOURCE_IDS_JSON: {exc}"]
+
     assert isinstance(raw_negated, bool)
     return (
         _CanonicalTopicTagSubmission(
@@ -877,6 +913,7 @@ def _extract_canonical_submission(
             topic=topic,
             mod_abbreviation=mod_abbreviation,
             negated=raw_negated,
+            tag_source_id=source_ids.get(mod_abbreviation),
             note=note,
         ),
         [],

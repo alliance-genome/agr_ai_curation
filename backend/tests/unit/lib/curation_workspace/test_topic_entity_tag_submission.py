@@ -122,6 +122,7 @@ def _canonical_payload(
 
 
 def _enable_abc_env(monkeypatch, *, base_url: str = ABC_BASE_URL, timeout: str = "15") -> None:
+    monkeypatch.delenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", raising=False)
     monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_ENABLED", "true")
     monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", base_url)
     monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_TIMEOUT_SECONDS", timeout)
@@ -371,6 +372,39 @@ def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
         assert any("base url" in err.lower() for err in invalid_readiness.validation_errors)
 
 
+@pytest.mark.parametrize(
+    ("config", "reason"),
+    [
+        ("{", "valid JSON object"),
+        ("null", "JSON object"),
+        ('[["WB", 242]]', "JSON object"),
+        ('{"WB": true}', "positive integer"),
+        ('{"WB": 242.0}', "positive integer"),
+        ('{"WB": "242"}', "positive integer"),
+        ('{"WB": 0}', "positive integer"),
+        ('{"WB": 242, "FB": -1}', "positive integer"),
+        ('{"UNKNOWN": 242}', "MOD keys"),
+        ('{" ": 242}', "MOD keys"),
+        ('{"wb": 242, " WB ": 243}', "duplicate MOD"),
+        ('{"WB": 242, "WB": 243}', "duplicate MOD"),
+    ],
+)
+def test_invalid_source_map_blocks_preflight_and_submit(monkeypatch, config, reason):
+    _enable_abc_env(monkeypatch)
+    monkeypatch.setenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", config)
+    adapter = _mock_adapter(lambda request: pytest.fail(f"Unexpected {request.method} to ABC"))
+    payload = _canonical_payload()
+    auth = _wb_auth_context()
+
+    readiness = adapter.check_readiness(payload=payload, auth_context=auth)
+    result = adapter.submit(payload=payload, auth_context=auth, idempotency_key=str(uuid4()))
+
+    assert not readiness.ready
+    assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
+    assert result.validation_errors == readiness.validation_errors
+    assert any("ABC_TOPIC_TAG_SOURCE_IDS_JSON" in err and reason in err for err in result.validation_errors)
+
+
 def test_preflight_blocks_when_curator_token_missing(monkeypatch, runtime_capture):
     _enable_abc_env(monkeypatch)
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
@@ -604,6 +638,44 @@ def test_direct_submit_bypasses_no_preflight_guard_when_called_directly(monkeypa
 
     assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
     assert post_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_source_id"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("{}", None),
+        ('{"FB": 35}', None),
+        ('{"FB": 35, "WB": 242}', 242),
+        ('{"wb": 17}', 17),
+    ],
+)
+def test_submit_selects_source_by_normalized_mod(monkeypatch, config, expected_source_id):
+    _enable_abc_env(monkeypatch)
+    if config is not None:
+        monkeypatch.setenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", config)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]})
+        assert request.method == "POST"
+        assert request.url.path == "/topic_entity_tag/validate"
+        body = json.loads(request.content)
+        assert body["mod_abbreviation"] == "WB"
+        if expected_source_id is None:
+            assert "tag_source_id" not in body
+        else:
+            assert type(body["tag_source_id"]) is int
+            assert body["tag_source_id"] == expected_source_id
+        return httpx.Response(201, json=_abc_validate_response_body())
+
+    tag = {"topic": "ATP:0000041", "mod_abbreviation": "wb", "negated": False}
+    result = _mock_adapter(handler).submit(
+        payload=_canonical_payload(tags=[tag]), idempotency_key="source-by-mod", auth_context=_wb_auth_context(),
+    )
+    assert result.status is CurationSubmissionStatus.ACCEPTED
 
 
 @pytest.mark.parametrize(
