@@ -35,6 +35,7 @@ DEFAULT_CONVERTED_REFERENCEFILE_ID = "4672234"
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_PYTEST_TIMEOUT_SECONDS = 180.0
 DEFAULT_AWS_API_TIMEOUT_SECONDS = 30.0
+# Characters shown from each redacted log tail in smoke reports.
 DEFAULT_EVIDENCE_TAIL_LIMIT = 4000
 DEFAULT_EVIDENCE_DIR = Path("file_outputs/temp")
 
@@ -328,12 +329,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--evidence-tail-limit",
         type=int,
-        default=int(
-            _env_first(
-                "ABC_LITERATURE_SMOKE_EVIDENCE_TAIL_LIMIT",
-                default=str(DEFAULT_EVIDENCE_TAIL_LIMIT),
-            )
-        ),
+        default=DEFAULT_EVIDENCE_TAIL_LIMIT,
         help="Maximum stdout/stderr characters stored per pytest evidence tail.",
     )
     parser.add_argument(

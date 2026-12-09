@@ -431,7 +431,7 @@ def test_process_feedback_report_persists_redacted_trace_snapshot(monkeypatch):
         session_id="session-1",
         timestamp=now,
         user_query="Please help curator@example.org with token=fixture-value",
-        final_response_preview="See https://example.org/private?debug=fixture for details",
+        final_response_preview="See https://example.org/private?debug=fixture " + "x" * 500,
         prompts_executed=[
             SimpleNamespace(
                 agent_id="gene_extractor",
@@ -492,7 +492,8 @@ def test_process_feedback_report_persists_redacted_trace_snapshot(monkeypatch):
     assert trace_snapshot["previews"]["user_query"] == (
         "Please help [redacted-email] with token=[redacted]"
     )
-    assert trace_snapshot["previews"]["final_response"] == "See [redacted-url] for details"
+    redacted = "See [redacted-url] " + "x" * 500
+    assert trace_snapshot["previews"]["final_response"] == redacted[:500] + "...[truncated]"
     assert trace_snapshot["prompts_executed"] == [
         {
             "agent_id": "gene_extractor",
@@ -693,7 +694,7 @@ def test_get_feedback_debug_detail_returns_redacted_summary(monkeypatch):
     report.processing_started_at = datetime(2026, 4, 25, 12, 0, 1)
     report.processing_completed_at = datetime(2026, 4, 25, 12, 0, 2)
     report.email_sent_at = datetime(2026, 4, 25, 12, 0, 2)
-    report.error_details = "Notification error for curator@example.org token=fixture-value"
+    report.error_details = "Notification error for curator@example.org token=fixture-value " + "x" * 300
     report.conversation_transcript = {
         "captured_at": "2026-04-25T12:00:00+00:00",
         "message_count": 2,
@@ -751,9 +752,8 @@ def test_get_feedback_debug_detail_returns_redacted_summary(monkeypatch):
     assert detail["trace_review_session_url"] == (
         "/api/traces/sessions/session-1/export?source=remote"
     )
-    assert detail["processing_error"] == (
-        "Notification error for [redacted-email] token=[redacted]"
-    )
+    redacted = "Notification error for [redacted-email] token=[redacted] " + "x" * 300
+    assert detail["processing_error"] == redacted[:300] + "...[truncated]"
     assert detail["transcript"] == {
         "available": True,
         "message_count": 2,

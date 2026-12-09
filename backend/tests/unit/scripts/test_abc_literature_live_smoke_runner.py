@@ -35,6 +35,7 @@ def test_parse_args_defaults_to_stage_fixture(monkeypatch):
     args = smoke.parse_args([])
 
     assert args.aws_profile == "unit-profile"
+    assert args.evidence_tail_limit == 4000
     assert args.base_url == smoke.DEFAULT_BASE_URL
     assert args.known_md5 == smoke.DEFAULT_KNOWN_MD5
     assert args.reference == smoke.DEFAULT_REFERENCE

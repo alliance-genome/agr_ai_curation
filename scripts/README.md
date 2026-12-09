@@ -554,7 +554,7 @@ Useful environment/CLI overrides:
 - `ABC_LITERATURE_SMOKE_EVIDENCE_DIR` / `--evidence-dir`
 - `ABC_LITERATURE_SMOKE_PYTEST_TIMEOUT_SECONDS` / `--pytest-timeout-seconds`
 - `ABC_LITERATURE_SMOKE_AWS_API_TIMEOUT_SECONDS` / `--aws-api-timeout-seconds`
-- `ABC_LITERATURE_SMOKE_EVIDENCE_TAIL_LIMIT` / `--evidence-tail-limit`
+- `--evidence-tail-limit` (defaults to 4000 characters)
 
 Evidence output:
 
@@ -671,8 +671,7 @@ Environment/direct-Python CLI overrides:
   `--poll-interval-seconds`
 - `ABC_LITERATURE_READY_UPLOAD_SMOKE_AWS_API_TIMEOUT_SECONDS` /
   `--aws-api-timeout-seconds`
-- `ABC_LITERATURE_READY_UPLOAD_SMOKE_EVIDENCE_TAIL_LIMIT` /
-  `--evidence-tail-limit`
+- `--evidence-tail-limit` (defaults to 4000 characters)
 - `ABC_LITERATURE_READY_UPLOAD_SMOKE_KNOWN_MD5` / `--known-md5`
 - `ABC_LITERATURE_READY_UPLOAD_SMOKE_PMID` / `--pmid`
 - `ABC_LITERATURE_READY_UPLOAD_SMOKE_REFERENCE` / `--reference`

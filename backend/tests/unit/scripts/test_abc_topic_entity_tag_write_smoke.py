@@ -591,6 +591,7 @@ def test_parse_args_prefers_mod_specific_curator_credentials_and_defaults(tmp_pa
 
     assert cfg.base_url == "https://stage-literature-rest.alliancegenome.org"
     assert cfg.timeout_seconds == 20.0
+    assert cfg.error_text_limit == 500
     assert cfg.reference == "AGRKB:101000001304281"
     assert cfg.mod == "ZFIN"
     assert cfg.topic == "ATP:0000041"

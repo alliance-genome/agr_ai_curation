@@ -62,25 +62,14 @@ export const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: getQueryStaleTimeMs() } },
 })
 const DEFAULT_GLOBAL_SNACKBAR_AUTO_HIDE_MS = 4000
-const DEFAULT_RUN_COMPLETION_TOAST_AUTO_HIDE_MS = 6000
+// Time to read the completion message and use its return action.
+const RUN_COMPLETION_TOAST_DURATION_MS = 6000
 const DEFAULT_GLOBAL_SNACKBAR_ANCHOR = { vertical: 'bottom', horizontal: 'right' } as const
 export const ANSWER_READY_TITLE_PREFIX = 'Answer ready - '
 
 // Per-environment benchmark portal address. Unset or blank hides the nav link.
 export function getBenchmarkPortalUrl(): string | null {
   return getEnvVar('VITE_BENCHMARK_PORTAL_URL')?.trim() || null
-}
-
-export function getRunCompletionToastAutoHideMs(): number {
-  const configuredValue = getEnvVar('VITE_RUN_COMPLETION_TOAST_AUTO_HIDE_MS')
-  if (!configuredValue?.trim()) {
-    return DEFAULT_RUN_COMPLETION_TOAST_AUTO_HIDE_MS
-  }
-
-  const parsedValue = Number(configuredValue)
-  return Number.isInteger(parsedValue) && parsedValue > 0
-    ? parsedValue
-    : DEFAULT_RUN_COMPLETION_TOAST_AUTO_HIDE_MS
 }
 
 const APP_THEME_GLOBAL_ALPHA = {
@@ -526,7 +515,7 @@ export function AppContent() {
         open: true,
         message: isFlowRun ? 'Curation flow finished.' : 'Curation chat finished.',
         severity: 'success',
-        autoHideDurationMs: getRunCompletionToastAutoHideMs(),
+        autoHideDurationMs: RUN_COMPLETION_TOAST_DURATION_MS,
         anchorOrigin: DEFAULT_GLOBAL_SNACKBAR_ANCHOR,
         showStorageRecoveryAction: false,
         actionLabel: isFlowRun ? 'Open flow' : 'Open chat',

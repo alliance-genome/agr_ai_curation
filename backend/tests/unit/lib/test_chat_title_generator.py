@@ -2,7 +2,6 @@
 
 from src.lib.chat_title_generator import (
     ChatTitleSource,
-    TITLE_MAX_LENGTH,
     generate_chat_title,
     normalize_generated_chat_title,
 )
@@ -15,7 +14,12 @@ def test_normalize_generated_chat_title_collapses_whitespace_and_truncates():
 
     assert title is not None
     assert title.startswith("How does TP53 evidence differ across durable chat history sessions")
-    assert len(title) <= TITLE_MAX_LENGTH
+    assert len(title) <= 80
+
+
+def test_chat_title_keeps_80_characters_and_truncates_longer_words():
+    assert normalize_generated_chat_title("x" * 80) == "x" * 80
+    assert normalize_generated_chat_title("x" * 81) == "x" * 77 + "..."
 
 
 def test_generate_chat_title_prefers_user_message():
