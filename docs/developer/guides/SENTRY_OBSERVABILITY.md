@@ -1302,7 +1302,9 @@ When an advertised PDF page-provenance sidecar cannot be downloaded due to
 an outage, manual uploads and supplement adds emit
 `supplement_page_provenance_download_unavailable` with only
 `unavailable_count` in its operation-specific context. The PDF can still be
-attached without page numbers, including when the reporter fails.
+attached without page numbers, including when the reporter fails. A provider
+validation refusal (for example, HTTP 422) also leaves the PDF without page
+numbers and emits no outage warning.
 
 Expected curator cancellations (`PDFCancellationError`), ordinary business
 refusals (`paper_not_completed`, `FileListingUnavailable`), and

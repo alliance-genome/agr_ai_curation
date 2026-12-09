@@ -75,11 +75,10 @@ from src.lib.document_sources.file_listing import (
 from src.lib.document_sources.file_reasons import ADD_REFUSAL_REASONS, FileReason, SupplementState
 from src.lib.document_sources.import_selection import source_artifact_is_authorized
 from src.lib.document_sources.models import (
-    DocumentSourceAccessDenied,
-    DocumentSourceArtifactNotFound,
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
+    DocumentSourceUnavailable,
     ProviderBearerKind,
     SourceArtifact,
     SourceArtifactFormat,
@@ -953,10 +952,8 @@ async def _download_page_provenance(
 ) -> tuple[bytes | None, bool]:
     """Download optional supplement page provenance, returning ``(bytes, is_outage)``.
 
-    Re-raises ``DocumentSourceLoginExpired`` (401). Missing or forbidden sidecars
-    log a sanitized warning without outage reporting; availability/5xx errors mark
-    ``is_outage=True`` so the caller reports the outage once while continuing
-    without page numbers.
+    Login expiry propagates so the caller can pause. Other download failures
+    leave the PDF without page numbers. Only a typed provider outage sets the flag.
     """
 
     async with _download_limiter():
@@ -968,15 +965,6 @@ async def _download_page_provenance(
             return content, False
         except DocumentSourceLoginExpired:
             raise
-        except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
-            logger.warning(
-                "Provider page provenance unavailable for supplement %s (%s); "
-                "continuing without page numbers",
-                context_id,
-                type(exc).__name__,
-                extra={"sentry_skip_event": True},
-            )
-            return None, False
         except DocumentSourceError as exc:
             logger.warning(
                 "Provider page provenance download failed for supplement %s (%s); "
@@ -985,7 +973,7 @@ async def _download_page_provenance(
                 type(exc).__name__,
                 extra={"sentry_skip_event": True},
             )
-            return None, True
+            return None, isinstance(exc, DocumentSourceUnavailable)
 
 
 async def _prepare(

@@ -413,6 +413,7 @@ async def test_pdf_supplement_with_matching_page_provenance_sets_real_page_numbe
     ("bad_payload", "expect_outage_report"),
     [
         (_http_error(404), False),
+        (_http_error(422), False),
         (_http_error(502), True),
         (b"{malformed-json", False),
         (
