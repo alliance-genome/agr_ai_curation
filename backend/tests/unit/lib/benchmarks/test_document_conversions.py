@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.transport import Transport
 
 from src.lib.benchmarks.document_conversions import (
     CONVERSION_STAGES,
@@ -28,6 +32,7 @@ from src.lib.benchmarks.document_conversions import (
 from src.config import get_app_version
 from src.lib.benchmarks.document_inputs import decode_frozen_document
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
+from src.lib.benchmarks.snapshots import BenchmarkSnapshotError
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceReferenceNotFound,
@@ -40,6 +45,8 @@ from src.lib.document_sources.models import (
     SourceReference,
 )
 from src.lib.exceptions import ConfigurationError, PDFCancellationError, PDFParsingError
+from src.lib.observability.runtime import report_runtime_exception
+from src.lib.observability.sentry import before_send
 from src.lib.pipeline.pdfx_parser import PDFX_FAILURE_DETAILS_KEY, reader_progress
 from src.models.sql.benchmark import BenchmarkDocumentConversion
 
@@ -697,19 +704,69 @@ async def test_unexpected_failure_is_reported_sanitized_and_never_raised():
 
 
 @pytest.mark.asyncio
-async def test_stored_pdf_that_does_not_match_the_recorded_digest_fails():
-    row = _conversion_row()
-    store = _FakeStore({PDF_BLOB: PDF_BYTES + b"tampered"})
+@pytest.mark.parametrize("failure_type", ["read_failed", "digest_mismatch"])
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_unavailable_stored_pdf_reports_once_and_skips_parser(failure_type, report_fails, caplog):
+    blob = "s3://private-fixture/accepted.pdf?versionId=private-version"
+    path = "/private/snapshot-fixture/accepted.pdf"
+    content = b"%PDF-1.4 private stored document text"
+    row = _conversion_row(source_blob_reference=blob)
+    store = MagicMock()
+    if failure_type == "read_failed":
+        error = BenchmarkSnapshotError(f"Cannot read {blob}")
+        error.__cause__ = OSError(path)
+        store.read.side_effect = error
+    else:
+        store.read.return_value = content
     service, repository, recorder = _service(row, store=store)
     parser_patch, parsers = _parser_patch()
 
-    with parser_patch:
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1", transport=MemoryTransport,
+        default_integrations=False, include_local_variables=False, before_send=before_send,
+        integrations=[LoggingIntegration(event_level=logging.WARNING)],
+    ) as client, sentry_sdk.isolation_scope() as scope, parser_patch, patch(
+        f"{_SERVICE_MODULE}.report_runtime_exception",
+        wraps=report_runtime_exception,
+        side_effect=RuntimeError(path) if report_fails else None,
+    ) as report:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"url": blob}})
         await service.run(row.id, authorized_group_ids=())
 
+    assert row.status == "failed"
+    assert repository.failed == [("source_unavailable", "The uploaded PDF is unavailable.")]
     assert parsers == [] and recorder.frozen == []
-    [(code, _message)] = repository.failed
-    assert code == "source_unavailable"
     assert repository.stages == ["fetching_source"]
+    report.assert_called_once()
+    (reported,) = report.call_args.args
+    assert reported.__traceback__ is not None
+    assert reported.__cause__ is None and reported.__context__ is None
+    assert path not in caplog.text and blob not in caplog.text
+    assert all(record.sentry_skip_event for record in caplog.records)
+    if report_fails:
+        assert events == []
+        return
+
+    (event,) = events
+    operation = "document_conversion_read_uploaded_pdf"
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "benchmark_document_conversion", "operation": operation, "type": failure_type,
+    }
+    assert event["fingerprint"] == [operation, failure_type]
+    assert "request" not in event
+    serialized = json.dumps(event)
+    for private_value in (
+        blob, path, PDF_DIGEST.removeprefix("sha256:"), hashlib.sha256(content).hexdigest(),
+        content.decode(), str(row.id),
+    ):
+        assert private_value not in serialized
 
 
 @pytest.mark.asyncio
