@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import io
 import logging
@@ -1394,6 +1396,65 @@ def test_upload_endpoint_reports_502_503_provider_outages_sanitized_to_sentry(mo
     assert reported[0]["context"] == {"error_code": "provider_unavailable", "status_code": 503}
     assert secret_filename not in str(reported[0]["exc"])
     assert secret_token not in str(reported[0]["exc"])
+
+
+def test_spool_cleanup_reports_one_redacted_warning(monkeypatch, tmp_path) -> None:
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
+
+    spool = tmp_path / "private-curator-directory" / "unpublished-result.pdf"
+    error = PermissionError(errno.EACCES, "private storage diagnostic", str(spool))
+    monkeypatch.setattr(Path, "unlink", Mock(side_effect=error))
+    with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
+        upload_mod._safe_unlink(spool)
+
+    (event,) = events
+    assert event["level"] == "warning"
+    assert event["tags"]["runtime_component"] == "document_files"
+    assert event["tags"]["operation"] == "manual_pdf_supplement_spool_cleanup_failed"
+    assert event["fingerprint"] == ["manual_pdf_supplement_spool_cleanup_failed"]
+    assert len(event["exception"]["values"]) == 1
+    assert "request" not in event
+    for private in (spool.parent.name, spool.name, error.strerror, "/private/upload/request"):
+        assert private not in repr(event)
+
+
+def test_spool_cleanup_of_missing_file_is_quiet(monkeypatch, tmp_path) -> None:
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
+
+    with _capture_sentry_events(monkeypatch, "/private/upload/request") as events:
+        upload_mod._safe_unlink(tmp_path / "absent.pdf")
+
+    assert not events
+
+
+@pytest.mark.asyncio
+async def test_spool_cleanup_reporter_failure_preserves_job_cancellation(monkeypatch, tmp_path) -> None:
+    request = upload_mod.LocalPdfSupplementJobRequest(
+        job_id=uuid4(), document_id=uuid4(), file_id=uuid4(), user_id="user-sub-7",
+        owner_user_id=7, display_name="supplement.pdf", spooled_pdf_path=tmp_path / "spool.pdf",
+        pdf_sha256="a" * 64, pdf_size=10, page_count=1,
+    )
+    cancellation = asyncio.CancelledError()
+    monkeypatch.setattr(
+        "src.lib.observability.cost_context.execution_context",
+        Mock(return_value={"activity": "background", "run_id": str(request.job_id)}),
+    )
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *_a, **_kw: _noop_checkpoint)
+    mark_cancelled = Mock()
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_cancelled", mark_cancelled)
+    monkeypatch.setattr(Path, "unlink", Mock(side_effect=PermissionError("private cleanup error")))
+    report = Mock(side_effect=RuntimeError("reporter unavailable"))
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await upload_mod.run_local_pdf_supplement_job(request, pdf_parser=AsyncMock(side_effect=cancellation))
+
+    assert raised.value is cancellation
+    mark_cancelled.assert_called_once_with(
+        job_id=request.job_id, document_id=request.document_id, reconcile_document=False,
+    )
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "manual_pdf_supplement_spool_cleanup_failed"
 
 
 @pytest.mark.asyncio

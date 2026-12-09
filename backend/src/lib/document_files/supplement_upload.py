@@ -627,12 +627,15 @@ def _safe_unlink(path: Path | None) -> None:
     if path is None:
         return
     try:
-        path.unlink(missing_ok=True)
+        path.unlink()
+    except FileNotFoundError:
+        return
     except OSError as exc:
-        logger.warning(
-            "Could not remove spooled supplement file (%s)",
-            type(exc).__name__,
-            extra={"sentry_skip_event": True},
+        _report_supplement_failure(
+            exc,
+            operation="manual_pdf_supplement_spool_cleanup_failed",
+            message="Could not remove spooled supplement file",
+            level="warning",
         )
 
 

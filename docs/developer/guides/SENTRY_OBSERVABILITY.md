@@ -1333,6 +1333,12 @@ uses `manual_supplement_conversion_poll_unavailable` with phase
 omit the request and use a fixed message. Recovered reads, expired logins,
 and ordinary file refusals stay quiet.
 
+If a manual upload cannot unlink a spooled supplement PDF, `_safe_unlink`
+reports one `manual_pdf_supplement_spool_cleanup_failed` warning under
+`document_files`. The event omits the request, path, filename and raw storage
+error text. An already absent file is quiet. Cleanup drains preserve the
+original job outcome or cancellation even if the reporter fails.
+
 When an advertised PDF page-provenance sidecar cannot be downloaded due to
 an outage, manual uploads and supplement adds emit
 `supplement_page_provenance_download_unavailable` with only
