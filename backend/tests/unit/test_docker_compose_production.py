@@ -1601,6 +1601,9 @@ def test_production_compose_mounts_modular_runtime_contract_and_keeps_diagnostic
     assert backend_env["BEDROCK_RERANK_MODEL_ARN"] == (
         "${BEDROCK_RERANK_MODEL_ARN:-arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0}"
     )
+    assert backend_env["BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS"] == "${BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS-5}"
+    assert backend_env["BEDROCK_RERANK_READ_TIMEOUT_SECONDS"] == "${BEDROCK_RERANK_READ_TIMEOUT_SECONDS-10}"
+    assert backend_env["BEDROCK_RERANK_MAX_ATTEMPTS"] == "${BEDROCK_RERANK_MAX_ATTEMPTS-3}"
     assert backend_env["RERANKER_URL"] == (
         "${RERANKER_URL:-http://reranker-transformers:8080}"
     )
