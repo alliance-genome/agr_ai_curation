@@ -7,6 +7,7 @@ import urllib.error
 from typing import Any
 
 import pytest
+from botocore.config import Config
 from botocore.exceptions import NoCredentialsError, ProfileNotFound
 from src.lib import bedrock_reranker
 
@@ -118,7 +119,7 @@ def test_rerank_chunks_uses_profile_and_reorders_results(monkeypatch):
             captured["profile_name"] = profile_name
             captured["region_name"] = region_name
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             captured["service_name"] = service_name
             captured["client_region_name"] = region_name
             return _Client()
@@ -179,7 +180,7 @@ def test_rerank_aws_env_overrides_are_scoped_to_bedrock_session(monkeypatch):
             assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/external/aws/credentials"
             assert os.environ["AWS_CONFIG_FILE"] == "/external/aws/config"
 
-        def client(self, name, region_name):
+        def client(self, name, region_name, config=None):
             clients.append(name)
             return object()
 
@@ -210,6 +211,58 @@ def test_rerank_aws_env_overrides_are_scoped_to_bedrock_session(monkeypatch):
     assert os.environ["AWS_PROFILE"] == "developer"
     assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/external/aws/credentials"
     assert os.environ["AWS_CONFIG_FILE"] == "/external/aws/config"
+
+
+def test_bedrock_client_transport_config_and_cache(monkeypatch):
+    class Session:
+        def client(self, service_name, *, region_name, config):
+            assert service_name == "bedrock-agent-runtime"
+            assert isinstance(config, Config)
+            return config
+
+    session = Session()
+    monkeypatch.setattr(bedrock_reranker, "_configured_bedrock_session", lambda region: session)
+    for key in (
+        "BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS",
+        "BEDROCK_RERANK_READ_TIMEOUT_SECONDS",
+        "BEDROCK_RERANK_MAX_ATTEMPTS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    resolve = bedrock_reranker._bedrock_agent_runtime_client
+    config = resolve()
+    assert config.tcp_keepalive is True
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 10
+    assert config.retries == {"max_attempts": 3, "mode": "standard"}
+    assert resolve() is config
+
+    monkeypatch.setenv("BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS", "2")
+    assert resolve().connect_timeout == 2
+    monkeypatch.setenv("BEDROCK_RERANK_READ_TIMEOUT_SECONDS", "7")
+    assert resolve().read_timeout == 7
+    monkeypatch.setenv("BEDROCK_RERANK_MAX_ATTEMPTS", "0")
+    overridden = resolve()
+    assert overridden.retries == {"max_attempts": 0, "mode": "standard"}
+    assert overridden.tcp_keepalive is True
+    assert resolve() is overridden
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS", "0"),
+    ("BEDROCK_RERANK_READ_TIMEOUT_SECONDS", ""),
+    ("BEDROCK_RERANK_READ_TIMEOUT_SECONDS", "secret-invalid-value"),
+    ("BEDROCK_RERANK_MAX_ATTEMPTS", "-1"),
+])
+def test_invalid_bedrock_transport_setting_is_a_configuration_error(monkeypatch, key, value):
+    monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=key):
+        bedrock_reranker._bedrock_agent_runtime_client()
+    healthy, reason = bedrock_reranker.validate_bedrock_reranker_configuration(check_credentials=False)
+    assert not healthy
+    assert key in reason
+    assert "secret-invalid-value" not in reason
 
 
 def test_bedrock_status_ignores_blank_aws_profile_env(monkeypatch):
@@ -350,7 +403,7 @@ def test_rerank_chunks_raises_when_bedrock_credentials_are_missing(
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -372,7 +425,7 @@ def test_rerank_chunks_reports_and_raises_when_bedrock_errors(monkeypatch):
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             raise RuntimeError("bedrock unavailable")
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -421,7 +474,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_no_results(
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -447,7 +500,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_incomplete_results(monkeypatc
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -485,7 +538,7 @@ def test_rerank_chunks_drains_bedrock_paginated_results(monkeypatch):
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -527,7 +580,7 @@ def test_rerank_chunks_accepts_complete_bedrock_page_with_trailing_token(monkeyp
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -563,7 +616,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_invalid_score(
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -589,7 +642,7 @@ def test_rerank_chunks_logs_request_and_completion_details(monkeypatch, caplog):
         def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
-        def client(self, service_name, region_name=None):
+        def client(self, service_name, region_name=None, config=None):
             return _Client()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")

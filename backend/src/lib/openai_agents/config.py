@@ -4530,10 +4530,11 @@ def get_loki_query_limit() -> int:
     return max(1, _get_env_int_with_fallback("LOKI_QUERY_LIMIT", 2000))
 
 
-# NOTE: bedrock_reranker reads BEDROCK_RERANK_MAX_SOURCES and
-# LOCAL_TRANSFORMERS_RERANK_TIMEOUT_SECONDS directly via os.getenv because that
-# module can load inside the isolated package subprocess. The vars are still
-# documented in .env.example.
+# NOTE: bedrock_reranker reads BEDROCK_RERANK_MAX_SOURCES,
+# BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS, BEDROCK_RERANK_READ_TIMEOUT_SECONDS,
+# BEDROCK_RERANK_MAX_ATTEMPTS and LOCAL_TRANSFORMERS_RERANK_TIMEOUT_SECONDS
+# directly via os.getenv for use in the isolated package subprocess.
+# All of these settings are documented in .env.example.
 
 
 # --- Batch / queues / file sizes ---

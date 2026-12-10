@@ -54,11 +54,8 @@ DEFAULT_RERANK_PROVIDER = "bedrock_cohere"
 DEFAULT_BEDROCK_RERANK_MODEL_ARN = (
     "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"
 )
-# Env-configurable (defaults unchanged). This module can load inside the isolated
-# package subprocess (which inherits the backend env), so it reads os.getenv
-# directly using the same env var names documented in .env.example:
-#   BEDROCK_RERANK_MAX_SOURCES (default 100),
-#   LOCAL_TRANSFORMERS_RERANK_TIMEOUT_SECONDS (default 5).
+# The isolated package subprocess inherits the backend environment and reads
+# reranker settings directly so it can load this module without backend config.
 MAX_BEDROCK_RERANK_SOURCES = int(os.getenv("BEDROCK_RERANK_MAX_SOURCES", "100"))
 _DEFAULT_LOCAL_TRANSFORMERS_URL = "http://reranker-transformers:8080"
 LOCAL_TRANSFORMERS_TIMEOUT_SECONDS = int(
@@ -122,6 +119,7 @@ def get_bedrock_reranker_status(*, check_credentials: bool = True) -> Dict[str, 
 
     try:
         region = _get_aws_region()
+        _bedrock_client_limits()
     except ValueError as exc:
         status["is_healthy"] = False
         status["reason"] = str(exc)
@@ -234,15 +232,48 @@ def _bedrock_session(
     return boto3.Session(botocore_session=core, profile_name=profile or None, region_name=region)
 
 
+def _bedrock_env_int(name: str, default: int, minimum: int) -> int:
+    message = f"{name} must be an integer >= {minimum}"
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        raise ValueError(message) from None
+    if value < minimum:
+        raise ValueError(message)
+    return value
+
+
+def _bedrock_client_limits() -> tuple[int, int, int]:
+    return (
+        _bedrock_env_int("BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS", 5, 1),
+        _bedrock_env_int("BEDROCK_RERANK_READ_TIMEOUT_SECONDS", 10, 1),
+        _bedrock_env_int("BEDROCK_RERANK_MAX_ATTEMPTS", 3, 0),
+    )
+
+
 @lru_cache(maxsize=1)
-def _bedrock_client(session, region: str):
-    return session.client("bedrock-agent-runtime", region_name=region)
+def _bedrock_client(
+    session, region: str, connect_timeout: int, read_timeout: int, max_attempts: int,
+):
+    from botocore.config import Config
+
+    return session.client(
+        "bedrock-agent-runtime",
+        region_name=region,
+        config=Config(
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            tcp_keepalive=True,
+            retries={"max_attempts": max_attempts, "mode": "standard"},
+        ),
+    )
 
 
 def _bedrock_agent_runtime_client():
     with _bedrock_lock:
         region = _get_aws_region()
-        return _bedrock_client(_configured_bedrock_session(region), region)
+        limits = _bedrock_client_limits()
+        return _bedrock_client(_configured_bedrock_session(region), region, *limits)
 
 
 def _get_local_transformers_url() -> str:
