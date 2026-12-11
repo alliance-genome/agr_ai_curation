@@ -201,6 +201,8 @@ def test_resolved_value_shows_label_and_id_with_paper_wording_apart():
         DomainEnvelopeReviewResolvedValue(
             value_path="site",
             display_text="gut (ONT:0000101)",
+            primary_label="gut",
+            identifier_text="ONT:0000101",
             mention="structures near the gut",
             resolution_state="resolved",
             lookup_outcome="matched",
@@ -214,6 +216,10 @@ def test_resolved_value_shows_label_and_id_with_paper_wording_apart():
             overridable=True,
         )
     ]
+    for path in ("site.curie", "site.name"):
+        field = _workspace_field(row, path)
+        assert (field.primary_label, field.identifier_text) == ("gut", "ONT:0000101")
+    assert _workspace_field(row, "site.mention").primary_label is None
     # An identity key of the value shows that key; the paper wording stays apart.
     assert _workspace_field(row, "site.curie").resolution.display_text == "ONT:0000101"
     assert _workspace_field(row, "site.name").resolution.display_text == "gut"
@@ -255,6 +261,7 @@ def test_unresolved_value_reads_unresolved_never_its_paper_wording():
     ):
         assert field.resolution is not None
         assert field.resolution.display_text == UNRESOLVED_DISPLAY
+        assert field.primary_label is None and field.identifier_text is None
         [value] = field.resolution.values
         assert value.display_text == UNRESOLVED_DISPLAY
         assert value.mention == "structures near the residual body"
@@ -422,6 +429,7 @@ def test_unreadable_stored_value_reads_unresolved_without_breaking_the_row(site,
         _workspace_field(row, "site.name"),
     ):
         assert field.resolution.display_text == UNRESOLVED_DISPLAY
+        assert field.primary_label is None and field.identifier_text is None
         [value] = field.resolution.values
         assert value.resolution_state == "unresolved"
         assert value.lookup_outcome == "invalid_schema"
@@ -452,6 +460,8 @@ def test_validated_keys_read_like_the_identity():
 
     assert _workspace_field(unresolved, "taxon").resolution.display_text == UNRESOLVED_DISPLAY
     assert _workspace_field(resolved, "taxon").resolution.display_text == "TAXON:9"
+    assert _workspace_field(resolved, "taxon").primary_label is None
+    assert _workspace_field(resolved, "taxon").identifier_text is None
     assert _workspace_field(resolved, "symbol").resolution.values[0].display_text == "abc-1 (GENE:1)"
 
 
@@ -518,6 +528,7 @@ def test_a_curator_override_reads_resolved_with_who_and_when():
     row = _row({"site": _overridden_site()})
 
     curie = _workspace_field(row, "site.curie").resolution
+    assert _workspace_field(row, "site.curie").primary_label == "midgut"
     assert curie.display_text == "ONT:0000555"
     [value] = curie.values
     assert value.resolution_state == "resolved"
@@ -667,3 +678,4 @@ def test_a_display_copy_takes_its_stored_identity_from_storage():
     [site] = _workspace_field(row, "site.curie").resolution.values
     assert site.lookup_outcome == "legacy_unverified"
     assert site.stored_identity == {"curie": "ONT:7", "name": "old guess"}
+    assert _workspace_field(row, "site.curie").primary_label is None

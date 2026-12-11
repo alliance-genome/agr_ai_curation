@@ -177,6 +177,7 @@ object_definitions:
         display_name: Taxon CURIE
         required: true
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           render_as: curie-chip
       - field_path: gene_product.proposed_curie
         field_type: string

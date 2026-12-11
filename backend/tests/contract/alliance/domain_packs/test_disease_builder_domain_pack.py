@@ -218,7 +218,7 @@ def test_disease_builder_materializes_concrete_gene_subtype():
         name=None,
     )
     # D3: every evidence code is its own value, searched from the paper's evidence wording.
-    assert payload_obj["evidence_code_curies"] == [_staged("IMP", curie=None)]
+    assert payload_obj["evidence_code_curies"] == [_staged("IMP", curie=None, name=None)]
     # D5: relation rides on the concrete object.
     assert payload_obj["disease_relation"] == _staged("is_implicated_in", name=None)
     assert payload_obj["data_provider"] == _staged("FB", abbreviation=None)
@@ -232,8 +232,11 @@ def test_disease_builder_materializes_concrete_gene_subtype():
     ]
     # A with/from gene is its paper wording; a printed ID is only a proposal.
     assert payload_obj["with_gene_identifiers"] == [
-        _staged("Appl", proposed_primary_external_id="FB:FBgn0000108", primary_external_id=None),
-        _staged("Bace", primary_external_id=None),
+        _staged(
+            "Appl", proposed_primary_external_id="FB:FBgn0000108", primary_external_id=None,
+            gene_symbol=None, taxon=None,
+        ),
+        _staged("Bace", primary_external_id=None, gene_symbol=None, taxon=None),
     ]
     # D4: nothing names the source reference, so single_reference is absent.
     assert "single_reference" not in payload_obj
@@ -536,7 +539,9 @@ def test_disease_r4_optional_slot_bindings_are_active():
     assert with_gene["input_fields"]["data_provider"]["context_only"] is True
     assert with_gene["applies_to"]["field_paths"] == ["with_gene_identifiers"]
     assert with_gene["expected_result_fields"] == {
-        "primary_external_id": "with_gene_identifiers.primary_external_id"
+        "primary_external_id": "with_gene_identifiers.primary_external_id",
+        "symbol": "with_gene_identifiers.gene_symbol",
+        "taxon": "with_gene_identifiers.taxon",
     }
 
     # Each new active binding has matching active capability metadata + the right policy posture.
@@ -1226,12 +1231,15 @@ def test_stage_disease_evidence_and_with_from_are_paper_wording_plus_printed_ids
         if "evidence_code_curies" in obj["payload"]
     )
     assert payload["evidence_code_curies"] == [
-        _staged("IMP", curie=None),
-        _staged("author statement", proposed_curie="ECO:0000033", curie=None),
+        _staged("IMP", curie=None, name=None),
+        _staged("author statement", proposed_curie="ECO:0000033", curie=None, name=None),
     ]
     assert payload["with_gene_identifiers"] == [
-        _staged("Psn", primary_external_id=None),
-        _staged("Appl", proposed_primary_external_id="FB:FBgn0000108", primary_external_id=None),
+        _staged("Psn", primary_external_id=None, gene_symbol=None, taxon=None),
+        _staged(
+            "Appl", proposed_primary_external_id="FB:FBgn0000108", primary_external_id=None,
+            gene_symbol=None, taxon=None,
+        ),
     ]
 
 

@@ -1162,6 +1162,7 @@ def test_representative_ontology_term_bindings_target_generic_validator():
                 "optional_inputs": ["curie"],
                 "expected_result_fields": {
                     "curie": "evidence_code_curies.curie",
+                    "label": "evidence_code_curies.name",
                 },
             },
         },

@@ -28,6 +28,29 @@ For new domain-pack runs, the persisted domain envelope is the semantic source
 of truth. Workspace review rows, candidate rows, export bundles, and submission
 payloads are projections over envelope objects at a known revision.
 
+Review fields expose optional `primary_label` and `identifier_text` for display.
+Read them together on the field or, for lists, on each `resolution.values` entry.
+Only the resolved display declaration's `id` and `label` leaves share the pair.
+Other validated leaves keep their own values. Continue using `field_path` for
+evidence, `value` for edits and the original scalar `resolution.display_text`
+for layout matching. The label retains scientific markup.
+
+An `enum_ref` supplies ordered `metadata.options` entries with `value` and
+`label` on review and draft fields. Boolean choices keep JSON boolean values
+and use the pack's `display.value_labels` when declared. These options do
+not change field editability. Validated vocabulary objects such as genetic
+sex still use their validator.
+
+Taxon fields opt into `workspace_group_label: {key: taxon, label: species}`
+in field metadata. This matches an exact identifier in the deployment's
+`groups.yaml` and leaves unlisted identifiers unchanged. For disease
+with/from genes, `workspace_label_context: {field: taxon, key: taxon, label: species}`
+adds species to the displayed symbol. The gene validator supplies the symbol
+and taxon, and the ontology validator supplies the ECO name. The disease
+export adapter continues to send only identifiers for these lists. The
+ECO name, gene symbol and taxon use `exported: false` so adding them to
+review leaves the catalog for saved CSV and TSV layouts unchanged.
+
 Validation is metadata-driven. Active validator bindings declare package-scoped
 validator agents, under-development bindings are surfaced as informational
 metadata, and required or export-blocking fields become readiness blockers

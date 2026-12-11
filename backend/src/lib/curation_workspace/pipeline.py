@@ -838,6 +838,11 @@ def _prepared_draft_field_from_review_row_field(
         "projection_key": review_row.projection_key,
         "field_metadata": dict(field.metadata),
     }
+    if "options" in field.metadata:
+        metadata["options"] = field.metadata["options"]
+    if field.primary_label is not None:
+        metadata["primary_label"] = field.primary_label
+        metadata["identifier_text"] = field.identifier_text
     materializes_to = _workspace_field_materializes_to_paths(field)
     if materializes_to:
         metadata["materializes_to_field_paths"] = list(materializes_to)

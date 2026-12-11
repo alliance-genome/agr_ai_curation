@@ -335,6 +335,7 @@ object_definitions:
         required: false
         description: NCBI Taxon CURIE of the validated allele, written by the allele validator; empty while the allele is unresolved.
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           editable: true
           curator_action_note: 'Follows the allele on the paper mention. Curator override: enter the identifier, name and taxon together; the override is applied to the mention''s allele.'
           validation_result_binding_id: allele_mention_reference_validation
@@ -427,6 +428,7 @@ object_definitions:
         display_name: Taxon
         required: true
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           validation_result_binding_id: allele_mention_reference_validation
           validation_result_field: taxon
   - object_type: Reference
@@ -547,6 +549,7 @@ object_definitions:
         display_name: Validated allele taxon
         description: NCBI Taxon CURIE written by the allele validator; empty while the allele is unresolved.
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           editable: true
           curator_action_note: 'Curator override: typing an ID marks this value as a curator override.'
       - field_path: allele.resolution_state

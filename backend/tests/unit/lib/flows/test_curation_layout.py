@@ -572,6 +572,8 @@ class TestMatchingTables:
                         "field_path": "attributes.widget_type",
                         "label": "Widget type",
                         "value": "raw_code",
+                        "primary_label": "A different display name",
+                        "identifier_text": "CODE:7",
                         "resolution": {"display_text": "Gadget"},
                     }
                 ]
