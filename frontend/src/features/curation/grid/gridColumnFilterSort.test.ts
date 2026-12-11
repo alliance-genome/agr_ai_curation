@@ -253,9 +253,9 @@ describe('gridColumnFilterSort', () => {
               id_key: 'allele_curie',
               label_key: 'allele_symbol',
               mention: 'crb4',
-              display_text: 'crb4 (FB:1)',
+              display_text: 'crb4 (ENT:1)',
               primary_label: 'crb<sup>4</sup>',
-              identifier_text: 'FB:1',
+              identifier_text: 'ENT:1',
               resolution_state: 'resolved',
               lookup_outcome: 'matched',
               lookup_result: 'Matched',
@@ -274,7 +274,7 @@ describe('gridColumnFilterSort', () => {
     const haystack = columnSearchableText(taxonRow, 'col_taxon')
     expect(haystack).toContain('drosophila melanogaster')
     expect(haystack).toContain('ncbitaxon:7227')
-    expect(haystack).not.toContain('fb:1')
+    expect(haystack).not.toContain('ent:1')
     expect(haystack).not.toContain('crb4')
   })
 

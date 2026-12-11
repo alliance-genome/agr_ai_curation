@@ -2569,9 +2569,9 @@ describe('buildHorizontalGridModel', () => {
         value_path: '',
         id_key: 'allele_curie',
         label_key: 'allele_symbol',
-        display_text: 'crb<sup>4</sup> (FB:1)',
+        display_text: 'crb<sup>4</sup> (ENT:1)',
         primary_label: 'crb<sup>4</sup>',
-        identifier_text: 'FB:1',
+        identifier_text: 'ENT:1',
       })
       const ecoResolved = resolvedValue({
         value_path: 'evidence_code_curies[0]',
@@ -2603,7 +2603,7 @@ describe('buildHorizontalGridModel', () => {
         objectId: 'obj-pairs',
         order: 0,
         fields: [
-          draftField({ fieldKey: 'allele_curie', fieldPath: 'allele_curie', label: 'Allele ID', order: 0, value: 'FB:1' }),
+          draftField({ fieldKey: 'allele_curie', fieldPath: 'allele_curie', label: 'Allele ID', order: 0, value: 'ENT:1' }),
           draftField({ fieldKey: 'allele_taxon', fieldPath: 'allele_taxon', label: 'Taxon', order: 1, value: 'NCBITaxon:7227' }),
           draftField({ fieldKey: 'reference_curie.pmid', fieldPath: 'reference_curie.pmid', label: 'PMID', order: 2, value: '123456' }),
           draftField({ fieldKey: 'evidence_code_curies', fieldPath: 'evidence_code_curies', label: 'Evidence', order: 3, value: ['ECO:0000314', 'weird_code'] }),
@@ -2613,7 +2613,7 @@ describe('buildHorizontalGridModel', () => {
             metadata: {
               source_field_path: 'with_gene_identifiers',
               primary_label: 'stale-removed-gene',
-              identifier_text: 'WB:WBGene000999',
+              identifier_text: 'CURIE:GENE-000999',
             },
           },
         ],
@@ -2623,8 +2623,8 @@ describe('buildHorizontalGridModel', () => {
         {
           path: 'allele_curie',
           primary_label: 'crb<sup>4</sup>',
-          identifier_text: 'FB:1',
-          resolution: { display_text: 'FB:1', values: [parentAllele] },
+          identifier_text: 'ENT:1',
+          resolution: { display_text: 'ENT:1', values: [parentAllele] },
         },
         {
           path: 'allele_taxon',
@@ -2658,7 +2658,7 @@ describe('buildHorizontalGridModel', () => {
       const cellsByPath = new Map(model.rows[0]!.cells.map((cell) => [cell.fieldPath, cell]))
 
       expect(cellsByPath.get('allele_curie')?.displayPairs).toEqual([
-        { primaryLabel: 'crb<sup>4</sup>', identifierText: 'FB:1' },
+        { primaryLabel: 'crb<sup>4</sup>', identifierText: 'ENT:1' },
       ])
       // Taxon renders species pair, NEVER parent allele
       expect(cellsByPath.get('allele_taxon')?.displayPairs).toEqual([
