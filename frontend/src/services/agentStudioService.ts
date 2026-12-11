@@ -1298,6 +1298,7 @@ export interface FlowDraftValidationResponse {
     schema_fingerprint?: string
     curation_layout_supported?: boolean
     curation_layout_unsupported_reason?: string | null
+    curation_has_supporting_rows?: boolean
     fields: Array<{
       ref: string
       profile_path?: string
@@ -1313,6 +1314,7 @@ export interface FlowDraftValidationResponse {
       curation_rule_eligible?: boolean
       curation_locked?: boolean
       curation_lock_reason?: string | null
+      curation_choices?: string[]
     }>
   }>
   artifact_kind: 'flow'

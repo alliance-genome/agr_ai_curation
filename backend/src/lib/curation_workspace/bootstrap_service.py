@@ -301,6 +301,50 @@ def _is_custom_profile_extraction_record(
     return record.adapter_key == "generic"
 
 
+def _layout_source_node_ids(curation_layout: Any) -> set[str]:
+    if curation_layout is None:
+        return set()
+    sources = (
+        curation_layout.get("sources")
+        if isinstance(curation_layout, Mapping)
+        else getattr(curation_layout, "sources", None)
+    )
+    if not sources:
+        return set()
+    ids: set[str] = set()
+    for source in sources:
+        raw_id = (
+            source.get("source_node_id")
+            if isinstance(source, Mapping)
+            else getattr(source, "source_node_id", None)
+        )
+        if isinstance(raw_id, str) and raw_id.strip():
+            ids.add(raw_id.strip())
+    return ids
+
+
+def _record_step_id(db: Session, record: CurationExtractionResultRecord) -> str | None:
+    if isinstance(record.metadata, Mapping):
+        ec = record.metadata.get("execution_context")
+        if isinstance(ec, Mapping):
+            step_id = ec.get("step_id")
+            if isinstance(step_id, str) and step_id.strip():
+                return step_id.strip()
+    if record.extraction_result_id:
+        try:
+            row = db.get(ExtractionResultModel, UUID(str(record.extraction_result_id)))
+        except (ValueError, TypeError):
+            row = None
+        meta = getattr(row, "extraction_metadata", None)
+        if isinstance(meta, Mapping):
+            ec = meta.get("execution_context")
+            if isinstance(ec, Mapping):
+                step_id = ec.get("step_id")
+                if isinstance(step_id, str) and step_id.strip():
+                    return step_id.strip()
+    return None
+
+
 def _handoff_prep_groups(
     db: Session,
     extraction_results: Sequence[CurationExtractionResultRecord],
@@ -310,12 +354,15 @@ def _handoff_prep_groups(
 ) -> list[_HandoffPrepGroup]:
     """Partition handoff records into session groups.
 
-    When a curation_layout is configured and both custom-profile and built-in/unprofiled
-    steps share the ``generic`` adapter key (for example the built-in General PDF
-    Extraction Agent alongside a custom-profile extractor), separate them so custom-profile
-    steps share their layout session while built-in steps keep their own full-view session.
+    When a curation_layout is configured:
+    - For ``generic`` records, separate custom-profile steps (apply_layout=True) from
+      unprofiled generic steps like General PDF Extraction (apply_layout=False).
+    - For built-in domain adapters (including custom clones with domain schemas),
+      set apply_layout=True when at least one record's source step is configured in
+      curation_layout.sources; unconfigured built-in steps keep apply_layout=False.
     """
 
+    configured_source_ids = _layout_source_node_ids(curation_layout)
     groups: list[_HandoffPrepGroup] = []
     for adapter_key in adapter_keys:
         adapter_records = [
@@ -363,6 +410,18 @@ def _handoff_prep_groups(
                         apply_layout=False,
                     )
                 )
+        elif curation_layout is not None and configured_source_ids:
+            has_configured_step = any(
+                (_record_step_id(db, record) in configured_source_ids)
+                for record in adapter_records
+            )
+            groups.append(
+                _HandoffPrepGroup(
+                    adapter_key=adapter_key,
+                    records=tuple(adapter_records),
+                    apply_layout=has_configured_step,
+                )
+            )
         else:
             groups.append(
                 _HandoffPrepGroup(
@@ -383,7 +442,11 @@ def _is_empty_prep_group_error(exc: ValueError) -> bool:
     return str(exc).strip() == _EMPTY_PREP_GROUP_ERROR_TEXT
 
 
-def _layout_requests_column_selection(curation_layout: Any) -> bool:
+def _layout_requests_column_selection(
+    curation_layout: Any,
+    *,
+    step_ids: set[str] | None = None,
+) -> bool:
     if curation_layout is None:
         return False
     sources = (
@@ -394,6 +457,14 @@ def _layout_requests_column_selection(curation_layout: Any) -> bool:
     if not sources:
         return False
     for source in sources:
+        if step_ids is not None:
+            source_id = (
+                source.get("source_node_id")
+                if isinstance(source, Mapping)
+                else getattr(source, "source_node_id", None)
+            )
+            if not isinstance(source_id, str) or source_id.strip() not in step_ids:
+                continue
         visible_fields = (
             source.get("visible_fields")
             if isinstance(source, Mapping)
@@ -576,7 +647,7 @@ async def _run_flow_curation_handoff_impl(
                     curation_layout=curation_layout,
                     extraction_results=group.records,
                 )
-            elif group.adapter_key == "generic":
+            else:
                 from src.lib.curation_workspace.workspace_layout import (
                     clear_flow_curation_layout_from_session,
                 )
@@ -712,7 +783,6 @@ def _find_reusable_flow_handoff_sessions(
         )
 
     has_split_adapter = len(groups) > len(adapter_keys)
-    requires_columns = _layout_requests_column_selection(curation_layout)
     reusable_session_ids: list[str] = []
     for group, expected_source_ids in expected_groups:
         matching_session_uuids = [
@@ -730,40 +800,56 @@ def _find_reusable_flow_handoff_sessions(
         if len(matching_session_uuids) != 1:
             return None
         matched_id = matching_session_uuids[0]
-        if group.adapter_key == "generic" and hasattr(db, "scalars"):
+        if hasattr(db, "scalars"):
             session_row = db.scalars(
                 select(ReviewSessionModel)
                 .where(ReviewSessionModel.id == matched_id)
                 .options(selectinload(ReviewSessionModel.candidates))
             ).first()
             if session_row is not None:
-                has_hidden_candidate = any(
-                    isinstance(candidate.candidate_metadata, Mapping)
-                    and candidate.candidate_metadata.get("layout_hidden", False)
+                from src.lib.curation_workspace.workspace_layout import (
+                    is_supporting_layout_managed,
+                )
+
+                has_hidden_or_managed_candidate = any(
+                    (
+                        isinstance(candidate.candidate_metadata, Mapping)
+                        and candidate.candidate_metadata.get("layout_hidden", False)
+                    )
+                    or is_supporting_layout_managed(candidate)
                     for candidate in session_row.candidates
                 )
                 has_layout_state = (
                     session_row.workspace_layout is not None
                     or int(session_row.hidden_candidates or 0) > 0
-                    or has_hidden_candidate
+                    or has_hidden_or_managed_candidate
                 )
                 is_untouched = (
                     session_row.status == CurationSessionStatus.NEW
                     and int(session_row.reviewed_candidates or 0) == 0
                 )
                 if group.apply_layout and curation_layout is not None:
+                    group_step_ids = {
+                        step_id
+                        for record in group.records
+                        if (step_id := _record_step_id(db, record))
+                    }
+                    group_requires_columns = _layout_requests_column_selection(
+                        curation_layout,
+                        step_ids=group_step_ids if group_step_ids else None,
+                    )
                     # A reviewed session that never had required columns applied cannot be
                     # reused for a configured layout handoff; untouched sessions will have
                     # the requested layout applied before committing.
                     if (
                         not is_untouched
-                        and requires_columns
+                        and group_requires_columns
                         and session_row.workspace_layout is None
                     ):
                         return None
                 elif has_layout_state:
                     # A plain (non-layout) group must never short-circuit onto a session
-                    # that still carries layout columns or hidden candidates.
+                    # that still carries layout columns or hidden/managed candidates.
                     return None
         reusable_session_ids.append(str(matched_id))
 

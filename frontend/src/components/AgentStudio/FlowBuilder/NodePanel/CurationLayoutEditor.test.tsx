@@ -643,4 +643,280 @@ describe('CurationLayoutEditor', () => {
       expect(onChange).toHaveBeenCalledTimes(1)
     })
   })
+
+  it('supports built-in steps with supporting rows and boolean curation_choices hide rules in plain English', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const builtInCatalog = {
+      ...catalogResponse,
+      projection_fields_by_node: {
+        node_builtin: {
+          execution_receipt: null,
+          schema_fingerprint: 'sha256:builtin',
+          curation_layout_supported: true,
+          curation_has_supporting_rows: true,
+          fields: [
+            {
+              ref: 'object.pack.TopicEntityTag.negated',
+              label: 'Topic data status',
+              value_type: 'boolean',
+              schema_kind: 'boolean',
+              array_depth: 0,
+              required: false,
+              nullable: false,
+              enum_values: [],
+              curation_choices: ['Has data (Positive)', 'No data (Negative)'],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+            {
+              ref: 'object.pack.TopicEntityTag.note',
+              label: 'Curator note',
+              value_type: 'string',
+              schema_kind: 'string',
+              array_depth: 0,
+              required: false,
+              nullable: true,
+              enum_values: [],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+          ],
+        },
+        node_custom: catalogResponse.projection_fields_by_node!.node_custom,
+      },
+    }
+    mocks.validate.mockResolvedValue(builtInCatalog)
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={null}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('radio', { name: 'Selected records and fields' }))
+    const dialog = await screen.findByRole('dialog')
+    const builtInSection = within(dialog).getByTestId('curation-layout-source-node_builtin')
+
+    expect(
+      within(builtInSection).getByText(
+        /Hide clean supporting reference rows in Hidden records/i,
+      ),
+    ).toBeInTheDocument()
+    const supportingCheckbox = within(builtInSection).getByRole('checkbox', {
+      name: /Hide clean supporting reference rows in Hidden records/i,
+    })
+    expect(supportingCheckbox).not.toBeChecked()
+    // Clean column table omits Format header
+    expect(within(builtInSection).queryByText('Format')).not.toBeInTheDocument()
+    // Plain-English hide rules header
+    expect(within(builtInSection).getByText('Hide rows when')).toBeInTheDocument()
+
+    await user.click(within(builtInSection).getByRole('button', { name: 'Add a rule' }))
+    const ruleBox = within(builtInSection).getByTestId('curation-hide-rule-node_builtin-0')
+    expect(within(ruleBox).getByText('Hide row if')).toBeInTheDocument()
+    expect(within(ruleBox).getByText('is:')).toBeInTheDocument()
+    await user.click(within(ruleBox).getByRole('checkbox', { name: 'No data (Negative)' }))
+    // Adding a rule automatically checks and locks supporting-row hiding for that step
+    expect(supportingCheckbox).toBeChecked()
+    expect(supportingCheckbox).toBeDisabled()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_builtin',
+            visible_fields: null,
+            hide_rules: [
+              {
+                field: 'object.pack.TopicEntityTag.negated',
+                values: ['No data (Negative)'],
+              },
+            ],
+          },
+        ],
+      })
+    })
+  })
+
+  it('never silently configures an untouched built-in supporting-row step, while allowing explicit opt-in', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const mixedCatalog = {
+      ...catalogResponse,
+      projection_fields_by_node: {
+        node_builtin: {
+          execution_receipt: null,
+          schema_fingerprint: 'sha256:disease',
+          curation_layout_supported: true,
+          curation_has_supporting_rows: true,
+          fields: [
+            {
+              ref: 'object.pack.DiseaseAnnotation.disease_annotation_object.curie',
+              label: 'Disease term',
+              value_type: 'string',
+              schema_kind: 'string',
+              array_depth: 0,
+              required: false,
+              nullable: false,
+              enum_values: [],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+          ],
+        },
+        node_custom: catalogResponse.projection_fields_by_node!.node_custom,
+      },
+    }
+    mocks.validate.mockResolvedValue(mixedCatalog)
+
+    // 1) Editing ONLY node_custom must NOT add untouched node_builtin to sources
+    const { unmount } = render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={null}
+        onChange={onChange}
+      />,
+    )
+    await user.click(screen.getByRole('radio', { name: 'Selected records and fields' }))
+    const dialog = await screen.findByRole('dialog')
+    const customSection = within(dialog).getByTestId('curation-layout-source-node_custom')
+    await user.click(within(customSection).getByRole('checkbox', { name: 'Show Widget Extractor: Source' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: [
+              'object.attribute.widget_names',
+              'object.attribute.associated_item',
+              'object.attribute.widget_type',
+              'object.attribute.copy_count',
+            ],
+            hide_rules: [],
+          },
+        ],
+      })
+    })
+    unmount()
+
+    // 2) Explicitly checking supporting-row hiding on node_builtin saves it with visible_fields: null
+    const onChangeOptIn = vi.fn()
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={null}
+        onChange={onChangeOptIn}
+      />,
+    )
+    await user.click(screen.getByRole('radio', { name: 'Selected records and fields' }))
+    const dialog2 = await screen.findByRole('dialog')
+    const builtInSection = within(dialog2).getByTestId('curation-layout-source-node_builtin')
+    await user.click(
+      within(builtInSection).getByRole('checkbox', {
+        name: /Hide clean supporting reference rows in Hidden records/i,
+      }),
+    )
+    await user.click(within(dialog2).getByRole('button', { name: 'Use this layout' }))
+    await waitFor(() => {
+      expect(onChangeOptIn).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_builtin',
+            visible_fields: null,
+            hide_rules: [],
+          },
+        ],
+      })
+    })
+  })
+
+  it('resets a single configured built-in step back to default while preserving sibling step layouts', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const mixedCatalog = {
+      ...catalogResponse,
+      projection_fields_by_node: {
+        node_builtin: {
+          execution_receipt: null,
+          schema_fingerprint: 'sha256:disease',
+          curation_layout_supported: true,
+          curation_has_supporting_rows: true,
+          fields: [
+            {
+              ref: 'object.pack.DiseaseAnnotation.disease_annotation_object.curie',
+              label: 'Disease term',
+              value_type: 'string',
+              schema_kind: 'string',
+              array_depth: 0,
+              required: false,
+              nullable: false,
+              enum_values: [],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+          ],
+        },
+        node_custom: catalogResponse.projection_fields_by_node!.node_custom,
+      },
+    }
+    mocks.validate.mockResolvedValue(mixedCatalog)
+
+    const savedMultiStep: FlowCurationLayout = {
+      sources: [
+        {
+          source_node_id: 'node_builtin',
+          visible_fields: ['object.pack.DiseaseAnnotation.disease_annotation_object.curie'],
+          hide_rules: [],
+        },
+        {
+          source_node_id: 'node_custom',
+          visible_fields: ['object.attribute.widget_names', 'object.attribute.associated_item', 'object.attribute.widget_type'],
+          hide_rules: [],
+        },
+      ],
+    }
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={savedMultiStep}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Choose fields and rows' }))
+    const dialog = await screen.findByRole('dialog')
+    const builtInSection = within(dialog).getByTestId('curation-layout-source-node_builtin')
+    await user.click(within(builtInSection).getByRole('button', { name: 'Reset to default' }))
+
+    await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: ['object.attribute.widget_names', 'object.attribute.associated_item', 'object.attribute.widget_type'],
+            hide_rules: [],
+          },
+        ],
+      })
+    })
+  })
 })

@@ -1220,15 +1220,20 @@ def _build_domain_envelope_submission_context(
         if row.revision == expected_revision and envelope_id not in envelope_snapshots:
             from src.lib.curation_workspace.workspace_layout import (
                 has_persisted_layout_hidden,
+                is_supporting_layout_hidden,
                 is_visible_candidate,
             )
 
+            # Exclude rule-hidden records from reference pull-in, while preserving
+            # clean hidden supporting reference rows so visible primary annotations
+            # retain their linked supporting references on submit.
             hidden_object_ids = {
                 str(item.object_id)
                 for item in candidates.values()
                 if item.envelope_id == envelope_id
                 and item.object_id is not None
                 and has_persisted_layout_hidden(item)
+                and not is_supporting_layout_hidden(item)
             }
             envelope_snapshots[envelope_id] = _domain_envelope_snapshot(
                 envelope_row=row,

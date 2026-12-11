@@ -14,12 +14,17 @@ from src.lib.flows.output_projection import (
 from src.lib.flows.profile_projection import profile_projection_fields
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
 from src.schemas.flows import FlowDefinition
-from src.lib.flows.export_fields import packaged_export_fields, profile_export_fields, source_catalog
+from src.lib.flows.export_fields import (
+    packaged_domain_pack,
+    packaged_export_fields,
+    profile_export_fields,
+    source_catalog,
+)
 from src.lib.flows.curation_layout import (
     CURATION_HANDOFF_AGENT_ID,
-    CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
     CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON,
     curation_layout_findings,
+    domain_pack_curation_layout_spec,
 )
 from src.lib.flows.selected_export import selection_errors
 
@@ -76,11 +81,17 @@ def profile_projection_findings(
                 # execution receipt. This profile catalog cannot declare them.
                 packaged = not nodes[source_id].data.agent_id.startswith("ca_") or packaged
                 if packaged:
+                    domain_pack = packaged_domain_pack(nodes[source_id].data.agent_id)
                     fields = packaged_export_fields(nodes[source_id].data.agent_id)
+                    spec = domain_pack_curation_layout_spec(domain_pack) if domain_pack is not None else None
+                    supported = bool(spec and spec.columns)
                     source_catalogs[source_id] = source_catalog(
                         fields,
-                        curation_layout_supported=False,
-                        curation_layout_unsupported_reason=CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
+                        curation_layout_supported=supported,
+                        curation_layout_unsupported_reason=(
+                            None if supported else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                        ),
+                        curation_has_supporting_rows=spec.has_supporting_rows if spec is not None else None,
                     )
                 continue
             receipt = AgentExecutionReceipt.model_validate(entry["execution_receipt"])
@@ -90,16 +101,18 @@ def profile_projection_findings(
                 packaged = True
             if receipt.output_contract.generic_profile_ref is None:
                 is_domain = receipt.output_contract.output_mode == "domain"
+                domain_pack = packaged_domain_pack(nodes[source_id].data.agent_id, entry) if is_domain else None
                 fields = packaged_export_fields(nodes[source_id].data.agent_id, entry) if packaged else []
+                spec = domain_pack_curation_layout_spec(domain_pack) if domain_pack is not None else None
+                supported = bool(spec and spec.columns)
                 source_catalogs[source_id] = source_catalog(
                     fields,
                     entry["execution_receipt"],
-                    curation_layout_supported=False,
+                    curation_layout_supported=supported,
                     curation_layout_unsupported_reason=(
-                        CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON
-                        if is_domain
-                        else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                        None if supported else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
                     ),
+                    curation_has_supporting_rows=spec.has_supporting_rows if spec is not None else None,
                 )
                 if fields:
                     entry["projection_catalog"] = source_catalogs[source_id]
@@ -264,30 +277,43 @@ def profile_projection_findings(
                         handoff_source_kinds[source_id] = "custom_profile_unavailable"
                 else:
                     is_domain = receipt.output_contract.output_mode == "domain"
-                    fields = packaged_export_fields(agent_id, entry) if is_domain else []
+                    domain_pack = packaged_domain_pack(agent_id, entry) if is_domain else None
+                    fields = packaged_export_fields(agent_id, entry) if domain_pack is not None else []
+                    spec = domain_pack_curation_layout_spec(domain_pack) if domain_pack is not None else None
+                    supported = bool(spec and spec.columns)
                     catalog = source_catalog(
                         fields,
                         entry["execution_receipt"],
-                        curation_layout_supported=False,
+                        curation_layout_supported=supported,
                         curation_layout_unsupported_reason=(
-                            CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON
-                            if is_domain
-                            else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                            None if supported else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
                         ),
+                        curation_has_supporting_rows=spec.has_supporting_rows if spec is not None else None,
                     )
+                    if fields:
+                        entry["projection_catalog"] = catalog
+                        entry["projection_fields"] = catalog["fields"]
                     handoff_catalogs[source_id] = catalog
                     handoff_source_kinds[source_id] = (
-                        "built_in" if is_domain else "unprofiled_generic"
+                        "built_in_domain" if supported else "unprofiled_generic"
                     )
             elif _is_system_extraction_agent(agent_id):
-                fields = packaged_export_fields(agent_id)
+                domain_pack = packaged_domain_pack(agent_id)
+                fields = packaged_export_fields(agent_id) if domain_pack is not None else []
+                spec = domain_pack_curation_layout_spec(domain_pack) if domain_pack is not None else None
+                supported = bool(spec and spec.columns)
                 catalog = source_catalog(
                     fields,
-                    curation_layout_supported=False,
-                    curation_layout_unsupported_reason=CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
+                    curation_layout_supported=supported,
+                    curation_layout_unsupported_reason=(
+                        None if supported else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                    ),
+                    curation_has_supporting_rows=spec.has_supporting_rows if spec is not None else None,
                 )
                 handoff_catalogs[source_id] = catalog
-                handoff_source_kinds[source_id] = "built_in"
+                handoff_source_kinds[source_id] = (
+                    "built_in_domain" if supported else "unprofiled_generic"
+                )
 
         if catalogs is not None:
             catalogs.update(handoff_catalogs)

@@ -504,7 +504,7 @@
         "name": "Evidence-preserving transition"
       },
       {
-        "description": "Applies saved column order and exact-match row hide rules for custom-profile extraction steps when creating review sessions.",
+        "description": "Applies saved column order, supporting-row hiding, and exact-match row hide rules for supported custom-profile and built-in domain extraction steps when creating review sessions.",
         "example_query": "Show selected fields in order and hide records with chosen field values in the Curation window",
         "example_result": "Displays the chosen columns after the Object column and places hidden records in a collapsed read-only list while keeping them pending",
         "name": "Configurable Curation window layout"
@@ -515,7 +515,7 @@
       "Requires upstream extraction or curation prep output; it does not discover new evidence on its own",
       "Does not replace curator review, approval, or final submission",
       "Runs as a flow or batch terminal step rather than a standalone chat specialist",
-      "Curation window layout customization applies to custom-profile extraction steps only; built-in extraction steps keep their full view",
+      "Curation window layout customization applies to custom-profile and built-in domain extraction steps (including custom domain clones); unprofiled free-form extractors keep their full view",
       "Row hide rules match exact values (ignoring capitalization and surrounding spaces), never match empty values, and never accept or reject records",
       "Custom instructions on this step do not change handoff or layout behavior"
     ],

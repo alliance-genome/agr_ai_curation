@@ -518,7 +518,7 @@ def _output_contract_records(
         records.append(CapabilityRecord(
             kind="output_contract", resource_id="curation_handoff_layout",
             name="Curation window layout",
-            description="Schema for Curation Handoff visible field order and exact-match row hide rules for earlier custom-profile extraction steps.",
+            description="Schema for Curation Handoff visible field order and exact-match row hide rules for earlier custom-profile and built-in domain extraction steps.",
             selectable=False,
             compatibility={"artifact_kind": "flow", "contract_kind": "curation_handoff_layout"},
             detail={
@@ -526,7 +526,7 @@ def _output_contract_records(
                 "json_schema": FlowCurationLayout.model_json_schema(),
                 "usage": (
                     "Set the Curation Handoff step's curation_layout with update_step (or null for all records and fields). "
-                    "Custom-profile extraction steps only; built-in steps keep their full view. "
+                    "Supported on custom-profile and built-in domain extraction steps (including custom clones with built-in schemas); unprofiled free-form steps keep their full view. "
                     "Inspect eligible fields, choices, and locks via get_current_flow_projection_plan(node_id, view='source_fields') and use each field's ref verbatim. "
                     "Hide rules match exact values only (case- and outer-whitespace-insensitive, no contains or regex)."
                 ),
