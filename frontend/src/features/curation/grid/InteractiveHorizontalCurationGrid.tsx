@@ -8,6 +8,7 @@ import { alpha } from '@mui/material/styles'
 
 import {
   getCurationAdapterEditorPack,
+  getCurationCvOptionPresenter,
   resolveCurationCvPickerScope,
 } from '@/features/curation/adapters'
 import {
@@ -424,6 +425,7 @@ export default function InteractiveHorizontalCurationGrid({
       pickerPaths,
       resolutionValues: cell?.resolution?.values ?? [],
       recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
+      optionPresenter: getCurationCvOptionPresenter(candidate?.adapter_key),
       scopeKey: scopeDescriptor?.key ?? null,
       scopeLabel: scopeDescriptor?.label ?? null,
     }
@@ -1239,6 +1241,7 @@ export default function InteractiveHorizontalCurationGrid({
           isSaving={cvPickerSaving}
           key={`${cvPickerTarget.candidateId}:${cvPickerTarget.fieldPath}:${cvPickerTarget.openedAt}`}
           objectId={cvPickerContext.objectId}
+          optionPresenter={cvPickerContext.optionPresenter}
           onClearSaveError={() => setCvPickerError(null)}
           onClose={() => {
             setCvPickerTarget(null)

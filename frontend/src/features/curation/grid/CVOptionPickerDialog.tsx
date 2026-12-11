@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Button, MenuItem, TextField } from '@mui/material'
 
+import type { CvOptionPresenter } from '@/features/curation/adapters'
 import { fetchCurationCVOptions } from '@/features/curation/services/curationWorkspaceService'
 import type {
   CurationCVOption,
@@ -16,119 +17,14 @@ import StaticOptionPickerDialog, {
   type PickerOptionItem,
 } from './StaticOptionPickerDialog'
 
-function trimmedString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
-}
-
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return []
-  }
-  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-}
-
-export function mapCvOptionToPickerItem(option: CurationCVOption): PickerOptionItem {
-  const details = option.details ?? {}
-  const displayName = trimmedString(details.display_name)
-  const abbreviation = trimmedString(details.abbreviation)
-  const termName = trimmedString(details.term_name)
-  const species = stringList(details.species)
-  const explicitDescription = trimmedString(details.description)
-
-  const useDisplayNameAsPrimary = Boolean(displayName && displayName !== option.label)
-  const label = useDisplayNameAsPrimary ? displayName! : option.label
-  const identifierText = useDisplayNameAsPrimary
-    ? option.label
-    : abbreviation && abbreviation !== label
-      ? abbreviation
-      : null
-
-  let description: string | null = explicitDescription
-  if (!description && species.length > 0) {
-    description = species.length <= 2
-      ? species.join(', ')
-      : `${species.slice(0, 2).join(', ')} +${species.length - 2}`
-  }
-
-  const searchParts = [
-    option.label,
-    displayName,
-    abbreviation,
-    termName,
-    ...species,
-  ].filter((part): part is string => Boolean(part))
-
+export function defaultMapCvOptionToPickerItem(option: CurationCVOption): PickerOptionItem {
   return {
     value: option.candidate_key,
-    label,
-    identifierText,
-    description,
-    searchText: searchParts.join(' '),
+    label: option.label,
+    identifierText: null,
+    description: null,
+    searchText: option.label,
   }
-}
-
-/**
- * Match the currently stored canonical identity against fetched CV options.
- * When a canonical `id` is stored, never fall through to name/label matching
- * if that ID is retired or absent from the current vocabulary.
- */
-export function matchCurrentCvCandidateKey(
-  resolvedValue: DomainEnvelopeReviewResolvedValue | null,
-  options: readonly CurationCVOption[],
-): string | null {
-  if (!resolvedValue || resolvedValue.resolution_state !== 'resolved' || options.length === 0) {
-    return null
-  }
-  const stored = resolvedValue.stored_identity ?? {}
-  const storedId = stored.id
-  if (storedId !== null && storedId !== undefined && String(storedId).trim().length > 0) {
-    const byId = options.find((opt) => {
-      const detailId = opt.details?.internal_id
-      return detailId !== null && detailId !== undefined && String(detailId) === String(storedId)
-    })
-    return byId ? byId.candidate_key : null
-  }
-
-  const storedAbbreviation = trimmedString(stored.abbreviation)
-  if (storedAbbreviation) {
-    const byAbbrev = options.find((opt) => (
-      trimmedString(opt.details?.abbreviation) === storedAbbreviation
-      || opt.label === storedAbbreviation
-    ))
-    return byAbbrev ? byAbbrev.candidate_key : null
-  }
-
-  const storedName = trimmedString(stored.name)
-  if (storedName) {
-    const byName = options.find((opt) => (
-      trimmedString(opt.details?.term_name) === storedName
-      || opt.label === storedName
-    ))
-    return byName ? byName.candidate_key : null
-  }
-
-  const fallbackLabel = trimmedString(resolvedValue.primary_label) ?? trimmedString(resolvedValue.display_text)
-  if (fallbackLabel) {
-    const byLabel = options.find((opt) => opt.label === fallbackLabel)
-    return byLabel ? byLabel.candidate_key : null
-  }
-
-  return null
-}
-
-export function deriveVocabularySubtitle(options: readonly CurationCVOption[]): string | null {
-  const vocabularies = new Set<string>()
-  for (const option of options) {
-    const vocab = trimmedString(option.details?.vocabulary)
-    if (vocab) {
-      vocabularies.add(vocab)
-    }
-  }
-  if (vocabularies.size !== 1) {
-    return null
-  }
-  const [vocabulary] = [...vocabularies]
-  return `Allowed values · ${vocabulary}`
 }
 
 export interface CVOptionPickerDialogProps {
@@ -142,6 +38,8 @@ export interface CVOptionPickerDialogProps {
   pickerPaths: readonly string[]
   initialPickerPath?: string | null
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
+  /** Adapter-supplied CV option presenter; falls back to label-only rendering when omitted. */
+  optionPresenter?: CvOptionPresenter | null
   /** Adapter-supplied scope key; changes force a fresh CV option lookup. */
   scopeKey?: string | null
   /** Adapter-supplied plain-English scope subtitle shown above the allowed-values list. */
@@ -171,6 +69,7 @@ export default function CVOptionPickerDialog({
   pickerPaths,
   initialPickerPath = null,
   resolutionValues,
+  optionPresenter = null,
   scopeKey = null,
   scopeLabel = null,
   recordLabel = null,
@@ -188,6 +87,7 @@ export default function CVOptionPickerDialog({
 
   const [selectedPickerPath, setSelectedPickerPath] = useState(resolvedInitialPath)
   const [rawOptions, setRawOptions] = useState<CurationCVOption[]>([])
+  const [serverCurrentCandidateKey, setServerCurrentCandidateKey] = useState<string | null>(null)
   const [loadedRevision, setLoadedRevision] = useState<number | null>(null)
   const [loading, setLoading] = useState(() => Boolean(open && resolvedInitialPath))
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -216,6 +116,7 @@ export default function CVOptionPickerDialog({
     setLoadError(null)
     setRevisionRefreshError(null)
     setRawOptions([])
+    setServerCurrentCandidateKey(null)
     setLoadedRevision(null)
     setConfirmingRemovalKey(null)
     mismatchNotifiedRevisionRef.current = null
@@ -233,7 +134,12 @@ export default function CVOptionPickerDialog({
         if (cancelled) {
           return
         }
+        const matchedCurrentKey = response.current_candidate_key
+          && response.options.some((opt) => opt.candidate_key === response.current_candidate_key)
+          ? response.current_candidate_key
+          : null
         setRawOptions(response.options)
+        setServerCurrentCandidateKey(matchedCurrentKey)
         setLoadedRevision(response.envelope_revision)
         setLoading(false)
       })
@@ -287,8 +193,12 @@ export default function CVOptionPickerDialog({
   }, [loadedRevision, needsWorkspaceRefresh])
 
   const pickerItems = useMemo(
-    () => rawOptions.map(mapCvOptionToPickerItem),
-    [rawOptions],
+    () => rawOptions.map((option) => (
+      optionPresenter
+        ? optionPresenter.presentOption(option)
+        : defaultMapCvOptionToPickerItem(option)
+    )),
+    [optionPresenter, rawOptions],
   )
 
   const activeResolvedValue = useMemo(
@@ -302,18 +212,13 @@ export default function CVOptionPickerDialog({
   )
   const confirmingRemoval = confirmingRemovalKey === removalBindingKey
 
-  const currentCandidateKey = useMemo(
-    () => matchCurrentCvCandidateKey(activeResolvedValue, rawOptions),
-    [activeResolvedValue, rawOptions],
-  )
-
   const scopeSubtitle = useMemo(
     () => (
       loading || loadError
         ? null
-        : scopeLabel ?? deriveVocabularySubtitle(rawOptions)
+        : scopeLabel ?? optionPresenter?.deriveVocabularySubtitle?.(rawOptions) ?? null
     ),
-    [loadError, loading, rawOptions, scopeLabel],
+    [loadError, loading, optionPresenter, rawOptions, scopeLabel],
   )
 
   const targetSelector = pickerPaths.length > 1 ? (
@@ -374,7 +279,7 @@ export default function CVOptionPickerDialog({
           ? 'This record changed on the server. Waiting for the latest row state before saving.'
           : null
       }
-      currentValue={currentCandidateKey}
+      currentValue={serverCurrentCandidateKey}
       disableSave={revisionMismatch || loadedRevision === null}
       extraFooterAction={removableAction}
       fieldKey={`${objectId}:${selectedPickerPath}:${envelopeRevision}:${loadedRevision ?? 'pending'}:${scopeKey ?? ''}:${retryNonce}`}

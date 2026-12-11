@@ -1097,6 +1097,7 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     args = (db_session, session.id, "env-1", "gene-1", "gene.symbol")
     options = cv.get_cv_options(*args)
     assert options.envelope_revision == 1
+    assert options.current_candidate_key is None
     assert cv.get_cv_options(*args) == options
     assert calls == [{"list": "symbols"}]
     key = options.options[0].candidate_key
@@ -1126,6 +1127,16 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     assert response.envelope_revision == 2
     assert response.value == {"symbol": "abc-2", "catalogue_id": 42}
     assert response.candidates[0].draft.fields[0].value == "abc-2"
+    refreshed_options = cv.get_cv_options(*args)
+    assert refreshed_options.envelope_revision == 2
+    assert refreshed_options.current_candidate_key == key
+    # A retired/mismatched canonical ID never falls back to matching by label.
+    rows[0]["internal_id"] = 999
+    monkeypatch.setattr(cv, "_cache", {})
+    retired_options = cv.get_cv_options(*args)
+    assert retired_options.current_candidate_key is None
+    rows[0]["internal_id"] = 42
+    monkeypatch.setattr(cv, "_cache", {})
     stored = db_session.get(DomainEnvelopeModel, "env-1").envelope_json
     obj = stored["extracted_objects"][0]
     assert obj["payload"]["experiment"]["entity_assayed"]["symbol"] == "abc-2"
@@ -1139,7 +1150,7 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     with pytest.raises(HTTPException) as error:
         module.patch_envelope_field(db_session, session.id, request, actor)
     assert error.value.status_code == 409
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_static_picker_cache_expires_per_scope_and_never_masks_read_errors(monkeypatch):

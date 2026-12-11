@@ -2,16 +2,19 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { resolveCurationCvPickerScope } from '@/features/curation/adapters'
+import {
+  deriveCatalogueVocabularySubtitle,
+  getCurationCvOptionPresenter,
+  presentCatalogueCvOption,
+  resolveCurationCvPickerScope,
+} from '@/features/curation/adapters'
 import type {
   CurationCandidate,
   CurationCVOptionsResponse,
   DomainEnvelopeReviewResolvedValue,
 } from '@/features/curation/types'
 import CVOptionPickerDialog, {
-  deriveVocabularySubtitle,
-  mapCvOptionToPickerItem,
-  matchCurrentCvCandidateKey,
+  defaultMapCvOptionToPickerItem,
 } from './CVOptionPickerDialog'
 
 const serviceMocks = vi.hoisted(() => ({
@@ -52,6 +55,7 @@ function resolvedValue(overrides: Partial<DomainEnvelopeReviewResolvedValue> = {
 
 const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
   envelope_revision: 4,
+  current_candidate_key: 'sha256-gene-implicated',
   options: [
     {
       candidate_key: 'sha256-gene-implicated',
@@ -68,6 +72,7 @@ const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
 
 const ALLELE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
   envelope_revision: 5,
+  current_candidate_key: 'sha256-allele-model',
   options: [
     {
       candidate_key: 'sha256-allele-model',
@@ -102,17 +107,32 @@ describe('CVOptionPickerDialog', () => {
     serviceMocks.fetchCurationCVOptions.mockReset()
   })
 
-  it('maps options cleanly, resolves adapter scopes, and never substitutes a retired canonical ID by name', () => {
-    const providerItem = mapCvOptionToPickerItem({
+  it('keeps core option mapping project-agnostic while adapter presenters format catalogue details and scopes', () => {
+    const rawProviderOption = {
       candidate_key: 'opaque-key-1',
       label: 'ORG_A',
       details: {
         abbreviation: 'ORG_A',
         display_name: 'Model Organism Database A',
         species: ['Species alpha (NCBITaxon:1)', 'Species beta (NCBITaxon:2)', 'Species gamma (NCBITaxon:3)'],
+        custom_internal: 999,
       },
+    }
+
+    // Core fallback uses only option.label and never inspects provider-specific details
+    expect(defaultMapCvOptionToPickerItem(rawProviderOption)).toEqual({
+      value: 'opaque-key-1',
+      label: 'ORG_A',
+      identifierText: null,
+      description: null,
+      searchText: 'ORG_A',
     })
 
+    const presenter = getCurationCvOptionPresenter('disease')
+    expect(presenter).not.toBeNull()
+    expect(getCurationCvOptionPresenter('unknown-third-party-adapter')).toBeNull()
+
+    const providerItem = presentCatalogueCvOption(rawProviderOption)
     expect(providerItem).toEqual({
       value: 'opaque-key-1',
       label: 'Model Organism Database A',
@@ -133,23 +153,46 @@ describe('CVOptionPickerDialog', () => {
       key: 'disease_relation:agm',
       label: 'Allowed relations for AGM rows',
     })
-    expect(deriveVocabularySubtitle(GENE_RELATIONS_RESPONSE.options)).toBe(
+    expect(deriveCatalogueVocabularySubtitle(GENE_RELATIONS_RESPONSE.options)).toBe(
       'Allowed values · Disease Relation',
     )
+  })
 
-    expect(
-      matchCurrentCvCandidateKey(resolvedValue(), GENE_RELATIONS_RESPONSE.options),
-    ).toBe('sha256-gene-implicated')
-    // Retired canonical ID (id: 999) sharing the same name must stay unselected (null)
-    expect(
-      matchCurrentCvCandidateKey(
-        resolvedValue({ stored_identity: { name: 'is_implicated_in', vocabulary: 'Disease Relation', id: 999 } }),
-        GENE_RELATIONS_RESPONSE.options,
-      ),
-    ).toBeNull()
-    expect(
-      matchCurrentCvCandidateKey(resolvedValue({ resolution_state: 'unresolved' }), GENE_RELATIONS_RESPONSE.options),
-    ).toBeNull()
+  it('leaves radios unselected when server current_candidate_key is null or absent from options', async () => {
+    serviceMocks.fetchCurationCVOptions.mockResolvedValue({
+      envelope_revision: 4,
+      current_candidate_key: null,
+      options: GENE_RELATIONS_RESPONSE.options,
+    })
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onSave={vi.fn().mockResolvedValue(true)}
+        open
+        optionPresenter={getCurationCvOptionPresenter('disease')}
+        pickerPaths={['disease_relation']}
+        resolutionValues={[resolvedValue()]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /is_implicated_in/i })).toBeInTheDocument()
+    })
+    expect(screen.getByRole('radio', { name: /is_implicated_in/i })).not.toBeChecked()
+    expect(screen.getByRole('radio', { name: /is_marker_via_orthology/i })).not.toBeChecked()
+    expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent(
+      'Allowed values · Disease Relation',
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
   })
 
   it('loads scoped CV options, keeps candidate keys out of DOM attributes, and submits candidate_key with loaded revision', async () => {
@@ -323,6 +366,7 @@ describe('CVOptionPickerDialog', () => {
 
     serviceMocks.fetchCurationCVOptions.mockResolvedValue({
       envelope_revision: 4,
+      current_candidate_key: 'k-alpha',
       options: [
         { candidate_key: 'k-alpha', label: 'Alpha', details: { term_name: 'Alpha', vocabulary: 'Disease Qualifier' } },
         { candidate_key: 'k-beta', label: 'Beta', details: { term_name: 'Beta', vocabulary: 'Disease Qualifier' } },

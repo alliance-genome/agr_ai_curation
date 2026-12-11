@@ -22,7 +22,10 @@ from src.lib.curation_workspace.session_queries import (
 from src.lib.curation_workspace.workspace_layout import require_visible_candidate_for_curator_write
 from src.lib.domain_envelopes.patches import _bare_path, _resolvable_target, curator_override_allowed
 from src.lib.domain_packs.input_selectors import _value_at_path, binding_literal_inputs
-from src.lib.domain_packs.resolvable_values import ResolvableSpec, declared_resolvable_fields, is_curator_override
+from src.lib.domain_packs.resolvable_values import (
+    RESOLVED, ResolvableSpec, declared_resolvable_fields, effective_resolution,
+    is_curator_override, value_covered_by_validator,
+)
 from src.lib.domain_packs.validation_registry import (
     DomainPackValidationRegistry, ValidationBindingState, ValidatorBindingMatch,
 )
@@ -179,6 +182,48 @@ def resolve_selection(target: PickerTarget, candidate_key: str) -> dict[str, Any
     }
 
 
+def _identity_values_equal(stored: Any, candidate: Any) -> bool:
+    if isinstance(stored, bool) or isinstance(candidate, bool):
+        return type(stored) is type(candidate) and stored == candidate
+    if isinstance(stored, str) and isinstance(candidate, str):
+        return stored.strip() == candidate.strip()
+    if isinstance(stored, (int, str)) and isinstance(candidate, (int, str)):
+        return str(stored).strip() == str(candidate).strip()
+    return stored == candidate
+
+
+def _matching_candidate_key(
+    target: PickerTarget,
+    obj: CuratableObjectEnvelope,
+    resolved_options: list[tuple[CurationCVOption, dict[str, Any]]],
+) -> str | None:
+    current_value, _ = _value_at_path(obj.payload, target.value_path)
+    if not isinstance(current_value, Mapping):
+        return None
+    resolution_state, _ = effective_resolution(
+        current_value,
+        identity_keys=target.spec.identity_keys,
+        covered_by_validator=value_covered_by_validator(obj.metadata, target.value_path, target.spec),
+    )
+    if resolution_state != RESOLVED:
+        return None
+    primary_keys = tuple(key for key in (target.spec.id_key, target.spec.label_key) if key)
+    populated = {
+        key: current_value.get(key)
+        for key in target.spec.identity_keys
+        if current_value.get(key) is not None
+        and (not isinstance(current_value.get(key), str) or current_value.get(key).strip() != "")
+    }
+    if not any(key in populated for key in primary_keys):
+        return None
+    matches = [
+        option.candidate_key
+        for option, identity in resolved_options
+        if all(_identity_values_equal(value, identity.get(key)) for key, value in populated.items())
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def get_cv_options(
     db: Session, session_id: UUID, envelope_id: str, object_id: str, field_path: str,
 ) -> CurationCVOptionsResponse:
@@ -202,4 +247,9 @@ def get_cv_options(
     if pack is None:
         raise HTTPException(422, "Domain pack unavailable for vocabulary lookup")
     target = require_picker(DomainPackValidationRegistry.from_domain_pack(pack), envelope, obj, field_path)
-    return CurationCVOptionsResponse(envelope_revision=row.revision, options=[option for option, _ in options(target)])
+    resolved_options = list(options(target))
+    return CurationCVOptionsResponse(
+        envelope_revision=row.revision,
+        current_candidate_key=_matching_candidate_key(target, obj, resolved_options),
+        options=[option for option, _ in resolved_options],
+    )
