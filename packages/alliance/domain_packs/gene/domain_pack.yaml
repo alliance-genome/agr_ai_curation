@@ -323,6 +323,7 @@ object_definitions:
         display_name: Taxon
         description: NCBI Taxon CURIE written by the gene validator for the resolved gene; empty while the gene is unresolved.
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           validatable: true
           validator_binding_id: alliance_gene_reference_lookup
           validation_result_field: taxon

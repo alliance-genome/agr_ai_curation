@@ -56,10 +56,10 @@ from src.schemas.domain_envelope import (
     ObjectRef,
     SchemaRef,
 )
-from src.schemas.models.base import EvidenceRecord
 from src.schemas.evidence_workspace import normalize_workspace_records
 
 from .._resolvable_payloads import (
+    GENE_IDENTITY_KEYS,
     ONTOLOGY_TERM_IDENTITY_KEYS,
     VOCABULARY_TERM_IDENTITY_KEYS,
     condition_relations_payload,
@@ -114,8 +114,6 @@ _REFERENCE_PENDING_STATE = "pending_reference_resolution"
 # Validated identity keys per value; everything the extractor proposed stays under proposed_<key>.
 DISEASE_SUBJECT_IDENTITY_KEYS = ("subject_identifier", "subject_label")
 DATA_PROVIDER_IDENTITY_KEYS = ("abbreviation",)
-EVIDENCE_CODE_IDENTITY_KEYS = ("curie",)
-WITH_GENE_IDENTITY_KEYS = ("primary_external_id",)
 _REFERENCE_BLOCKED_REASON = (
     "No durable Alliance reference identity (AGRKB/PMID/DOI) is available at chat-extraction time; "
     "single_reference resolution is deferred (see disease-approach.md open questions)."
@@ -673,7 +671,7 @@ def materialize_disease_builder_state(
         disease_relation = _optional_vocabulary_value(staged_fields, "disease_relation_name")
         evidence_code_curies = staged_item_list(
             staged_fields.get("evidence_code_curies"),
-            identity_keys=EVIDENCE_CODE_IDENTITY_KEYS,
+            identity_keys=ONTOLOGY_TERM_IDENTITY_KEYS,
             proposal_keys={"curie": "curie"},
         )
         genetic_sex = _optional_vocabulary_value(staged_fields, "genetic_sex_name")
@@ -683,7 +681,7 @@ def materialize_disease_builder_state(
         )
         with_gene_identifiers = staged_item_list(
             staged_fields.get("with_gene_identifiers"),
-            identity_keys=WITH_GENE_IDENTITY_KEYS,
+            identity_keys=GENE_IDENTITY_KEYS,
             proposal_keys={"gene_id": "primary_external_id"},
         )
         condition_relations = condition_relations_payload(staged_fields.get("condition_relations"))

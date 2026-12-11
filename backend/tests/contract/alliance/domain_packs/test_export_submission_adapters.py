@@ -443,7 +443,10 @@ def test_disease_export_carries_curator_overridden_values():
         "breast carcinoma", identity_keys=("curie", "name"), outcome="not_found",
         proposed_curie="DOID:0000001",
     )
-    candidate["payload"]["evidence_code_curies"] = [unresolved_value("IDA", identity_keys=("curie",))]
+    candidate["payload"]["evidence_code_curies"] = [unresolved_value("IDA", identity_keys=("curie", "name"))]
+    candidate["payload"]["with_gene_identifiers"] = [
+        unresolved_value("TP53", identity_keys=("primary_external_id", "gene_symbol", "taxon")),
+    ]
 
     candidate = _override_identity(
         candidate, "disease_annotation_subject.subject_identifier",
@@ -452,7 +455,14 @@ def test_disease_export_carries_curator_overridden_values():
     candidate = _override_identity(
         candidate, "disease_annotation_object.curie", {"curie": "DOID:1612", "name": "breast cancer"},
     )
-    candidate = _override_identity(candidate, "evidence_code_curies[0].curie", {"curie": "ECO:0000314"})
+    candidate = _override_identity(
+        candidate, "evidence_code_curies[0].curie",
+        {"curie": "ECO:0000314", "name": "direct assay evidence used in manual assertion"},
+    )
+    candidate = _override_identity(
+        candidate, "with_gene_identifiers[0].primary_external_id",
+        {"primary_external_id": "HGNC:11998", "gene_symbol": "TP53", "taxon": "NCBITaxon:9606"},
+    )
 
     payload = build_disease_annotation_export_payload(domain_envelope_candidates=[candidate])
 
@@ -463,6 +473,7 @@ def test_disease_export_carries_curator_overridden_values():
     }
     assert linkml["disease_annotation_object"] == {"curie": "DOID:1612", "name": "breast cancer"}
     assert linkml["evidence_codes"] == [{"curie": "ECO:0000314"}]
+    assert linkml["with_or_from"] == [{"gene": {"primary_external_id": "HGNC:11998"}}]
     assert "DOID:0000001" not in str(payload) and "breast carcinoma" not in str(linkml)
 
 
@@ -561,7 +572,7 @@ def test_disease_export_blocks_every_unresolved_value_and_never_exports_paper_wo
         proposed_curie="DOID:0050730",
     )
     candidate["payload"]["evidence_code_curies"].append(
-        unresolved_value("IMP", identity_keys=("curie",))
+        unresolved_value("IMP", identity_keys=("curie", "name"))
     )
 
     payload = build_disease_annotation_export_payload(

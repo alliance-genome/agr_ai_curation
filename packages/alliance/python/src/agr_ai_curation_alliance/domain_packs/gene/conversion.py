@@ -27,6 +27,7 @@ from src.schemas.domain_envelope import (
 )
 from src.schemas.evidence_workspace import normalize_workspace_records
 
+from .._resolvable_payloads import GENE_IDENTITY_KEYS
 from ..schema_refs import (
     ALLIANCE_LINKML_COMMIT,
     ALLIANCE_LINKML_PROVIDER_KEY,
@@ -48,11 +49,6 @@ from .export import GENE_VALIDATED_REFERENCE_EXPORT_TARGET_KEY
 
 
 _GENE_SOURCE_FILE = "model/schema/gene.yaml"
-
-# The validated gene identity keys of a gene_mention_evidence object. The object itself is
-# the resolvable value (ALL-1283): ``mention`` is the paper wording, and only the gene validator
-# fills these keys and marks it resolved.
-GENE_IDENTITY_KEYS = ("primary_external_id", "gene_symbol", "taxon")
 
 # Scalar gene-identity hint fields the builder stages for the validator handoff. These are
 # evidence-backed PROPOSALS; the active gene validator binding owns final primary_external_id /

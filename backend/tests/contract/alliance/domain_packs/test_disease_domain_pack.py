@@ -16,6 +16,7 @@ from tests.validation_history_unit_support import isolated_validation_history as
 from src.lib.domain_packs.loader import load_domain_fixture_pack
 from src.lib.domain_packs.input_selectors import build_domain_validation_request
 from src.lib.domain_packs.materialization import (
+    DomainPackMetadataReviewRowMaterializer,
     ValidatorResultMaterializationInput,
     materialize_validator_results_into_envelope,
     project_validation_summary_projections,
@@ -326,6 +327,7 @@ def test_disease_pack_declares_pending_assertion_metadata_and_validator_states()
     ]
     assert evidence_code_binding["expected_result_fields"] == {
         "curie": "evidence_code_curies.curie",
+        "label": "evidence_code_curies.name",
     }
 
 
@@ -660,7 +662,7 @@ def test_disease_evidence_code_lookup_validates_every_staged_element():
     pack = _disease_pack()
     registry = DomainPackValidationRegistry.from_domain_pack(pack)
     evidence = ["IMP", "genetic interaction", "ECO:0000501"]
-    staged = _staged_list(evidence, ("curie",))
+    staged = _staged_list(evidence, ("curie", "name"))
     staged[2]["proposed_curie"] = "ECO:0000501"  # the paper printed this one's ID
     envelope = DomainEnvelope(
         envelope_id="disease-multivalued-env",
@@ -985,7 +987,7 @@ def test_disease_with_gene_validation_validates_every_staged_element():
     pack = _disease_pack()
     registry = DomainPackValidationRegistry.from_domain_pack(pack)
     gene_wordings = ["Appl", "Psn", "FBgn0000003"]
-    staged = _staged_list(gene_wordings, ("primary_external_id",))
+    staged = _staged_list(gene_wordings, ("primary_external_id", "gene_symbol", "taxon"))
     staged[2]["proposed_primary_external_id"] = "FB:FBgn0000003"  # the paper printed this ID
     envelope = DomainEnvelope(
         envelope_id="disease-with-gene-multivalued-env",
@@ -1117,7 +1119,7 @@ def test_evidence_code_multivalued_field_groups_into_one_batch():
 
     pack = _disease_pack()
     evidence_code_curies = ["ECO:0000315", "ECO:0000316"]
-    staged = _staged_list(["IMP", "IGI"], ("curie",))
+    staged = _staged_list(["IMP", "IGI"], ("curie", "name"))
     for value, curie in zip(staged, evidence_code_curies):
         value["proposed_curie"] = curie  # the paper printed each ECO ID
     envelope = DomainEnvelope(
@@ -1155,7 +1157,10 @@ def test_evidence_code_multivalued_field_groups_into_one_batch():
         return [
             _disease_result_payload(
                 job.request,
-                resolved_values={"curie": job.request.selected_inputs["curie"]},
+                resolved_values={
+                    "curie": job.request.selected_inputs["curie"],
+                    "label": job.request.selected_inputs["label"],
+                },
             )
             for job in jobs
         ]
@@ -1507,6 +1512,14 @@ def test_unresolved_disease_term_records_why_and_never_gains_an_identity():
     assert term["validator_explanation"] == "Fixture explanation."
 
 
+def _review_list(envelope, payload, field_path):
+    obj = envelope.extracted_objects[0].model_copy(update={"payload": payload})
+    [row] = DomainPackMetadataReviewRowMaterializer(_disease_pack().metadata).materialize(
+        envelope.model_copy(update={"extracted_objects": [obj]}), envelope_revision=2,
+    )
+    return next(field for field in row.metadata["workspace_fields"] if field["field_path"] == field_path)
+
+
 def test_each_evidence_code_records_its_own_validator_result():
     envelope = DomainEnvelope(
         envelope_id="disease-eco-writeback-env",
@@ -1515,7 +1528,7 @@ def test_each_evidence_code_records_its_own_validator_result():
             CuratableObjectEnvelope(
                 object_type="GeneDiseaseAnnotation",
                 pending_ref_id="gene-disease-1",
-                payload={"evidence_code_curies": _staged_list(["mutant phenotype", "IGI"], ("curie",))},
+                payload={"evidence_code_curies": _staged_list(["mutant phenotype", "IGI"], ("curie", "name"))},
             )
         ],
     )
@@ -1523,7 +1536,8 @@ def test_each_evidence_code_records_its_own_validator_result():
     def decide(request):
         if request.selected_inputs["label"] == "mutant phenotype":
             return _validator_result(
-                request, status="resolved", resolved_values={"curie": "ECO:0000315"}, outcome="success"
+                request, status="resolved", outcome="success",
+                resolved_values={"curie": "ECO:0000315", "label": "mutant phenotype evidence used in manual assertion"},
             )
         return _validator_result(request, status="unresolved", resolved_values={}, outcome="not_found")
 
@@ -1541,6 +1555,42 @@ def test_each_evidence_code_records_its_own_validator_result():
         "not_found",
     )
     assert unresolved["mention"] == "IGI"
+    assert resolved["name"] == "mutant phenotype evidence used in manual assertion"
+    assert unresolved["name"] is None
+    field = _review_list(envelope, payload, "evidence_code_curies")
+    first, second = field["resolution"]["values"]
+    assert first["primary_label"] == resolved["name"]
+    assert first["identifier_text"] == resolved["curie"]
+    assert second["primary_label"] is None
+    assert field["primary_label"] is None
+    assert field["resolution"]["display_text"] == f"{resolved['name']} (ECO:0000315) | UNRESOLVED"
+
+
+def test_with_gene_writes_back_symbol_and_taxon_per_element():
+    envelope = _term_envelope()
+    envelope.extracted_objects[0].payload["with_gene_identifiers"] = _staged_list(
+        ["Lrrk2", "TP53"], ("primary_external_id", "gene_symbol", "taxon"),
+    )
+
+    def decide(request):
+        symbol = request.selected_inputs["mention"]
+        identifier, taxon = {
+            "Lrrk2": ("MGI:1913975", "NCBITaxon:10090"),
+            "TP53": ("HGNC:11998", "NCBITaxon:9606"),
+        }[symbol]
+        return _validator_result(
+            request, status="resolved", outcome="success",
+            resolved_values={"primary_external_id": identifier, "symbol": symbol, "taxon": taxon},
+        )
+
+    payload = _materialize(envelope, "disease_with_gene_validation", decide)
+    assert [(item["gene_symbol"], item["taxon"]) for item in payload["with_gene_identifiers"]] == [
+        ("Lrrk2", "NCBITaxon:10090"), ("TP53", "NCBITaxon:9606"),
+    ]
+    field = _review_list(envelope, payload, "with_gene_identifiers")
+    assert [(item["primary_label"], item["identifier_text"]) for item in field["resolution"]["values"]] == [
+        ("Lrrk2 (Mus musculus)", "MGI:1913975"), ("TP53 (Homo sapiens)", "HGNC:11998"),
+    ]
 
 
 def test_each_condition_component_records_its_own_composite_decision():
@@ -1685,7 +1735,7 @@ def _annotation_payload_from_builder() -> dict[str, Any]:
         "mention": "Alzheimer's disease",
         "disease_annotation_object": unresolved_value("Alzheimer's disease", identity_keys=("curie", "name")),
         "data_provider": unresolved_value("FB", identity_keys=("abbreviation",)),
-        "evidence_code_curies": _staged_list(["ECO:0000315"], ("curie",)),
+        "evidence_code_curies": _staged_list(["ECO:0000315"], ("curie", "name")),
     }
 
 
@@ -1878,7 +1928,7 @@ def _override_envelope() -> DomainEnvelope:
     payload = {
         **_two_condition_payload(),
         "disease_relation": unresolved_value("implicated in", identity_keys=("name",)),
-        "evidence_code_curies": _staged_list(["ECO:0000315", "IMP"], ("curie",)),
+        "evidence_code_curies": _staged_list(["ECO:0000315", "IMP"], ("curie", "name")),
         "annotation_type": unresolved_value("manually_curated", identity_keys=("name",)),
     }
     return DomainEnvelope(
@@ -1947,7 +1997,11 @@ def _resolved_gene_subject_envelope() -> DomainEnvelope:
         {"name": "is_implicated_in", "vocabulary": "Disease Relation", "id": "4011"},
         "disease_relation",
     ),
-    ("evidence_code_curies[1].curie", {"curie": "ECO:0000315"}, "evidence_code_curies[1]"),
+    (
+        "evidence_code_curies[1].curie",
+        {"curie": "ECO:0000315", "name": "mutant phenotype evidence used in manual assertion"},
+        "evidence_code_curies[1]",
+    ),
     (
         "condition_relations[0].conditions[1].condition_class.curie",
         {"curie": "ZECO:0000160", "name": "temperature exposure"},
@@ -2162,7 +2216,7 @@ def test_a_curator_removes_the_lone_disease_evidence_code():
 )
 
     envelope = _override_envelope()
-    envelope.extracted_objects[0].payload["evidence_code_curies"] = _staged_list(["IMP"], ("curie",))
+    envelope.extracted_objects[0].payload["evidence_code_curies"] = _staged_list(["IMP"], ("curie", "name"))
     [element] = envelope.extracted_objects[0].payload["evidence_code_curies"]
     envelope.extracted_objects[0].metadata["validation_history"] = {"fields": {}, "elements": {"evidence_code_curies": ["evidence-1"]}}
 

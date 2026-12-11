@@ -161,6 +161,7 @@ fixtures:
           validator_explanation: Not validated yet.
         evidence_code_curies:
         - curie: null
+          name: null
           mention: IMP
           resolution_state: unresolved
           lookup_outcome: not_validated
@@ -180,6 +181,8 @@ fixtures:
         with_gene_identifiers:
         - proposed_primary_external_id: FB:FBgn0000108
           primary_external_id: null
+          gene_symbol: null
+          taxon: null
           mention: FB:FBgn0000108
           resolution_state: unresolved
           lookup_outcome: not_validated

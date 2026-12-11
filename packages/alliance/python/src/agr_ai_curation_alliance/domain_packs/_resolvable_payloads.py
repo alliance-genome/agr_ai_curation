@@ -33,6 +33,7 @@ from ._export_utils import MISSING, adapter_blocker, list_value, payload_value
 # Identity keys by value kind. A controlled-vocabulary selection is named by its
 # term name; vocabulary/id are the validator's snapshot written alongside it.
 VOCABULARY_TERM_IDENTITY_KEYS = ("name",)
+GENE_IDENTITY_KEYS = ("primary_external_id", "gene_symbol", "taxon")
 ONTOLOGY_TERM_IDENTITY_KEYS = ("curie", "name")
 CONDITION_TERM_IDENTITY_KEYS = ("curie", "name")
 
@@ -319,6 +320,7 @@ __all__ = [
     "CONDITION_TERM_COMPONENTS",
     "CONDITION_TERM_IDENTITY_KEYS",
     "CONDITION_TEXT_FIELDS",
+    "GENE_IDENTITY_KEYS",
     "ONTOLOGY_TERM_IDENTITY_KEYS",
     "PROPOSED_KEY_PREFIX",
     "VOCABULARY_TERM_IDENTITY_KEYS",

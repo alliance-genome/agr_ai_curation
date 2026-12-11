@@ -1134,7 +1134,14 @@ class DomainEnvelopeReviewCuratorOverride(CurationWorkspaceBaseModel):
     at: str = Field(description="When the override was made (ISO 8601)")
 
 
-class DomainEnvelopeReviewResolvedValue(CurationWorkspaceBaseModel):
+class _ReviewDisplayPair(CurationWorkspaceBaseModel):
+    """Presentation only. Neither member participates in edits or layout matching."""
+
+    primary_label: str | None = Field(default=None, description="Human-readable label, retaining scientific markup")
+    identifier_text: str | None = Field(default=None, description="Identifier paired with the displayed label")
+
+
+class DomainEnvelopeReviewResolvedValue(_ReviewDisplayPair):
     """One validated value a review field shows: the paper's wording and the validation result.
 
     Read from the stored value with the shared resolvable-value rules
@@ -1270,7 +1277,7 @@ class DomainEnvelopeReviewFieldResolution(CurationWorkspaceBaseModel):
         return self
 
 
-class DomainEnvelopeReviewRowSummaryField(CurationWorkspaceBaseModel):
+class DomainEnvelopeReviewRowSummaryField(_ReviewDisplayPair):
     """One provider-neutral summary field projected from a domain envelope object."""
 
     field_path: str = Field(description="Object-payload field path represented by this value")

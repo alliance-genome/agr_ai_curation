@@ -114,6 +114,7 @@ logger = logging.getLogger(__name__)
 
 REVIEW_ROW_PROJECTION_TYPE = "workspace_review_row"
 _MISSING = object()
+_EnumOptions = Mapping[str, list[dict[str, str]]]
 # Env-configurable (defaults unchanged); see config.py getters and .env.example:
 #   VALIDATION_DETAIL_STRING_LIMIT, VALIDATION_DETAIL_LIST_LIMIT,
 #   VALIDATION_DETAIL_MAPPING_LIMIT.
@@ -222,6 +223,13 @@ class DomainPackMetadataReviewRowMaterializer:
         }
         validation_state_by_object = _validation_state_by_object(envelope)
         value_display_source = _review_value_display_source(self.metadata)
+        enum_options = {
+            enum.enum_id: [
+                {"value": item.value, "label": item.label if item.label is not None else item.value}
+                for item in enum.values
+            ]
+            for enum in self.metadata.enum_definitions
+        }
         override_disagreements = _open_override_disagreements(envelope)
         unavailable_capabilities = _unavailable_validator_capabilities_by_target(
             envelope,
@@ -266,6 +274,7 @@ class DomainPackMetadataReviewRowMaterializer:
             )
             summary_fields = _summary_fields(
                 domain_object,
+                enum_options=enum_options,
                 object_definition=object_definition,
                 display_config=display_config,
                 unavailable_capabilities_by_field=(
@@ -275,6 +284,7 @@ class DomainPackMetadataReviewRowMaterializer:
             )
             workspace_fields = _workspace_fields(
                 domain_object,
+                enum_options=enum_options,
                 object_definition=object_definition,
                 display_config=display_config,
                 unavailable_capabilities_by_field=(
@@ -3577,6 +3587,7 @@ def _workspace_display_config(
 def _summary_fields(
     domain_object: CuratableObjectEnvelope,
     *,
+    enum_options: _EnumOptions,
     object_definition: DomainPackObjectDefinition | None,
     display_config: Mapping[str, Any],
     unavailable_capabilities_by_field: Mapping[tuple[str, str], tuple[dict[str, Any], ...]],
@@ -3609,7 +3620,7 @@ def _summary_fields(
             continue
         seen.add(field_path)
         field_definition = field_definitions.get(field_path)
-        metadata = _field_definition_metadata(field_definition)
+        metadata = _field_definition_metadata(field_definition, enum_options)
         metadata.update(
             _unavailable_capabilities_metadata(
                 unavailable_capabilities_by_field.get(
@@ -3631,6 +3642,7 @@ def _summary_fields(
                 ),
                 metadata=_with_resolution_edit_policy(metadata, resolution),
                 resolution=resolution,
+                **_field_display_pair(field_path, value, field_definition, enum_options, resolution),
             )
         )
 
@@ -3640,6 +3652,7 @@ def _summary_fields(
 def _workspace_fields(
     domain_object: CuratableObjectEnvelope,
     *,
+    enum_options: _EnumOptions,
     object_definition: DomainPackObjectDefinition | None,
     display_config: Mapping[str, Any],
     unavailable_capabilities_by_field: Mapping[tuple[str, str], tuple[dict[str, Any], ...]],
@@ -3661,7 +3674,7 @@ def _workspace_fields(
         seen.add(field_path)
         value = _payload_value(domain_object.payload, field_path)
         field_definition = field_definitions.get(field_path)
-        metadata = _field_definition_metadata(field_definition)
+        metadata = _field_definition_metadata(field_definition, enum_options)
         metadata.update(group_metadata)
         metadata.update(
             _unavailable_capabilities_metadata(
@@ -3691,6 +3704,7 @@ def _workspace_fields(
                     {**metadata, "workspace_order": order}, resolution,
                 ),
                 resolution=resolution,
+                **_field_display_pair(field_path, value, field_definition, enum_options, resolution),
             )
         )
 
@@ -3803,6 +3817,56 @@ class _ReviewValueReader:
         )
 
 
+def _group_label(source: Mapping[str, str], value: Any) -> str | None:
+    """Read an explicitly configured scalar pair from the deployment's static groups."""
+    from src.lib.config.groups_loader import list_groups
+
+    if not isinstance(value, str) or not value:
+        return None
+    for group in list_groups():
+        attributes = vars(group)
+        if attributes[source["key"]] == value:
+            label = attributes[source["label"]]
+            if isinstance(label, str) and label:
+                return label
+    return None
+
+
+def _field_display_pair(
+    path: str,
+    value: Any,
+    definition: DomainPackFieldDefinition | None,
+    enum_options: _EnumOptions,
+    resolution: DomainEnvelopeReviewFieldResolution | None,
+) -> dict[str, str]:
+    """Keep the scalar display_text used by layout rules separate from the cell pair."""
+    if resolution is not None:
+        if resolution.leaf_key or len(resolution.values) != 1:
+            return {}
+        item = resolution.values[0]
+        if item.resolution_state != RESOLVED:
+            return {}
+        prefix = f"{item.value_path}." if item.value_path else ""
+        # A composite containing one reading is not necessarily that reading.
+        if item.primary_label and item.identifier_text and item.id_key and item.label_key and (
+            path == item.value_path
+            or (isinstance(value, list) and len(value) == 1 and item.value_path == f"{path}[0]")
+            or path in (prefix + item.id_key, prefix + item.label_key)
+        ):
+            return {"primary_label": item.primary_label, "identifier_text": item.identifier_text}
+    if definition is None or not isinstance(value, str):
+        return {}
+    label = None
+    if definition.enum_ref is not None:
+        options = enum_options[definition.enum_ref]
+        label = next((option["label"] for option in options if option["value"] == value), None)
+    elif "workspace_group_label" in definition.metadata:
+        label = _group_label(definition.metadata["workspace_group_label"], value)
+    if label and label != value:
+        return {"primary_label": label, "identifier_text": value}
+    return {}
+
+
 def _with_resolution_edit_policy(
     metadata: dict[str, Any],
     resolution: DomainEnvelopeReviewFieldResolution | None,
@@ -3890,6 +3954,7 @@ def _review_value_reader(
                     stored_payload,
                     value_path,
                     spec,
+                    definition=field_definitions.get(declared_path),
                     envelope_id=envelope_id,
                     envelope_revision=envelope_revision,
                     override_disagreements=override_disagreements.get(
@@ -3920,6 +3985,7 @@ def _read_review_value(
     value_path: tuple[str | int, ...],
     spec: ResolvableSpec,
     *,
+    definition: DomainPackFieldDefinition | None,
     envelope_id: str,
     envelope_revision: int,
     override_disagreements: Sequence[str],
@@ -3962,10 +4028,22 @@ def _read_review_value(
     state, outcome = str(value[RESOLUTION_STATE_KEY]), str(value[LOOKUP_OUTCOME_KEY])
     mention = value.get(spec.mention_key)
     override = value.get(CURATOR_OVERRIDE_KEY) if not broken and is_curator_override(value) else None
+    pair = {}
+    if not broken and state == RESOLVED and spec.label_key and spec.id_key:
+        label = display_text(value.get(spec.label_key))
+        identifier = display_text(value.get(spec.id_key))
+        if label and identifier:
+            context = definition.metadata.get("workspace_label_context") if definition else None
+            if context:
+                detail = _group_label(context, value.get(context["field"]))
+                if detail:
+                    label = f"{label} ({detail})"
+            pair = {"primary_label": label, "identifier_text": identifier}
     return _ValueReading(
         path=value_path,
         spec=spec,
         reviewed=DomainEnvelopeReviewResolvedValue(
+            **pair,
             value_path=path_text,
             display_text=display_text(
                 value,
@@ -4116,12 +4194,13 @@ def _workspace_group_fields(
 
 def _field_definition_metadata(
     field_definition: DomainPackFieldDefinition | None,
+    enum_options: _EnumOptions,
 ) -> dict[str, Any]:
     if field_definition is None:
         return {}
     protected = field_definition.metadata.get("protected") is True
     editable = field_definition.metadata.get("editable") is True
-    return {
+    metadata = {
         **dict(field_definition.metadata),
         "required": field_definition.required,
         "editable": editable,
@@ -4129,6 +4208,15 @@ def _field_definition_metadata(
         "read_only": protected or not editable,
         "definition_state": field_definition.definition_state.value,
     }
+    if field_definition.enum_ref is not None:
+        metadata["options"] = enum_options[field_definition.enum_ref]
+    elif field_definition.field_type == DomainPackFieldType.BOOLEAN:
+        labels = metadata.get("display", {}).get("value_labels", {})
+        metadata["options"] = [
+            {"value": flag, "label": labels.get(str(flag).lower(), str(flag))}
+            for flag in (False, True)
+        ]
+    return metadata
 
 
 def _unavailable_validator_capabilities_by_target(

@@ -365,6 +365,7 @@ object_definitions:
         field_type: string
         display_name: Subject taxon
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           editable: true
           curator_action_note: 'Curator override: enter the identifier, name and taxon together; typing them marks this value as a curator override.'
       - field_path: phenotype_annotation_subject.proposed_taxon
@@ -1344,6 +1345,7 @@ object_definitions:
         definition_notes:
           - Required for resolved/exportable BiologicalEntity subjects; pending envelopes may still block subject resolution when the source cannot support a taxon.
         metadata:
+          workspace_group_label: {key: taxon, label: species}
           validatable: true
           validator_binding_id: phenotype_subject_entity_validator
           editable: true

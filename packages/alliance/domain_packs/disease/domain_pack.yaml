@@ -227,6 +227,7 @@ model_definitions:
     definition_state: stable
     metadata:
       display:
+        label: name
         id: curie
         mention: mention
   - model_id: WithGeneSnapshotPayload
@@ -235,6 +236,8 @@ model_definitions:
     definition_state: stable
     metadata:
       display:
+        label: gene_symbol
+        validated: [taxon]
         id: primary_external_id
         mention: mention
   - model_id: ConditionTermPayload
@@ -843,6 +846,11 @@ object_definitions:
           validator_binding_id: disease_evidence_code_lookup
           validator_state: active
           definition_state_category: complete
+      - field_path: evidence_code_curies.name
+        field_type: string
+        display_name: Evidence code name
+        metadata:
+          editable: true
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -1104,6 +1112,7 @@ object_definitions:
         field_type: array
         display_name: With/from genes
         metadata:
+          workspace_label_context: {field: taxon, key: taxon, label: species}
           render_as: chip
           hide_when_empty: true
           validatable: true
@@ -1132,6 +1141,17 @@ object_definitions:
           validator_binding_id: disease_with_gene_validation
           validator_state: active
           definition_state_category: complete
+      - field_path: with_gene_identifiers.gene_symbol
+        field_type: string
+        display_name: With/from gene symbol
+        metadata:
+          editable: true
+      - field_path: with_gene_identifiers.taxon
+        field_type: string
+        display_name: With/from gene taxon
+        metadata:
+          editable: true
+          workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
         display_name: With/from gene paper wording
@@ -2172,6 +2192,11 @@ object_definitions:
           validator_binding_id: disease_evidence_code_lookup
           validator_state: active
           definition_state_category: complete
+      - field_path: evidence_code_curies.name
+        field_type: string
+        display_name: Evidence code name
+        metadata:
+          editable: true
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -2433,6 +2458,7 @@ object_definitions:
         field_type: array
         display_name: With/from genes
         metadata:
+          workspace_label_context: {field: taxon, key: taxon, label: species}
           render_as: chip
           hide_when_empty: true
           validatable: true
@@ -2461,6 +2487,17 @@ object_definitions:
           validator_binding_id: disease_with_gene_validation
           validator_state: active
           definition_state_category: complete
+      - field_path: with_gene_identifiers.gene_symbol
+        field_type: string
+        display_name: With/from gene symbol
+        metadata:
+          editable: true
+      - field_path: with_gene_identifiers.taxon
+        field_type: string
+        display_name: With/from gene taxon
+        metadata:
+          editable: true
+          workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
         display_name: With/from gene paper wording
@@ -3492,6 +3529,11 @@ object_definitions:
           validator_binding_id: disease_evidence_code_lookup
           validator_state: active
           definition_state_category: complete
+      - field_path: evidence_code_curies.name
+        field_type: string
+        display_name: Evidence code name
+        metadata:
+          editable: true
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -3753,6 +3795,7 @@ object_definitions:
         field_type: array
         display_name: With/from genes
         metadata:
+          workspace_label_context: {field: taxon, key: taxon, label: species}
           render_as: chip
           hide_when_empty: true
           validatable: true
@@ -3781,6 +3824,17 @@ object_definitions:
           validator_binding_id: disease_with_gene_validation
           validator_state: active
           definition_state_category: complete
+      - field_path: with_gene_identifiers.gene_symbol
+        field_type: string
+        display_name: With/from gene symbol
+        metadata:
+          editable: true
+      - field_path: with_gene_identifiers.taxon
+        field_type: string
+        display_name: With/from gene taxon
+        metadata:
+          editable: true
+          workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
         display_name: With/from gene paper wording
@@ -4814,6 +4868,11 @@ object_definitions:
           validator_binding_id: disease_evidence_code_lookup
           validator_state: active
           definition_state_category: complete
+      - field_path: evidence_code_curies.name
+        field_type: string
+        display_name: Evidence code name
+        metadata:
+          editable: true
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -5075,6 +5134,7 @@ object_definitions:
         field_type: array
         display_name: With/from genes
         metadata:
+          workspace_label_context: {field: taxon, key: taxon, label: species}
           render_as: chip
           hide_when_empty: true
           validatable: true
@@ -5103,6 +5163,17 @@ object_definitions:
           validator_binding_id: disease_with_gene_validation
           validator_state: active
           definition_state_category: complete
+      - field_path: with_gene_identifiers.gene_symbol
+        field_type: string
+        display_name: With/from gene symbol
+        metadata:
+          editable: true
+      - field_path: with_gene_identifiers.taxon
+        field_type: string
+        display_name: With/from gene taxon
+        metadata:
+          editable: true
+          workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
         display_name: With/from gene paper wording
@@ -6236,6 +6307,7 @@ metadata:
             context_only: true
         expected_result_fields:
           curie: evidence_code_curies.curie
+          label: evidence_code_curies.name
         required: true
         blocking: true
         allow_opt_out: true
@@ -6419,6 +6491,8 @@ metadata:
             context_only: true
         expected_result_fields:
           primary_external_id: with_gene_identifiers.primary_external_id
+          symbol: with_gene_identifiers.gene_symbol
+          taxon: with_gene_identifiers.taxon
         required: true
         blocking: true
         allow_opt_out: true
