@@ -851,6 +851,7 @@ object_definitions:
         display_name: Evidence code name
         metadata:
           editable: true
+          exported: false
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -1146,11 +1147,13 @@ object_definitions:
         display_name: With/from gene symbol
         metadata:
           editable: true
+          exported: false
       - field_path: with_gene_identifiers.taxon
         field_type: string
         display_name: With/from gene taxon
         metadata:
           editable: true
+          exported: false
           workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
@@ -2197,6 +2200,7 @@ object_definitions:
         display_name: Evidence code name
         metadata:
           editable: true
+          exported: false
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -2492,11 +2496,13 @@ object_definitions:
         display_name: With/from gene symbol
         metadata:
           editable: true
+          exported: false
       - field_path: with_gene_identifiers.taxon
         field_type: string
         display_name: With/from gene taxon
         metadata:
           editable: true
+          exported: false
           workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
@@ -3534,6 +3540,7 @@ object_definitions:
         display_name: Evidence code name
         metadata:
           editable: true
+          exported: false
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -3829,11 +3836,13 @@ object_definitions:
         display_name: With/from gene symbol
         metadata:
           editable: true
+          exported: false
       - field_path: with_gene_identifiers.taxon
         field_type: string
         display_name: With/from gene taxon
         metadata:
           editable: true
+          exported: false
           workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string
@@ -4873,6 +4882,7 @@ object_definitions:
         display_name: Evidence code name
         metadata:
           editable: true
+          exported: false
       - field_path: evidence_code_curies.mention
         field_type: string
         display_name: Evidence code paper wording
@@ -5168,11 +5178,13 @@ object_definitions:
         display_name: With/from gene symbol
         metadata:
           editable: true
+          exported: false
       - field_path: with_gene_identifiers.taxon
         field_type: string
         display_name: With/from gene taxon
         metadata:
           editable: true
+          exported: false
           workspace_group_label: {key: taxon, label: species}
       - field_path: with_gene_identifiers.mention
         field_type: string

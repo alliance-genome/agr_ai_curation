@@ -47,7 +47,9 @@ in field metadata. This matches an exact identifier in the deployment's
 with/from genes, `workspace_label_context: {field: taxon, key: taxon, label: species}`
 adds species to the displayed symbol. The gene validator supplies the symbol
 and taxon, and the ontology validator supplies the ECO name. The disease
-export adapter continues to send only identifiers for these lists.
+export adapter continues to send only identifiers for these lists. The
+ECO name, gene symbol and taxon use `exported: false` so adding them to
+review leaves the catalog for saved CSV and TSV layouts unchanged.
 
 Validation is metadata-driven. Active validator bindings declare package-scoped
 validator agents, under-development bindings are surfaced as informational

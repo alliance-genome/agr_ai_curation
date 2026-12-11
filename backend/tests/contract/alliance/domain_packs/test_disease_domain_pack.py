@@ -1850,6 +1850,33 @@ def test_extractor_proposals_are_declared_but_never_export_columns():
     assert "disease_annotation_object.mention" in catalog_paths
 
 
+@pytest.mark.parametrize("output_format", ["csv", "tsv"])
+def test_review_labels_preserve_saved_disease_exports(output_format):
+    from src.lib.flows.export_fields import _pack_export_fields, source_catalog
+    from src.lib.flows.output_projection import FlowOutputColumnSpec, FlowOutputProjectionPlan, FlowOutputSelectedSource
+    from src.lib.flows.selected_export import selection_errors
+
+    # Saved from the disease catalog at 3620c550 with no execution receipt.
+    saved_fingerprint = "sha256:0653cf0b81a0521c6a07997cf5dfb3a849839774cd13c3c319c367d298a1f542"
+    plan = FlowOutputProjectionPlan(
+        format=output_format,
+        row_source="object",
+        row_strategy="wide_union",
+        selection_mode="selected_fields",
+        selected_sources=[FlowOutputSelectedSource(node_id="disease", schema_fingerprint=saved_fingerprint)],
+        columns=[
+            FlowOutputColumnSpec(
+                key="disease_id",
+                source_node_id="disease",
+                field_ref="object.pack.GeneDiseaseAnnotation.disease_annotation_object.curie",
+            )
+        ],
+    )
+    catalog = source_catalog(_pack_export_fields(_disease_pack()))
+    assert selection_errors(plan, {"disease": catalog}, output_format) == []
+    assert catalog["schema_fingerprint"] == saved_fingerprint
+
+
 def test_a_curator_edit_never_makes_a_current_record_the_previous_format():
     """Review #7: only a record with no contract state at all is the previous format."""
 
