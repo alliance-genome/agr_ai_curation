@@ -183,7 +183,7 @@ def test_exempt_list_names_only_existing_routes():
 
 def test_route_inventory_is_complete():
     # A new route must be classified above; this count makes the change visible.
-    assert sum(len(route.methods) for route in _routes()) == 53
+    assert sum(len(route.methods) for route in _routes()) == 54
 
 
 @pytest.fixture
@@ -272,6 +272,11 @@ def test_candidate_in_path_hides_another_curators_candidate(world):
 
 
 def test_envelope_in_path_hides_another_curators_envelope(world):
+    for session in ("mine", "theirs"):
+        _assert_hidden(world["client"].get(
+            f"/api/curation-workspace/sessions/{world[session].id}/envelopes/env-theirs/cv-options",
+            params={"object_id": "record", "field_path": "relation.name"},
+        ))
     _assert_hidden(world["client"].get("/api/curation-workspace/domain-envelopes/env-theirs/review-rows"))
     _assert_hidden(world["client"].post(
         "/api/curation-workspace/envelopes/env-theirs/retire-record",

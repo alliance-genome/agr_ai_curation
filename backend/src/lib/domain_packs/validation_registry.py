@@ -191,6 +191,11 @@ class ValidatorBinding:
     route_value: str | None = None
 
     @property
+    def allow_protected_picker(self) -> bool:
+        """Only an active binding can authorize verified edits to a protected identity."""
+        return self.state is ValidationBindingState.ACTIVE and self.raw.get("allow_protected_picker") is True
+
+    @property
     def unrouted(self) -> bool:
         """True for a routed binding whose route has not been selected."""
 

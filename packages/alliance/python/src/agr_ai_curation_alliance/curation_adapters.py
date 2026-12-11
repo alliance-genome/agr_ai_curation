@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_terms
 from agr_ai_curation_alliance.domain_packs.allele import (
     AllelePaperEvidenceExportAdapter,
     AllelePaperEvidenceSubmissionAdapter,
@@ -152,6 +153,8 @@ def register_curation_adapters(registry) -> None:
             builder_candidate_materializer=_BUILDER_CANDIDATE_MATERIALIZERS.get(adapter_key),
         )
 
+    registry.register_cv_provider(ALLIANCE_PACKAGE_ID, "controlled_vocabulary_validation", vocabulary_terms)
+    registry.register_cv_provider(ALLIANCE_PACKAGE_ID, "data_provider_validation", data_providers)
     registry.register_validation_prefetch_planner(
         package_id=ALLIANCE_PACKAGE_ID,
         planner=ALLIANCE_VALIDATION_PREFETCH_PLANNER,

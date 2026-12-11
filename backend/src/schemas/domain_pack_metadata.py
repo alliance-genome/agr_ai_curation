@@ -639,6 +639,10 @@ class _ActiveValidatorBindingBase(DomainPackMetadataBaseModel):
     batch: DomainPackValidatorBatchConfig = Field(
         default_factory=DomainPackValidatorBatchConfig
     )
+    allow_protected_picker: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="Allow server-verified catalogue selection on an otherwise protected identity.",
+    )
     curator_override: DomainPackValidatorCuratorOverride = Field(
         default_factory=DomainPackValidatorCuratorOverride
     )

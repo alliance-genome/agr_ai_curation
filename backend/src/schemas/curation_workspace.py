@@ -2412,6 +2412,17 @@ class CurationCandidateDraftUpdateResponse(CurationWorkspaceBaseModel):
     )
 
 
+class CurationCVOption(CurationWorkspaceBaseModel):
+    candidate_key: str
+    label: str
+    details: dict[str, Any]
+
+
+class CurationCVOptionsResponse(CurationWorkspaceBaseModel):
+    envelope_revision: int
+    options: list[CurationCVOption]
+
+
 class CurationEnvelopeFieldPatchRequest(CurationWorkspaceBaseModel):
     """Request contract for curator field-path patches against an envelope object."""
 
@@ -2433,6 +2444,7 @@ class CurationEnvelopeFieldPatchRequest(CurationWorkspaceBaseModel):
     )
     confirm_unresolved: bool = Field(default=False, description="Explicit curator confirmation of a flagged plain value, including unchanged text")
     value: Optional[Any] = Field(default=None, description="New field value")
+    candidate_key: str | None = Field(default=None, min_length=1, description="Server-issued CV option key")
     selected_value_action: Optional[Literal["withdraw_override", "restore_selected"]] = None
     selection_reference: Optional[dict[str, Any]] = Field(
         default=None, description="Exact published selection reference for an explicit historical restore",
@@ -2445,6 +2457,16 @@ class CurationEnvelopeFieldPatchRequest(CurationWorkspaceBaseModel):
         default=None,
         description="Optional caller-owned idempotency and audit identifier",
     )
+
+    @model_validator(mode="after")
+    def _validate_picker(self):
+        if self.candidate_key is not None and (
+            self.operation != CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY
+            or self.value is not None or self.before is not None or self.confirm_unresolved
+            or self.selected_value_action is not None or self.selection_reference is not None
+        ):
+            raise ValueError("A picker selection requires replace_identity with only a candidate_key")
+        return self
 
     @field_validator("field_path")
     @classmethod
@@ -3130,6 +3152,8 @@ __all__ = [
     "CurationEntityTagEvidence",
     "CurationEntityTagSource",
     "CurationEntityTypeCode",
+    "CurationCVOption",
+    "CurationCVOptionsResponse",
     "CurationEnvelopeFieldPatchOperation",
     "CurationEnvelopeFieldPatchRequest",
     "CurationEnvelopeFieldPatchResponse",

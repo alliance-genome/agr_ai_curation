@@ -53,6 +53,44 @@ are rechecked when the attempt starts and when a selected result is read. A prio
 completion ID by itself is never an accepted prerequisite. No review-off fallback
 or deployment switch is supplied by this foundational change.
 
+## Controlled vocabulary selections
+
+Persisted review rows list eligible identity containers in
+`metadata.cv_picker_paths`, including concrete list indexes. A package registers
+its catalogue provider by validator package and agent through the curation
+adapter registry. The binding supplies scope and output paths. A protected
+identity requires explicit `allow_protected_picker: true` on its binding.
+Manual edits and finding waivers retain their own restrictions.
+
+Use `GET /api/curation-workspace/sessions/{session_id}/envelopes/{envelope_id}/cv-options`
+with `object_id` and `field_path`. The response has `envelope_revision` and
+`options`. Each option contains an opaque `candidate_key`, a `label` and package
+`details` for display. Use the revision and key in a PATCH to `/field` on the
+same envelope.
+
+```json
+{
+  "session_id": "3ce73b52-3681-4556-a62f-ea164583aa64",
+  "envelope_id": "example-envelope",
+  "object_id": "record-1",
+  "expected_revision": 4,
+  "field_path": "relation.name",
+  "operation": "replace_identity",
+  "candidate_key": "<key returned by cv-options>"
+}
+```
+
+Omit `before`, `value` and history actions. The server reads the current
+identity, resolves the scope again and bypasses the list cache to check the
+selection. A stale revision returns 409. An unknown or out-of-scope key returns
+422. Reload options after a scope or revision change.
+
+The saved `curator_override` records `verified_on_server` and the selected
+key in `selected_from`. The edit settles the value's open findings through the
+ordinary atomic identity audit. Submission checks the key against the stored
+identity and current binding scope. The selection leaves validator explanations
+and independent findings intact.
+
 ## Curator revalidation authority
 
 A curator override is an immutable `curator_value` event, separate from source

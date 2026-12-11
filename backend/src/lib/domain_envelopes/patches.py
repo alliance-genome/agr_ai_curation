@@ -89,6 +89,7 @@ class EnvelopeFieldPatch:
     patch_id: str = field(default_factory=lambda: f"curator-field-patch:{uuid4().hex}")
     confirm_unresolved: bool = False
     preserve_curator_authority: bool = False  # Internal server-resolved authority, never public input.
+    verified_candidate_key: str | None = None  # Only after a live binding-scoped catalogue read.
     selected_value_action: str | None = None
     selection_reference: Mapping[str, Any] | None = None
     selected_state: Mapping[str, Any] | None = None  # Server-resolved only; never a public request field.
@@ -664,6 +665,7 @@ def _mirror_pass_through(
             field_path=id_path,
             before=mapped(patch.before),
             value=mapped(patch.value),
+            verified_candidate_key=patch.verified_candidate_key,
             operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
             reason=patch.reason,
             patch_id=patch.patch_id,
@@ -816,13 +818,19 @@ def _override_scope_errors(
     container = (
         _field_definition_for(registry, domain_object.object_type, value_path) if value_path else None
     )
-    if container is not None and _field_editability(container)[1]["protected"]:
+    # A binding can open a protected workflow identity exclusively to a
+    # server-verified picker. Manual edits and removals keep the usual policy.
+    protected_picker = patch.verified_candidate_key is not None and any(
+        binding.allow_protected_picker and _bare_path(patch.field_path) in binding.expected_result_fields.values()
+        for binding in registry.bindings_for_field(domain_object.object_type, _bare_path(patch.field_path))
+    )
+    if container is not None and _field_editability(container)[1]["protected"] and not protected_picker:
         return [f"field_path '{value_path}' is protected"]
     closed = []
     for key in spec.identity_keys:
         leaf = f"{value_path}.{key}" if value_path else key
         definition = _field_definition_for(registry, domain_object.object_type, leaf)
-        if definition is None or not _field_editability(definition)[0]:
+        if definition is None or (not protected_picker and not _field_editability(definition)[0]):
             closed.append(leaf)
     if closed:
         return [
@@ -961,7 +969,7 @@ def _apply_resolvable_edit(
             for identity_key in spec.identity_keys
             if identity_key in new_value
         }
-        if has_resolution_state(container) and all(
+        if patch.verified_candidate_key is None and has_resolution_state(container) and all(
             item == container.get(identity_key) for identity_key, item in edits.items()
         ):
             # Nothing changes. A value stored before the contract is different: entering
@@ -977,6 +985,10 @@ def _apply_resolvable_edit(
         actor_display_name=actor_display_name,
         at=datetime.now(timezone.utc).isoformat(),
     )
+    if patch.verified_candidate_key is not None:
+        provenance = {"verified_on_server": True, "selected_from": patch.verified_candidate_key}
+        container[CURATOR_OVERRIDE_KEY].update(provenance)
+        audit.update(provenance)
     _follow_declared_mirrors(payload, value_path, container, domain_pack, object_type, resolvable_fields)
     return True, {**audit, "value_path": value_path}
 

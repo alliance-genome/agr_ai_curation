@@ -112,7 +112,8 @@ def test_root_override_checkpoint_withdraw_and_restore_preserve_original(scope, 
     assert read_published_projection(scope, x.reference)[0].extracted_objects[0].payload == x.original
 
 
-def test_root_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(scope, selected_root, monkeypatch):
+@pytest.mark.parametrize("selected_root", ["root", "nested"], indirect=True)
+def test_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(scope, selected_root, monkeypatch):
     from datetime import datetime, timezone
     from uuid import UUID
     from unittest.mock import AsyncMock
@@ -156,7 +157,28 @@ def test_root_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(sco
         "before": {"curie": "G:1", "symbol": "original"},
         "value": {"curie": "G:1", "symbol": "curator"}}
     url = f"/api/curation-workspace/sessions/{sid}/envelopes/{x.env.envelope_id}/field"
+    picker = "site" in x.original
     with TestClient(app) as client:
+        if picker:
+            from src.lib.curation_workspace import cv_lookup_service as cv
+            from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
+
+            x.pack.metadata.metadata["validator_bindings"]["active"][0]["applies_to"]["field_paths"] = ["site.name"]
+            registry = CurationAdapterRegistry()
+            registry.register_cv_provider("fixture.validators", "term_validator", lambda scope, timeout: [
+                {"label": "curator", "curie": "G:1", "name": "curator"},
+            ])
+            monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: registry)
+            monkeypatch.setattr(cv, "resolve_curation_domain_pack_by_id", lambda _: x.pack)
+            response = client.get(url.removesuffix("field") + "cv-options",
+                                  params={"object_id": "one", "field_path": "site.name"})
+            assert response.status_code == 200, response.text
+            option, = response.json()["options"]
+            payload.pop("before")
+            payload.pop("value")
+            payload.update(field_path="site.name", candidate_key=option["candidate_key"])
+            assert client.patch(url, json={**payload, "candidate_key": "unknown"}).status_code == 422
+            assert client.patch(url, json={**payload, "value": {"curie": "forged"}}).status_code == 422
         result = client.patch(url, json=payload)
         assert result.status_code == 200, result.text
         assert result.json()["envelope_revision"] == x.revision + 1
@@ -172,10 +194,19 @@ def test_root_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(sco
         row = db.get(DomainEnvelopeModel, x.env.envelope_id)
         assert row.revision == x.revision + 1
         current = load_domain_envelope(db, x.env.envelope_id)
-        assert current.extracted_objects[0].payload["symbol"] == "curator"
-        assert current.extracted_objects[0].payload["lookup_outcome"] == "curator_override"
+        obj = current.extracted_objects[0]
+        identity = obj.payload["site"] if picker else obj.payload
+        assert identity["name" if picker else "symbol"] == "curator"
+        assert identity["lookup_outcome"] == "curator_override"
         _, body = authority.active_overlays(db, x.aid)[0]
-        assert body["anchor"] == {"target_id": x.root, "suffix": []}
+        if picker:
+            assert identity["curator_override"]["selected_from"] == payload["candidate_key"]
+            members = authority._atomic_identity_anchors(db, x.aid, body, {})
+            refs = obj.metadata["validation_history"]
+            assert authority.anchor_for_path(refs, "site.curie") in members
+            assert authority.anchor_for_path(refs, "site.name") in members
+        else:
+            assert body["anchor"] == {"target_id": x.root, "suffix": []}
 
 
 @pytest.mark.parametrize("destination,intent_path,action,later_edit,expected", [
