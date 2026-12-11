@@ -127,6 +127,22 @@ describe('WorkPaneToolbar', () => {
     expect(screen.getByRole('menuitem', { name: /Show PDF viewer/i })).toBeInTheDocument()
   })
 
+  it('toggles Show ID badges from the View menu when wired', async () => {
+    const user = userEvent.setup()
+    const onShowIdentifiersChange = vi.fn()
+    renderToolbar({
+      showIdentifiers: true,
+      onShowIdentifiersChange,
+    })
+
+    await user.click(screen.getByRole('button', { name: 'View options' }))
+    const toggleItem = screen.getByRole('menuitemcheckbox', { name: /Show ID badges/i })
+    expect(toggleItem).toHaveAttribute('aria-checked', 'true')
+
+    await user.click(toggleItem)
+    expect(onShowIdentifiersChange).toHaveBeenCalledWith(false)
+  })
+
   it.each(['light', 'dark'] as const)('uses semantic workspace surfaces in %s mode', (mode) => {
     renderToolbar({}, mode)
 

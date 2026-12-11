@@ -133,6 +133,10 @@ export interface DomainEnvelopeReviewResolvedValue {
   value_path: string
   /** "label (ID)" when resolved, otherwise the literal UNRESOLVED. */
   display_text: string
+  /** Human-readable label paired with identifier_text, retaining allowlisted scientific markup. */
+  primary_label?: string | null
+  /** Identifier paired with primary_label (presentation only). */
+  identifier_text?: string | null
   /** Paper wording; a legacy value reads "... (legacy, unverified)". */
   mention?: string | null
   resolution_state: ResolutionState
@@ -191,6 +195,8 @@ export interface DomainEnvelopeReviewRowSummaryField {
   label: string
   value?: unknown | null
   field_type?: string | null
+  primary_label?: string | null
+  identifier_text?: string | null
   metadata: Record<string, unknown>
   resolution?: DomainEnvelopeReviewFieldResolution | null
 }

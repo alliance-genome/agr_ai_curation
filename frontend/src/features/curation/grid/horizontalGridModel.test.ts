@@ -276,16 +276,23 @@ const UNRESOLVED_SITE: DomainEnvelopeReviewResolvedValue = resolvedValue({
 
 function reviewRowWithFields(
   objectId: string,
-  fields: Array<{ path: string; resolution: DomainEnvelopeReviewFieldResolution | null }>,
+  fields: Array<{
+    path: string
+    resolution: DomainEnvelopeReviewFieldResolution | null
+    primary_label?: string | null
+    identifier_text?: string | null
+  }>,
   { workspace = true }: { workspace?: boolean } = {},
 ): DomainEnvelopeReviewRow {
-  const rowFields = fields.map(({ path, resolution }, index) => ({
+  const rowFields = fields.map(({ path, resolution, primary_label, identifier_text }, index) => ({
     field_path: path,
     label: path,
     value: null,
     field_type: 'string',
     metadata: { workspace_order: index },
     resolution,
+    ...(primary_label !== undefined ? { primary_label } : {}),
+    ...(identifier_text !== undefined ? { identifier_text } : {}),
   }))
   const row = reviewRow(objectId, `Review ${objectId}`)
   return workspace
@@ -2555,6 +2562,120 @@ describe('buildHorizontalGridModel', () => {
         value: true,
         displayText: 'No data (Negative)',
       })
+    })
+
+    it('projects ALL-1915 displayPairs accurately across sibling identity leaves, direct lists, composites, and emptied lists', () => {
+      const parentAllele = resolvedValue({
+        value_path: '',
+        id_key: 'allele_curie',
+        label_key: 'allele_symbol',
+        display_text: 'crb<sup>4</sup> (ENT:1)',
+        primary_label: 'crb<sup>4</sup>',
+        identifier_text: 'ENT:1',
+      })
+      const ecoResolved = resolvedValue({
+        value_path: 'evidence_code_curies[0]',
+        id_key: 'curie',
+        label_key: 'name',
+        display_text: 'IDA (ECO:0000314)',
+        primary_label: 'IDA',
+        identifier_text: 'ECO:0000314',
+      })
+      const ecoUnresolved = resolvedValue({
+        value_path: 'evidence_code_curies[1]',
+        resolution_state: 'unresolved',
+        display_text: 'weird_code',
+        mention: 'weird_code',
+        primary_label: null,
+        identifier_text: null,
+      })
+      const nestedCondition = resolvedValue({
+        value_path: 'condition_relations[0].condition_class',
+        id_key: 'curie',
+        label_key: 'name',
+        display_text: 'heat (ZECO:1)',
+        primary_label: 'heat',
+        identifier_text: 'ZECO:1',
+      })
+
+      const rowCandidate = candidate({
+        id: 'cand-pairs',
+        objectId: 'obj-pairs',
+        order: 0,
+        fields: [
+          draftField({ fieldKey: 'allele_curie', fieldPath: 'allele_curie', label: 'Allele ID', order: 0, value: 'ENT:1' }),
+          draftField({ fieldKey: 'allele_taxon', fieldPath: 'allele_taxon', label: 'Taxon', order: 1, value: 'NCBITaxon:7227' }),
+          draftField({ fieldKey: 'reference_curie.pmid', fieldPath: 'reference_curie.pmid', label: 'PMID', order: 2, value: '123456' }),
+          draftField({ fieldKey: 'evidence_code_curies', fieldPath: 'evidence_code_curies', label: 'Evidence', order: 3, value: ['ECO:0000314', 'weird_code'] }),
+          draftField({ fieldKey: 'condition_relations', fieldPath: 'condition_relations', label: 'Conditions', order: 4, value: [{ condition_class: 'ZECO:1', free_text: '24 hours' }] }),
+          {
+            ...draftField({ fieldKey: 'with_gene_identifiers', fieldPath: 'with_gene_identifiers', label: 'With genes', order: 5, value: [] }),
+            metadata: {
+              source_field_path: 'with_gene_identifiers',
+              primary_label: 'stale-removed-gene',
+              identifier_text: 'CURIE:GENE-000999',
+            },
+          },
+        ],
+      })
+
+      const row = reviewRowWithFields('obj-pairs', [
+        {
+          path: 'allele_curie',
+          primary_label: 'crb<sup>4</sup>',
+          identifier_text: 'ENT:1',
+          resolution: { display_text: 'ENT:1', values: [parentAllele] },
+        },
+        {
+          path: 'allele_taxon',
+          primary_label: 'Drosophila melanogaster',
+          identifier_text: 'NCBITaxon:7227',
+          // Backend intentionally returns the parent allele reading with leaf_key=null
+          resolution: { display_text: 'NCBITaxon:7227', values: [parentAllele] },
+        },
+        {
+          path: 'reference_curie.pmid',
+          primary_label: null,
+          identifier_text: null,
+          resolution: { display_text: '123456', values: [parentAllele] },
+        },
+        {
+          path: 'evidence_code_curies',
+          primary_label: null,
+          identifier_text: null,
+          resolution: { display_text: 'IDA (ECO:0000314); weird_code', values: [ecoResolved, ecoUnresolved] },
+        },
+        {
+          path: 'condition_relations',
+          primary_label: null,
+          identifier_text: null,
+          resolution: { display_text: 'exposed to: heat (ZECO:1); 24 hours', values: [nestedCondition] },
+        },
+        // Note: with_gene_identifiers intentionally omitted (hide_when_empty after final element removal)
+      ])
+
+      const model = modelForRows([workspaceRow({ candidate: rowCandidate, row })])
+      const cellsByPath = new Map(model.rows[0]!.cells.map((cell) => [cell.fieldPath, cell]))
+
+      expect(cellsByPath.get('allele_curie')?.displayPairs).toEqual([
+        { primaryLabel: 'crb<sup>4</sup>', identifierText: 'ENT:1' },
+      ])
+      // Taxon renders species pair, NEVER parent allele
+      expect(cellsByPath.get('allele_taxon')?.displayPairs).toEqual([
+        { primaryLabel: 'Drosophila melanogaster', identifierText: 'NCBITaxon:7227' },
+      ])
+      // Non-pair sibling leaf keeps scalar displayText without parent pair
+      expect(cellsByPath.get('reference_curie.pmid')?.displayPairs).toEqual([])
+      // Direct multi-value list preserves both resolved pair and unresolved item
+      expect(cellsByPath.get('evidence_code_curies')?.displayPairs).toEqual([
+        { primaryLabel: 'IDA', identifierText: 'ECO:0000314' },
+        { primaryLabel: 'weird_code', identifierText: null },
+      ])
+      // Nested composite preserves full composed displayText (never drops '24 hours')
+      expect(cellsByPath.get('condition_relations')?.displayPairs).toEqual([])
+      expect(cellsByPath.get('condition_relations')?.displayText).toBe('exposed to: heat (ZECO:1); 24 hours')
+      // Emptied list never resurrects stale draft metadata
+      expect(cellsByPath.get('with_gene_identifiers')?.displayPairs).toEqual([])
     })
   })
 })

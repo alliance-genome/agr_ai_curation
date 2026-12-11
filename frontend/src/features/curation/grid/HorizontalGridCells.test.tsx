@@ -304,4 +304,54 @@ describe('HorizontalGridFieldCellContent', () => {
     expect(slot(container, 'field-paper-wording')).toBeNull()
     expect(slot(container, 'field-lookup-result')).toBeNull()
   })
+
+  it('renders coupled Name + ID pairs with allowlisted scientific markup and toggleable ID badge', () => {
+    const gridCell = cell('<i>pax2a</i><sup>tm1</sup> (CURIE:ALT-980203-1)', {
+      display_text: '<i>pax2a</i><sup>tm1</sup> (CURIE:ALT-980203-1)',
+      values: [
+        resolvedValue({
+          primary_label: '<i>pax2a</i><sup>tm1</sup>',
+          identifier_text: 'CURIE:ALT-980203-1',
+        }),
+      ],
+    })
+    gridCell.displayPairs = [
+      {
+        primaryLabel: '<i>pax2a</i><sup>tm1</sup>',
+        identifierText: 'CURIE:ALT-980203-1',
+      },
+    ]
+
+    const { container, rerender } = render(
+      <HorizontalGridFieldCellContent
+        active={false}
+        cell={gridCell}
+        field={draftField()}
+        onSelect={vi.fn()}
+        showIdentifiers
+        state={gridCell.state}
+      />,
+    )
+
+    expect(container.querySelector('i')?.textContent).toBe('pax2a')
+    expect(container.querySelector('sup')?.textContent).toBe('tm1')
+    expect(slot(container, 'field-primary-label')).toHaveTextContent('pax2atm1')
+    expect(slot(container, 'field-identifier-badge')).toHaveTextContent('CURIE:ALT-980203-1')
+    expect(slot(container, 'field-value')).toHaveAttribute('title', 'pax2atm1 (CURIE:ALT-980203-1)')
+
+    // Hiding ID badges removes the badge while keeping the human-readable name and full hover tooltip
+    rerender(
+      <HorizontalGridFieldCellContent
+        active={false}
+        cell={gridCell}
+        field={draftField()}
+        onSelect={vi.fn()}
+        showIdentifiers={false}
+        state={gridCell.state}
+      />,
+    )
+    expect(slot(container, 'field-primary-label')).toHaveTextContent('pax2atm1')
+    expect(slot(container, 'field-identifier-badge')).toBeNull()
+    expect(slot(container, 'field-value')).toHaveAttribute('title', 'pax2atm1 (CURIE:ALT-980203-1)')
+  })
 })

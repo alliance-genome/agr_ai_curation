@@ -24,6 +24,40 @@ import {
   SubTableFieldValue,
 } from './fieldRenderers'
 
+const NON_SCALAR_FIELD_TYPES = new Set(['array', 'object', 'json'])
+
+export function isArrayOrMultivaluedCurationField(
+  field: CurationDraftField | null,
+  value?: unknown,
+): boolean {
+  if (!field) {
+    return false
+  }
+  if (field.field_type === 'array' || Array.isArray(field.value) || Array.isArray(value)) {
+    return true
+  }
+  const nestedMeta = field.metadata?.field_metadata
+  return Boolean(
+    nestedMeta
+    && typeof nestedMeta === 'object'
+    && !Array.isArray(nestedMeta)
+    && (nestedMeta as Record<string, unknown>).multivalued === true,
+  )
+}
+
+export function isNonScalarCurationField(
+  field: CurationDraftField | null,
+  value?: unknown,
+): boolean {
+  if (!field) {
+    return false
+  }
+  if (field.field_type && NON_SCALAR_FIELD_TYPES.has(field.field_type)) {
+    return true
+  }
+  return isArrayOrMultivaluedCurationField(field, value)
+}
+
 const fieldInputSx: SxProps<Theme> = (theme) => ({
   '& .MuiOutlinedInput-root': {
     backgroundColor: theme.palette.mode === 'dark'
@@ -261,41 +295,9 @@ function renderDefaultInput({
     return renderNotesValue(readOnlyValue)
   }
 
-  const options = resolveFieldOptions(field, value)
   const placeholder = resolvePlaceholder(field)
 
-  if (options.length > 0) {
-    const selectedKey =
-      options.find((option) => areDraftFieldValuesEqual(option.value, value ?? null))?.key ?? ''
-
-    return (
-      <TextField
-        data-testid={`field-input-${field.field_key}`}
-        disabled={disabled}
-        fullWidth
-        id={inputId}
-        onChange={(event) => {
-          const nextOption = options.find((option) => option.key === event.target.value)
-          onChange(nextOption?.value ?? null)
-        }}
-        select
-        size="small"
-        sx={fieldInputSx}
-        value={selectedKey}
-        slotProps={{
-          htmlInput: { 'aria-label': ariaLabel }
-        }}
-      >
-        {options.map((option) => (
-          <MenuItem key={option.key} value={option.key}>
-            {option.label}
-          </MenuItem>
-        ))}
-      </TextField>
-    );
-  }
-
-  if (field.field_type === 'json' || field.field_type === 'object' || field.field_type === 'array') {
+  if (isNonScalarCurationField(field, value)) {
     return (
       <TextField
         data-testid={`field-input-${field.field_key}`}
@@ -326,6 +328,39 @@ function renderDefaultInput({
           htmlInput: { 'aria-label': ariaLabel }
         }}
       />
+    );
+  }
+
+  const options = resolveFieldOptions(field, value)
+
+  if (options.length > 0) {
+    const selectedKey =
+      options.find((option) => areDraftFieldValuesEqual(option.value, value ?? null))?.key ?? ''
+
+    return (
+      <TextField
+        data-testid={`field-input-${field.field_key}`}
+        disabled={disabled}
+        fullWidth
+        id={inputId}
+        onChange={(event) => {
+          const nextOption = options.find((option) => option.key === event.target.value)
+          onChange(nextOption?.value ?? null)
+        }}
+        select
+        size="small"
+        sx={fieldInputSx}
+        value={selectedKey}
+        slotProps={{
+          htmlInput: { 'aria-label': ariaLabel }
+        }}
+      >
+        {options.map((option) => (
+          <MenuItem key={option.key} value={option.key}>
+            {option.label}
+          </MenuItem>
+        ))}
+      </TextField>
     );
   }
 

@@ -86,6 +86,11 @@ export interface HorizontalGridContextCell {
   validation: HorizontalGridValidationProjection
 }
 
+export interface HorizontalGridDisplayPair {
+  primaryLabel: string
+  identifierText: string | null
+}
+
 export interface HorizontalGridFieldCell {
   columnKey: string
   fieldKey: string | null
@@ -95,6 +100,8 @@ export interface HorizontalGridFieldCell {
   value: unknown
   // Main cell text: the validated value, UNRESOLVED, or the curator's own edit.
   displayText: string | null
+  // Presentation-only coupled Name + ID pairs supplied by backend review projection (ALL-1915).
+  displayPairs?: HorizontalGridDisplayPair[]
   // The field's values as extracted vs as validated, from the review row
   // regenerated for this revision (ALL-1283); null for fields without any.
   resolution: DomainEnvelopeReviewFieldResolution | null
@@ -157,6 +164,7 @@ interface HorizontalGridSourceRow {
   projectionRef: DomainEnvelopeProjectionRef | null
   reviewRow: DomainEnvelopeReviewRow | null
   resolutions: Map<string, DomainEnvelopeReviewFieldResolution>
+  reviewFieldsByPath: Map<string, DomainEnvelopeReviewRowSummaryField>
   evidenceAnchors: DomainEnvelopeEvidenceAnchorProjection[]
   validationSummaries: DomainEnvelopeValidationSummaryProjection[]
 }
@@ -708,6 +716,149 @@ function resolutionsByFieldPath(
   return resolutions
 }
 
+function reviewFieldsMapByPath(
+  reviewRow: DomainEnvelopeReviewRow | null,
+): Map<string, DomainEnvelopeReviewRowSummaryField> {
+  const fieldsByPath = new Map<string, DomainEnvelopeReviewRowSummaryField>()
+  for (const field of reviewRow ? reviewRowFields(reviewRow) : []) {
+    fieldsByPath.set(field.field_path, field)
+  }
+  return fieldsByPath
+}
+
+function trimmedStringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+export function isDirectListElementPath(valuePath: string, fieldPath: string): boolean {
+  if (!fieldPath || !valuePath.startsWith(`${fieldPath}[`)) {
+    return false
+  }
+  return /^\[\d+\]$/.test(valuePath.slice(fieldPath.length))
+}
+
+export function isResolutionValueScopedToField(
+  value: DomainEnvelopeReviewResolvedValue,
+  fieldPath: string,
+  options?: { includeDescendants?: boolean },
+): boolean {
+  if (!fieldPath) {
+    return false
+  }
+  if (value.value_path === fieldPath || isDirectListElementPath(value.value_path, fieldPath)) {
+    return true
+  }
+  if (
+    options?.includeDescendants
+    && (value.value_path.startsWith(`${fieldPath}.`) || value.value_path.startsWith(`${fieldPath}[`))
+  ) {
+    return true
+  }
+  const prefix = value.value_path ? `${value.value_path}.` : ''
+  if (value.id_key && fieldPath === `${prefix}${value.id_key}`) {
+    return true
+  }
+  if (value.label_key && fieldPath === `${prefix}${value.label_key}`) {
+    return true
+  }
+  return false
+}
+
+function isEmptyFieldValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === '') {
+    return true
+  }
+  return Array.isArray(value) && value.length === 0
+}
+
+function cellDisplayPairs(
+  field: CurationDraftField | null,
+  fieldPath: string,
+  resolution: DomainEnvelopeReviewFieldResolution | null,
+  reviewField: DomainEnvelopeReviewRowSummaryField | null,
+  hasReviewRow: boolean,
+  displayText: string | null,
+): HorizontalGridDisplayPair[] {
+  if (!field || displayText === null || displayText === HORIZONTAL_GRID_UNRESOLVED_TEXT || isEmptyFieldValue(field.value)) {
+    return []
+  }
+
+  // 1. Authoritative field-level pair from the ALL-1915 review projection
+  //    (covers scalar identity leaves, species/taxon leaves, enum/group labels,
+  //    and single-item lists without leaking parent identity onto sibling leaves).
+  const reviewPrimary = trimmedStringOrNull(reviewField?.primary_label)
+  if (reviewPrimary !== null) {
+    return [
+      {
+        primaryLabel: reviewPrimary,
+        identifierText: trimmedStringOrNull(reviewField?.identifier_text),
+      },
+    ]
+  }
+
+  // 2. Direct multi-value lists of resolvable items (e.g. evidence_code_curies,
+  //    with_gene_identifiers, phenotype_terms) where every resolution value is
+  //    a direct list element `${fieldPath}[<index>]`. Nested composite fields
+  //    (e.g. condition_relations[0].condition_class) keep their composed displayText.
+  if (
+    Array.isArray(field.value)
+    && resolution
+    && !resolution.leaf_key
+    && resolution.values.length === field.value.length
+    && resolution.values.every((value) => isDirectListElementPath(value.value_path, fieldPath))
+  ) {
+    const resolvedWithPairs = resolution.values.some(
+      (value) => value.resolution_state === 'resolved' && trimmedStringOrNull(value.primary_label) !== null,
+    )
+    if (resolvedWithPairs) {
+      return resolution.values.map((value) => {
+        const primary = value.resolution_state === 'resolved'
+          ? trimmedStringOrNull(value.primary_label)
+          : null
+        if (primary !== null) {
+          return {
+            primaryLabel: primary,
+            identifierText: trimmedStringOrNull(value.identifier_text),
+          }
+        }
+        return {
+          primaryLabel: trimmedStringOrNull(value.display_text) ?? HORIZONTAL_GRID_UNRESOLVED_TEXT,
+          identifierText: null,
+        }
+      })
+    }
+  }
+
+  // 3. Envelope-backed rows treat the current review projection as authoritative
+  //    so edits or empty-list removals never resurrect stale draft metadata.
+  if (hasReviewRow) {
+    return []
+  }
+
+  // 4. Non-envelope drafts without a review row may still use static metadata pairs
+  //    unless contradicted by a dirty edit.
+  const metadataPrimary = trimmedStringOrNull(field.metadata?.primary_label)
+  if (metadataPrimary !== null) {
+    const metadataIdentifier = trimmedStringOrNull(field.metadata?.identifier_text)
+    if (
+      field.dirty
+      && metadataIdentifier !== null
+      && String(field.value).trim() !== metadataIdentifier
+      && String(field.value).trim() !== metadataPrimary
+    ) {
+      return []
+    }
+    return [
+      {
+        primaryLabel: metadataPrimary,
+        identifierText: metadataIdentifier,
+      },
+    ]
+  }
+
+  return []
+}
+
 function cellDisplayText(
   field: CurationDraftField | null,
   resolution: DomainEnvelopeReviewFieldResolution | null,
@@ -911,13 +1062,24 @@ function projectRow(
           ? 'needs-review'
           : comparedState
 
+    const computedDisplayText = cellDisplayText(field, resolution, comparison)
+    const reviewField = field ? row.reviewFieldsByPath.get(fieldPath) ?? null : null
+
     return {
       columnKey: column.key,
       fieldKey: field?.field_key ?? null,
       fieldPath,
       hasField: field !== null,
       value: field?.value ?? null,
-      displayText: cellDisplayText(field, resolution, comparison),
+      displayText: computedDisplayText,
+      displayPairs: cellDisplayPairs(
+        field,
+        fieldPath,
+        resolution,
+        reviewField,
+        row.reviewRow !== null,
+        computedDisplayText,
+      ),
       resolution,
       resolutionDetails: [],
       resolutionLinesId: null,
@@ -1013,6 +1175,7 @@ function sourceRows({
         projectionRef: candidate.projection_ref,
         reviewRow: envelopeReviewRow.reviewRow,
         resolutions: resolutionsByFieldPath(envelopeReviewRow.reviewRow),
+        reviewFieldsByPath: reviewFieldsMapByPath(envelopeReviewRow.reviewRow),
         evidenceAnchors: envelopeReviewRow.evidenceAnchors,
         validationSummaries: envelopeReviewRow.validationSummaries,
       }
@@ -1029,6 +1192,7 @@ function sourceRows({
       projectionRef: null,
       reviewRow: null,
       resolutions: new Map(),
+      reviewFieldsByPath: new Map(),
       evidenceAnchors: candidate.evidence_anchor_projections ?? [],
       validationSummaries: candidate.validation_summary_projections ?? [],
     }

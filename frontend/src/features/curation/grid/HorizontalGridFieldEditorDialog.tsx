@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
 import {
@@ -15,13 +15,18 @@ import {
 import { alpha } from '@mui/material/styles'
 
 import { FieldRow } from '@/features/curation/editor'
+import { isArrayOrMultivaluedCurationField } from '@/features/curation/editor/FieldRow'
 import type { CurationAdapterEditorPack } from '@/features/curation/adapters'
 import type { DomainEnvelopeValidationFindingProjection, CurationDraftField } from '@/features/curation/types'
+import StaticOptionPickerDialog, {
+  extractStaticFieldOptions,
+} from './StaticOptionPickerDialog'
 
 export interface HorizontalGridFieldEditorDialogProps {
   autosaveWarning: string | null
   editorPack: CurationAdapterEditorPack | null
   field: CurationDraftField | null
+  recordLabel?: string | null
   unresolvedAssessments: DomainEnvelopeValidationFindingProjection[]
   isSaving: boolean
   onClose: () => void
@@ -34,6 +39,7 @@ export default function HorizontalGridFieldEditorDialog({
   autosaveWarning,
   editorPack,
   field,
+  recordLabel = null,
   unresolvedAssessments,
   isSaving,
   onClose,
@@ -43,8 +49,16 @@ export default function HorizontalGridFieldEditorDialog({
 }: HorizontalGridFieldEditorDialogProps) {
   const titleId = useId()
   const hasUnresolvedAssessment = unresolvedAssessments.length > 0
+  const staticOptions = useMemo(() => extractStaticFieldOptions(field), [field])
   const [draftValue, setDraftValue] = useState<unknown>(field?.value ?? null)
   const [revertToSeed, setRevertToSeed] = useState(false)
+  const isCollectionField = isArrayOrMultivaluedCurationField(field, draftValue)
+  const invalidCollectionDraft = Boolean(
+    field
+    && !revertToSeed
+    && isCollectionField
+    && (draftValue === null ? field.required : !Array.isArray(draftValue)),
+  )
 
   useEffect(() => {
     if (!open || !field) {
@@ -53,6 +67,27 @@ export default function HorizontalGridFieldEditorDialog({
     setDraftValue(field.value)
     setRevertToSeed(false)
   }, [field, open])
+
+  if (field && staticOptions) {
+    return (
+      <StaticOptionPickerDialog
+        autosaveWarning={autosaveWarning}
+        currentValue={field.value}
+        dirty={field.dirty}
+        fieldKey={field.field_key}
+        fieldLabel={field.label}
+        isSaving={isSaving}
+        onClose={onClose}
+        onRevert={onRevert}
+        onSave={(value, confirmUnresolved) => onSave(value, confirmUnresolved)}
+        open={open}
+        options={staticOptions}
+        recordLabel={recordLabel}
+        seedValue={field.seed_value}
+        unresolvedAssessments={unresolvedAssessments}
+      />
+    )
+  }
 
   return (
     <Dialog
@@ -147,6 +182,12 @@ export default function HorizontalGridFieldEditorDialog({
               renderInput={editorPack?.renderFieldInput}
               value={draftValue}
             />
+            {invalidCollectionDraft ? (
+              <Alert severity="warning" sx={{ mt: 1, mb: 1, py: 0.25, fontSize: '0.75rem' }}>
+                Enter a valid JSON array (for example, [&ldquo;value&rdquo;])
+                {field.required ? '.' : ' or leave blank to clear.'}
+              </Alert>
+            ) : null}
             <Typography
               sx={{
                 color: "text.secondary",
@@ -195,7 +236,7 @@ export default function HorizontalGridFieldEditorDialog({
         </Button>
         <Button
           color="primary"
-          disabled={isSaving || !field}
+          disabled={isSaving || !field || invalidCollectionDraft}
           onClick={() => {
             void (revertToSeed ? onRevert(hasUnresolvedAssessment) : onSave(draftValue, hasUnresolvedAssessment))
           }}

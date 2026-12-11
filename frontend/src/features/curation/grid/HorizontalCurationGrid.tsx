@@ -1,9 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
+import ArrowDownwardRoundedIcon from '@mui/icons-material/ArrowDownwardRounded'
+import ArrowUpwardRoundedIcon from '@mui/icons-material/ArrowUpwardRounded'
+import FilterAltOutlinedIcon from '@mui/icons-material/FilterAltOutlined'
+import FilterAltRoundedIcon from '@mui/icons-material/FilterAltRounded'
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined'
 import PushPinRoundedIcon from '@mui/icons-material/PushPinRounded'
+import UnfoldMoreRoundedIcon from '@mui/icons-material/UnfoldMoreRounded'
 import {
   Box,
+  Button,
+  ButtonBase,
+  Chip,
   IconButton,
   Stack,
   Table,
@@ -18,6 +26,10 @@ import { alpha, useMediaQuery, useTheme } from '@mui/material'
 import { lighten } from '@mui/material/styles'
 
 import {
+  ScientificMarkupText,
+  stripScientificMarkup,
+} from '@/features/curation/scientificMarkup'
+import {
   HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
   type HorizontalGridColumn,
   type HorizontalGridContextCell,
@@ -25,8 +37,21 @@ import {
   type HorizontalGridModel,
   type HorizontalGridRow,
 } from './horizontalGridModel'
-import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
+import ColumnFilterPopover from './ColumnFilterPopover'
 import {
+  applyColumnSortAndFilters,
+  distinctColumnValueOptions,
+  formatColumnFilterChipSummary,
+  isColumnFilterActive,
+  nextColumnSortState,
+  pruneColumnFilters,
+  pruneColumnSortState,
+  type ColumnFilterEntry,
+  type ColumnFiltersState,
+  type ColumnSortState,
+} from './gridColumnFilterSort'
+import {
+  HorizontalGridCoupledValue,
   HorizontalGridOverrideBadge,
   HorizontalGridRationaleLine,
   HorizontalGridResolutionLines,
@@ -68,8 +93,13 @@ export interface HorizontalCurationGridProps {
   accessibleLabel?: string
   rowActionsLabel?: string
   density?: HorizontalGridDensity
+  showIdentifiers?: boolean
   pinnedColumnKeys?: string[]
   onPinnedColumnKeysChange?: (nextKeys: string[]) => void
+  sortState?: ColumnSortState | null
+  onSortStateChange?: (nextSort: ColumnSortState | null) => void
+  columnFilters?: ColumnFiltersState
+  onColumnFiltersChange?: (nextFilters: ColumnFiltersState) => void
   onSelectCandidate?: (candidateId: string) => void
   renderContextCell?: (args: HorizontalGridContextRenderArgs) => ReactNode
   renderFieldCell?: (args: HorizontalGridFieldRenderArgs) => ReactNode
@@ -85,7 +115,7 @@ function DefaultContextCell({ cell }: HorizontalGridContextRenderArgs) {
   return (
     <Stack spacing={0.25} sx={{ minWidth: 0, px: '10px', py: '8px' }}>
       <Typography noWrap sx={{ fontSize: '0.8125rem', fontWeight: 600, lineHeight: 1.3 }}>
-        {cell.value.identityLabel}
+        <ScientificMarkupText text={cell.value.identityLabel} />
       </Typography>
       {cell.value.secondaryLabel ? (
         <Typography noWrap sx={{ fontSize: '0.6875rem', color: 'text.secondary', lineHeight: 1.3 }}>
@@ -97,7 +127,10 @@ function DefaultContextCell({ cell }: HorizontalGridContextRenderArgs) {
   )
 }
 
-function DefaultFieldCell({ cell }: HorizontalGridFieldRenderArgs) {
+function DefaultFieldCell({
+  cell,
+  showIdentifiers = true,
+}: HorizontalGridFieldRenderArgs & { showIdentifiers?: boolean }) {
   if (!cell.hasField) {
     return (
       <Typography
@@ -112,23 +145,9 @@ function DefaultFieldCell({ cell }: HorizontalGridFieldRenderArgs) {
     )
   }
 
-  const value = cell.displayText
   return (
     <Stack sx={{ minWidth: 0 }} spacing={0.25}>
-      <Typography
-        aria-label={value === null ? 'Empty value' : undefined}
-        color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary'}
-        data-slot="field-value"
-        sx={{
-          fontSize: '0.8125rem',
-          fontWeight: 500,
-          lineHeight: 1.3,
-          overflowWrap: 'anywhere',
-          whiteSpace: 'pre-wrap',
-        }}
-      >
-        {value ?? '—'}
-      </Typography>
+      <HorizontalGridCoupledValue cell={cell} showIdentifiers={showIdentifiers} />
       <HorizontalGridOverrideBadge cell={cell} />
       <HorizontalGridResolutionLines cell={cell} />
     </Stack>
@@ -156,11 +175,16 @@ export default function HorizontalCurationGrid({
   accessibleLabel = 'Horizontally scrollable curation grid',
   rowActionsLabel = 'Decision',
   density = 'comfortable',
+  showIdentifiers = true,
   pinnedColumnKeys: controlledPinnedKeys,
   onPinnedColumnKeysChange,
+  sortState: controlledSortState,
+  onSortStateChange,
+  columnFilters: controlledColumnFilters,
+  onColumnFiltersChange,
   onSelectCandidate,
   renderContextCell = (args) => <DefaultContextCell {...args} />,
-  renderFieldCell = (args) => <DefaultFieldCell {...args} />,
+  renderFieldCell,
   renderCellActions,
   renderRowActions,
   selectedCandidateId = null,
@@ -174,6 +198,39 @@ export default function HorizontalCurationGrid({
   const scrollRegionRef = useRef<HTMLDivElement>(null)
   const [internalPinnedColumnKeys, setInternalPinnedColumnKeys] = useState<string[]>([])
   const [announcement, setAnnouncement] = useState('')
+  const [internalSortState, setInternalSortState] = useState<ColumnSortState | null>(null)
+  const [internalColumnFilters, setInternalColumnFilters] = useState<ColumnFiltersState>({})
+  const [filterPopoverTarget, setFilterPopoverTarget] = useState<{
+    columnKey: string
+    anchorEl: HTMLElement
+  } | null>(null)
+
+  const sortState = controlledSortState !== undefined ? controlledSortState : internalSortState
+  const columnFilters = controlledColumnFilters !== undefined ? controlledColumnFilters : internalColumnFilters
+
+  const setSortState = (next: ColumnSortState | null) => {
+    if (onSortStateChange) {
+      onSortStateChange(next)
+    } else {
+      setInternalSortState(next)
+    }
+  }
+
+  const setColumnFilters = (
+    updater: ColumnFiltersState | ((current: ColumnFiltersState) => ColumnFiltersState),
+  ) => {
+    const next = typeof updater === 'function' ? updater(columnFilters) : updater
+    if (onColumnFiltersChange) {
+      onColumnFiltersChange(next)
+    } else {
+      setInternalColumnFilters(next)
+    }
+  }
+
+  const resolvedRenderFieldCell = renderFieldCell
+    ?? ((args: HorizontalGridFieldRenderArgs) => (
+      <DefaultFieldCell {...args} showIdentifiers={showIdentifiers} />
+    ))
 
   const pinnedColumnKeys = controlledPinnedKeys ?? internalPinnedColumnKeys
 
@@ -202,6 +259,107 @@ export default function HorizontalCurationGrid({
     () => orderedFieldColumns(model.columns, activePinnedColumnKeys),
     [activePinnedColumnKeys, model.columns],
   )
+  const columnsByKey = useMemo(
+    () => new Map(model.columns.map((column) => [column.key, column])),
+    [model.columns],
+  )
+  const validColumnKeys = useMemo(() => new Set(columnsByKey.keys()), [columnsByKey])
+
+  // Prune dormant sort, column filter, and popover state whenever the column set changes
+  // so removing and later re-adding a column never resurrects stale filters.
+  useEffect(() => {
+    const prunedSort = pruneColumnSortState(sortState, validColumnKeys)
+    if (prunedSort !== sortState) {
+      if (onSortStateChange) {
+        onSortStateChange(prunedSort)
+      } else {
+        setInternalSortState(prunedSort)
+      }
+    }
+    const prunedFilters = pruneColumnFilters(columnFilters, validColumnKeys)
+    if (prunedFilters !== columnFilters) {
+      if (onColumnFiltersChange) {
+        onColumnFiltersChange(prunedFilters)
+      } else {
+        setInternalColumnFilters(prunedFilters)
+      }
+    }
+    if (filterPopoverTarget && !validColumnKeys.has(filterPopoverTarget.columnKey)) {
+      setFilterPopoverTarget(null)
+    }
+  }, [
+    columnFilters,
+    filterPopoverTarget,
+    onColumnFiltersChange,
+    onSortStateChange,
+    sortState,
+    validColumnKeys,
+  ])
+
+  const effectiveSortState = useMemo(
+    () => pruneColumnSortState(sortState, validColumnKeys),
+    [sortState, validColumnKeys],
+  )
+  const effectiveColumnFilters = useMemo(
+    () => pruneColumnFilters(columnFilters, validColumnKeys),
+    [columnFilters, validColumnKeys],
+  )
+  const activeColumnFilterEntries = useMemo(
+    () => Object.entries(effectiveColumnFilters),
+    [effectiveColumnFilters],
+  )
+  const hasColumnSortOrFilter = effectiveSortState !== null || activeColumnFilterEntries.length > 0
+  const displayedRows = useMemo(
+    () => applyColumnSortAndFilters(model.rows, effectiveSortState, effectiveColumnFilters),
+    [effectiveColumnFilters, effectiveSortState, model.rows],
+  )
+  const activePopoverColumn = filterPopoverTarget
+    ? columnsByKey.get(filterPopoverTarget.columnKey) ?? null
+    : null
+  const activePopoverOptions = useMemo(
+    () => (
+      activePopoverColumn
+        ? distinctColumnValueOptions(model.rows, activePopoverColumn.key, effectiveColumnFilters)
+        : []
+    ),
+    [activePopoverColumn, effectiveColumnFilters, model.rows],
+  )
+
+  const toggleSort = (column: HorizontalGridColumn) => {
+    const next = nextColumnSortState(effectiveSortState, column.key)
+    setSortState(next)
+    setAnnouncement(
+      next === null
+        ? `${column.label} sort cleared`
+        : `${column.label} sorted ${next.direction === 'asc' ? 'ascending' : 'descending'}`,
+    )
+  }
+
+  const updateColumnFilter = (columnKey: string, nextFilter: ColumnFilterEntry) => {
+    setColumnFilters((current) => {
+      if (!isColumnFilterActive(nextFilter)) {
+        const next = { ...current }
+        delete next[columnKey]
+        return next
+      }
+      return { ...current, [columnKey]: nextFilter }
+    })
+  }
+
+  const clearColumnFilter = (columnKey: string) => {
+    setColumnFilters((current) => {
+      const next = { ...current }
+      delete next[columnKey]
+      return next
+    })
+  }
+
+  const clearAllColumnSortAndFilters = () => {
+    setSortState(null)
+    setColumnFilters({})
+    setFilterPopoverTarget(null)
+    setAnnouncement('All column sorts and filters cleared')
+  }
 
   useEffect(() => {
     const scrollRegion = scrollRegionRef.current
@@ -308,7 +466,7 @@ export default function HorizontalCurationGrid({
         '&[data-density="compact"] [data-slot="field-resolution"]': {
           display: 'none',
         },
-        '&[data-density="compact"] [data-slot="field-value"]': {
+        '&[data-density="compact"] [data-slot="field-value"], &[data-density="compact"] [data-slot="field-primary-label"]': {
           WebkitLineClamp: 1,
         },
         '@media (prefers-reduced-motion: reduce)': {
@@ -323,6 +481,82 @@ export default function HorizontalCurationGrid({
       <Typography id={descriptionId} sx={VISUALLY_HIDDEN_SX}>
         Use Left and Right arrows, or Shift + wheel, to move across fields.
       </Typography>
+
+      {hasColumnSortOrFilter ? (
+        <Box
+          data-testid="grid-active-column-filters"
+          sx={{
+            px: 1.5,
+            py: 0.625,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 0.75,
+            borderBottom: `1px solid ${theme.palette.divider}`,
+            backgroundColor: theme.palette.mode === 'dark'
+              ? alpha(theme.palette.primary.main, 0.08)
+              : alpha(theme.palette.primary.main, 0.04),
+            flexShrink: 0,
+          }}
+        >
+          <Typography
+            data-testid="grid-filtered-count"
+            sx={{
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              color: 'text.secondary',
+              mr: 0.25,
+            }}
+          >
+            Showing {displayedRows.length} of {model.rows.length}
+          </Typography>
+
+          {effectiveSortState ? (
+            <Chip
+              color="primary"
+              data-testid={`active-sort-chip-${effectiveSortState.columnKey}`}
+              label={`Sort: ${columnsByKey.get(effectiveSortState.columnKey)?.label ?? effectiveSortState.columnKey} (${effectiveSortState.direction === 'asc' ? 'A–Z' : 'Z–A'})`}
+              onDelete={() => setSortState(null)}
+              size="small"
+              sx={{ height: 22, fontSize: '0.6875rem' }}
+              variant="outlined"
+            />
+          ) : null}
+
+          {activeColumnFilterEntries.map(([columnKey, entry]) => {
+            const colLabel = columnsByKey.get(columnKey)?.label ?? columnKey
+            return (
+              <Chip
+                color="primary"
+                data-testid={`active-filter-chip-${columnKey}`}
+                key={columnKey}
+                label={`${colLabel}: ${formatColumnFilterChipSummary(entry)}`}
+                onDelete={() => clearColumnFilter(columnKey)}
+                size="small"
+                sx={{ height: 22, fontSize: '0.6875rem', maxWidth: 260 }}
+                variant="outlined"
+              />
+            )
+          })}
+
+          <Button
+            onClick={clearAllColumnSortAndFilters}
+            size="small"
+            sx={{
+              ml: 'auto',
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              textTransform: 'none',
+              minWidth: 0,
+              px: 0.75,
+              py: 0.125,
+            }}
+            variant="text"
+          >
+            Clear all
+          </Button>
+        </Box>
+      ) : null}
 
       <TableContainer
         aria-describedby={descriptionId}
@@ -382,6 +616,9 @@ export default function HorizontalCurationGrid({
           <TableHead>
             <TableRow>
               <TableCell
+                aria-sort={effectiveSortState?.columnKey === contextColumn.key
+                  ? (effectiveSortState.direction === 'asc' ? 'ascending' : 'descending')
+                  : 'none'}
                 data-column-key={contextColumn.key}
                 data-sticky="left"
                 scope="col"
@@ -394,40 +631,112 @@ export default function HorizontalCurationGrid({
                   py: '7px',
                   borderRight: `1px solid ${theme.palette.divider}`,
                   borderBottom: `1px solid ${theme.palette.divider}`,
+                  '&:hover .grid-col-action-btn, &:focus-within .grid-col-action-btn': {
+                    opacity: 1,
+                  },
                 }}
               >
-                <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Typography
-                    noWrap
+                <Stack direction="row" spacing={0.375} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                  <ButtonBase
+                    aria-label={`Sort by ${contextColumn.label}`}
+                    onClick={() => toggleSort(contextColumn)}
                     sx={{
-                      fontSize: '0.6875rem',
-                      fontWeight: 600,
-                      color: 'text.secondary',
-                      letterSpacing: '0.02em',
-                    }}
-                  >
-                    {contextColumn.label}
-                  </Typography>
-                  <IconButton
-                    aria-label={`${contextColumn.label} is always pinned`}
-                    aria-pressed="true"
-                    onClick={() => setAnnouncement(
-                      `${contextColumn.label} stays pinned so source context remains visible`,
-                    )}
-                    size="small"
-                    title={`${contextColumn.label} stays pinned so source context remains visible`}
-                    sx={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 0.25,
+                      minWidth: 0,
+                      flex: 1,
+                      justifyContent: 'flex-start',
                       borderRadius: '4px',
-                      color: 'primary.main',
-                      backgroundColor: alpha(theme.palette.primary.main, 0.1),
-                      height: 20,
-                      width: 20,
-                      p: 0,
-                      '& svg': { fontSize: 12 },
+                      py: 0.125,
+                      color: effectiveSortState?.columnKey === contextColumn.key ? 'primary.main' : 'text.secondary',
+                      '&:hover': { color: 'primary.main' },
                     }}
                   >
-                    <PushPinRoundedIcon />
-                  </IconButton>
+                    <Typography
+                      noWrap
+                      sx={{
+                        fontSize: '0.6875rem',
+                        fontWeight: 600,
+                        color: 'inherit',
+                        letterSpacing: '0.02em',
+                      }}
+                    >
+                      {contextColumn.label}
+                    </Typography>
+                    {effectiveSortState?.columnKey === contextColumn.key ? (
+                      effectiveSortState.direction === 'asc'
+                        ? <ArrowUpwardRoundedIcon sx={{ fontSize: 13, flexShrink: 0 }} />
+                        : <ArrowDownwardRoundedIcon sx={{ fontSize: 13, flexShrink: 0 }} />
+                    ) : (
+                      <UnfoldMoreRoundedIcon
+                        className="grid-col-action-btn"
+                        sx={{ fontSize: 13, flexShrink: 0, opacity: 0.35, transition: 'opacity 140ms ease' }}
+                      />
+                    )}
+                  </ButtonBase>
+                  <Stack direction="row" spacing={0.25} sx={{ alignItems: 'center', flexShrink: 0 }}>
+                    {(() => {
+                      const contextFilterActive = Boolean(effectiveColumnFilters[contextColumn.key])
+                      return (
+                        <IconButton
+                          aria-label={`Filter ${contextColumn.label} column`}
+                          aria-pressed={contextFilterActive}
+                          className="grid-col-action-btn"
+                          data-testid={`column-filter-btn-${contextColumn.key}`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setFilterPopoverTarget({
+                              columnKey: contextColumn.key,
+                              anchorEl: event.currentTarget,
+                            })
+                          }}
+                          size="small"
+                          title={`Filter ${contextColumn.label}`}
+                          sx={{
+                            borderRadius: '4px',
+                            backgroundColor: contextFilterActive
+                              ? alpha(theme.palette.primary.main, 0.14)
+                              : 'transparent',
+                            color: contextFilterActive ? 'primary.main' : 'text.secondary',
+                            opacity: contextFilterActive ? 1 : 0.45,
+                            height: 20,
+                            width: 20,
+                            p: 0,
+                            transition: 'opacity 140ms ease, background-color 140ms ease',
+                            '& svg': { fontSize: 13 },
+                            '&:hover': {
+                              opacity: 1,
+                              backgroundColor: alpha(theme.palette.primary.main, 0.12),
+                              color: 'primary.main',
+                            },
+                          }}
+                        >
+                          {contextFilterActive ? <FilterAltRoundedIcon /> : <FilterAltOutlinedIcon />}
+                        </IconButton>
+                      )
+                    })()}
+                    <IconButton
+                      aria-label={`${contextColumn.label} is always pinned`}
+                      aria-pressed="true"
+                      onClick={() => setAnnouncement(
+                        `${contextColumn.label} stays pinned so source context remains visible`,
+                      )}
+                      size="small"
+                      title={`${contextColumn.label} stays pinned so source context remains visible`}
+                      sx={{
+                        borderRadius: '4px',
+                        color: 'primary.main',
+                        backgroundColor: alpha(theme.palette.primary.main, 0.1),
+                        height: 20,
+                        width: 20,
+                        p: 0,
+                        '& svg': { fontSize: 12 },
+                      }}
+                    >
+                      <PushPinRoundedIcon />
+                    </IconButton>
+                  </Stack>
                 </Stack>
               </TableCell>
 
@@ -435,9 +744,14 @@ export default function HorizontalCurationGrid({
                 const pinnedIndex = activePinnedColumnKeys.indexOf(column.key)
                 const isPinned = pinnedIndex >= 0
                 const isLastPinned = isPinned && pinnedIndex === activePinnedColumnKeys.length - 1
+                const isSorted = effectiveSortState?.columnKey === column.key
+                const isFiltered = Boolean(effectiveColumnFilters[column.key])
 
                 return (
                   <TableCell
+                    aria-sort={isSorted
+                      ? (effectiveSortState!.direction === 'asc' ? 'ascending' : 'descending')
+                      : 'none'}
                     data-column-key={column.key}
                     data-needs-attention={column.needsAttention ? 'true' : undefined}
                     data-pinned={isPinned ? 'true' : 'false'}
@@ -466,24 +780,50 @@ export default function HorizontalCurationGrid({
                         : undefined,
                       borderRight: `1px solid ${theme.palette.divider}`,
                       borderBottom: `1px solid ${theme.palette.divider}`,
-                      '&:hover .grid-col-pin-btn, &:focus-within .grid-col-pin-btn': {
+                      '&:hover .grid-col-pin-btn, &:focus-within .grid-col-pin-btn, &:hover .grid-col-action-btn, &:focus-within .grid-col-action-btn': {
                         opacity: 1,
                       },
                     }}
                   >
-                    <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography
-                          noWrap
+                    <Stack direction="row" spacing={0.375} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <ButtonBase
+                          aria-label={`Sort by ${column.label}`}
+                          onClick={() => toggleSort(column)}
                           sx={{
-                            fontSize: '0.6875rem',
-                            fontWeight: 600,
-                            color: 'text.secondary',
-                            letterSpacing: '0.02em',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 0.25,
+                            maxWidth: '100%',
+                            justifyContent: 'flex-start',
+                            borderRadius: '4px',
+                            py: 0.125,
+                            color: isSorted ? 'primary.main' : 'text.secondary',
+                            '&:hover': { color: 'primary.main' },
                           }}
                         >
-                          {column.label}
-                        </Typography>
+                          <Typography
+                            noWrap
+                            sx={{
+                              fontSize: '0.6875rem',
+                              fontWeight: 600,
+                              color: 'inherit',
+                              letterSpacing: '0.02em',
+                            }}
+                          >
+                            {column.label}
+                          </Typography>
+                          {isSorted ? (
+                            effectiveSortState!.direction === 'asc'
+                              ? <ArrowUpwardRoundedIcon sx={{ fontSize: 13, flexShrink: 0 }} />
+                              : <ArrowDownwardRoundedIcon sx={{ fontSize: 13, flexShrink: 0 }} />
+                          ) : (
+                            <UnfoldMoreRoundedIcon
+                              className="grid-col-action-btn"
+                              sx={{ fontSize: 13, flexShrink: 0, opacity: 0.35, transition: 'opacity 140ms ease' }}
+                            />
+                          )}
+                        </ButtonBase>
                         {column.needsAttention ? (
                           <Typography
                             data-slot="column-needs-attention"
@@ -503,38 +843,75 @@ export default function HorizontalCurationGrid({
                           </Typography>
                         ) : null}
                       </Box>
-                      <IconButton
-                        aria-label={`${isPinned ? 'Unpin' : 'Pin'} ${column.label} column`}
-                        aria-pressed={isPinned}
-                        className="grid-col-pin-btn"
-                        onClick={() => togglePin(column)}
-                        size="small"
-                        sx={{
-                          borderRadius: '4px',
-                          backgroundColor: isPinned
-                            ? alpha(theme.palette.primary.main, 0.14)
-                            : 'transparent',
-                          color: isPinned ? 'primary.main' : 'text.secondary',
-                          opacity: isPinned ? 1 : 0.35,
-                          flexShrink: 0,
-                          height: 20,
-                          width: 20,
-                          p: 0,
-                          transition: 'opacity 140ms ease, background-color 140ms ease',
-                          '& svg': { fontSize: 12 },
-                          '&:hover': {
-                            opacity: 1,
-                            backgroundColor: alpha(theme.palette.primary.main, 0.12),
-                            color: 'primary.main',
-                          },
-                        }}
-                      >
-                        {isPinned ? (
-                          <PushPinRoundedIcon fontSize="small" />
-                        ) : (
-                          <PushPinOutlinedIcon fontSize="small" />
-                        )}
-                      </IconButton>
+                      <Stack direction="row" spacing={0.25} sx={{ alignItems: 'center', flexShrink: 0 }}>
+                        <IconButton
+                          aria-label={`Filter ${column.label} column`}
+                          aria-pressed={isFiltered}
+                          className="grid-col-action-btn"
+                          data-testid={`column-filter-btn-${column.key}`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setFilterPopoverTarget({
+                              columnKey: column.key,
+                              anchorEl: event.currentTarget,
+                            })
+                          }}
+                          size="small"
+                          title={`Filter ${column.label}`}
+                          sx={{
+                            borderRadius: '4px',
+                            backgroundColor: isFiltered
+                              ? alpha(theme.palette.primary.main, 0.14)
+                              : 'transparent',
+                            color: isFiltered ? 'primary.main' : 'text.secondary',
+                            opacity: isFiltered ? 1 : 0.4,
+                            height: 20,
+                            width: 20,
+                            p: 0,
+                            transition: 'opacity 140ms ease, background-color 140ms ease',
+                            '& svg': { fontSize: 13 },
+                            '&:hover': {
+                              opacity: 1,
+                              backgroundColor: alpha(theme.palette.primary.main, 0.12),
+                              color: 'primary.main',
+                            },
+                          }}
+                        >
+                          {isFiltered ? <FilterAltRoundedIcon /> : <FilterAltOutlinedIcon />}
+                        </IconButton>
+                        <IconButton
+                          aria-label={`${isPinned ? 'Unpin' : 'Pin'} ${column.label} column`}
+                          aria-pressed={isPinned}
+                          className="grid-col-pin-btn"
+                          onClick={() => togglePin(column)}
+                          size="small"
+                          sx={{
+                            borderRadius: '4px',
+                            backgroundColor: isPinned
+                              ? alpha(theme.palette.primary.main, 0.14)
+                              : 'transparent',
+                            color: isPinned ? 'primary.main' : 'text.secondary',
+                            opacity: isPinned ? 1 : 0.35,
+                            flexShrink: 0,
+                            height: 20,
+                            width: 20,
+                            p: 0,
+                            transition: 'opacity 140ms ease, background-color 140ms ease',
+                            '& svg': { fontSize: 12 },
+                            '&:hover': {
+                              opacity: 1,
+                              backgroundColor: alpha(theme.palette.primary.main, 0.12),
+                              color: 'primary.main',
+                            },
+                          }}
+                        >
+                          {isPinned ? (
+                            <PushPinRoundedIcon fontSize="small" />
+                          ) : (
+                            <PushPinOutlinedIcon fontSize="small" />
+                          )}
+                        </IconButton>
+                      </Stack>
                     </Stack>
                   </TableCell>
                 )
@@ -569,18 +946,34 @@ export default function HorizontalCurationGrid({
           </TableHead>
 
           <TableBody>
-            {model.rows.length === 0 ? (
+            {displayedRows.length === 0 ? (
               <TableRow>
                 <TableCell
                   align="center"
                   colSpan={displayColumns.length + 2}
                   sx={{ py: 5, color: 'text.secondary', borderBottom: 0 }}
                 >
-                  {emptyState ?? 'No curation rows'}
+                  {model.rows.length > 0 && activeColumnFilterEntries.length > 0 ? (
+                    <Stack spacing={1} sx={{ alignItems: 'center' }}>
+                      <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
+                        No records match the active column filters.
+                      </Typography>
+                      <Button
+                        onClick={clearAllColumnSortAndFilters}
+                        size="small"
+                        sx={{ fontSize: '0.75rem', textTransform: 'none' }}
+                        variant="outlined"
+                      >
+                        Clear column filters
+                      </Button>
+                    </Stack>
+                  ) : (
+                    emptyState ?? 'No curation rows'
+                  )}
                 </TableCell>
               </TableRow>
             ) : (
-              model.rows.map((row) => {
+              displayedRows.map((row) => {
                 const cellsByColumnKey = new Map(row.cells.map((cell) => [cell.columnKey, cell]))
                 const isSelected = row.candidateId === selectedCandidateId
                 const status = row.contextCell.value.candidateStatus
@@ -695,7 +1088,7 @@ export default function HorizontalCurationGrid({
                             }}
                           >
                             <Box sx={{ opacity: isRejected ? 0.65 : 1 }}>
-                              {renderFieldCell(renderArgs)}
+                              {resolvedRenderFieldCell(renderArgs)}
                             </Box>
                             {renderCellActions ? (
                               <Box
@@ -746,7 +1139,7 @@ export default function HorizontalCurationGrid({
       {hideFooter ? (
         <Box data-testid="horizontal-grid-selected-record" sx={VISUALLY_HIDDEN_SX}>
           {selectedRow ? (
-            <>{selectedRow.contextCell.value.identityLabel} selected</>
+            <>{stripScientificMarkup(selectedRow.contextCell.value.identityLabel)} selected</>
           ) : 'Select a record to inspect its evidence'}
         </Box>
       ) : (
@@ -772,7 +1165,7 @@ export default function HorizontalCurationGrid({
               {footerSlot}
               <Box data-testid="horizontal-grid-selected-record" sx={VISUALLY_HIDDEN_SX}>
                 {selectedRow ? (
-                  <>{selectedRow.contextCell.value.identityLabel} selected</>
+                  <>{stripScientificMarkup(selectedRow.contextCell.value.identityLabel)} selected</>
                 ) : 'Select a record to inspect its evidence'}
               </Box>
             </>
@@ -783,7 +1176,12 @@ export default function HorizontalCurationGrid({
                 sx={{ fontSize: '0.6875rem', color: 'text.secondary' }}
               >
                 {selectedRow ? (
-                  <><strong>{selectedRow.contextCell.value.identityLabel}</strong> selected</>
+                  <>
+                    <strong>
+                      <ScientificMarkupText text={selectedRow.contextCell.value.identityLabel} />
+                    </strong>{' '}
+                    selected
+                  </>
                 ) : 'Select a record to inspect its evidence'}
               </Typography>
               <Typography sx={{ fontSize: '0.6875rem', color: 'text.secondary' }}>
@@ -793,6 +1191,27 @@ export default function HorizontalCurationGrid({
           )}
         </Box>
       )}
+
+      <ColumnFilterPopover
+        anchorEl={activePopoverColumn ? filterPopoverTarget?.anchorEl ?? null : null}
+        columnLabel={activePopoverColumn?.label ?? ''}
+        filter={
+          (activePopoverColumn ? columnFilters[activePopoverColumn.key] : undefined)
+          ?? { query: '', selectedValues: [] }
+        }
+        onChange={(nextFilter) => {
+          if (activePopoverColumn) {
+            updateColumnFilter(activePopoverColumn.key, nextFilter)
+          }
+        }}
+        onClear={() => {
+          if (activePopoverColumn) {
+            clearColumnFilter(activePopoverColumn.key)
+          }
+        }}
+        onClose={() => setFilterPopoverTarget(null)}
+        options={activePopoverOptions}
+      />
 
       <Box
         aria-atomic="true"
