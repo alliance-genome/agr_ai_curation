@@ -718,7 +718,9 @@ def rebuild_selected_envelope(db, scope, artifact_id, *, envelope, manifest, dom
     working = working.model_copy(update={"history": deepcopy(history)})
     from .assessments import project_assessments
     working = project_assessments(db, artifact_id, working, manifest)
-    projected = apply_overlays(db, artifact_id, working, selected_answers) if apply_curator else working
+    projected = apply_overlays(
+        db, artifact_id, working, selected_answers, registry=registry if profile_context is None else None,
+    ) if apply_curator else working
     if profile_context is not None:
         for obj in projected.extracted_objects:
             profile_context.profile.require_attributes(obj.payload["attributes"])

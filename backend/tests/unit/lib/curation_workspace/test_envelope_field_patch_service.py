@@ -1047,3 +1047,122 @@ def test_checkpoint_patch_maps_a_review_stop_by_reason(monkeypatch, reason, stat
     assert raised.value.status_code == status_code
     from src.lib.validation_review.admission import CURATOR_REVALIDATION_WORDING
     assert raised.value.detail == (REVIEW_SYSTEM_ERROR_DETAIL if status_code == 500 else CURATOR_REVALIDATION_WORDING)
+
+
+def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_session, loaded_pack, monkeypatch):
+    from src.lib.curation_workspace import cv_lookup_service as cv
+    from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
+    from src.lib.domain_packs.materialization import (
+        DomainPackMetadataReviewRowMaterializer, materialize_persisted_envelope_review_rows,
+    )
+    from src.lib.domain_packs.resolvable_values import CURATOR_OVERRIDE_METADATA_KEY
+    from src.schemas.domain_pack_metadata import DomainPackFieldDefinition
+
+    session, candidate = _create_session_with_envelope_projection(db_session)
+    metadata = loaded_pack.metadata
+    metadata.object_definitions[0].fields.extend([
+        DomainPackFieldDefinition(field_path="gene", field_type="object",
+                                  metadata={"display": {"mention": "mention", "label": "symbol",
+                                                        "validated": ["catalogue_id"]}}),
+        DomainPackFieldDefinition(field_path="gene.catalogue_id", field_type="integer", metadata={"editable": True}),
+    ])
+    metadata.metadata["validator_bindings"] = {"active": [{
+        "binding_id": "symbol_lookup",
+        "validator_agent": {"package_id": "fixture", "agent_id": "catalogue"},
+        "applies_to": {"object_types": ["GeneAssertion"], "field_paths": ["gene.symbol"]},
+        "input_fields": {"list": {"source": "literal", "value": "symbols"}},
+        "expected_result_fields": {"name": "gene.symbol", "internal_id": "gene.catalogue_id"},
+    }]}
+    calls = []
+    rows = [{"label": "abc-2", "name": "abc-2", "internal_id": 42}]
+
+    def read(scope, timeout):
+        calls.append(scope)
+        return rows.copy()
+
+    adapters = CurationAdapterRegistry()
+    adapters.register_cv_provider("fixture", "catalogue", read)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "resolve_curation_domain_pack_by_id", lambda _: loaded_pack)
+    monkeypatch.setattr("src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+                        lambda _: loaded_pack)
+    monkeypatch.setattr(cv, "_cache", {})
+    monkeypatch.setenv("WORKSPACE_CV_CACHE_TTL_SECONDS", "300")
+    actor = {"sub": "curator-1", "email": "curator@example.org"}
+    review = materialize_persisted_envelope_review_rows(
+        db_session, "env-1", materializer=DomainPackMetadataReviewRowMaterializer(metadata),
+    )
+    assert review.rows[0].metadata["cv_picker_paths"] == ["gene"]
+    assert not calls
+    args = (db_session, session.id, "env-1", "gene-1", "gene.symbol")
+    options = cv.get_cv_options(*args)
+    assert options.envelope_revision == 1
+    assert cv.get_cv_options(*args) == options
+    assert calls == [{"list": "symbols"}]
+    key = options.options[0].candidate_key
+    request = CurationEnvelopeFieldPatchRequest(
+        session_id=str(session.id), envelope_id="env-1", object_id="gene-1",
+        expected_revision=1, operation="replace_identity", field_path="gene.symbol", candidate_key=key,
+    )
+    with pytest.raises(ValueError, match="candidate_key"):
+        CurationEnvelopeFieldPatchRequest.model_validate({**request.model_dump(), "value": {"catalogue_id": 1}})
+    for path in ("gene", "gene.symbol", "gene.catalogue_id"):
+        with pytest.raises(HTTPException) as error:
+            module.patch_envelope_field(db_session, session.id, _request(session.id, field_path=path), actor)
+        assert error.value.status_code == 422
+    with pytest.raises(HTTPException) as error:
+        module.update_candidate_draft(db_session, session.id, candidate.id, CurationCandidateDraftUpdateRequest(
+            session_id=str(session.id), candidate_id=str(candidate.id), draft_id=str(candidate.draft.id),
+            field_changes=[CurationDraftFieldChange(field_key="gene.symbol", value="forged")],
+        ), actor)
+    assert error.value.status_code == 422
+    rows[0]["internal_id"] = 43
+    with pytest.raises(HTTPException) as error:
+        module.patch_envelope_field(db_session, session.id, request, actor)
+    assert error.value.status_code == 422
+    assert db_session.get(DomainEnvelopeModel, "env-1").revision == 1
+    rows[0]["internal_id"] = 42
+    response = module.patch_envelope_field(db_session, session.id, request, actor)
+    assert response.envelope_revision == 2
+    assert response.value == {"symbol": "abc-2", "catalogue_id": 42}
+    assert response.candidates[0].draft.fields[0].value == "abc-2"
+    stored = db_session.get(DomainEnvelopeModel, "env-1").envelope_json
+    obj = stored["extracted_objects"][0]
+    assert obj["payload"]["experiment"]["entity_assayed"]["symbol"] == "abc-2"
+    assert obj["payload"]["gene"]["curator_override"]["selected_from"] == key
+    audit, = obj["metadata"][CURATOR_OVERRIDE_METADATA_KEY]
+    assert audit["identity"] == response.value
+    assert audit["previous"]["symbol"] == "abc-1"
+    assert audit["verified_on_server"] is True
+    assert stored["history"][-1]["details"]["patch_id"] == audit["patch_id"]
+    assert stored["history"][-1]["details"]["after"] == response.value
+    with pytest.raises(HTTPException) as error:
+        module.patch_envelope_field(db_session, session.id, request, actor)
+    assert error.value.status_code == 409
+    assert len(calls) == 3
+
+
+def test_static_picker_cache_expires_per_scope_and_never_masks_read_errors(monkeypatch):
+    from src.lib.curation_workspace import cv_lookup_service as cv
+
+    monkeypatch.setattr(cv, "_cache", {})
+    monkeypatch.setenv("WORKSPACE_CV_CACHE_TTL_SECONDS", "5")
+    monkeypatch.setenv("WORKSPACE_CV_QUERY_TIMEOUT_SECONDS", "17")
+    now = 0
+    monkeypatch.setattr(cv, "monotonic", lambda: now)
+    calls = []
+
+    def provider(scope, timeout):
+        assert timeout == 17
+        calls.append(scope)
+        if now >= 5:
+            raise RuntimeError("catalogue unavailable")
+        return [scope]
+
+    for now in (0, 4):
+        for scope in ({"subset": ["one", "two"]}, {"subset": "three"}):
+            assert cv._rows(provider, scope, fresh=False) == [scope]
+    assert len(calls) == 2
+    now = 5
+    with pytest.raises(RuntimeError, match="catalogue unavailable"):
+        cv._rows(provider, {"subset": "three"}, fresh=False)

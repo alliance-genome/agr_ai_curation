@@ -93,6 +93,10 @@ from src.lib.curation_workspace.session_validation_service import (
 )
 from src.lib.domain_packs.registry import LoadedDomainPack
 from src.lib.domain_packs.resolvable_values import is_curator_override
+from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+from src.lib.curation_workspace.cv_lookup_service import (
+    reject_manual_picker_edit, require_picker, resolve_selection,
+)
 from src.schemas.curation_workspace import (
     CurationBulkAcceptRequest,
     CurationBulkAcceptResponse,
@@ -843,6 +847,11 @@ def _materialize_candidate_draft_changes_into_envelope(
     field_by_key = {field.field_key: field for field in draft_fields}
     materialized_field_paths: list[str] = []
     current_revision = envelope_row.revision
+    registry = DomainPackValidationRegistry.from_domain_pack(domain_pack)
+    for key in changed_field_keys:
+        field = field_by_key[key]
+        for path in (_draft_field_projection_paths(field)[0], *_draft_field_materializes_to_paths(field)):
+            reject_manual_picker_edit(registry, domain_object.object_type, path)
 
     for step in _draft_patch_steps(
         changed_field_keys,
@@ -904,6 +913,7 @@ def _materialize_candidate_draft_changes_into_envelope(
                 preserve_curator_authority=has_active_overlay(db, working_envelope, object_id, field_paths[first_key]),
             ),
             current_revision=current_revision,
+            registry=registry,
             actor_id=actor["actor_id"],
             actor_display_name=actor["display_name"],
             profile=profile,
@@ -1078,6 +1088,20 @@ def patch_envelope_field(
     }
     if request.patch_id is not None:
         patch_payload["patch_id"] = request.patch_id
+    registry = DomainPackValidationRegistry.from_domain_pack(domain_pack)
+    if request.candidate_key is not None:
+        if request.expected_revision != previous_revision:
+            raise HTTPException(409, "Envelope revision changed. Reload the vocabulary options.")
+        if target_object is None or not any(c.object_id in target_object_ids for c in envelope_candidates):
+            raise HTTPException(404, "Review object not found")
+        target = require_picker(registry, envelope, target_object, request.field_path)
+        patch_payload.update(resolve_selection(target, request.candidate_key))
+    elif (
+        target_object is not None
+        and request.selected_value_action is None
+        and patch_payload["operation"] != EnvelopeFieldPatchOperation.REMOVE
+    ):
+        reject_manual_picker_edit(registry, target_object.object_type, request.field_path)
     if request.selected_value_action is not None:
         from src.lib.validation_history.curator_values import resolve_curator_identity
         from src.lib.validation_history.store import HistoryScope, HistoryConflict, HistoryAccessError
@@ -1134,6 +1158,7 @@ def patch_envelope_field(
         envelope,
         domain_pack,
         EnvelopeFieldPatch(**patch_payload),
+        registry=registry,
         current_revision=previous_revision,
         actor_id=_actor_claims_payload(actor_claims)["actor_id"],
         actor_display_name=_actor_claims_payload(actor_claims)["display_name"],
@@ -1196,7 +1221,7 @@ def patch_envelope_field(
     now = datetime.now(timezone.utc)
     projection_candidates: list[CurationCandidate] = []
     for candidate in envelope_candidates:
-        if candidate.object_id == request.object_id:
+        if candidate.object_id in target_object_ids:
             projection_candidates.append(candidate)
             _refresh_candidate_projection_from_envelope(
                 candidate,

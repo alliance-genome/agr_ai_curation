@@ -5178,6 +5178,16 @@ def get_validation_review_limits() -> dict[str, int | None]:
     return limits
 
 
+def get_workspace_cv_cache_ttl_seconds() -> int:
+    """Static picker list lifetime. Zero disables the cache."""
+    return max(0, _get_env_int_with_fallback("WORKSPACE_CV_CACHE_TTL_SECONDS", 300))
+
+
+def get_workspace_cv_query_timeout_seconds() -> int:
+    """Bound connection and statement time for workspace vocabulary reads."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_CV_QUERY_TIMEOUT_SECONDS", 10))
+
+
 def get_workspace_review_concurrency() -> int:
     """Concurrent durable curator operations per backend process."""
     value = _get_env_int_with_fallback("WORKSPACE_REVIEW_CONCURRENCY", 1)

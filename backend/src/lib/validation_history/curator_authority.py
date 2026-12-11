@@ -501,16 +501,17 @@ def _not_applied(db, artifact_id, body, selected_answers):
     return {"record_object_id": record_object, "object_id": body["object_id"], "value_path": body["value_path"]}
 
 
-def apply_overlays(db, artifact_id, envelope, selected_answers):
+def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None):
     """Apply only exact target edits. Never transfer a curator edit by similar text.
 
     selected_answers maps each validator target to the completions selected for it.
     """
-    from src.lib.domain_envelopes.patches import set_payload_value, _payload_value
+    from src.lib.domain_envelopes.patches import set_payload_value, _payload_value, settle_value_findings
     from .assessments import open_assessments, settle_assessments
     result = envelope.model_copy(deep=True)
     result.metadata.pop(NOT_APPLIED_METADATA_KEY, None)
     not_applied = []
+    identities = {}
     objects = {obj.metadata["validation_history"]["target_id"]: obj for obj in result.extracted_objects}
     by_object = {obj.object_id or obj.pending_ref_id: obj for obj in result.extracted_objects}
     for _, body in active_overlays(db, artifact_id):
@@ -521,6 +522,10 @@ def apply_overlays(db, artifact_id, envelope, selected_answers):
         if edited is None:
             not_applied.append(_not_applied(db, artifact_id, body, selected_answers))
             continue
+        if registry is not None and body.get("atomic") and body["action"] == "override":
+            refs = edited.metadata["validation_history"]
+            path = overlay_path(refs, body, body["anchor"], body["value_path"])
+            identities.setdefault(refs["target_id"], set()).add(path)
         for change in body["changes"]:
             try:
                 store._require_active_target(db, artifact_id, change["anchor"]["target_id"])
@@ -558,6 +563,22 @@ def apply_overlays(db, artifact_id, envelope, selected_answers):
                 finding.finding_id for finding in structural_findings
                 if finding.field_ref is not None and previous_values[finding.finding_id] != _payload_value(obj.payload, finding.field_ref.field_path)
             })
+    # Selected answers regenerate their findings. Check the final row after all
+    # edits, since another overlay can change the scope of a picker selection.
+    if registry is not None and identities and result.validation_findings:
+        from src.lib.curation_workspace.cv_lookup_service import picker_targets
+
+        for target_id, paths in identities.items():
+            obj = objects[target_id]
+            for picker in picker_targets(registry, result, obj):
+                if picker.value_path not in paths:
+                    continue
+                value = _payload_value(obj.payload, picker.value_path)
+                if isinstance(value, dict) and picker.verified(value):
+                    result = settle_value_findings(
+                        result, obj, value_path=picker.value_path, action="override",
+                        registry=registry, actor_id=None, picker_binding_id=picker.match.binding.binding_id,
+                    )
     if not_applied:
         result.metadata[NOT_APPLIED_METADATA_KEY] = not_applied
     return result

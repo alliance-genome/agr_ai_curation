@@ -23,6 +23,8 @@ from src.lib.curation_workspace.export_adapters import (
 )
 from src.lib.curation_workspace.export_adapters.base import SubmissionConfirmationProvider
 from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
+from src.lib.curation_workspace.cv_lookup_service import picker_targets
+from src.lib.domain_packs.resolvable_values import LOOKUP_OUTCOME_KEY, OUTCOME_CURATOR_OVERRIDE
 from src.lib.curation_workspace.extraction_results import (
     canonical_extraction_payload_hash,
 )
@@ -689,6 +691,7 @@ def _pack_export_policy_blockers(
 
 def _field_policy_blockers(
     *,
+    registry: DomainPackValidationRegistry | None,
     envelope: DomainEnvelope,
     object_id: str,
     domain_object: CuratableObjectEnvelope,
@@ -698,6 +701,26 @@ def _field_policy_blockers(
 ) -> tuple[list[CurationSubmissionReadinessBlocker], list[str]]:
     blockers: list[CurationSubmissionReadinessBlocker] = []
     warnings: list[str] = []
+
+    # A filled identity used to bypass the missing-field gate, even for an
+    # unverified override. Check the current value and scope, never old audit entries.
+    picker_fields: dict[str, list[str]] = {}
+    if registry is not None:
+        for target in picker_targets(registry, envelope, domain_object):
+            match = target.match
+            assert match.field_definition is not None and match.field_path is not None
+            picker_fields.setdefault(match.field_definition.field_path, []).append(match.field_path)
+            value = _payload_value(domain_object.payload, target.value_path)
+            if not isinstance(value, Mapping) or value.get(LOOKUP_OUTCOME_KEY) != OUTCOME_CURATOR_OVERRIDE:
+                continue
+            if not match.binding.curator_override_allowed and not target.verified(value):
+                blockers.append(_readiness_blocker(
+                    envelope_id=envelope.envelope_id, object_id=object_id,
+                    field_path=match.field_path, severity=ValidationFindingSeverity.BLOCKER.value,
+                    status_value="open", code="domain_envelope.curator_override_not_allowed",
+                    message=f"Select a verified vocabulary option for {target.value_path}.",
+                    projection_ref=projection_ref,
+                ))
 
     for field_path, policy in sorted(field_policies.items()):
         field_definition = field_definitions.get(field_path)
@@ -732,12 +755,10 @@ def _field_policy_blockers(
         if not field_is_gate:
             continue
 
-        field_value = (
-            _payload_value(domain_object.payload, field_path)
-            if field_path_exists(domain_object.payload, field_path)
-            else _MISSING
-        )
-        if not _value_missing_or_blank(field_value):
+        # A bare nested field cannot be walked through an array. The same
+        # binding fan-out used for selection supplies its concrete paths.
+        paths = picker_fields.get(field_path, [field_path])
+        if all(not _value_missing_or_blank(_payload_value(domain_object.payload, path)) for path in paths):
             continue
 
         if _curator_override_satisfies_policy(
@@ -1027,6 +1048,7 @@ def _build_domain_envelope_object_context(
     # Closed profile conformance was checked above, including nested arrays.
     # The packaged flat field checker cannot express that recursive contract.
     field_blockers, field_warnings = ([], []) if profile_context is not None else _field_policy_blockers(
+        registry=registry,
         envelope=envelope,
         object_id=object_id,
         domain_object=domain_object,

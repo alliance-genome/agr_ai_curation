@@ -245,6 +245,18 @@ def _is_literal_like(selector: DomainPackInputSelector) -> bool:
     return selector.source in _LITERAL_LIKE_SOURCES
 
 
+def binding_literal_inputs(match: ValidatorBindingMatch) -> dict[str, Any] | None:
+    """Resolve only catalogue scope. An unmapped selector cannot authorize a wider list."""
+    scope = {}
+    for name, selector in match.binding.input_fields.items():
+        if _is_literal_like(selector):
+            value, problem = _resolve_selector(match, name, selector)
+            if problem or value is _OPTIONAL_INPUT_MISSING:
+                return None
+            scope[name] = value
+    return scope
+
+
 def _resolve_selector(
     match: ValidatorBindingMatch,
     input_name: str,

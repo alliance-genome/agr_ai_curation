@@ -30,6 +30,7 @@ from src.api.curation_workspace_access import (
     require_current_user_id as _require_current_user_id,
 )
 from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
+from src.lib.curation_workspace.cv_lookup_service import get_cv_options
 from src.lib.curation_workspace.session_serializers import CurationCandidateEnvelopeMissingError
 from src.lib.curation_workspace.bootstrap_service import (
     bootstrap_document_session,
@@ -133,6 +134,7 @@ from src.schemas.curation_workspace import (
     CurationEvidenceRecomputeResponse,
     CurationEvidenceResolveRequest,
     CurationEvidenceResolveResponse,
+    CurationCVOptionsResponse,
     CurationEnvelopeFieldPatchRequest,
     CurationEnvelopeFieldPatchResponse,
     CurationFlowRunListRequest,
@@ -1176,6 +1178,17 @@ async def patch_review_candidate_draft(
     )
 
 
+@router.get(
+    "/sessions/{session_id}/envelopes/{envelope_id}/cv-options",
+    dependencies=[Depends(owned_session_in_path)],
+    response_model=CurationCVOptionsResponse,
+)
+def review_cv_options(
+    session_id: UUID, envelope_id: str, object_id: str, field_path: str, db: Session = Depends(get_db),
+) -> CurationCVOptionsResponse:
+    return get_cv_options(db, session_id, envelope_id, object_id, field_path)
+
+
 @router.patch(
     "/sessions/{session_id}/envelopes/{envelope_id}/field",
     dependencies=[Depends(owned_session_in_path)],
@@ -1194,7 +1207,8 @@ async def patch_review_envelope_field(
             status_code=400,
             detail="Path envelope_id does not match request body envelope_id",
         )
-    return _run_curation_mutation(
+    return await run_in_threadpool(
+        _run_curation_mutation,
         db,
         lambda: patch_envelope_field(
             db,

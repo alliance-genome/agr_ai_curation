@@ -89,6 +89,8 @@ class EnvelopeFieldPatch:
     patch_id: str = field(default_factory=lambda: f"curator-field-patch:{uuid4().hex}")
     confirm_unresolved: bool = False
     preserve_curator_authority: bool = False  # Internal server-resolved authority, never public input.
+    verified_candidate_key: str | None = None  # Only after a live binding-scoped catalogue read.
+    verified_binding_id: str | None = None
     selected_value_action: str | None = None
     selection_reference: Mapping[str, Any] | None = None
     selected_state: Mapping[str, Any] | None = None  # Server-resolved only; never a public request field.
@@ -385,14 +387,14 @@ def apply_curator_field_patch(
     updated_objects[object_index] = updated_object
     settled_envelope = envelope.model_copy(update={"extracted_objects": updated_objects})
     if override_audit is not None:
-        # The value's open findings follow the curator's decision (see _settle_findings).
-        settled_envelope = _settle_findings(
+        settled_envelope = settle_value_findings(
             settled_envelope,
             updated_object,
-            override_audit,
-            domain_pack=domain_pack,
+            value_path=override_audit["value_path"],
+            action=override_audit["action"],
             registry=validation_registry,
             actor_id=actor_id,
+            picker_binding_id=patch.verified_binding_id,
         )
         # Objects that mirror this value (fields naming a binding that validates it)
         # follow the curator's identity now, as the next validator run would.
@@ -664,6 +666,8 @@ def _mirror_pass_through(
             field_path=id_path,
             before=mapped(patch.before),
             value=mapped(patch.value),
+            verified_candidate_key=patch.verified_candidate_key,
+            verified_binding_id=patch.verified_binding_id,
             operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
             reason=patch.reason,
             patch_id=patch.patch_id,
@@ -816,13 +820,19 @@ def _override_scope_errors(
     container = (
         _field_definition_for(registry, domain_object.object_type, value_path) if value_path else None
     )
-    if container is not None and _field_editability(container)[1]["protected"]:
+    # A binding can open a protected workflow identity exclusively to a
+    # server-verified picker. Manual edits and removals keep the usual policy.
+    protected_picker = patch.verified_candidate_key is not None and any(
+        binding.allow_protected_picker and _bare_path(patch.field_path) in binding.expected_result_fields.values()
+        for binding in registry.bindings_for_field(domain_object.object_type, _bare_path(patch.field_path))
+    )
+    if container is not None and _field_editability(container)[1]["protected"] and not protected_picker:
         return [f"field_path '{value_path}' is protected"]
     closed = []
     for key in spec.identity_keys:
         leaf = f"{value_path}.{key}" if value_path else key
         definition = _field_definition_for(registry, domain_object.object_type, leaf)
-        if definition is None or not _field_editability(definition)[0]:
+        if definition is None or (not protected_picker and not _field_editability(definition)[0]):
             closed.append(leaf)
     if closed:
         return [
@@ -961,7 +971,7 @@ def _apply_resolvable_edit(
             for identity_key in spec.identity_keys
             if identity_key in new_value
         }
-        if has_resolution_state(container) and all(
+        if patch.verified_candidate_key is None and has_resolution_state(container) and all(
             item == container.get(identity_key) for identity_key, item in edits.items()
         ):
             # Nothing changes. A value stored before the contract is different: entering
@@ -977,6 +987,10 @@ def _apply_resolvable_edit(
         actor_display_name=actor_display_name,
         at=datetime.now(timezone.utc).isoformat(),
     )
+    if patch.verified_candidate_key is not None:
+        provenance = {"verified_on_server": True, "selected_from": patch.verified_candidate_key}
+        container[CURATOR_OVERRIDE_KEY].update(provenance)
+        audit.update(provenance)
     _follow_declared_mirrors(payload, value_path, container, domain_pack, object_type, resolvable_fields)
     return True, {**audit, "value_path": value_path}
 
@@ -1085,14 +1099,15 @@ def _remove_list_element(
     }
 
 
-def _settle_findings(
+def settle_value_findings(
     envelope: DomainEnvelope,
     domain_object: CuratableObjectEnvelope,
-    audit: Mapping[str, Any],
     *,
-    domain_pack: LoadedDomainPack,
+    value_path: str,
+    action: str,
     registry: DomainPackValidationRegistry,
-    actor_id: str,
+    actor_id: str | None,
+    picker_binding_id: str | None,
 ) -> DomainEnvelope:
     """Open findings follow a curator's decision on one value.
 
@@ -1101,7 +1116,8 @@ def _settle_findings(
     present written value is now overridden. Changing, clearing or restoring
     an override resolves an earlier disagreement warning on the value. A
     removed list element's findings are resolved and later elements'
-    findings follow their new index. Only a later validator run re-raises.
+    findings follow their new index. Replaying a verified picker decision
+    settles only its identity and binding, without recording another edit.
     """
 
     from src.lib.domain_packs.materialization import (
@@ -1109,12 +1125,12 @@ def _settle_findings(
         expected_writes_settled_by_overrides,
     )
     from src.lib.domain_packs.validation_findings import _history_event_for_resolved_finding
+    from src.lib.validation_history.assessments import FINDING_CODE as ASSESSMENT_CODE
 
-    value_path = str(audit["value_path"])
-    action = audit["action"]
     ref_keys = set(domain_object.ref_keys())
-    resolvable_fields = declared_resolvable_fields(domain_pack.metadata, domain_object.object_type)
+    resolvable_fields = declared_resolvable_fields(registry.domain_pack.metadata, domain_object.object_type)
     spec = declared_spec_for(resolvable_fields, parse_field_path(value_path) if value_path else ())
+    identity_paths = {f"{value_path}.{key}" for key in spec.identity_keys} if spec else set()
     root_keys = set(CONTRACT_KEYS) | set(spec.identity_keys if spec is not None else ())
     object_definition = registry.object_definitions_by_type.get(domain_object.object_type)
 
@@ -1129,11 +1145,17 @@ def _settle_findings(
     def settled_binding(finding: ValidationFinding) -> bool:
         request = finding.details.get("validation_request")
         expected = request.get("expected_result_fields") if isinstance(request, Mapping) else None
+        if not isinstance(expected, Mapping):
+            return False
+        # Object-level findings must cover this concrete picker occurrence.
+        if picker_binding_id is not None and not any(
+            path in identity_paths for path in expected.values() if isinstance(path, str)
+        ):
+            return False
         result = finding.details.get("validation_result")
         statuses = result.get("field_resolution_statuses", {}) if isinstance(result, Mapping) else {}
         return (
-            isinstance(expected, Mapping)
-            and isinstance(statuses, Mapping)
+            isinstance(statuses, Mapping)
             # A truncated record of composite decisions cannot settle the binding.
             and "__truncated_keys__" not in statuses
             and object_definition is not None
@@ -1143,6 +1165,18 @@ def _settle_findings(
                 object_definition=object_definition, resolvable_fields=resolvable_fields,
             )
         )
+
+    def picker_covers(finding: ValidationFinding, binding_id: str) -> bool:
+        # A separate binding may check the same leaf. Review assessments
+        # have their own acknowledgement rules at edit and replay time.
+        metadata = finding.details.get("validation_metadata")
+        owner = metadata.get("validator_binding_id") if isinstance(metadata, Mapping) else None
+        if finding.code == ASSESSMENT_CODE or owner not in (None, binding_id):
+            return False
+        if finding.field_ref is not None:
+            path = finding.field_ref.field_path
+            return path == value_path or path in identity_paths
+        return owner == binding_id and settled_binding(finding)
 
     findings: list[ValidationFinding] = []
     events: list[HistoryEvent] = []
@@ -1163,13 +1197,16 @@ def _settle_findings(
             continue
         if action == "removed":
             resolve = on
+        elif picker_binding_id is not None:
+            resolve = picker_covers(finding, picker_binding_id)
         elif action == "override":
             resolve = on or settled_binding(finding)
         else:
             resolve = on and finding.code == CURATOR_OVERRIDE_DISAGREEMENT_CODE
         if resolve:
             finding = finding.model_copy(update={"status": ValidationFindingStatus.RESOLVED})
-            events.append(_history_event_for_resolved_finding(envelope=envelope, finding=finding, actor_id=actor_id))
+            if actor_id is not None:
+                events.append(_history_event_for_resolved_finding(envelope=envelope, finding=finding, actor_id=actor_id))
         findings.append(finding)
     return envelope.model_copy(update={"validation_findings": findings, "history": [*envelope.history, *events]})
 

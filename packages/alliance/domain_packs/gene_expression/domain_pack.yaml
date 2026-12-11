@@ -526,7 +526,7 @@ object_definitions:
           validator_state: active
           definition_state_category: under_development
           protected: true
-          curator_action_note: Data provider is workflow context, not an extractor edit target.
+          curator_action_note: Select a verified data provider to change this workflow context.
           provider_refs:
             alliance_linkml:
               schema_ref: alliance.linkml
@@ -576,7 +576,7 @@ object_definitions:
           validator_state: active
           definition_state_category: under_development
           protected: true
-          curator_action_note: Data provider is workflow context, not an extractor edit target.
+          curator_action_note: Select a verified data provider to change this workflow context.
           provider_refs:
             alliance_linkml:
               schema_ref: alliance.linkml
@@ -741,7 +741,7 @@ object_definitions:
         required: true
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           source_of_truth: alliance_linkml
           provider_refs:
             alliance_linkml:
@@ -758,7 +758,7 @@ object_definitions:
         display_name: Relation vocabulary
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           validatable: true
           validator_binding_id: relation_vocabulary_validation
           validation_result_field: vocabulary
@@ -770,7 +770,7 @@ object_definitions:
         display_name: Relation internal ID
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           validatable: true
           validator_binding_id: relation_vocabulary_validation
           validation_result_field: internal_id
@@ -1394,7 +1394,7 @@ object_definitions:
         display_name: Condition relation type
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           validatable: true
           validator_binding_id: gene_expression_condition_relation_lookup
           validator_state: active
@@ -1414,7 +1414,7 @@ object_definitions:
         display_name: Condition relation type vocabulary
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           validatable: true
           validator_binding_id: gene_expression_condition_relation_lookup
           validation_result_field: vocabulary
@@ -1425,7 +1425,7 @@ object_definitions:
         display_name: Condition relation type internal ID
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           validatable: true
           validator_binding_id: gene_expression_condition_relation_lookup
           validation_result_field: internal_id
@@ -1969,21 +1969,21 @@ object_definitions:
         display_name: Stage UBERON slim term name
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           source_of_truth: alliance_linkml
       - field_path: expression_pattern.when_expressed.stage_uberon_slim_terms.vocabulary
         field_type: string
         display_name: Stage UBERON slim term vocabulary
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           source_of_truth: alliance_linkml
       - field_path: expression_pattern.when_expressed.stage_uberon_slim_terms.id
         field_type: integer
         display_name: Stage UBERON slim term internal ID
         metadata:
           editable: true
-          curator_action_note: "Curator override: typing an ID marks this value as a curator override."
+          curator_action_note: "Curator override: select a verified vocabulary term."
           source_of_truth: alliance_linkml
       - field_path: expression_pattern.when_expressed.stage_uberon_slim_terms.mention
         field_type: string
@@ -2605,6 +2605,7 @@ metadata:
         curator_override:
           allowed: false
       - binding_id: data_provider_validation
+        allow_protected_picker: true
         display_name: Data provider validation
         curator_label: Confirm the data provider against the Alliance member list
         description: Checks that the data provider abbreviation on each annotation, such as ZFIN or MGI, names an Alliance member database.
