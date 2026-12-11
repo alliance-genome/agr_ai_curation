@@ -9,10 +9,20 @@ default behavior (all records and all fields in profile order).
 
 ## Scope and Rules
 
-- **Custom-profile extraction steps only:** Built-in extraction steps and
-  unprofiled generic steps keep their full view. Naming a built-in or
-  non-extraction step in `curation_layout.sources` is rejected by flow
-  validation.
+- **Supported extraction steps:** Both custom-profile extraction steps and
+  built-in domain extraction steps (including custom clones using built-in
+  domain output schemas) support `curation_layout`. Unprofiled free-form
+  extractors (such as General PDF Extraction) keep their full view; naming an
+  unsupported or non-extraction step in `curation_layout.sources` is rejected
+  by flow validation.
+- **Supporting reference rows on built-in steps:** On built-in domain packs
+  that emit supporting reference rows alongside primary curatable units
+  (e.g., Disease, Allele, Phenotype), configuring a layout for that step moves
+  clean supporting reference rows into **Hidden records** automatically while
+  keeping any supporting row with a blocking validation issue visible. Clean
+  hidden supporting reference rows remain eligible to supply reference links
+  when visible primary annotations are submitted, and revalidation reveals or
+  re-hides managed supporting rows as blocking findings appear or clear.
 - **One layout per flow:** At most one `curation_handoff` node in a flow may
   define `curation_layout`.
 - **No fallback on stale layouts:** If a named field or fixed-choice value is
@@ -54,30 +64,40 @@ default behavior (all records and all fields in profile order).
 }
 ```
 
-- `visible_fields` stores ordered catalog `ref` values (`object.attribute.<key>`)
-  to show after the pinned Object column, or `null` to show all fields for that
-  source step.
+- `visible_fields` stores ordered catalog `ref` values (`object.attribute.<key>`
+  for custom profiles, or `object.pack.<type>.<path>` for built-in domain
+  steps) to show after the pinned Object column, or `null` to show all fields
+  for that source step.
 - `hide_rules` lists exact-match hide rules for that source step. Matching
-  compares the curator-visible cell display value with `strip().casefold()` on
-  both sides. Empty, `null`, list, and object values never match. There is no
-  substring ("contains") or regular-expression matching.
+  compares scalar cell values (including declared `id_key`/`label_key` identity
+  parts for resolved fields and boolean `value_labels` / `Yes`/`No`) with
+  `strip().casefold()` on both sides. Empty, `null`, list, and object values
+  never match, and unresolved fields never match raw unvalidated values. There
+  is no substring ("contains") or regular-expression matching.
 
 ## Field Eligibility and Locking
 
-`backend/src/lib/flows/curation_layout.py` annotates custom-profile field
-catalog entries with four UI/validation flags:
+`backend/src/lib/flows/curation_layout.py` annotates custom-profile and
+packaged built-in field catalog entries with UI/validation flags:
 
-- `curation_column_eligible`: `true` for top-level profile attributes only
-  (excludes nested paths, `COMMON_FIELDS`, `REVIEW_FIELDS`, and rationale).
-- `curation_rule_eligible`: `true` for top-level `string` and `enum` fields
-  only.
-- `curation_locked` and `curation_lock_reason`: `true` when removing the column
-  is disallowed — required non-nullable fields, fields read or written by a
-  `ProfileValidatorMapping`, or top-level fields containing a required
-  non-nullable nested part. Locked fields cannot be omitted from a non-null
-  `visible_fields` list.
+- `curation_column_eligible`: `true` for top-level profile attributes (custom
+  profiles) or deduplicated table-visible columns from primary object
+  definitions (built-in domain packs; excludes `COMMON_FIELDS`, `REVIEW_FIELDS`,
+  `rationale`, covered non-identity resolvable leaves, and `proposed_*`
+  divergence fields).
+- `curation_rule_eligible`: `true` for table-visible single-valued `string`,
+  `enum`, and `boolean` fields (nested single-valued paths allowed on built-in
+  steps; list-bracketed paths such as `phenotype_terms[0].curie` excluded).
+- `curation_choices`: curator-facing choices for fixed-choice and boolean
+  fields (using declared `display.value_labels` when present, or `["Yes", "No"]`
+  for plain booleans).
+- `curation_locked` and `curation_lock_reason`: on custom profiles, `true` when
+  removing the column is disallowed — required non-nullable fields, fields read
+  or written by a `ProfileValidatorMapping`, or top-level fields containing a
+  required non-nullable nested part. Built-in domain steps have no hard column
+  locks (relying on the pinned Object column and Needs-attention auto-return).
 
-All four metadata keys are excluded from `catalog_fingerprint` in
+All five metadata keys are excluded from `catalog_fingerprint` in
 `backend/src/lib/flows/export_fields.py` so existing file-output projection
 plans never go stale.
 
@@ -86,12 +106,15 @@ plans never go stale.
 - `NodePanel.tsx` renders `CurationLayoutEditor.tsx` and a "Need help with your
   layout? Chat with AI" action when `agent_id === "curation_handoff"`.
 - `CurationLayoutEditor.tsx` shares field-catalog loading (`validateFlowDraft`),
-  type labels, and list reordering helpers with `OutputFieldEditor.tsx` via
-  `fieldCatalogUtils.ts`.
-- Earlier custom-profile steps display an editable field table (with disabled,
-  checked locked rows and up/down ordering) and a "Records to hide" section
-  (checkboxes for fixed-choice fields; chip input with exact-match guidance for
-  text fields). Earlier built-in steps appear greyed out with an explanatory
+  fixed-choice helpers, and list reordering helpers with `OutputFieldEditor.tsx`
+  via `fieldCatalogUtils.ts`.
+- Earlier custom-profile and built-in domain steps display a clean field table
+  (`Show`, `Field`, `Order` — no `Format` column) and a plain-English
+  "Hide rows when" (`Hide row if [Field] is:`) section (checkboxes for
+  fixed-choice/boolean fields; chip input with exact-match guidance for text
+  fields). Built-in steps with supporting reference rows include an explicit
+  supporting-row hiding control so untouched sibling steps are never modified
+  accidentally. Unprofiled free-form steps appear greyed out with an explanatory
   note.
 - `useNodeDraft.ts`, `FlowBuilder/types.ts`, `FlowBuilder.tsx`,
   `draftRecoveryValidation.ts`, and `FlowProposalSummary.tsx` persist, recover,

@@ -630,6 +630,7 @@ def validate_candidate(
     *,
     user_id: str,
     active_groups: Sequence[str] | None = None,
+    sync_supporting_visibility: bool = True,
 ) -> CurationCandidateValidationResponse:
     """Validate a candidate within the transaction owned by the caller.
 
@@ -686,6 +687,31 @@ def validate_candidate(
         db.add(candidate)
         db.add(candidate.draft)
         db.flush()
+
+    from src.lib.curation_workspace.workspace_layout import (
+        is_supporting_layout_hidden,
+        is_supporting_layout_managed,
+        sync_supporting_row_layout_visibility,
+    )
+
+    if sync_supporting_visibility and (
+        is_supporting_layout_managed(candidate) or is_supporting_layout_hidden(candidate)
+    ):
+        session_row = _load_session_for_validation(
+            db,
+            session_id=candidate.session_id,
+            owner_sub=user_id,
+        )
+        if sync_supporting_row_layout_visibility(
+            db,
+            session_row,
+            validated_at=validated_at,
+            write_session_snapshot=True,
+            user_id=user_id,
+        ):
+            session_row.updated_at = validated_at
+            db.add(session_row)
+            db.flush()
 
     updated_candidate = _load_candidate_for_write(
         db,
@@ -757,7 +783,19 @@ def validate_session(
         candidate_validations.append(validation_snapshot)
         changed |= candidate_changed
 
-    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+    from src.lib.curation_workspace.workspace_layout import (
+        is_visible_candidate,
+        sync_supporting_row_layout_visibility,
+    )
+
+    if sync_supporting_row_layout_visibility(
+        db,
+        session_row,
+        validated_at=validated_at,
+        write_session_snapshot=bool(request.candidate_ids),
+        user_id=user_id,
+    ):
+        changed = True
 
     summary_candidate_validations = (
         [

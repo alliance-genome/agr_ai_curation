@@ -3431,14 +3431,15 @@ def _get_current_flow_projection_plan_handler():
                     "usage": (
                         "Configure curation_layout on this Curation Handoff step via update_step "
                         "(or null to show all records and fields). Custom instructions on curation_handoff "
-                        "do nothing. Include only earlier steps with curation_layout_supported=true; "
-                        "built-in steps keep their full view. Use each field's ref verbatim in visible_fields "
+                        "do nothing. Include only earlier steps with curation_layout_supported=true "
+                        "(both custom-profile and built-in domain extraction steps; unprofiled free-form "
+                        "extractors keep their full view). Use each field's ref verbatim in visible_fields "
                         "and hide_rules[].field. Only curation_column_eligible=true fields may appear in "
                         "visible_fields (set visible_fields=null to show all fields for a step), and "
                         "curation_locked=true fields cannot be omitted from a non-null visible_fields. "
                         "Only curation_rule_eligible=true fields may have hide_rules. Hide rules use exact "
                         "case- and outer-whitespace-insensitive matching (no contains/regex; empty values never "
-                        "match); fixed-choice fields accept only values from enum_values."
+                        "match); fixed-choice and boolean fields accept only values from curation_choices or enum_values."
                     ),
                 }
                 return _exact_chunk_response(
@@ -3681,7 +3682,8 @@ def _curation_layout_tool_schema() -> Dict[str, Any]:
         "anyOf": [_resolve(raw), {"type": "null"}],
         "description": (
             "For Curation Handoff steps only. Controls visible field order and "
-            "exact-match row hide rules for earlier custom-profile extraction steps; "
+            "exact-match row hide rules for earlier supported extraction steps "
+            "(custom-profile and built-in domain extractors, including custom domain clones); "
             "set to null to show all records and fields."
         ),
     }

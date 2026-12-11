@@ -24,14 +24,30 @@ export const VALUE_TYPE_LABELS: Record<string, string> = {
   field_ref: 'Reference to a detail',
 }
 
-export function fieldFormatLabel(field: Pick<FlowFieldCatalogEntry, 'schema_kind' | 'value_type'>): string {
-  return VALUE_TYPE_LABELS[field.schema_kind] || VALUE_TYPE_LABELS[field.value_type] || 'Value'
+export function fixedChoiceValues(
+  field: Pick<FlowFieldCatalogEntry, 'schema_kind' | 'enum_values' | 'curation_choices'>,
+): string[] {
+  if (Array.isArray(field.curation_choices) && field.curation_choices.length > 0) {
+    return field.curation_choices
+  }
+  if (Array.isArray(field.enum_values) && field.enum_values.length > 0) {
+    return field.enum_values
+  }
+  if (field.schema_kind === 'boolean') {
+    return ['Yes', 'No']
+  }
+  return []
 }
 
 export function isFixedChoiceCatalogField(
-  field: Pick<FlowFieldCatalogEntry, 'schema_kind' | 'enum_values'>,
+  field: Pick<FlowFieldCatalogEntry, 'schema_kind' | 'enum_values' | 'curation_choices'>,
 ): boolean {
-  return field.schema_kind === 'enum' || (Array.isArray(field.enum_values) && field.enum_values.length > 0)
+  return (
+    field.schema_kind === 'enum'
+    || field.schema_kind === 'boolean'
+    || (Array.isArray(field.curation_choices) && field.curation_choices.length > 0)
+    || (Array.isArray(field.enum_values) && field.enum_values.length > 0)
+  )
 }
 
 export function moveListItem<T>(items: T[], index: number, delta: number): T[] {

@@ -673,10 +673,9 @@ class TestValidatorFindingsAndCatalogDiscovery:
             include_builtin=True,
         )
         assert findings == []
-        # Both earlier custom and built-in extraction steps are listed in catalogs
+        # Both earlier custom and built-in domain extraction steps are supported in catalogs
         assert catalogs["node_custom"]["curation_layout_supported"] is True
-        assert catalogs["node_builtin"]["curation_layout_supported"] is False
-        assert "Not available for built-in agents yet" in catalogs["node_builtin"]["curation_layout_unsupported_reason"]
+        assert catalogs["node_builtin"]["curation_layout_supported"] is True
 
         # Unrelated catalog change (new optional field + new choice) produces zero findings
         updated_profile = _sample_profile(
@@ -779,8 +778,60 @@ class TestValidatorFindingsAndCatalogDiscovery:
         assert codes.count("curation_layout_locked_field_removed") == 5
         assert codes.count("curation_layout_rule_field_ineligible") == 2
 
-    def test_rejects_builtin_source_later_source_multiple_handoffs_and_empty_inputs(self, monkeypatch):
-        # Built-in source rejected
+    def test_rejects_unprofiled_source_later_source_multiple_handoffs_and_empty_inputs(self, monkeypatch):
+        # Unprofiled free-form built-in extractor (pdf_extraction) is rejected using real agent discovery
+        raw_unprofiled = {
+            "version": "1.1",
+            "entry_node_id": "task_input",
+            "nodes": [
+                {
+                    "id": "task_input",
+                    "type": "task_input",
+                    "position": {"x": 0, "y": 0},
+                    "data": {
+                        "agent_id": "task_input",
+                        "agent_display_name": "Task Input",
+                        "task_instructions": "Extract.",
+                        "output_key": "task_input",
+                    },
+                },
+                {
+                    "id": "node_pdf",
+                    "type": "agent",
+                    "position": {"x": 100, "y": 0},
+                    "data": {
+                        "agent_id": "pdf_extraction",
+                        "agent_display_name": "General PDF Extraction",
+                        "output_key": "pdf_out",
+                    },
+                },
+                {
+                    "id": "node_handoff",
+                    "type": "agent",
+                    "position": {"x": 200, "y": 0},
+                    "data": {
+                        "agent_id": "curation_handoff",
+                        "agent_display_name": "Curation Handoff",
+                        "output_key": "handoff_out",
+                        "curation_layout": {
+                            "sources": [
+                                {"source_node_id": "node_pdf", "visible_fields": None, "hide_rules": []}
+                            ]
+                        },
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": "task_input", "target": "node_pdf"},
+                {"id": "e2", "source": "node_pdf", "target": "node_handoff"},
+            ],
+        }
+        findings_unprofiled = execution_revisions.flow_execution_revision_findings(
+            Mock(), raw_unprofiled, user_id=1, active_group_ids=[]
+        )
+        assert any(f["code"] == "curation_layout_unsupported_source" for f in findings_unprofiled)
+
+        # Built-in domain extractor IS supported (ALL-1481)
         findings_builtin, _, _ = self._run_validation(
             monkeypatch,
             profile=_sample_profile(),
@@ -789,7 +840,7 @@ class TestValidatorFindingsAndCatalogDiscovery:
                 "sources": [{"source_node_id": "node_builtin", "visible_fields": None, "hide_rules": []}]
             },
         )
-        assert [f.code for f in findings_builtin] == ["curation_layout_unsupported_source"]
+        assert findings_builtin == []
 
         # Later step (after handoff) rejected
         findings_later, _, _ = self._run_validation(
@@ -918,7 +969,7 @@ class TestRepinAndPreRunBlocking:
         with pytest.raises(ValueError, match="no longer offers that choice"):
             repin.move_layouts(definition, {"node_custom": broken_catalog}, {"node_custom": receipt})
 
-    def test_flow_execution_revision_findings_checks_builtin_only_flow_with_curation_layout(self):
+    def test_flow_execution_revision_findings_validates_builtin_only_flow_with_curation_layout(self):
         raw_flow = {
             "version": "1.1",
             "entry_node_id": "task_input",
@@ -956,7 +1007,7 @@ class TestRepinAndPreRunBlocking:
                             "sources": [
                                 {
                                     "source_node_id": "node_builtin",
-                                    "visible_fields": None,
+                                    "visible_fields": ["object.pack.gene_mention_evidence.gene_symbol"],
                                     "hide_rules": [],
                                 }
                             ]
@@ -972,7 +1023,16 @@ class TestRepinAndPreRunBlocking:
         findings = execution_revisions.flow_execution_revision_findings(
             Mock(), raw_flow, user_id=1, active_group_ids=[]
         )
-        assert any(f["code"] == "curation_layout_unsupported_source" for f in findings)
+        assert findings == []
+
+        # An invalid field ref on a built-in-only flow must still be caught pre-run
+        raw_flow["nodes"][2]["data"]["curation_layout"]["sources"][0]["visible_fields"] = [
+            "object.pack.gene_mention_evidence.nonexistent_field"
+        ]
+        bad_findings = execution_revisions.flow_execution_revision_findings(
+            Mock(), raw_flow, user_id=1, active_group_ids=[]
+        )
+        assert any(f["code"] == "curation_layout_field_unavailable" for f in bad_findings)
 
     @pytest.mark.asyncio
     async def test_chat_and_batch_stop_before_extraction_on_stale_curation_layout(self, monkeypatch):
@@ -1049,3 +1109,337 @@ class TestRepinAndPreRunBlocking:
         assert batch_exc.value.status_code == 422
         assert batch_exc.value.detail["findings"] == [stale_finding]
         assert specialist_started is False
+
+
+class TestBuiltInDomainPackLayouts:
+    """ALL-1481: built-in pack qualification, deduplication, boolean choices, clones & scalar matching."""
+
+    def test_all_seven_builtin_packs_qualify_without_locks_or_duplicate_columns(self):
+        expected_supporting = {
+            "disease_extractor": True,
+            "allele_extractor": True,
+            "phenotype_extractor": True,
+            "gene_extractor": False,
+            "gene_expression_extractor": False,
+            "rgd_go_paper_curator": False,
+            "gene_expression_topic_tag": False,
+        }
+        from src.lib.config.agent_loader import canonical_system_agent_key, list_agents
+
+        seen_packs: set[str] = set()
+        for agent in list_agents():
+            key = canonical_system_agent_key(agent)
+            pack = export_fields.packaged_domain_pack(key)
+            if pack is None:
+                continue
+            spec = curation_layout.domain_pack_curation_layout_spec(pack)
+            assert spec.columns, f"{key} should expose built-in columns"
+            paths = [col.field_path for col in spec.columns]
+            # Deduplicated by bare table column field_path (e.g. disease 4 subtypes -> 1 list)
+            assert len(paths) == len(set(paths)), f"Duplicate paths in {key}: {paths}"
+            # Rationale is never a table column
+            assert "rationale" not in paths
+
+            annotated = export_fields.packaged_export_fields(key)
+            eligible = [f for f in annotated if f.get("curation_column_eligible")]
+            assert len(eligible) == len(spec.columns)
+            # Decision #3: no hard locks on built-in agents
+            assert all(not f.get("curation_locked") for f in eligible)
+            # Fingerprint stability: adding curation layout metadata never alters catalog_fingerprint
+            plain = export_fields._pack_export_fields(pack)
+            assert export_fields.catalog_fingerprint(annotated, None) == export_fields.catalog_fingerprint(plain, None)
+
+            if key in expected_supporting:
+                assert spec.has_supporting_rows is expected_supporting[key], key
+            seen_packs.add(pack.metadata.pack_id)
+
+        assert {
+            "agr.alliance.disease",
+            "agr.alliance.gene_expression",
+            "agr.alliance.phenotype",
+            "agr.alliance.allele",
+            "agr.alliance.go",
+            "gene",
+            "agr.alliance.topic_entity_tag",
+        }.issubset(seen_packs)
+
+    def test_pack_specific_rules_gene_review_policy_phenotype_brackets_and_topic_boolean_labels(self):
+        # Gene pack respects review_policy decision_groups=['identity'] and skips covered leaves & proposed_*
+        gene_pack = export_fields.packaged_domain_pack("gene_extractor")
+        gene_spec = curation_layout.domain_pack_curation_layout_spec(gene_pack)
+        gene_paths = [c.field_path for c in gene_spec.columns]
+        assert "gene_symbol" in gene_paths
+        assert "primary_external_id" in gene_paths
+        assert "resolution_state" not in gene_paths
+        assert "proposed_gene_symbol" not in gene_paths
+        assert "section" not in gene_paths  # outside decision_groups=['identity']
+        assert gene_spec.has_supporting_rows is False
+
+        # Phenotype pack: indexed path is column-eligible but NOT rule-eligible; negated boolean has Yes/No
+        pheno_pack = export_fields.packaged_domain_pack("phenotype_extractor")
+        pheno_spec = curation_layout.domain_pack_curation_layout_spec(pheno_pack)
+        by_path = pheno_spec.column_by_path
+        assert "phenotype_terms[0].curie" in by_path
+        assert by_path["phenotype_terms[0].curie"].rule_eligible is False
+        assert by_path["negated"].rule_eligible is True
+        assert by_path["negated"].choices == ("Yes", "No")
+
+        # Topic entity tag: negated boolean exposes value_labels choices and matches booleans cleanly
+        topic_pack = export_fields.packaged_domain_pack("gene_expression_topic_tag")
+        topic_spec = curation_layout.domain_pack_curation_layout_spec(topic_pack)
+        neg_col = topic_spec.column_by_path["negated"]
+        assert neg_col.rule_eligible is True
+        assert neg_col.choices == ("Has data (Positive)", "No data (Negative)")
+        matched_true = curation_layout.matches_hide_rule_value(
+            True, ["No data (Negative)"], boolean_value_labels=neg_col.boolean_value_labels
+        )
+        assert matched_true == "No data (Negative)"
+        assert (
+            curation_layout.matches_hide_rule_value(
+                False, ["No data (Negative)"], boolean_value_labels=neg_col.boolean_value_labels
+            )
+            is None
+        )
+
+    def test_scalar_identity_hide_rule_matches_coupled_label_or_id_and_ignores_unresolved_raw(self):
+        rule_by_curie = [CurationLayoutHideRule(field="object.pack.DiseaseAnnotation.disease_annotation_object.curie", values=["DOID:14330"])]
+        rule_by_label = [CurationLayoutHideRule(field="object.pack.DiseaseAnnotation.disease_annotation_object.curie", values=["parkinson's disease"])]
+        paths = {"object.pack.DiseaseAnnotation.disease_annotation_object.curie": "disease_annotation_object.curie"}
+        labels = {"object.pack.DiseaseAnnotation.disease_annotation_object.curie": "Disease term"}
+
+        resolved_meta = {
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {
+                        "field_path": "disease_annotation_object.curie",
+                        "label": "Disease term",
+                        "value": "DOID:14330",
+                        "resolution": {
+                            "display_text": "Parkinson's disease (DOID:14330)",
+                            "values": [
+                                {
+                                    "resolution_state": "resolved",
+                                    "value_path": "disease_annotation_object",
+                                    "id_key": "curie",
+                                    "label_key": "name",
+                                    "stored_identity": {"curie": "DOID:14330", "name": "Parkinson's disease"},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        assert curation_layout.evaluate_hide_rules_for_candidate(
+            resolved_meta, (), rule_by_curie, field_paths_by_ref=paths, field_labels_by_ref=labels
+        ) == {"field_label": "Disease term", "value": "DOID:14330"}
+        assert curation_layout.evaluate_hide_rules_for_candidate(
+            resolved_meta, (), rule_by_label, field_paths_by_ref=paths, field_labels_by_ref=labels
+        ) == {"field_label": "Disease term", "value": "parkinson's disease"}
+
+        # Separate validated_key (taxon) on object-root resolvable must NEVER cross-match gene_symbol or id
+        gene_meta = {
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {
+                        "field_path": "taxon",
+                        "label": "Taxon",
+                        "value": "NCBITaxon:6239",
+                        "resolution": {
+                            "display_text": "NCBITaxon:6239",
+                            "values": [
+                                {
+                                    "resolution_state": "resolved",
+                                    "value_path": "",
+                                    "id_key": "primary_external_id",
+                                    "label_key": "gene_symbol",
+                                    "validated_keys": ["taxon"],
+                                    "stored_identity": {
+                                        "primary_external_id": "WB:WBGene00000898",
+                                        "gene_symbol": "daf-2",
+                                        "taxon": "NCBITaxon:6239",
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        taxon_paths = {"object.pack.gene_mention_evidence.taxon": "taxon"}
+        taxon_labels = {"object.pack.gene_mention_evidence.taxon": "Taxon"}
+        assert (
+            curation_layout.evaluate_hide_rules_for_candidate(
+                gene_meta,
+                (),
+                [CurationLayoutHideRule(field="object.pack.gene_mention_evidence.taxon", values=["daf-2"])],
+                field_paths_by_ref=taxon_paths,
+                field_labels_by_ref=taxon_labels,
+            )
+            is None
+        )
+        assert curation_layout.evaluate_hide_rules_for_candidate(
+            gene_meta,
+            (),
+            [CurationLayoutHideRule(field="object.pack.gene_mention_evidence.taxon", values=["NCBITaxon:6239"])],
+            field_paths_by_ref=taxon_paths,
+            field_labels_by_ref=taxon_labels,
+        ) == {"field_label": "Taxon", "value": "NCBITaxon:6239"}
+
+        # Pack-declared id_key/label_key pairs (e.g. allele_identifier/allele_label, eco_curie/code) match cleanly
+        allele_meta = {
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {
+                        "field_path": "allele_identifier",
+                        "label": "Allele",
+                        "value": "WB:WBVar001",
+                        "resolution": {
+                            "display_text": "e1370 (WB:WBVar001)",
+                            "values": [
+                                {
+                                    "resolution_state": "resolved",
+                                    "value_path": "",
+                                    "id_key": "allele_identifier",
+                                    "label_key": "allele_label",
+                                    "stored_identity": {
+                                        "allele_identifier": "WB:WBVar001",
+                                        "allele_label": "e1370",
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        assert curation_layout.evaluate_hide_rules_for_candidate(
+            allele_meta,
+            (),
+            [CurationLayoutHideRule(field="object.pack.Allele.allele_identifier", values=["e1370"])],
+            field_paths_by_ref={"object.pack.Allele.allele_identifier": "allele_identifier"},
+            field_labels_by_ref={"object.pack.Allele.allele_identifier": "Allele"},
+        ) == {"field_label": "Allele", "value": "e1370"}
+
+        # Unresolved field must never falsely match raw unvalidated value
+        unresolved_meta = {
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {
+                        "field_path": "disease_annotation_object.curie",
+                        "label": "Disease term",
+                        "value": "DOID:14330",
+                        "resolution": {
+                            "display_text": "UNRESOLVED",
+                            "values": [
+                                {
+                                    "resolution_state": "unresolved",
+                                    "value_path": "disease_annotation_object",
+                                    "id_key": "curie",
+                                    "label_key": "name",
+                                    "stored_identity": {"curie": "DOID:14330"},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        }
+        assert (
+            curation_layout.evaluate_hide_rules_for_candidate(
+                unresolved_meta, (), rule_by_curie, field_paths_by_ref=paths, field_labels_by_ref=labels
+            )
+            is None
+        )
+
+    def test_custom_domain_clone_supports_curation_layout(self):
+        from src.schemas.agent_execution_revision import DomainExtractionRef
+
+        receipt = AgentExecutionReceipt(
+            agent_id=uuid4(),
+            agent_key="ca_custom_disease_clone",
+            agent_revision_id=uuid4(),
+            revision=1,
+            fingerprint="sha256:" + ("7" * 64),
+            output_contract=AgentOutputContract(
+                output_state="structured_extraction",
+                output_mode="domain",
+                domain_extraction_ref=DomainExtractionRef(
+                    package_id="agr.alliance",
+                    agent_id="disease_extractor",
+                    domain_pack_id="agr.alliance.disease",
+                ),
+            ),
+        )
+        definition = FlowDefinition.model_validate(
+            {
+                "version": "1.1",
+                "entry_node_id": "task_input",
+                "nodes": [
+                    {
+                        "id": "task_input",
+                        "type": "task_input",
+                        "position": {"x": 0, "y": 0},
+                        "data": {
+                            "agent_id": "task_input",
+                            "agent_display_name": "Task Input",
+                            "task_instructions": "Extract disease.",
+                            "output_key": "task_input",
+                        },
+                    },
+                    {
+                        "id": "node_clone",
+                        "type": "agent",
+                        "position": {"x": 100, "y": 0},
+                        "data": {
+                            "agent_id": "ca_custom_disease_clone",
+                            "agent_display_name": "MOD Disease Clone",
+                            "output_key": "clone_out",
+                        },
+                    },
+                    {
+                        "id": "node_handoff",
+                        "type": "agent",
+                        "position": {"x": 200, "y": 0},
+                        "data": {
+                            "agent_id": "curation_handoff",
+                            "agent_display_name": "Curation Handoff",
+                            "output_key": "handoff_out",
+                            "curation_layout": {
+                                "sources": [
+                                    {
+                                        "source_node_id": "node_clone",
+                                        "visible_fields": [
+                                            "object.pack.DiseaseAnnotation.disease_annotation_object.curie"
+                                        ],
+                                        "hide_rules": [
+                                            {
+                                                "field": "object.pack.DiseaseAnnotation.disease_annotation_subject.subject_type",
+                                                "values": ["agm"],
+                                            }
+                                        ],
+                                    }
+                                ]
+                            },
+                        },
+                    },
+                ],
+                "edges": [
+                    {"id": "e1", "source": "task_input", "target": "node_clone"},
+                    {"id": "e2", "source": "node_clone", "target": "node_handoff"},
+                ],
+            }
+        )
+        entries = {
+            "node_clone": {
+                "execution_receipt": receipt.model_dump(mode="json"),
+                "curation": {"domain_pack_id": "agr.alliance.disease"},
+            }
+        }
+        catalogs: dict[str, dict] = {}
+        findings = profile_authoring.profile_projection_findings(
+            db=Mock(), definition=definition, entries=entries, catalogs=catalogs
+        )
+        assert findings == []
+        assert catalogs["node_clone"]["curation_layout_supported"] is True
+        assert catalogs["node_clone"]["curation_has_supporting_rows"] is True

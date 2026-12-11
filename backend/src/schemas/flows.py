@@ -124,7 +124,7 @@ class CurationLayoutHideRule(BaseModel):
 
     field: str = Field(
         ...,
-        description="Catalog ref of the top-level text or fixed-choice field to match",
+        description="Catalog ref of the single-valued text, choice, or boolean field to match",
     )
     values: List[str] = Field(
         default_factory=list,
@@ -144,7 +144,7 @@ class CurationLayoutSource(BaseModel):
 
     source_node_id: str = Field(
         ...,
-        description="Flow node ID of an earlier custom-profile extraction step",
+        description="Flow node ID of an earlier supported extraction step (custom-profile or built-in domain)",
     )
     visible_fields: Optional[List[str]] = Field(
         None,
@@ -286,7 +286,8 @@ class FlowNodeData(BaseModel):
         None,
         description=(
             "For Curation Handoff steps only. Controls visible field order and "
-            "exact-match row hide rules for custom-profile extraction steps."
+            "exact-match row hide rules for supported extraction steps (custom-profile "
+            "and built-in domain extractors, including custom domain clones)."
         ),
     )
 

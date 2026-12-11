@@ -70,7 +70,14 @@ def packaged_domain_pack(agent_id: str, entry: dict | None = None) -> Any:
 
 def packaged_export_fields(agent_id: str, entry: dict | None = None) -> list[dict[str, Any]]:
     domain_pack = packaged_domain_pack(agent_id, entry)
-    return _pack_export_fields(domain_pack) if domain_pack is not None else []
+    if domain_pack is None:
+        return []
+    from src.lib.flows.curation_layout import annotate_packaged_export_fields
+
+    return annotate_packaged_export_fields(
+        _pack_export_fields(domain_pack),
+        domain_pack=domain_pack,
+    )
 
 
 def declared_display(field: Any, models: dict[str, Any], object_models: dict[str, Any]) -> dict[str, Any] | None:
@@ -172,6 +179,7 @@ def source_catalog(
     *,
     curation_layout_supported: bool | None = None,
     curation_layout_unsupported_reason: str | None = None,
+    curation_has_supporting_rows: bool | None = None,
 ) -> dict:
     if fields:
         common = deepcopy(COMMON_FIELDS)
@@ -194,6 +202,8 @@ def source_catalog(
         catalog["curation_layout_supported"] = curation_layout_supported
     if curation_layout_unsupported_reason is not None:
         catalog["curation_layout_unsupported_reason"] = curation_layout_unsupported_reason
+    if curation_has_supporting_rows is not None:
+        catalog["curation_has_supporting_rows"] = curation_has_supporting_rows
     return catalog
 
 

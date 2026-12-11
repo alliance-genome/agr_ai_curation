@@ -561,20 +561,196 @@ class TestHandoffLayoutApplication:
         assert session_snaps[0].summary["counts"]["validated"] == 3
         assert session_snaps[0].summary["counts"]["invalid_format"] == 0
 
-    def test_apply_layout_skips_builtin_adapter_sessions(self):
-        c0 = _make_candidate(order=0)
-        session = _make_session([c0], adapter_key="gene_expression")
+    def test_apply_layout_supports_builtin_disease_supporting_rows_and_cross_subtype_hide_rules(self):
+        sid = uuid4()
+        res_id = uuid4()
+        c_gene = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-d",
+            object_id="obj-gene",
+            display_label="Parkinson's disease — Lrrk2",
+            draft_fields=[
+                {"field_key": "disease_annotation_object.curie", "label": "Disease term", "value": "DOID:14330", "order": 0},
+                {"field_key": "disease_annotation_subject.subject_type", "label": "Subject type", "value": "gene", "order": 1},
+            ],
+        )
+        c_gene.candidate_metadata = {
+            "object_type": "GeneDiseaseAnnotation",
+            "object_role": "curatable_unit",
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {
+                        "field_path": "disease_annotation_object.curie",
+                        "label": "Disease term",
+                        "value": "DOID:14330",
+                        "resolution": {
+                            "display_text": "Parkinson's disease (DOID:14330)",
+                            "values": [
+                                {
+                                    "resolution_state": "resolved",
+                                    "value_path": "disease_annotation_object",
+                                    "id_key": "curie",
+                                    "label_key": "name",
+                                    "stored_identity": {"curie": "DOID:14330", "name": "Parkinson's disease"},
+                                }
+                            ],
+                        },
+                    },
+                    {"field_path": "disease_annotation_subject.subject_type", "label": "Subject type", "value": "gene"},
+                ],
+            },
+        }
+        c_agm = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-d",
+            object_id="obj-agm",
+            display_label="Parkinson's disease — B6 strain",
+            draft_fields=[
+                {"field_key": "disease_annotation_subject.subject_type", "label": "Subject type", "value": "agm", "order": 1},
+            ],
+        )
+        c_agm.candidate_metadata = {
+            "object_type": "AGMDiseaseAnnotation",
+            "object_role": "curatable_unit",
+            "review_row_metadata": {
+                "workspace_fields": [
+                    {"field_path": "disease_annotation_subject.subject_type", "label": "Subject type", "value": "agm"},
+                ],
+            },
+        }
+        c_supp_clean = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id="env-d",
+            object_id="obj-supp-clean",
+            display_label="DOID:14330",
+        )
+        c_supp_clean.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+        }
+        # Supporting row with NO field snapshots, but an open object-level BLOCKER finding
+        # in the live DomainEnvelope (outside projected draft fields) must stay visible!
+        c_supp_blocking = _make_candidate(
+            session_id=sid,
+            order=3,
+            envelope_id="env-d",
+            object_id="obj-supp-blocking",
+            display_label="Ambiguous Subject",
+        )
+        c_supp_blocking.candidate_metadata = {
+            "object_type": "DiseaseAnnotationSubject",
+            "object_role": "validated_reference",
+        }
+        envelope_json = DomainEnvelope(
+            envelope_id="env-d",
+            domain_pack_id="agr.alliance.disease",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(object_id="obj-gene", object_type="GeneDiseaseAnnotation", payload={}),
+                CuratableObjectEnvelope(object_id="obj-agm", object_type="AGMDiseaseAnnotation", payload={}),
+                CuratableObjectEnvelope(object_id="obj-supp-clean", object_type="DOTerm", payload={}),
+                CuratableObjectEnvelope(object_id="obj-supp-blocking", object_type="DiseaseAnnotationSubject", payload={}),
+            ],
+            validation_findings=[
+                ValidationFinding(
+                    finding_id="f-omitted-blocker",
+                    code="subject_unresolved",
+                    severity=ValidationFindingSeverity.BLOCKER,
+                    status=ValidationFindingStatus.OPEN,
+                    message="Subject identifier could not be resolved.",
+                    object_ref=ObjectRef(object_id="obj-supp-blocking"),
+                )
+            ],
+        ).model_dump(mode="json")
+
+        session = _make_session([c_gene, c_agm, c_supp_clean, c_supp_blocking], adapter_key="disease")
+        ext_row = SimpleNamespace(
+            id=res_id,
+            extraction_metadata={"execution_context": {"step_id": "step_disease"}},
+            execution_receipt=None,
+        )
         db = Mock()
-        db.scalars.return_value.first.return_value = session
+        db.scalars.side_effect = [
+            SimpleNamespace(first=lambda: session),
+            SimpleNamespace(all=lambda: [ext_row]),
+        ]
+        db.execute.return_value.all.return_value = [
+            ("env-d", str(res_id), "agr.alliance.disease", envelope_json)
+        ]
 
         workspace_layout.apply_flow_curation_layout_to_session(
             db,
-            session_id=session.id,
-            curation_layout={"sources": [{"source_node_id": "step_1", "visible_fields": [], "hide_rules": []}]},
+            session_id=sid,
+            curation_layout={
+                "sources": [
+                    {
+                        "source_node_id": "step_disease",
+                        "visible_fields": [
+                            "object.pack.DiseaseAnnotation.disease_annotation_object.curie",
+                            "object.pack.DiseaseAnnotation.disease_annotation_subject.subject_type",
+                        ],
+                        "hide_rules": [
+                            {
+                                "field": "object.pack.DiseaseAnnotation.disease_annotation_subject.subject_type",
+                                "values": ["agm"],
+                            }
+                        ],
+                    }
+                ]
+            },
         )
-        assert session.workspace_layout is None
-        assert session.hidden_candidates == 0
-        assert not c0.candidate_metadata.get("layout_hidden")
+        assert session.workspace_layout == {
+            "columns": [
+                "disease_annotation_object.curie",
+                "disease_annotation_subject.subject_type",
+            ]
+        }
+        # Gene primary row visible; AGM subtype hidden by rule; clean supporting row hidden; blocking supporting row stays visible!
+        assert not workspace_layout.is_layout_hidden(c_gene)
+        assert workspace_layout.is_layout_hidden(c_agm)
+        assert not workspace_layout.is_supporting_layout_hidden(c_agm)
+        assert workspace_layout.is_layout_hidden(c_supp_clean)
+        assert workspace_layout.is_supporting_layout_hidden(c_supp_clean)
+        assert workspace_layout.is_supporting_layout_managed(c_supp_clean)
+        assert c_supp_clean.candidate_metadata["layout_hidden_by"]["field_label"] == "Supporting reference"
+        assert not workspace_layout.is_layout_hidden(c_supp_blocking)
+        assert workspace_layout.is_supporting_layout_managed(c_supp_blocking)
+        assert session.hidden_candidates == 2
+
+    def test_apply_layout_fails_loudly_when_builtin_step_lacks_authoritative_domain_pack_id(self):
+        sid = uuid4()
+        res_id = uuid4()
+        c_primary = _make_candidate(session_id=sid, order=0, envelope_id="env-no-pack", object_id="obj-p")
+        session = _make_session([c_primary], adapter_key="disease")
+        ext_row = SimpleNamespace(
+            id=res_id,
+            extraction_metadata={"execution_context": {"step_id": "step_disease"}},
+            execution_receipt=None,
+        )
+        db = Mock()
+        db.scalars.side_effect = [
+            SimpleNamespace(first=lambda: session),
+            SimpleNamespace(all=lambda: [ext_row]),
+        ]
+        # Missing domain_pack_key on envelope & metadata must fail loudly (no adapter-registry fallback)
+        db.execute.return_value.all.return_value = [("env-no-pack", str(res_id), None, None)]
+        with pytest.raises(RuntimeError, match="could not resolve the domain pack"):
+            workspace_layout.apply_flow_curation_layout_to_session(
+                db,
+                session_id=sid,
+                curation_layout={
+                    "sources": [
+                        {
+                            "source_node_id": "step_disease",
+                            "visible_fields": None,
+                            "hide_rules": [],
+                        }
+                    ]
+                },
+            )
 
     def test_apply_layout_fails_loudly_on_missing_step_linkage_or_missing_pinned_profile(self):
         sid = uuid4()
@@ -1859,3 +2035,744 @@ class TestCuratorOnly409GuardsAndNavigation:
         assert result.review_session_ids == [str(sid)]
         assert applied_calls == [(str(sid), layout_payload)]
         db.commit.assert_called_once()
+
+    def test_sync_supporting_row_layout_visibility_unhides_on_new_blocker_and_rehides_when_clean(self):
+        sid = uuid4()
+        c_primary = _make_candidate(session_id=sid, order=0, envelope_id="env-d", object_id="obj-p")
+        c_primary.candidate_metadata = {
+            "object_type": "GeneDiseaseAnnotation",
+            "object_role": "curatable_unit",
+        }
+        # Managed supporting row on a rules-only/default-columns session (workspace_layout is None!)
+        c_supp = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-d",
+            object_id="obj-s",
+            validation_counts={"not_found": 1},
+        )
+        c_supp.candidate_metadata = {
+            "object_type": "DiseaseAnnotationSubject",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Disease Subject",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Disease Subject"},
+        }
+        # Unconfigured sibling step's supporting row (no layout_supporting_managed) must NEVER be touched
+        c_unconfigured_supp = _make_candidate(session_id=sid, order=2, envelope_id="env-other", object_id="obj-u")
+        c_unconfigured_supp.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+        }
+        session = _make_session([c_primary, c_supp, c_unconfigured_supp], adapter_key="disease")
+        session.workspace_layout = None
+
+        db = Mock()
+        db.scalars.return_value.all.return_value = []
+
+        changed = workspace_layout.sync_supporting_row_layout_visibility(
+            db, session, write_session_snapshot=False
+        )
+        assert changed is True
+        assert not workspace_layout.is_layout_hidden(c_supp)
+        assert workspace_layout.is_supporting_layout_managed(c_supp)
+        assert not workspace_layout.is_layout_hidden(c_unconfigured_supp)
+        assert session.hidden_candidates == 0
+
+        # Clearing the blocker re-hides c_supp EVEN THOUGH workspace_layout is None and 0 rows were hidden!
+        c_supp.validation_snapshots = [
+            SimpleNamespace(
+                state=SimpleNamespace(value="completed"),
+                field_results={"subject_identifier": {"status": "validated"}},
+                summary={"counts": {"validated": 1}},
+                completed_at=None,
+                requested_at=None,
+            )
+        ]
+        changed_back = workspace_layout.sync_supporting_row_layout_visibility(
+            db, session, write_session_snapshot=False
+        )
+        assert changed_back is True
+        assert workspace_layout.is_supporting_layout_hidden(c_supp)
+        assert not workspace_layout.is_layout_hidden(c_unconfigured_supp)
+        assert session.hidden_candidates == 1
+
+    def test_validate_candidate_syncs_supporting_row_visibility_for_review_operations(self, monkeypatch):
+        import src.lib.curation_workspace.session_validation_service as validation_service
+        from src.schemas.curation_workspace import CurationCandidateValidationRequest
+
+        sid = uuid4()
+        c_primary = _make_candidate(session_id=sid, order=0, envelope_id="env-d", object_id="obj-p")
+        c_supp = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-d",
+            object_id="obj-s",
+            validation_counts={"ambiguous": 1},
+        )
+        c_supp.candidate_metadata = {
+            "object_type": "DiseaseAnnotationSubject",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Disease Subject",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Disease Subject"},
+        }
+        session = _make_session([c_primary, c_supp], adapter_key="disease")
+        c_supp.session = session
+
+        fake_snap = CurationValidationSnapshot(
+            snapshot_id=str(uuid4()),
+            scope=CurationValidationScope.CANDIDATE,
+            session_id=str(sid),
+            candidate_id=str(c_supp.id),
+            adapter_key="disease",
+            state=CurationValidationSnapshotState.COMPLETED,
+            field_results={},
+            summary=CurationValidationSummary(
+                state=CurationValidationSnapshotState.COMPLETED,
+                counts=CurationValidationCounts(ambiguous=1),
+                last_validated_at=_now(),
+            ),
+            warnings=[],
+            requested_at=_now(),
+            completed_at=_now(),
+        )
+        monkeypatch.setattr(validation_service, "_load_candidate_for_write", lambda *a, **k: c_supp)
+        monkeypatch.setattr(validation_service, "_load_session_for_validation", lambda *a, **k: session)
+        monkeypatch.setattr(validation_service, "_validator_runtime_context_for_candidate", lambda *a, **k: None)
+        monkeypatch.setattr(validation_service, "_apply_candidate_validation", lambda *a, **k: (fake_snap, True))
+        monkeypatch.setattr(validation_service, "_candidate_payload", lambda cand: SimpleNamespace(candidate_id=str(cand.id)))
+
+        db = Mock()
+        db.scalars.return_value.all.return_value = []
+
+        # Bypass Pydantic validation on CurationCandidateValidationResponse for minimal candidate stub
+        monkeypatch.setattr(
+            validation_service,
+            "CurationCandidateValidationResponse",
+            lambda **kwargs: SimpleNamespace(**kwargs),
+        )
+        validation_service.validate_candidate(
+            db,
+            c_supp.id,
+            CurationCandidateValidationRequest(session_id=str(sid), candidate_id=str(c_supp.id), force=True),
+            user_id="curator-1",
+        )
+        # Revalidate via validate_candidate revealed the newly blocking supporting row and updated counts
+        assert not workspace_layout.is_layout_hidden(c_supp)
+        assert session.hidden_candidates == 0
+
+    def test_submission_preserves_hidden_supporting_reference_links_while_excluding_rule_hidden(self, monkeypatch):
+        sid = uuid4()
+        env_id = "env-disease-submit"
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="obj-primary",
+            display_label="Gene-Disease",
+            metadata={"object_type": "GeneDiseaseAnnotation", "object_role": "curatable_unit"},
+        )
+        c_supp_hidden = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id=env_id,
+            object_id="obj-supp",
+            display_label="DOID:14330",
+            metadata={
+                "object_type": "DOTerm",
+                "object_role": "validated_reference",
+                "layout_supporting_managed": True,
+                "layout_hidden": True,
+                "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            },
+        )
+        c_rule_hidden = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id=env_id,
+            object_id="obj-rule",
+            display_label="Hidden AGM Row",
+            metadata={
+                "object_type": "AGMDiseaseAnnotation",
+                "object_role": "curatable_unit",
+                "layout_hidden": True,
+                "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_HIDE_RULE,
+            },
+        )
+        envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.disease",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    object_id="obj-primary",
+                    object_type="GeneDiseaseAnnotation",
+                    payload={},
+                    object_refs=[ObjectRef(object_id="obj-supp"), ObjectRef(object_id="obj-rule")],
+                ),
+                CuratableObjectEnvelope(object_id="obj-supp", object_type="DOTerm", payload={}),
+                CuratableObjectEnvelope(object_id="obj-rule", object_type="AGMDiseaseAnnotation", payload={}),
+            ],
+        )
+        env_row = SimpleNamespace(
+            envelope_id=env_id,
+            revision=1,
+            document_id=uuid4(),
+            envelope_json=envelope.model_dump(mode="json"),
+            schema_provider="linkml",
+            schema_ref_json={},
+            object_model_ref_json={},
+            model_field_ref_json={},
+        )
+        db = Mock()
+        db.scalars.side_effect = [
+            SimpleNamespace(all=lambda: [env_row]),
+            SimpleNamespace(all=lambda: []),
+        ]
+
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class _StubObjCtx:
+            candidate_id: str
+            envelope_id: str
+            object_id: str
+            status: str = "ready"
+            blockers: tuple = ()
+            warnings: tuple = ()
+
+        monkeypatch.setattr(
+            session_submission_service,
+            "_build_domain_envelope_object_context",
+            lambda **kwargs: _StubObjCtx(
+                candidate_id=str(kwargs["candidate"].id),
+                envelope_id=env_id,
+                object_id=kwargs["candidate"].object_id,
+            ),
+        )
+
+        candidates_map = {
+            str(c_primary.id): c_primary,
+            str(c_supp_hidden.id): c_supp_hidden,
+            str(c_rule_hidden.id): c_rule_hidden,
+        }
+        ctx = session_submission_service._build_domain_envelope_submission_context(
+            db=db,
+            candidates=candidates_map,
+            target_candidate_ids=[str(c_primary.id)],
+            user_id="curator-1",
+        )
+        snapshot = ctx.envelope_snapshots[env_id]
+        assert snapshot["selected_object_ids"] == ["obj-primary"]
+        included_ids = [obj["object_id"] for obj in snapshot["extracted_objects"]]
+        assert "obj-primary" in included_ids
+        assert "obj-supp" in included_ids
+        assert "obj-rule" not in included_ids
+
+    def test_mixed_adapter_reuse_checks_column_requirements_per_group(self):
+        from src.schemas.curation_workspace import CurationSessionStatus
+
+        doc_id = uuid4()
+        generic_sid = uuid4()
+        disease_sid = uuid4()
+        ext_generic = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=str(doc_id),
+            adapter_key="generic",
+            agent_key="ca_custom",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_custom"}},
+            created_at=_now(),
+        )
+        ext_disease = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=str(doc_id),
+            adapter_key="disease",
+            agent_key="disease_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_disease"}},
+            created_at=_now(),
+        )
+        curation_layout_payload = {
+            "sources": [
+                {
+                    "source_node_id": "step_custom",
+                    "visible_fields": ["object.attribute.source"],
+                    "hide_rules": [],
+                },
+                {
+                    "source_node_id": "step_disease",
+                    "visible_fields": None,
+                    "hide_rules": [],
+                },
+            ]
+        }
+        # Reviewed disease session legitimately has workspace_layout=None (columns requested ONLY on generic step!)
+        generic_session = SimpleNamespace(
+            id=generic_sid,
+            adapter_key="generic",
+            status=CurationSessionStatus.IN_PROGRESS,
+            reviewed_candidates=1,
+            workspace_layout={"columns": ["attributes.source"]},
+            hidden_candidates=0,
+            candidates=[],
+        )
+        disease_session = SimpleNamespace(
+            id=disease_sid,
+            adapter_key="disease",
+            status=CurationSessionStatus.IN_PROGRESS,
+            reviewed_candidates=1,
+            workspace_layout=None,
+            hidden_candidates=1,
+            candidates=[],
+        )
+        db = Mock()
+        db.execute.return_value.all.return_value = [
+            (generic_sid, "generic", ext_generic.extraction_result_id),
+            (disease_sid, "disease", ext_disease.extraction_result_id),
+        ]
+        db.scalars.side_effect = [
+            SimpleNamespace(first=lambda: generic_session),
+            SimpleNamespace(first=lambda: disease_session),
+        ]
+        groups = [
+            bootstrap_service._HandoffPrepGroup(
+                adapter_key="generic", records=[ext_generic], apply_layout=True
+            ),
+            bootstrap_service._HandoffPrepGroup(
+                adapter_key="disease", records=[ext_disease], apply_layout=True
+            ),
+        ]
+        reusable = bootstrap_service._find_reusable_flow_handoff_sessions(
+            db,
+            extraction_results=[ext_generic, ext_disease],
+            document_id=str(doc_id),
+            flow_run_id="run-mixed",
+            runner_user_id="curator-1",
+            adapter_keys=["generic", "disease"],
+            prep_groups=groups,
+            curation_layout=curation_layout_payload,
+        )
+        assert reusable == [str(generic_sid), str(disease_sid)]
+
+    def test_stale_selected_projection_never_hides_supporting_reference_row(self, monkeypatch):
+        from src.lib.validation_history.store import HistoryConflict
+        import src.lib.validation_history.projection as projection_mod
+
+        sid = uuid4()
+        c_supp = _make_candidate(session_id=sid, order=0, envelope_id="env-stale", object_id="obj-supp")
+        c_supp.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "DO Term",
+        }
+        stale_env = DomainEnvelope(
+            envelope_id="env-stale",
+            domain_pack_id="agr.alliance.disease",
+            domain_pack_version="1.0.0",
+            extracted_objects=[CuratableObjectEnvelope(object_id="obj-supp", object_type="DOTerm", payload={})],
+            metadata={
+                "selected_projection": {"revision": 1},
+                "validation_history": {"session_id": "hist-1"},
+            },
+        )
+        c_supp.domain_envelope = SimpleNamespace(
+            envelope_id="env-stale",
+            document_id=uuid4(),
+            envelope_json=stale_env.model_dump(mode="json"),
+        )
+        session = _make_session([c_supp], adapter_key="disease")
+        session.created_by_id = "curator-1"
+
+        def _raise_conflict(*_args, **_kwargs):
+            raise HistoryConflict("projection stale")
+
+        monkeypatch.setattr(projection_mod, "read_published_projection_in_transaction", _raise_conflict)
+        changed = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session, write_session_snapshot=False, user_id="curator-1"
+        )
+        assert changed is False
+        assert not workspace_layout.is_layout_hidden(c_supp)
+
+    def test_unconfigured_same_adapter_sibling_preserves_supporting_draft_columns(self):
+        sid = uuid4()
+        res_cfg = uuid4()
+        res_uncfg = uuid4()
+        c_cfg = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-cfg",
+            object_id="obj-cfg",
+            draft_fields=[{"field_key": "negated", "label": "Negated", "value": False, "order": 0}],
+        )
+        c_cfg.candidate_metadata = {"object_type": "PhenotypeAnnotation", "object_role": "curatable_unit"}
+        c_uncfg_supp = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-uncfg",
+            object_id="obj-uncfg-supp",
+            draft_fields=[
+                {"field_key": "subject_identifier", "label": "Subject ID", "value": "WB:WBVar1", "order": 0},
+                {"field_key": "subject_name", "label": "Subject Name", "value": "e1370", "order": 1},
+            ],
+        )
+        c_uncfg_supp.candidate_metadata = {"object_type": "PhenotypeSubject", "object_role": "validated_reference"}
+        session = _make_session([c_cfg, c_uncfg_supp], adapter_key="phenotype")
+        ext_cfg = SimpleNamespace(
+            id=res_cfg,
+            extraction_metadata={"execution_context": {"step_id": "step_pheno_cfg"}},
+            execution_receipt=None,
+        )
+        ext_uncfg = SimpleNamespace(
+            id=res_uncfg,
+            extraction_metadata={"execution_context": {"step_id": "step_pheno_uncfg"}},
+            execution_receipt=None,
+        )
+        db = Mock()
+        db.scalars.side_effect = [
+            SimpleNamespace(first=lambda: session),
+            SimpleNamespace(all=lambda: [ext_cfg, ext_uncfg]),
+        ]
+        env_cfg_json = DomainEnvelope(
+            envelope_id="env-cfg",
+            domain_pack_id="agr.alliance.phenotype",
+            domain_pack_version="1.0.0",
+            extracted_objects=[CuratableObjectEnvelope(object_id="obj-cfg", object_type="PhenotypeAnnotation", payload={})],
+        ).model_dump(mode="json")
+        env_uncfg_json = DomainEnvelope(
+            envelope_id="env-uncfg",
+            domain_pack_id="agr.alliance.phenotype",
+            domain_pack_version="1.0.0",
+            extracted_objects=[CuratableObjectEnvelope(object_id="obj-uncfg-supp", object_type="PhenotypeSubject", payload={})],
+        ).model_dump(mode="json")
+        db.execute.return_value.all.return_value = [
+            ("env-cfg", str(res_cfg), "agr.alliance.phenotype", env_cfg_json),
+            ("env-uncfg", str(res_uncfg), "agr.alliance.phenotype", env_uncfg_json),
+        ]
+
+        workspace_layout.apply_flow_curation_layout_to_session(
+            db,
+            session_id=sid,
+            curation_layout={
+                "sources": [
+                    {
+                        "source_node_id": "step_pheno_cfg",
+                        "visible_fields": ["object.pack.PhenotypeAnnotation.negated"],
+                        "hide_rules": [],
+                    }
+                ]
+            },
+        )
+        cols = session.workspace_layout["columns"]
+        assert cols[0] == "negated"
+        assert "subject_identifier" in cols
+        assert "subject_name" in cols
+        # Unconfigured sibling supporting row remains visible and unmanaged
+        assert not workspace_layout.is_layout_hidden(c_uncfg_supp)
+        assert not workspace_layout.is_supporting_layout_managed(c_uncfg_supp)
+
+    def test_bulk_refresh_operation_snapshots_defers_sync_until_all_candidates_refresh(self, monkeypatch):
+        import src.lib.curation_workspace.review_operations as review_ops
+        import src.lib.curation_workspace.session_validation_service as validation_service
+
+        sid = uuid4()
+        c_supp = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-d",
+            object_id="obj-s",
+            validation_counts={"ambiguous": 1},
+        )
+        c_supp.candidate_metadata = {
+            "object_type": "DiseaseAnnotationSubject",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Disease Subject",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+        }
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-d",
+            object_id="obj-p",
+            validation_counts={"validated": 1},
+        )
+        session = _make_session([c_supp, c_primary], adapter_key="disease")
+
+        op_row = SimpleNamespace(
+            id="op-1",
+            artifacts=[
+                {
+                    "candidate_id": str(c_supp.id),
+                    "intents": [{"object_id": "obj-s"}, {"object_id": "obj-p"}],
+                }
+            ],
+        )
+        db = Mock()
+        db.scalars.side_effect = [
+            [c_supp.id, c_primary.id],
+            SimpleNamespace(all=lambda: []),
+        ]
+
+        @contextmanager
+        def _fake_begin():
+            yield db
+
+        monkeypatch.setattr(review_ops.store, "SessionLocal", SimpleNamespace(begin=_fake_begin))
+        monkeypatch.setattr(review_ops, "get", lambda *_a, **_k: op_row)
+        monkeypatch.setattr(
+            review_ops,
+            "candidate_binding",
+            lambda *_a, **_k: (c_supp, None, None, None, None),
+        )
+        monkeypatch.setattr(validation_service, "_load_session_for_validation", lambda *_a, **_k: session)
+
+        refresh_calls: list[tuple[str, bool]] = []
+
+        def _fake_refresh_candidate(_db, cand_id, *, owner_id, groups, sync_supporting_visibility=True):
+            refresh_calls.append((str(cand_id), sync_supporting_visibility))
+            if cand_id == c_primary.id:
+                # Primary candidate gains a new not_found count AFTER c_supp refreshed
+                c_primary.validation_snapshots[0].summary = CurationValidationSummary(
+                    state=CurationValidationSnapshotState.COMPLETED,
+                    counts=CurationValidationCounts(not_found=2),
+                    last_validated_at=_now(),
+                ).model_dump(mode="json")
+
+        monkeypatch.setattr(review_ops, "refresh_candidate_snapshot", _fake_refresh_candidate)
+
+        review_ops.refresh_operation_snapshots("op-1", owner_id="curator-1", groups=())
+
+        # Both candidate refreshes ran with sync deferred; final session snapshot includes BOTH updates!
+        assert refresh_calls == [(str(c_supp.id), False), (str(c_primary.id), False)]
+        assert not workspace_layout.is_layout_hidden(c_supp)
+        assert len(session.validation_snapshots) == 1
+        final_counts = session.validation_snapshots[-1].summary["counts"]
+        assert final_counts["ambiguous"] == 1
+        assert final_counts["not_found"] == 2
+
+        # Even when supporting visibility does NOT change, bulk refresh still updates the session aggregate
+        c_supp_clean = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-d",
+            object_id="obj-s-clean",
+            validation_counts={"validated": 1},
+        )
+        c_supp_clean.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "DO Term",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+        }
+        c_primary_1 = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-d",
+            object_id="obj-p1",
+            validation_counts={"validated": 1},
+        )
+        c_primary_2 = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id="env-d",
+            object_id="obj-p2",
+            validation_counts={"not_found": 3},
+        )
+        session_unchanged = _make_session(
+            [c_supp_clean, c_primary_1, c_primary_2], adapter_key="disease"
+        )
+        # Curator is positioned on the second visible record; bulk revalidation must preserve it!
+        session_unchanged.current_candidate_id = c_primary_2.id
+        db_unchanged = Mock()
+        db_unchanged.scalars.return_value.all.return_value = []
+        updated = workspace_layout.sync_supporting_row_layout_visibility(
+            db_unchanged,
+            session_unchanged,
+            write_session_snapshot=True,
+            always_recompute_session_snapshot=True,
+            user_id="curator-1",
+        )
+        assert updated is True
+        assert workspace_layout.is_supporting_layout_hidden(c_supp_clean)
+        assert session_unchanged.current_candidate_id == c_primary_2.id
+        assert len(session_unchanged.validation_snapshots) == 1
+        assert session_unchanged.validation_snapshots[-1].summary["counts"]["not_found"] == 3
+
+    def test_missing_object_in_verified_envelope_and_malformed_envelope_reporting(self, monkeypatch):
+        import src.lib.observability.runtime as obs_runtime
+
+        sid = uuid4()
+        # 1) Verified envelope missing the supporting candidate's object_id keeps row visible
+        #    even when cached candidate_metadata["validation_state"] is "clear"
+        c_missing = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-verified",
+            object_id="obj-dangling",
+        )
+        c_missing.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "validation_state": "clear",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "DO Term",
+        }
+        valid_env = DomainEnvelope(
+            envelope_id="env-verified",
+            domain_pack_id="agr.alliance.disease",
+            domain_pack_version="1.0.0",
+            extracted_objects=[CuratableObjectEnvelope(object_id="obj-other", object_type="DOTerm", payload={})],
+        )
+        c_missing.domain_envelope = SimpleNamespace(
+            envelope_id="env-verified",
+            document_id=uuid4(),
+            envelope_json=valid_env.model_dump(mode="json"),
+        )
+        session_missing = _make_session([c_missing], adapter_key="disease")
+        changed_missing = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session_missing, write_session_snapshot=False, user_id="curator-1"
+        )
+        assert changed_missing is False
+        assert not workspace_layout.is_layout_hidden(c_missing)
+
+        # 2) Malformed persisted envelope reports a sanitized exception (no raw payload text) and keeps row visible
+        reported: list[tuple[Exception, dict]] = []
+        monkeypatch.setattr(
+            obs_runtime,
+            "report_runtime_exception",
+            lambda exc, **kwargs: reported.append((exc, kwargs)),
+        )
+        c_bad = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-corrupt",
+            object_id="obj-s",
+        )
+        c_bad.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "validation_state": "clear",
+            "layout_supporting_managed": True,
+        }
+        c_bad.domain_envelope = SimpleNamespace(
+            envelope_id="env-corrupt",
+            document_id=uuid4(),
+            envelope_json={"envelope_id": "env-corrupt", "secret_text": "SENSITIVE_PAPER_EXCERPT"},
+        )
+        session_bad = _make_session([c_bad], adapter_key="disease")
+        changed_bad = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session_bad, write_session_snapshot=False, user_id="curator-1"
+        )
+        assert changed_bad is False
+        assert not workspace_layout.is_layout_hidden(c_bad)
+        assert len(reported) == 1
+        exc, kwargs = reported[0]
+        assert "SENSITIVE_PAPER_EXCERPT" not in str(exc)
+        assert kwargs["component"] == "curation_workspace"
+        assert kwargs["operation"] == "supporting_row_envelope_validation"
+        assert kwargs["include_request"] is False
+
+        # 3) Malformed non-object (list) persisted envelope is also validated, reported, and NOT hidden
+        c_list_bad = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-list",
+            object_id="obj-s",
+        )
+        c_list_bad.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "validation_state": "clear",
+            "layout_supporting_managed": True,
+        }
+        c_list_bad.domain_envelope = SimpleNamespace(
+            envelope_id="env-list",
+            document_id=uuid4(),
+            envelope_json=[],
+        )
+        session_list_bad = _make_session([c_list_bad], adapter_key="disease")
+        changed_list = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session_list_bad, write_session_snapshot=False, user_id="curator-1"
+        )
+        assert changed_list is False
+        assert not workspace_layout.is_layout_hidden(c_list_bad)
+        assert len(reported) == 2
+
+        # 4) Persisted JSON null (None) is validated, reported, and NOT hidden on revalidation OR handoff
+        c_null_reval = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-null-reval",
+            object_id="obj-s",
+        )
+        c_null_reval.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "validation_state": "clear",
+            "layout_supporting_managed": True,
+        }
+        c_null_reval.domain_envelope = SimpleNamespace(
+            envelope_id="env-null-reval",
+            document_id=uuid4(),
+            envelope_json=None,
+        )
+        session_null_reval = _make_session([c_null_reval], adapter_key="disease")
+        assert (
+            workspace_layout.sync_supporting_row_layout_visibility(
+                Mock(), session_null_reval, write_session_snapshot=False, user_id="curator-1"
+            )
+            is False
+        )
+        assert not workspace_layout.is_layout_hidden(c_null_reval)
+        assert len(reported) == 3
+
+        res_null_id = uuid4()
+        c_null_handoff = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-null-handoff",
+            object_id="obj-s",
+        )
+        c_null_handoff.candidate_metadata = {
+            "object_type": "DOTerm",
+            "object_role": "validated_reference",
+            "validation_state": "clear",
+        }
+        session_null_handoff = _make_session([c_null_handoff], adapter_key="disease")
+        ext_null = SimpleNamespace(
+            id=res_null_id,
+            extraction_metadata={"execution_context": {"step_id": "step_disease"}},
+            execution_receipt=None,
+        )
+        db_null = Mock()
+        db_null.scalars.side_effect = [
+            SimpleNamespace(first=lambda: session_null_handoff),
+            SimpleNamespace(all=lambda: [ext_null]),
+        ]
+        db_null.execute.return_value.all.return_value = [
+            ("env-null-handoff", str(res_null_id), "agr.alliance.disease", None)
+        ]
+        workspace_layout.apply_flow_curation_layout_to_session(
+            db_null,
+            session_id=sid,
+            curation_layout={
+                "sources": [
+                    {"source_node_id": "step_disease", "visible_fields": None, "hide_rules": []}
+                ]
+            },
+        )
+        assert not workspace_layout.is_layout_hidden(c_null_handoff)
+        assert workspace_layout.is_supporting_layout_managed(c_null_handoff)
+        assert len(reported) == 4

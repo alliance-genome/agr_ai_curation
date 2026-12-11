@@ -193,6 +193,7 @@ async def test_run_flow_curation_handoff_reuses_exact_canonical_source_sessions(
     db.execute.return_value.all.return_value = [
         (session_id, "gene", record.extraction_result_id)
     ]
+    db.scalars.return_value.first.return_value = None
 
     async def _unexpected(*_args, **_kwargs):
         pytest.fail("an exact committed handoff must be reused without new prep state")

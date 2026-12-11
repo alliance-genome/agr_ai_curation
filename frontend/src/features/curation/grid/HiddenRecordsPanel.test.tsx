@@ -66,4 +66,29 @@ describe('HiddenRecordsPanel', () => {
     expect(within(region).getAllByRole('button')).toHaveLength(1)
     expect(within(region).queryAllByRole('textbox')).toHaveLength(0)
   })
+
+  it('explains that clean hidden supporting reference rows preserve submit reference links', () => {
+    render(
+      <HiddenRecordsPanel
+        defaultExpanded
+        records={[
+          {
+            candidate_id: 'cand-supp-1',
+            display_label: "Parkinson's disease (DOID:14330)",
+            layout_hidden_by: {
+              field_label: 'Supporting reference',
+              value: 'Disease Term',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+          },
+        ]}
+      />,
+    )
+    const region = screen.getByRole('region', { name: 'Hidden records' })
+    expect(
+      within(region).getByText(/Clean supporting reference rows still supply their reference links/i),
+    ).toBeInTheDocument()
+    expect(within(region).getByText('Supporting reference: Disease Term')).toBeInTheDocument()
+  })
 })

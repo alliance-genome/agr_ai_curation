@@ -39,7 +39,7 @@ import type {
   FlowDefinition,
 } from '../types'
 import {
-  fieldFormatLabel,
+  fixedChoiceValues,
   isFixedChoiceCatalogField,
   loadFlowFieldCatalog,
   moveListItem,
@@ -48,8 +48,8 @@ import {
   type FlowFieldCatalogMap,
 } from './fieldCatalogUtils'
 
-const DEFAULT_BUILT_IN_UNSUPPORTED_NOTE =
-  'Not available for built-in agents yet. This step keeps its full view.'
+const DEFAULT_UNSUPPORTED_NOTE =
+  'This step does not use a saved output structure. It keeps its full view.'
 
 export const EXACT_WORDING_RULE_NOTE =
   'Only this exact wording is matched. The extractor may word this field differently between papers.'
@@ -69,6 +69,7 @@ interface HideRuleDraft {
 interface SourceDraft {
   sourceNodeId: string
   hadExplicitVisibleFields: boolean
+  hideSupportingRows: boolean
   fieldRows: FieldRowDraft[]
   unavailableFieldRefs: string[]
   hideRules: HideRuleDraft[]
@@ -236,6 +237,7 @@ function buildInitialSourceDrafts(
     drafts[stepId] = {
       sourceNodeId: stepId,
       hadExplicitVisibleFields,
+      hideSupportingRows: Boolean(savedSource && catalog[stepId]?.curation_has_supporting_rows),
       fieldRows,
       unavailableFieldRefs,
       hideRules,
@@ -284,7 +286,8 @@ export default function CurationLayoutEditor({
         label: nodeLabelById.get(stepId) || stepId,
         supported: isSupportedCatalogEntry(catalog[stepId]),
         unsupportedReason:
-          catalog[stepId]?.curation_layout_unsupported_reason || DEFAULT_BUILT_IN_UNSUPPORTED_NOTE,
+          catalog[stepId]?.curation_layout_unsupported_reason || DEFAULT_UNSUPPORTED_NOTE,
+        hasSupportingRows: Boolean(catalog[stepId]?.curation_has_supporting_rows),
         eligibleFields: eligibleColumnsForCatalog(catalog[stepId]),
         ruleFields: eligibleRuleFieldsForCatalog(catalog[stepId]),
       }))
@@ -499,7 +502,7 @@ export default function CurationLayoutEditor({
           values: effectiveRuleValues(rule, fixedChoice),
         }
       })
-      if (keepExplicitVisibleFields || hideRules.length > 0) {
+      if (keepExplicitVisibleFields || hideRules.length > 0 || (step.hasSupportingRows && draft.hideSupportingRows)) {
         sources.push({
           source_node_id: step.stepId,
           visible_fields: keepExplicitVisibleFields ? checkedRefs : null,
@@ -653,7 +656,7 @@ export default function CurationLayoutEditor({
             <Alert severity="error">
               <Box sx={{ display: 'grid', gap: 0.75 }}>
                 <Typography variant="body2">
-                  This saved layout refers to a step that is no longer an earlier custom-profile extraction step.
+                  This saved layout refers to a step that is no longer an earlier supported extraction step.
                 </Typography>
                 <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
                   {unavailableSourceIds.map((stepId) => (
@@ -708,6 +711,13 @@ export default function CurationLayoutEditor({
             if (!draft) return null
             const fieldByRef = new Map(step.eligibleFields.map((field) => [field.ref, field]))
             const ruleFieldByRef = new Map(step.ruleFields.map((field) => [field.ref, field]))
+            const checkedRefs = draft.fieldRows.filter((row) => row.checked).map((row) => row.ref)
+            const defaultRefs = step.eligibleFields.map((field) => field.ref)
+            const isDefaultFields = checkedRefs.length === defaultRefs.length
+              && checkedRefs.every((ref, idx) => ref === defaultRefs[idx])
+            const stepHasCustomLayout = !isDefaultFields
+              || draft.hadExplicitVisibleFields
+              || draft.hideRules.length > 0
 
             return (
               <Box
@@ -723,9 +733,53 @@ export default function CurationLayoutEditor({
                   gap: 1.75,
                 }}
               >
-                <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
-                  {step.label}
-                </Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
+                    {step.label}
+                  </Typography>
+                  {(stepHasCustomLayout || draft.hideSupportingRows) && (
+                    <Button
+                      size="small"
+                      variant="text"
+                      disabled={submitting}
+                      sx={{ textTransform: 'none' }}
+                      onClick={() => updateSourceDraft(step.stepId, () => ({
+                        sourceNodeId: step.stepId,
+                        hadExplicitVisibleFields: false,
+                        hideSupportingRows: false,
+                        fieldRows: step.eligibleFields.map((field) => ({ ref: field.ref, checked: true })),
+                        unavailableFieldRefs: [],
+                        hideRules: [],
+                      }))}
+                    >
+                      Reset to default
+                    </Button>
+                  )}
+                </Box>
+
+                {step.hasSupportingRows && (
+                  <Alert severity="info" sx={{ py: 0.5 }}>
+                    <FormControlLabel
+                      control={(
+                        <Checkbox
+                          size="small"
+                          checked={stepHasCustomLayout || draft.hideSupportingRows}
+                          disabled={stepHasCustomLayout || submitting}
+                          onChange={(_, checked) => updateSourceDraft(step.stepId, (current) => ({
+                            ...current,
+                            hideSupportingRows: checked,
+                          }))}
+                        />
+                      )}
+                      label={(
+                        <Typography variant="body2">
+                          Hide clean supporting reference rows in Hidden records (blocking rows stay visible and submit links are preserved)
+                        </Typography>
+                      )}
+                      sx={{ m: 0 }}
+                    />
+                  </Alert>
+                )}
 
                 {draft.unavailableFieldRefs.length > 0 && (
                   <Alert severity="error">
@@ -762,7 +816,6 @@ export default function CurationLayoutEditor({
                       <TableRow>
                         <TableCell sx={{ width: 64, fontWeight: 600 }}>Show</TableCell>
                         <TableCell sx={{ fontWeight: 600 }}>Field</TableCell>
-                        <TableCell sx={{ width: 120, fontWeight: 600 }}>Format</TableCell>
                         <TableCell sx={{ width: 96, textAlign: 'right', fontWeight: 600 }}>Order</TableCell>
                       </TableRow>
                     </TableHead>
@@ -811,11 +864,6 @@ export default function CurationLayoutEditor({
                                 )}
                               </Box>
                             </TableCell>
-                            <TableCell sx={{ py: 0.75 }}>
-                              <Typography variant="caption" color="text.secondary">
-                                {fieldFormatLabel(field)}
-                              </Typography>
-                            </TableCell>
                             <TableCell sx={{ py: 0.5, textAlign: 'right', whiteSpace: 'nowrap' }}>
                               <Tooltip title="Move up">
                                 <span>
@@ -854,7 +902,7 @@ export default function CurationLayoutEditor({
                 <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
                   <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
                     <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
-                      Records to hide
+                      Hide rows when
                     </Typography>
                     <Button
                       size="small"
@@ -870,20 +918,20 @@ export default function CurationLayoutEditor({
 
                   {step.ruleFields.length === 0 && (
                     <Typography variant="caption" color="text.secondary">
-                      This step has no text or fixed-choice fields available for hide rules.
+                      This step has no text, choice, or yes/no fields available for hide rules.
                     </Typography>
                   )}
 
                   {step.ruleFields.length > 0 && draft.hideRules.length === 0 && (
                     <Typography variant="caption" color="text.secondary">
-                      No hide rules. All records from this step appear in the Curation window.
+                      No hide rules. All primary records from this step appear in the Curation window.
                     </Typography>
                   )}
 
                   {draft.hideRules.map((rule, ruleIndex) => {
                     const ruleField = ruleFieldByRef.get(rule.field)
                     const fixedChoice = ruleField ? isFixedChoiceCatalogField(ruleField) : false
-                    const enumValues = ruleField?.enum_values ?? []
+                    const enumValues = ruleField ? fixedChoiceValues(ruleField) : []
                     const unavailableChoices = fixedChoice
                       ? rule.values
                         .map((v, idx) => ({ value: v, idx }))
@@ -905,11 +953,14 @@ export default function CurationLayoutEditor({
                           gap: 1.25,
                         }}
                       >
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                          <Typography variant="body2" color="text.secondary">
+                            Hide row if
+                          </Typography>
                           <TextField
                             select
                             size="small"
-                            label="Hide records where"
+                            aria-label="Hide row if field"
                             disabled={submitting}
                             value={rule.field}
                             onChange={(event) => {
@@ -921,7 +972,7 @@ export default function CurationLayoutEditor({
                                 pendingValue: '',
                               }))
                             }}
-                            sx={{ minWidth: 240, bgcolor: 'background.paper' }}
+                            sx={{ minWidth: 220, bgcolor: 'background.paper' }}
                           >
                             {!ruleField && rule.field && (
                               <MenuItem value={rule.field}>
@@ -934,6 +985,9 @@ export default function CurationLayoutEditor({
                               </MenuItem>
                             ))}
                           </TextField>
+                          <Typography variant="body2" color="text.secondary">
+                            is:
+                          </Typography>
                           <Tooltip title="Remove rule">
                             <span>
                               <IconButton

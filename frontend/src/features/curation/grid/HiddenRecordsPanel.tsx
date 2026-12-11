@@ -30,6 +30,10 @@ export default function HiddenRecordsPanel({
     return null
   }
 
+  const hasSupportingRows = records.some(
+    (record) => record.layout_hidden_by?.field_label?.trim() === 'Supporting reference',
+  )
+
   return (
     <Accordion
       component="section"
@@ -44,8 +48,11 @@ export default function HiddenRecordsPanel({
         <Stack spacing={1.25}>
           <Typography variant="body2" sx={{ color: 'text.secondary' }}>
             These records are hidden by the flow&apos;s Curation window layout and are excluded
-            from review progress. To change which records appear in future runs, update the layout
-            on the Curation Handoff step.
+            from review progress.
+            {hasSupportingRows
+              ? ' Clean supporting reference rows still supply their reference links when visible records are submitted.'
+              : ''}
+            {' '}To change which records appear in future runs, update the layout on the Curation Handoff step.
           </Typography>
           <Stack divider={<Divider flexItem />} spacing={1}>
             {records.map((record) => {

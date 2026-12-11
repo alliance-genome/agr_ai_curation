@@ -253,7 +253,14 @@ def latest_for_session(db, session_id, *, owner_id):
     return response(get(db, row.id, owner_id=owner_id)) if row is not None else None
 
 
-def refresh_candidate_snapshot(db, candidate_id, *, owner_id, groups):
+def refresh_candidate_snapshot(
+    db,
+    candidate_id,
+    *,
+    owner_id,
+    groups,
+    sync_supporting_visibility: bool = True,
+):
     """Refresh displayed structural/selected-state findings; never call an LLM."""
     from .session_validation_service import validate_candidate
     from src.schemas.curation_workspace import CurationCandidateValidationRequest
@@ -269,16 +276,22 @@ def refresh_candidate_snapshot(db, candidate_id, *, owner_id, groups):
         ),
         user_id=owner_id,
         active_groups=groups,
+        sync_supporting_visibility=sync_supporting_visibility,
     )
 
 
 def refresh_operation_snapshots(operation_id, *, owner_id, groups):
+    from .session_validation_service import _load_session_for_validation
+    from .workspace_layout import sync_supporting_row_layout_visibility
+
     with store.SessionLocal.begin() as db:
         row = get(db, operation_id, owner_id=owner_id)
+        touched_session_ids: set[UUID] = set()
         for item in row.artifacts:
             candidate, _, _, _, _ = candidate_binding(
                 db, item["candidate_id"], owner_id=owner_id
             )
+            touched_session_ids.add(candidate.session_id)
             ids = list(
                 db.scalars(
                     select(CurationCandidate.id).where(
@@ -292,8 +305,24 @@ def refresh_operation_snapshots(operation_id, *, owner_id, groups):
             )
             for candidate_id in ids:
                 refresh_candidate_snapshot(
-                    db, candidate_id, owner_id=owner_id, groups=groups
+                    db,
+                    candidate_id,
+                    owner_id=owner_id,
+                    groups=groups,
+                    sync_supporting_visibility=False,
                 )
+        for session_id in touched_session_ids:
+            session_row = _load_session_for_validation(
+                db, session_id=session_id, owner_sub=owner_id
+            )
+            if sync_supporting_row_layout_visibility(
+                db,
+                session_row,
+                write_session_snapshot=True,
+                always_recompute_session_snapshot=True,
+                user_id=owner_id,
+            ):
+                db.flush()
 
 
 def checkpoint(owner_id, item, groups):
