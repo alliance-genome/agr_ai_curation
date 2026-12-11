@@ -24,7 +24,7 @@ from src.lib.curation_workspace.export_adapters import (
 from src.lib.curation_workspace.export_adapters.base import SubmissionConfirmationProvider
 from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
 from src.lib.curation_workspace.cv_lookup_service import picker_targets
-from src.lib.domain_packs.resolvable_values import LOOKUP_OUTCOME_KEY, OUTCOME_CURATOR_OVERRIDE, is_curator_override
+from src.lib.domain_packs.resolvable_values import LOOKUP_OUTCOME_KEY, OUTCOME_CURATOR_OVERRIDE
 from src.lib.curation_workspace.extraction_results import (
     canonical_extraction_payload_hash,
 )
@@ -713,7 +713,7 @@ def _field_policy_blockers(
             value = _payload_value(domain_object.payload, target.value_path)
             if not isinstance(value, Mapping) or value.get(LOOKUP_OUTCOME_KEY) != OUTCOME_CURATOR_OVERRIDE:
                 continue
-            if not match.binding.curator_override_allowed and not (is_curator_override(value) and target.verified(value)):
+            if not match.binding.curator_override_allowed and not target.verified(value):
                 blockers.append(_readiness_blocker(
                     envelope_id=envelope.envelope_id, object_id=object_id,
                     field_path=match.field_path, severity=ValidationFindingSeverity.BLOCKER.value,

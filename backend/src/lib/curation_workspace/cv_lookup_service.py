@@ -22,7 +22,7 @@ from src.lib.curation_workspace.session_queries import (
 from src.lib.curation_workspace.workspace_layout import require_visible_candidate_for_curator_write
 from src.lib.domain_envelopes.patches import _bare_path, _resolvable_target, curator_override_allowed
 from src.lib.domain_packs.input_selectors import _value_at_path, binding_literal_inputs
-from src.lib.domain_packs.resolvable_values import ResolvableSpec, declared_resolvable_fields
+from src.lib.domain_packs.resolvable_values import ResolvableSpec, declared_resolvable_fields, is_curator_override
 from src.lib.domain_packs.validation_registry import (
     DomainPackValidationRegistry, ValidationBindingState, ValidatorBindingMatch,
 )
@@ -45,6 +45,8 @@ class PickerTarget:
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def verified(self, value: Mapping[str, Any]) -> bool:
+        if not is_curator_override(value):
+            return False
         override = value.get("curator_override")
         if not isinstance(override, Mapping) or override.get("verified_on_server") is not True:
             return False
@@ -173,6 +175,7 @@ def resolve_selection(target: PickerTarget, candidate_key: str) -> dict[str, Any
         "before": before,
         "value": identities[0],
         "verified_candidate_key": candidate_key,
+        "verified_binding_id": target.match.binding.binding_id,
     }
 
 

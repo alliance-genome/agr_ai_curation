@@ -441,3 +441,101 @@ def test_draft_save_two_identities_in_one_checkpoint_preserves_separate_authorit
     with store.SessionLocal() as db:
         assert [body["value_path"] for _, body in authority.active_overlays(db, x.aid)] == ["other"]
     assert store.read_baseline(scope, x.aid) == x.baseline
+
+
+def test_verified_picker_settles_unresolved_findings_in_final_publication(scope, monkeypatch):
+    from src.lib.curation_workspace import cv_lookup_service as cv, session_submission_service as submission
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.domain_packs.materialization import ValidatorResultMaterializationInput
+    from src.lib.domain_packs.resolvable_values import unresolved_value
+    from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+    from src.lib.domain_packs.validator_dispatch import ValidatorDispatchJob
+    from src.lib.validation_history.candidates import retain_candidates
+    from src.schemas.domain_validator import DomainValidatorResultBase
+    from tests.unit.lib.domain_packs.test_validator_dispatch import _result_payload
+
+    pack = cv.resolve_curation_domain_pack_by_id("agr.alliance.disease")
+    assert pack is not None
+    registry = DomainPackValidationRegistry.from_domain_pack(pack)
+    env = DomainEnvelope(envelope_id=uuid4().hex, domain_pack_id=pack.pack_id,
+        extracted_objects=[CuratableObjectEnvelope(object_id="one", object_type="DiseaseAnnotation", payload={
+            "disease_annotation_subject": {"subject_type": "gene"},
+            "disease_relation": unresolved_value("relation", identity_keys=("name", "vocabulary", "id")),
+        })])
+    env = runtime.capture_extraction(scope=scope, producer_id=uuid4().hex,
+        typed=env.model_dump(mode="json"), envelope=env, provenance={})
+    bound = runtime.CapturedArtifact(scope, env.metadata["validation_history"]["artifact_id"])
+    match = cv.require_picker(registry, env, env.extracted_objects[0], "disease_relation").match
+    assert match.policy is not None
+    assert not match.binding.curator_override_allowed
+    env = selections.declare_envelope_episode(bound, env, [match])
+    episode = env.metadata["review_episode_id"]
+    request = build_domain_validation_request(match).request
+    assert request is not None
+    job = ValidatorDispatchJob(match, request, history_episode_id=episode)
+    invocation = runtime.begin_jobs(bound, [job], operation_id=uuid4().hex, receipt={})
+    answer = DomainValidatorResultBase.model_validate(_result_payload(
+        request, status="unresolved", resolved_values={}, outcome="not_found",
+        missing_expected_fields=list(request.expected_result_fields),
+    ))
+    runtime.complete_jobs(bound, invocation, [answer])
+    env = retain_candidates(env, [ValidatorResultMaterializationInput(match, request, answer)],
+                            scope=scope, source_envelope_revision=1).envelope
+    checkpoint = DomainEnvelopeCheckpointRequest(project_key="fixture", envelope=env,
+        expected_revision=0, document_id=scope.document_id, adapter_key="fixture",
+        source_extraction_result_id=uuid4())
+    env, _, saved = publish_decisions(scope, checkpoint_request=checkpoint, episode_id=episode,
+        operation_id=uuid4().hex, actor={"type": "agent", "id": "supervisor"},
+        entries=[{"target_id": runtime.request_target(bound, job), "expected_version": 0, "action": "accept",
+                  "subject": answer._history_ref["fact_id"], "reason": "Keep the unresolved answer for review"}])
+
+    def blockers(envelope):
+        return submission._validation_finding_blockers(
+            envelope=envelope, object_id="one", object_id_by_ref=submission._object_id_by_ref(envelope),
+            projection_ref={},
+        )
+
+    assert {b.field_path for b in blockers(env)} == set(request.expected_result_fields.values())
+    picker = cv.require_picker(registry, env, env.extracted_objects[0], "disease_relation")
+    monkeypatch.setattr(cv, "_cache", {})
+    monkeypatch.setattr("agr_ai_curation_alliance.cv_lookup._read", lambda *args: [{
+        "label": "is_marker_via_orthology", "term_name": "is_marker_via_orthology",
+        "vocabulary": "Disease Relation", "internal_id": 152400337,
+    }])
+    option, _ = next(cv.options(picker))
+    patch = EnvelopeFieldPatch(envelope_id=env.envelope_id, object_id="one", expected_revision=saved.revision,
+        operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY, **cv.resolve_selection(picker, option.candidate_key))
+    edited = apply_curator_field_patch(env, pack, patch, current_revision=saved.revision,
+                                      actor_id=scope.owner_id, actor_display_name="Curator")
+    assert edited.accepted, edited.errors
+    assert not blockers(edited.envelope)
+    with store.SessionLocal.begin() as db:
+        write_domain_envelope_checkpoint(db, replace(checkpoint, envelope=edited.envelope, expected_revision=saved.revision))
+        persisted = load_domain_envelope(db, env.envelope_id)
+    published, _ = read_published_projection(scope, persisted.metadata["selected_projection"], finalized=True)
+    assert not blockers(published)
+    assert not submission._field_policy_blockers(
+        registry=registry, envelope=published, object_id="one", domain_object=published.extracted_objects[0],
+        field_definitions={}, field_policies={match.policy.field_path: match.policy}, projection_ref={},
+    )[0]
+    assert published.history == edited.envelope.history
+    assert len(published.validation_findings) == 3
+    for finding in published.validation_findings:
+        assert finding.status.value == "resolved"
+        assert finding.details["validation_result"]["status"] == "unresolved"
+        assert finding.details["validation_result"]["explanation"] == answer.explanation
+    assert len(blockers(read_published_projection(scope, env.metadata["selected_projection"])[0])) == 3
+
+    # A later overlay changes the scope. Replay must consider the final row,
+    # even though the verified identity overlay was recorded first.
+    root = env.extracted_objects[0].metadata["validation_history"]["target_id"]
+    path = "disease_annotation_subject.subject_type"
+    with store.SessionLocal.begin() as db:
+        authority.record_patch(db, scope, bound.artifact_id, event_id=uuid4().hex, actor_id=scope.owner_id,
+            body=authority.bind_patch_anchors(env, {"target_id": root, "object_id": "one",
+                "value_path": path, "action": "override", "changes": [
+                    {"target_id": root, "path": path, "present": True, "value": "allele"},
+                ]}))
+        changed = authority.apply_overlays(db, bound.artifact_id, env, {}, registry=registry)
+    assert changed.extracted_objects[0].payload["disease_annotation_subject"]["subject_type"] == "allele"
+    assert len(blockers(changed)) == 3

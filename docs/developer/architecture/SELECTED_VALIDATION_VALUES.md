@@ -87,9 +87,11 @@ selection. A stale revision returns 409. An unknown or out-of-scope key returns
 
 The saved `curator_override` records `verified_on_server` and the selected
 key in `selected_from`. The edit settles the value's open findings through the
-ordinary atomic identity audit. Submission checks the key against the stored
-identity and current binding scope. The selection leaves validator explanations
-and independent findings intact.
+ordinary atomic identity audit. After replaying all active edits, publication
+checks the key against the final identity and binding scope before settling
+the regenerated findings. Replay adds no history events. Submission repeats
+the scope check. The original validator answer, its explanation and independent
+findings remain intact.
 
 ## Curator revalidation authority
 

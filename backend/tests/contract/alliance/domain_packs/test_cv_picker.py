@@ -100,8 +100,13 @@ def test_canonical_override_settles_only_its_findings_and_readiness_checks_live_
     envelope.validation_findings.extend([
         ValidationFinding(finding_id=path, severity="blocker", message="Unresolved", code="unresolved",
                           field_ref=FieldRef(object_ref=obj.to_object_ref(), field_path=path))
-        for path in (field_path, "genetic_sex.name")
+        for path in (field_path, "genetic_sex.name", "disease_relation.mention")
     ])
+    envelope.validation_findings.append(ValidationFinding(
+        finding_id="independent", severity="blocker", message="Separate check", code="unresolved",
+        field_ref=FieldRef(object_ref=obj.to_object_ref(), field_path=field_path),
+        details={"validation_metadata": {"validator_binding_id": "independent_check"}},
+    ))
     target = cv.require_picker(registry, envelope, obj, field_path)
     row = {"label": "is_marker_via_orthology", "term_name": "is_marker_via_orthology",
            "vocabulary": "Disease Relation", "internal_id": 123}
@@ -115,7 +120,7 @@ def test_canonical_override_settles_only_its_findings_and_readiness_checks_live_
         ), current_revision=1, actor_id="curator", actor_display_name="Curator",
     )
     assert result.accepted, result.errors
-    assert [f.status.value for f in result.envelope.validation_findings] == ["resolved", "open"]
+    assert [f.status.value for f in result.envelope.validation_findings] == ["resolved", "open", "open", "open"]
     updated = result.envelope.extracted_objects[0]
     value = updated.payload["disease_relation"]
     assert value["lookup_outcome"] == "curator_override"
