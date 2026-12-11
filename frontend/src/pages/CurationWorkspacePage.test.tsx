@@ -3526,4 +3526,75 @@ describe('CurationWorkspacePage', () => {
       vi.stubGlobal('fetch', originalFetch)
     }
   })
+
+  it('blocks keyboard accept on column-filtered hidden records and matches stripped scientific markup in toolbar search', async () => {
+    const base = buildWorkspace()
+    const pendingCandidate = base.candidates.find((c) => c.candidate_id === 'candidate-pending')!
+    const workspace: CurationWorkspace = {
+      ...base,
+      candidates: base.candidates.map((candidate) => (
+        candidate.candidate_id === pendingCandidate.candidate_id
+          ? {
+            ...candidate,
+            display_label: '<i>crb</i><sup>4</sup>',
+            has_active_validators: false,
+            validation: {
+              ...candidate.validation!,
+              state: 'completed',
+              counts: {
+                validated: 1,
+                ambiguous: 0,
+                not_found: 0,
+                invalid_format: 0,
+                conflict: 0,
+                unresolved: 0,
+                skipped: 0,
+                overridden: 0,
+              },
+              stale_field_keys: [],
+              warnings: [],
+            },
+          }
+          : candidate
+      )),
+    }
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...workspace.session, current_candidate_id: 'candidate-pending' },
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+
+    await waitFor(() => {
+      const pendingRow = screen.getByRole('row', { name: /crb4/i })
+      expect(within(pendingRow).getByRole('button', { name: 'Accept record' })).toBeEnabled()
+    })
+
+    // Global toolbar search matches plain 'crb4' against rendered scientific markup '<i>crb</i><sup>4</sup>'
+    const searchInput = screen.getByRole('textbox', { name: 'Filter records' })
+    fireEvent.change(searchInput, { target: { value: 'crb4' } })
+    expect(screen.getByRole('row', { name: /crb4/i })).toBeInTheDocument()
+    fireEvent.change(searchInput, { target: { value: '' } })
+
+    // Open column filter popover and filter out all records
+    const filterButtons = screen.getAllByTestId(/^column-filter-btn-/)
+    fireEvent.click(filterButtons[0]!)
+    const popover = await screen.findByTestId('column-filter-popover')
+    expect(popover).toHaveAttribute('role', 'dialog')
+    const popoverInput = within(popover).getByRole('textbox')
+    fireEvent.change(popoverInput, { target: { value: 'zzz-hide-everything' } })
+
+    // Even while popover is open (button focus), pressing 'a' must NOT accept
+    const doneButton = within(popover).getByRole('button', { name: 'Done' })
+    doneButton.focus()
+    fireEvent.keyDown(doneButton, { key: 'a' })
+    expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
+
+    // Close popover: zero visible rows remain; pressing 'a' must STILL NOT accept hidden active candidate
+    fireEvent.click(doneButton)
+    expect(screen.getByTestId('grid-filtered-count')).toHaveTextContent('Showing 0 of')
+    fireEvent.keyDown(document, { key: 'a' })
+    expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
+  })
 })

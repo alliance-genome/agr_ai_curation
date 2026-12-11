@@ -42,6 +42,14 @@ import HorizontalGridEvidencePopover, {
   type InspectorTabKey,
 } from './HorizontalGridEvidencePopover'
 import HorizontalGridFieldEditorDialog from './HorizontalGridFieldEditorDialog'
+import { stripScientificMarkup } from '@/features/curation/scientificMarkup'
+import {
+  applyColumnSortAndFilters,
+  pruneColumnFilters,
+  pruneColumnSortState,
+  type ColumnFiltersState,
+  type ColumnSortState,
+} from './gridColumnFilterSort'
 import HorizontalGridOverrideEditorDialog from './HorizontalGridOverrideEditorDialog'
 import RemoveRecordDialog from './RemoveRecordDialog'
 import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
@@ -177,6 +185,10 @@ export default function InteractiveHorizontalCurationGrid({
   onEnsurePdfVisible,
   toggleInspectorSignal = 0,
   rejectRequest = null,
+  sortState: controlledSortState,
+  onSortStateChange,
+  columnFilters: controlledColumnFilters,
+  onColumnFiltersChange,
   ...gridProps
 }: InteractiveHorizontalCurationGridProps) {
   const {
@@ -187,6 +199,25 @@ export default function InteractiveHorizontalCurationGrid({
     workspace,
   } = useCurationWorkspaceContext()
   const autosave = useCurationWorkspaceAutosave()
+  const [internalSortState, setInternalSortState] = useState<ColumnSortState | null>(null)
+  const [internalColumnFilters, setInternalColumnFilters] = useState<ColumnFiltersState>({})
+  const sortState = controlledSortState !== undefined ? controlledSortState : internalSortState
+  const columnFilters = controlledColumnFilters !== undefined ? controlledColumnFilters : internalColumnFilters
+  const handleSortStateChange = onSortStateChange ?? setInternalSortState
+  const handleColumnFiltersChange = onColumnFiltersChange ?? setInternalColumnFilters
+
+  const validColumnKeys = useMemo(
+    () => new Set(model.columns.map((column) => column.key)),
+    [model.columns],
+  )
+  const visibleRows = useMemo(
+    () => applyColumnSortAndFilters(
+      model.rows,
+      pruneColumnSortState(sortState, validColumnKeys),
+      pruneColumnFilters(columnFilters, validColumnKeys),
+    ),
+    [columnFilters, model.rows, sortState, validColumnKeys],
+  )
   const [editingTarget, setEditingTarget] = useState<EditingTarget | null>(null)
   const [overrideTarget, setOverrideTarget] = useState<OverrideTarget | null>(null)
   const [overrideError, setOverrideError] = useState<string | null>(null)
@@ -242,7 +273,7 @@ export default function InteractiveHorizontalCurationGrid({
       setInspectorState(null)
       return
     }
-    const row = model.rows.find((item) => item.candidateId === activeCandidateId) ?? model.rows[0]
+    const row = visibleRows.find((item) => item.candidateId === activeCandidateId) ?? visibleRows[0]
     if (!row) {
       return
     }
@@ -260,7 +291,7 @@ export default function InteractiveHorizontalCurationGrid({
       initialTab: 'evidence',
       tabRequestId: nextTabRequestId(),
     })
-  }, [activeCandidateId, inspectorState, model.rows, nextTabRequestId, setActiveCandidate, toggleInspectorSignal])
+  }, [activeCandidateId, inspectorState, nextTabRequestId, setActiveCandidate, toggleInspectorSignal, visibleRows])
 
   // Respond to parent `r` keyboard shortcut to open RejectReasonDialog for active candidate.
   useEffect(() => {
@@ -289,11 +320,11 @@ export default function InteractiveHorizontalCurationGrid({
   useEffect(() => {
     if (
       inspectorState
-      && !model.rows.some((item) => item.candidateId === inspectorState.candidateId)
+      && !visibleRows.some((item) => item.candidateId === inspectorState.candidateId)
     ) {
       setInspectorState(null)
     }
-  }, [inspectorState, model.rows])
+  }, [inspectorState, visibleRows])
 
   // Only sync an already-open Inspector Drawer when activeCandidateId genuinely changes,
   // avoiding clobbering a cross-row Inspect click before React Router commits the navigation.
@@ -313,7 +344,7 @@ export default function InteractiveHorizontalCurationGrid({
     if (inspectorState.candidateId === activeCandidateId) {
       return
     }
-    const nextRow = model.rows.find((item) => item.candidateId === activeCandidateId)
+    const nextRow = visibleRows.find((item) => item.candidateId === activeCandidateId)
     if (!nextRow) {
       setInspectorState(null)
       return
@@ -329,7 +360,7 @@ export default function InteractiveHorizontalCurationGrid({
       fieldPath: (matchingCell ?? fallbackCell)?.fieldPath ?? null,
       contextProjection: undefined,
     } : null)
-  }, [activeCandidateId, inspectorState, model.rows])
+  }, [activeCandidateId, inspectorState, visibleRows])
 
   const selectCandidate = useCallback((candidateId: string) => {
     if (activeCandidateId !== candidateId) {
@@ -414,16 +445,19 @@ export default function InteractiveHorizontalCurationGrid({
       )
     }
 
+    const row = model.rows.find((item) => item.candidateId === editingTarget.candidateId) ?? null
+
     return {
       candidate,
       editorPack: getCurationAdapterEditorPack(candidate.adapter_key),
       field,
+      recordLabel: row?.contextCell.value.identityLabel ?? candidate.display_label ?? null,
       unresolvedAssessments: (candidate.validation_summary_projections ?? []).flatMap((summary) =>
         summary.findings.filter((finding) => (finding.field_path === canonicalPath ||
           finding.field_path?.startsWith(`${canonicalPath}[`) || finding.field_path?.startsWith(`${canonicalPath}.`)) &&
           finding.code === 'validation_review.assessment_unresolved' && finding.finding_status === 'open')),
     }
-  }, [candidates, editingTarget])
+  }, [candidates, editingTarget, model.rows])
 
   const openFieldInspector = useCallback((
     row: HorizontalGridRow,
@@ -713,10 +747,11 @@ export default function InteractiveHorizontalCurationGrid({
         cell={args.cell}
         field={field}
         onSelect={() => selectCandidate(args.row.candidateId)}
+        showIdentifiers={gridProps.showIdentifiers ?? true}
         state={args.cell.state}
       />
     )
-  }, [activeCandidateId, candidates, selectCandidate])
+  }, [activeCandidateId, candidates, gridProps.showIdentifiers, selectCandidate])
 
   const renderCellActions = useCallback((args: HorizontalGridFieldRenderArgs) => {
     const { candidate, field } = canonicalFieldForCell(candidates, args)
@@ -806,7 +841,7 @@ export default function InteractiveHorizontalCurationGrid({
             isAccepted
               ? 'Accepted'
               : canAccept
-                ? `Accept ${identityLabel}`
+                ? `Accept ${stripScientificMarkup(identityLabel)}`
                 : 'Resolve blocking validation issues before accepting'
           }
         >
@@ -955,9 +990,13 @@ export default function InteractiveHorizontalCurationGrid({
     <>
       <HorizontalCurationGrid
         {...gridProps}
+        columnFilters={columnFilters}
         model={model}
+        onColumnFiltersChange={handleColumnFiltersChange}
         onSelectCandidate={selectCandidate}
+        onSortStateChange={handleSortStateChange}
         selectedCandidateId={activeCandidateId}
+        sortState={sortState}
         renderCellActions={renderCellActions}
         renderContextCell={renderContextCell}
         renderFieldCell={renderFieldCell}
@@ -979,6 +1018,7 @@ export default function InteractiveHorizontalCurationGrid({
         autosaveWarning={autosave.warning}
         editorPack={selectedEditor?.editorPack ?? null}
         field={selectedEditor?.field ?? null}
+        recordLabel={selectedEditor?.recordLabel ?? null}
         unresolvedAssessments={selectedEditor?.unresolvedAssessments ?? []}
         isSaving={autosave.isSaving}
         onSave={async (value, confirmUnresolved) => {

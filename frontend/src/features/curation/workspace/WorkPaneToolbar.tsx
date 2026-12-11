@@ -51,6 +51,8 @@ export interface WorkPaneToolbarProps {
   isPdfVisible: boolean
   density: HorizontalGridDensity
   onDensityChange: (nextDensity: HorizontalGridDensity) => void
+  showIdentifiers?: boolean
+  onShowIdentifiersChange?: (nextShowIdentifiers: boolean) => void
   pinnedColumnCount: number
   onClearPins: () => void
   onAcceptAllValidated: () => void
@@ -83,6 +85,8 @@ export default function WorkPaneToolbar({
   isPdfVisible,
   density,
   onDensityChange,
+  showIdentifiers = true,
+  onShowIdentifiersChange,
   pinnedColumnCount,
   onClearPins,
   onAcceptAllValidated,
@@ -370,6 +374,24 @@ export default function WorkPaneToolbar({
             <span>Compact</span>
             {density === 'compact' ? <CheckRoundedIcon sx={{ fontSize: 15 }} /> : null}
           </MenuItem>
+          {onShowIdentifiersChange ? (
+            <>
+              <Divider sx={{ my: 0.5 }} />
+              <MenuItem
+                aria-checked={showIdentifiers}
+                onClick={() => {
+                  onShowIdentifiersChange(!showIdentifiers)
+                  setViewAnchorEl(null)
+                }}
+                role="menuitemcheckbox"
+                selected={showIdentifiers}
+                sx={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', minHeight: 32 }}
+              >
+                <span>Show ID badges</span>
+                {showIdentifiers ? <CheckRoundedIcon sx={{ fontSize: 15 }} /> : null}
+              </MenuItem>
+            </>
+          ) : null}
           <Divider sx={{ my: 0.5 }} />
           <MenuItem
             disabled={pinnedColumnCount === 0}

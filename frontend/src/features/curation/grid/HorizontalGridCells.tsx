@@ -11,6 +11,11 @@ import type {
   DomainEnvelopeEvidenceAnchorProjection,
 } from '@/features/curation/types'
 import type { FieldStateKind } from '@/features/curation/editor/fieldState'
+import {
+  ScientificMarkupText,
+  stripScientificMarkup,
+} from '@/features/curation/scientificMarkup'
+import { MONO_FONT_FAMILY } from '@/theme'
 import type {
   HorizontalGridContextCell,
   HorizontalGridFieldCell,
@@ -183,6 +188,121 @@ export function HorizontalGridResolutionLines({ cell }: { cell: HorizontalGridFi
   )
 }
 
+export function horizontalGridCellPlainTitle(cell: HorizontalGridFieldCell): string | undefined {
+  const pairs = cell.displayPairs ?? []
+  if (pairs.length > 0 && cell.displayText !== HORIZONTAL_GRID_UNRESOLVED_TEXT) {
+    return pairs
+      .map((pair) => {
+        const cleanLabel = stripScientificMarkup(pair.primaryLabel)
+        return pair.identifierText ? `${cleanLabel} (${pair.identifierText})` : cleanLabel
+      })
+      .join(', ')
+  }
+  if (cell.displayText === null) {
+    return undefined
+  }
+  return stripScientificMarkup(cell.displayText)
+}
+
+export function HorizontalGridCoupledValue({
+  cell,
+  showIdentifiers = true,
+  clampLines,
+}: {
+  cell: HorizontalGridFieldCell
+  showIdentifiers?: boolean
+  clampLines?: number
+}) {
+  const value = cell.displayText
+  const pairs = cell.displayPairs ?? []
+  const plainTitle = horizontalGridCellPlainTitle(cell)
+
+  if (pairs.length > 0 && value !== HORIZONTAL_GRID_UNRESOLVED_TEXT) {
+    return (
+      <Stack data-slot="field-value" spacing={0.375} title={plainTitle} sx={{ minWidth: 0, width: '100%' }}>
+        {pairs.map((pair, index) => (
+          <Stack key={`${index}:${pair.primaryLabel}:${pair.identifierText ?? ''}`} spacing={0.25} sx={{ minWidth: 0 }}>
+            <Typography
+              component="span"
+              data-slot="field-primary-label"
+              sx={{
+                color: pair.primaryLabel === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary',
+                fontSize: '0.8125rem',
+                fontWeight: 500,
+                lineHeight: 1.3,
+                overflowWrap: 'anywhere',
+                ...(clampLines
+                  ? {
+                      display: '-webkit-box',
+                      overflow: 'hidden',
+                      WebkitBoxOrient: 'vertical',
+                      WebkitLineClamp: clampLines,
+                    }
+                  : {}),
+              }}
+            >
+              <ScientificMarkupText text={pair.primaryLabel} />
+            </Typography>
+            {showIdentifiers && pair.identifierText ? (
+              <Box
+                component="span"
+                data-slot="field-identifier-badge"
+                sx={(theme) => ({
+                  alignSelf: 'flex-start',
+                  maxWidth: '100%',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontFamily: MONO_FONT_FAMILY,
+                  fontSize: '0.6875rem',
+                  fontWeight: 500,
+                  lineHeight: 1.35,
+                  px: '5px',
+                  py: '1px',
+                  borderRadius: '4px',
+                  border: `1px solid ${theme.palette.mode === 'dark' ? alpha(theme.palette.common.white, 0.14) : theme.palette.divider}`,
+                  backgroundColor: theme.palette.mode === 'dark'
+                    ? alpha(theme.palette.common.white, 0.06)
+                    : alpha(theme.palette.primary.main, 0.05),
+                  color: 'text.secondary',
+                })}
+              >
+                {pair.identifierText}
+              </Box>
+            ) : null}
+          </Stack>
+        ))}
+      </Stack>
+    )
+  }
+
+  return (
+    <Typography
+      aria-label={value === null ? 'Empty value' : undefined}
+      color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary'}
+      data-slot="field-value"
+      title={plainTitle}
+      sx={{
+        ...(clampLines
+          ? {
+              display: '-webkit-box',
+              overflow: 'hidden',
+              WebkitBoxOrient: 'vertical',
+              WebkitLineClamp: clampLines,
+            }
+          : {}),
+        overflowWrap: 'anywhere',
+        fontSize: '0.8125rem',
+        fontWeight: 500,
+        lineHeight: 1.3,
+        whiteSpace: 'pre-wrap',
+      }}
+    >
+      {value !== null ? <ScientificMarkupText text={value} /> : '—'}
+    </Typography>
+  )
+}
+
 export function HorizontalGridContextCellContent({
   active,
   cell,
@@ -204,7 +324,7 @@ export function HorizontalGridContextCellContent({
       sx={{ minWidth: 0, px: '10px', py: '8px', position: 'relative' }}
     >
       <ButtonBase
-        aria-label={`Select ${cell.value.identityLabel}`}
+        aria-label={`Select ${stripScientificMarkup(cell.value.identityLabel)}`}
         aria-pressed={active}
         data-testid={`horizontal-grid-context-${cell.value.candidateId}`}
         onClick={(event) => {
@@ -230,7 +350,7 @@ export function HorizontalGridContextCellContent({
         >
           <Typography
             noWrap
-            title={cell.value.identityLabel}
+            title={stripScientificMarkup(cell.value.identityLabel)}
             sx={{
               fontSize: '0.8125rem',
               fontWeight: 600,
@@ -238,7 +358,7 @@ export function HorizontalGridContextCellContent({
               color: 'text.primary',
             }}
           >
-            {cell.value.identityLabel}
+            <ScientificMarkupText text={cell.value.identityLabel} />
           </Typography>
           {cell.value.secondaryLabel ? (
             <Typography
@@ -285,8 +405,8 @@ export function HorizontalGridContextCellContent({
                 <span>
                   <IconButton
                     aria-label={canOpenDetails
-                      ? `Show ${evidenceActionLabel} ${evidenceNumber} for ${cell.value.identityLabel}`
-                      : `${evidenceLabel} ${evidenceNumber} for ${cell.value.identityLabel} has no evidence location`}
+                      ? `Show ${evidenceActionLabel} ${evidenceNumber} for ${stripScientificMarkup(cell.value.identityLabel)}`
+                      : `${evidenceLabel} ${evidenceNumber} for ${stripScientificMarkup(cell.value.identityLabel)} has no evidence location`}
                     disabled={!canOpenDetails}
                     onClick={canOpenDetails
                       ? (event) => {
@@ -326,12 +446,14 @@ export function HorizontalGridFieldCellContent({
   cell,
   field,
   onSelect,
+  showIdentifiers = true,
   state,
 }: {
   active: boolean
   cell: HorizontalGridFieldCell
   field: CurationDraftField | null
   onSelect: () => void
+  showIdentifiers?: boolean
   state: FieldStateKind | null
 }) {
   if (!field || !cell.hasField) {
@@ -491,7 +613,7 @@ export function HorizontalGridFieldCellContent({
           aria-describedby={cell.resolutionDescribedBy.length > 0
             ? cell.resolutionDescribedBy.join(' ')
             : undefined}
-          aria-label={`Select ${field.label} for ${cell.fieldPath}: ${value ?? 'Empty value'}`
+          aria-label={`Select ${field.label} for ${cell.fieldPath}: ${horizontalGridCellPlainTitle(cell) ?? 'Empty value'}`
             + `${cell.curatorOverride ? ', curator override' : ''}. ${stateLabel}.`}
           aria-pressed={active}
           data-field-key={field.field_key}
@@ -510,25 +632,11 @@ export function HorizontalGridFieldCellContent({
             width: '100%',
           }}
         >
-          <Typography
-            aria-label={value === null ? 'Empty value' : undefined}
-            color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary'}
-            data-slot="field-value"
-            title={value ?? undefined}
-            sx={{
-              display: '-webkit-box',
-              overflow: 'hidden',
-              overflowWrap: 'anywhere',
-              WebkitBoxOrient: 'vertical',
-              WebkitLineClamp: 2,
-              fontSize: '0.8125rem',
-              fontWeight: 500,
-              lineHeight: 1.3,
-              whiteSpace: 'pre-wrap',
-            }}
-          >
-            {value ?? '—'}
-          </Typography>
+          <HorizontalGridCoupledValue
+            cell={cell}
+            clampLines={2}
+            showIdentifiers={showIdentifiers}
+          />
         </ButtonBase>
         <HorizontalGridOverrideBadge cell={cell} />
         <HorizontalGridResolutionLines cell={cell} />

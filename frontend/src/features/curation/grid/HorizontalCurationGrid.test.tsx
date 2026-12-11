@@ -596,4 +596,136 @@ describe('HorizontalCurationGrid', () => {
       })
     },
   )
+
+  it('supports Alliance-style per-column sort cycling, column filter popovers, and removable active chips', async () => {
+    const user = userEvent.setup()
+    const row1 = row('candidate-1')
+    row1.cells[0] = fieldCell('field:alpha', 'alpha', 'Alpha value 1')
+    const row2 = row('candidate-2')
+    row2.cells[0] = fieldCell('field:alpha', 'alpha', 'Alpha value 2')
+    const base = model([row1, row2])
+    const initialIds = base.rows.map((item) => item.candidateId)
+    renderGrid(base)
+
+    // No active filter bar initially
+    expect(screen.queryByTestId('grid-active-column-filters')).not.toBeInTheDocument()
+
+    // Click Alpha header to sort A-Z -> Z-A -> clear
+    const sortAlpha = screen.getByRole('button', { name: 'Sort by Alpha' })
+    await user.click(sortAlpha)
+    expect(screen.getByTestId('active-sort-chip-field:alpha')).toHaveTextContent('Sort: Alpha (A–Z)')
+    const rowsAsc = screen.getAllByRole('row').slice(1).map((row) => row.getAttribute('data-candidate-id'))
+    expect(rowsAsc).toEqual(['candidate-1', 'candidate-2'])
+
+    await user.click(sortAlpha)
+    expect(screen.getByTestId('active-sort-chip-field:alpha')).toHaveTextContent('Sort: Alpha (Z–A)')
+    const rowsDesc = screen.getAllByRole('row').slice(1).map((row) => row.getAttribute('data-candidate-id'))
+    expect(rowsDesc).toEqual(['candidate-2', 'candidate-1'])
+
+    // Open Alpha filter popover, pick one distinct value, and click Done
+    await user.click(screen.getByTestId('column-filter-btn-field:alpha'))
+    const popover = await screen.findByTestId('column-filter-popover')
+    await user.click(within(popover).getByRole('checkbox', { name: /Alpha value 2/i }))
+    await user.click(within(popover).getByRole('button', { name: 'Done' }))
+
+    expect(screen.getByTestId('grid-filtered-count')).toHaveTextContent('Showing 1 of 2')
+    expect(screen.getByTestId('active-filter-chip-field:alpha')).toHaveTextContent('Alpha: Alpha value 2')
+    expect(screen.getAllByRole('row').slice(1).map((row) => row.getAttribute('data-candidate-id'))).toEqual([
+      'candidate-2',
+    ])
+
+    // Clear all restores original rows and removes chip bar; input model rows were never mutated
+    await user.click(screen.getByRole('button', { name: 'Clear all' }))
+    expect(screen.queryByTestId('grid-active-column-filters')).not.toBeInTheDocument()
+    expect(screen.getAllByRole('row').slice(1).map((row) => row.getAttribute('data-candidate-id'))).toEqual(
+      initialIds,
+    )
+    expect(base.rows.map((row) => row.candidateId)).toEqual(initialIds)
+  })
+
+  it('matches paper mentions and multi-value IDs inside ColumnFilterPopover (role=dialog) and prunes removed column filters', async () => {
+    const user = userEvent.setup()
+    const row1 = row('candidate-1')
+    row1.contextCell.value.identityLabel = '<i>crb</i><sup>4</sup>'
+    row1.cells[0] = {
+      ...fieldCell('field:alpha', 'alpha', 'IDA; IMP'),
+      displayPairs: [
+        { primaryLabel: 'IDA', identifierText: 'ECO:0000314' },
+        { primaryLabel: 'IMP', identifierText: 'ECO:0000315' },
+      ],
+      resolution: {
+        display_text: 'IDA; IMP',
+        values: [
+          {
+            value_path: 'alpha',
+            mention: 'PD pathology wording',
+            display_text: 'IDA',
+            resolution_state: 'resolved',
+            lookup_outcome: 'matched',
+            lookup_result: 'Matched',
+            override_disagreements: [],
+            identity_field_paths: [],
+            stored_identity: {},
+            validated_keys: [],
+            id_key: null,
+            label_key: null,
+            container_protected: false,
+            overridable: true,
+          },
+        ],
+      },
+    }
+    const row2 = row('candidate-2')
+    row2.cells[0] = fieldCell('field:alpha', 'alpha', 'Other')
+    const base = model([row1, row2])
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <HorizontalCurationGrid model={base} selectedCandidateId="candidate-1" />
+      </ThemeProvider>,
+    )
+
+    // Selected-record footer renders scientific markup cleanly without raw HTML tags
+    expect(screen.getByTestId('horizontal-grid-selected-record').textContent).toBe('crb4 selected')
+
+    // Filter popover uses role="dialog" and keeps matching options visible for mentions & multi-value CURIEs
+    await user.click(screen.getByTestId('column-filter-btn-field:alpha'))
+    const popover = await screen.findByRole('dialog', { name: 'Filter Alpha' })
+    const filterInput = within(popover).getByRole('textbox', { name: 'Filter Alpha values' })
+
+    await user.type(filterInput, 'PD pathology')
+    expect(within(popover).queryByText('No distinct values match')).not.toBeInTheDocument()
+    expect(within(popover).getByText('IDA, IMP')).toBeInTheDocument()
+
+    await user.clear(filterInput)
+    await user.type(filterInput, 'ECO:0000315')
+    expect(within(popover).queryByText('No distinct values match')).not.toBeInTheDocument()
+    expect(within(popover).getByText('IDA, IMP')).toBeInTheDocument()
+    await user.click(within(popover).getByRole('button', { name: 'Done' }))
+
+    expect(screen.getAllByRole('row').slice(1)).toHaveLength(1)
+
+    // Removing the filtered column prunes its filter permanently; re-adding it shows all rows again
+    const withoutAlpha: HorizontalGridModel = {
+      columns: base.columns.filter((col) => col.key !== 'field:alpha'),
+      rows: base.rows.map((r) => ({
+        ...r,
+        cells: r.cells.filter((cell) => cell.columnKey !== 'field:alpha'),
+      })),
+    }
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalCurationGrid model={withoutAlpha} selectedCandidateId="candidate-1" />
+      </ThemeProvider>,
+    )
+    expect(screen.getAllByRole('row').slice(1)).toHaveLength(2)
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalCurationGrid model={base} selectedCandidateId="candidate-1" />
+      </ThemeProvider>,
+    )
+    expect(screen.queryByTestId('grid-active-column-filters')).not.toBeInTheDocument()
+    expect(screen.getAllByRole('row').slice(1)).toHaveLength(2)
+  })
 })

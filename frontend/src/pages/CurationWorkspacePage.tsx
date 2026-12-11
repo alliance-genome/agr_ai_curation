@@ -41,6 +41,15 @@ import {
   type HorizontalGridDensity,
   type HorizontalGridRow,
 } from '@/features/curation/grid'
+import {
+  applyColumnSortAndFilters,
+  columnSearchableText,
+  pruneColumnFilters,
+  pruneColumnSortState,
+  type ColumnFiltersState,
+  type ColumnSortState,
+} from '@/features/curation/grid/gridColumnFilterSort'
+import { stripScientificMarkup } from '@/features/curation/scientificMarkup'
 import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
 import RevalidationControls from '@/features/curation/grid/RevalidationControls'
 import {
@@ -279,7 +288,7 @@ function rowMatchesSearch(row: HorizontalGridRow, normalizedQuery: string): bool
     return true
   }
   const haystackParts: string[] = [
-    row.contextCell.value.identityLabel,
+    stripScientificMarkup(row.contextCell.value.identityLabel),
     row.contextCell.value.secondaryLabel ?? '',
     row.contextCell.value.rationale?.value ?? '',
   ]
@@ -287,14 +296,15 @@ function rowMatchesSearch(row: HorizontalGridRow, normalizedQuery: string): bool
     if (!cell.hasField) {
       continue
     }
-    if (cell.displayText) {
-      haystackParts.push(cell.displayText)
+    const searchable = columnSearchableText(row, cell.columnKey)
+    if (searchable) {
+      haystackParts.push(searchable)
     }
     haystackParts.push(cell.fieldPath)
     for (const detail of cell.resolutionDetails) {
-      if (detail.mention) haystackParts.push(detail.mention)
-      if (detail.display_text) haystackParts.push(detail.display_text)
-      if (detail.lookup_result) haystackParts.push(detail.lookup_result)
+      if (detail.mention) haystackParts.push(stripScientificMarkup(detail.mention))
+      if (detail.display_text) haystackParts.push(stripScientificMarkup(detail.display_text))
+      if (detail.lookup_result) haystackParts.push(stripScientificMarkup(detail.lookup_result))
     }
   }
   return haystackParts.join(' ').toLowerCase().includes(normalizedQuery)
@@ -404,7 +414,10 @@ function CurationWorkspacePageContent({
   const [statusFilter, setStatusFilter] = useState<WorkPaneStatusFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [density, setDensity] = useState<HorizontalGridDensity>('comfortable')
+  const [showIdentifiers, setShowIdentifiers] = useState(true)
   const [pinnedColumnKeys, setPinnedColumnKeys] = useState<string[]>([])
+  const [columnSortState, setColumnSortState] = useState<ColumnSortState | null>(null)
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>({})
   const [toggleInspectorSignal, setToggleInspectorSignal] = useState(0)
   const [rejectRequest, setRejectRequest] = useState<{ candidateId: string; nonce: number } | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -414,6 +427,7 @@ function CurationWorkspacePageContent({
     if (!filteredRowIdsRef.current.has(targetCandidateId)) {
       setStatusFilter('all')
       setSearchQuery('')
+      setColumnFilters({})
     }
   }, [])
 
@@ -594,9 +608,40 @@ function CurationWorkspacePageContent({
     }
   }, [candidatesById, horizontalGridModel, normalizedSearch, statusFilter])
 
-  filteredRowIdsRef.current = useMemo(
-    () => new Set((filteredGridModel?.rows ?? []).map((row) => row.candidateId)),
+  const validGridColumnKeys = useMemo(
+    () => new Set((filteredGridModel?.columns ?? []).map((column) => column.key)),
     [filteredGridModel],
+  )
+
+  useEffect(() => {
+    if (!filteredGridModel) {
+      return
+    }
+    setColumnSortState((current) => pruneColumnSortState(current, validGridColumnKeys))
+    setColumnFilters((current) => pruneColumnFilters(current, validGridColumnKeys))
+  }, [filteredGridModel, validGridColumnKeys])
+
+  const effectiveColumnSortState = useMemo(
+    () => pruneColumnSortState(columnSortState, validGridColumnKeys),
+    [columnSortState, validGridColumnKeys],
+  )
+  const effectiveColumnFilters = useMemo(
+    () => pruneColumnFilters(columnFilters, validGridColumnKeys),
+    [columnFilters, validGridColumnKeys],
+  )
+
+  const visibleGridRows = useMemo(
+    () => applyColumnSortAndFilters(
+      filteredGridModel?.rows ?? [],
+      effectiveColumnSortState,
+      effectiveColumnFilters,
+    ),
+    [effectiveColumnFilters, effectiveColumnSortState, filteredGridModel],
+  )
+
+  filteredRowIdsRef.current = useMemo(
+    () => new Set(visibleGridRows.map((row) => row.candidateId)),
+    [visibleGridRows],
   )
 
   const workspaceDownload = useWorkspaceDownload({
@@ -1218,7 +1263,7 @@ function CurationWorkspacePageContent({
         return
       }
 
-      const visibleRows = filteredGridModel?.rows ?? []
+      const visibleRows = visibleGridRows
 
       if (event.key === 'j' || event.key === 'ArrowDown') {
         if (visibleRows.length === 0) return
@@ -1317,7 +1362,7 @@ function CurationWorkspacePageContent({
     candidatesById,
     decisionPending,
     exportMenuAnchorEl,
-    filteredGridModel?.rows,
+    visibleGridRows,
     focusGrid,
     handleDecision,
     hiddenDialogOpen,
@@ -1566,11 +1611,13 @@ function CurationWorkspacePageContent({
               onClearPins={() => setPinnedColumnKeys([])}
               onDensityChange={setDensity}
               onSearchQueryChange={setSearchQuery}
+              onShowIdentifiersChange={setShowIdentifiers}
               onStatusFilterChange={setStatusFilter}
               onTogglePdf={isPdfVisible ? focusGrid : showPdf}
               pinnedColumnCount={activePinnedColumnKeys.length}
               searchInputRef={searchInputRef}
               searchQuery={searchQuery}
+              showIdentifiers={showIdentifiers}
               statusCounts={statusCounts}
               statusFilter={statusFilter}
               validatedPendingCount={validatedPendingCount}
@@ -1601,7 +1648,9 @@ function CurationWorkspacePageContent({
                 ) : undefined}
                 hideFooter
                 model={filteredGridModel}
+                columnFilters={effectiveColumnFilters}
                 onAcceptCandidate={(id) => handleDecision(id, 'accept')}
+                onColumnFiltersChange={setColumnFilters}
                 onEnsurePdfVisible={() => {
                   if (!isPdfVisible) {
                     showPdf()
@@ -1610,8 +1659,11 @@ function CurationWorkspacePageContent({
                 onPinnedColumnKeysChange={setPinnedColumnKeys}
                 onRejectCandidate={(id, reason) => handleDecision(id, 'reject', reason)}
                 onReviewChanged={refreshAfterReview}
+                onSortStateChange={setColumnSortState}
                 pinnedColumnKeys={activePinnedColumnKeys}
                 rejectRequest={rejectRequest}
+                showIdentifiers={showIdentifiers}
+                sortState={effectiveColumnSortState}
                 toggleInspectorSignal={toggleInspectorSignal}
               />
             ) : envelopeRowsQuery.isPending ? (
