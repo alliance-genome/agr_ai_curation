@@ -6,7 +6,11 @@ import MoreHorizRoundedIcon from '@mui/icons-material/MoreHorizRounded'
 import { Divider, IconButton, Menu, MenuItem, Stack, Tooltip } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 
-import { getCurationAdapterEditorPack } from '@/features/curation/adapters'
+import {
+  getCurationAdapterEditorPack,
+  getCurationCvOptionPresenter,
+  resolveCurationCvPickerScope,
+} from '@/features/curation/adapters'
 import {
   buildNavigationCommandFromEnvelopeEvidenceProjection,
   dispatchEvidenceNavigationCommand,
@@ -16,6 +20,7 @@ import type {
   CurationCandidate,
   CurationDraftField,
   DomainEnvelopeEvidenceAnchorProjection,
+  DomainEnvelopeReviewResolvedValue,
   RetirableRecord,
 } from '@/features/curation/types'
 import {
@@ -50,6 +55,7 @@ import {
   type ColumnFiltersState,
   type ColumnSortState,
 } from './gridColumnFilterSort'
+import CVOptionPickerDialog from './CVOptionPickerDialog'
 import HorizontalGridOverrideEditorDialog from './HorizontalGridOverrideEditorDialog'
 import RemoveRecordDialog from './RemoveRecordDialog'
 import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
@@ -74,6 +80,14 @@ interface OverrideTarget {
   fieldPath: string
   fieldLabel: string
   // Distinguishes each opening, so the editor starts from stored values again.
+  openedAt: number
+}
+
+interface CvPickerTarget {
+  candidateId: string
+  fieldPath: string
+  fieldLabel: string
+  initialPickerPath: string | null
   openedAt: number
 }
 
@@ -222,6 +236,11 @@ export default function InteractiveHorizontalCurationGrid({
   const [overrideTarget, setOverrideTarget] = useState<OverrideTarget | null>(null)
   const [overrideError, setOverrideError] = useState<string | null>(null)
   const [overrideSaving, setOverrideSaving] = useState(false)
+  const [cvPickerTarget, setCvPickerTarget] = useState<CvPickerTarget | null>(null)
+  const [cvPickerError, setCvPickerError] = useState<string | null>(null)
+  const [cvPickerSaving, setCvPickerSaving] = useState(false)
+  const cvPickerTargetRef = useRef<CvPickerTarget | null>(null)
+  cvPickerTargetRef.current = cvPickerTarget
   const [inspectorState, setInspectorState] = useState<InspectorState | null>(null)
   const [rowMenuTarget, setRowMenuTarget] = useState<RowMenuTarget | null>(null)
   const [removeTarget, setRemoveTarget] = useState<RemoveRecordTarget | null>(null)
@@ -368,14 +387,114 @@ export default function InteractiveHorizontalCurationGrid({
     }
   }, [activeCandidateId, setActiveCandidate])
 
-  const overrideTargets = useMemo(() => {
+  const overrideCell = useMemo(() => {
     if (!overrideTarget) {
-      return []
+      return null
     }
     const row = model.rows.find((item) => item.candidateId === overrideTarget.candidateId)
-    const cell = row?.cells.find((item) => item.fieldPath === overrideTarget.fieldPath)
-    return cell?.overrideTargets ?? []
+    return row?.cells.find((item) => item.fieldPath === overrideTarget.fieldPath) ?? null
   }, [model, overrideTarget])
+
+  const overrideTargets = overrideCell?.overrideTargets ?? []
+  const overrideCvPickerPaths = overrideCell?.cvPickerPaths ?? []
+  const overrideCvResolutionValues = overrideCell?.resolution?.values ?? []
+
+  const cvPickerContext = useMemo(() => {
+    if (!cvPickerTarget) {
+      return null
+    }
+    const row = model.rows.find((item) => item.candidateId === cvPickerTarget.candidateId)
+    const cell = row?.cells.find((item) => item.fieldPath === cvPickerTarget.fieldPath) ?? null
+    const candidate = candidates.find((item) => item.candidate_id === cvPickerTarget.candidateId) ?? null
+    const projectionRef = candidate?.projection_ref ?? null
+    const envelopeId = projectionRef?.envelope_id ?? row?.contextCell.value.envelopeId ?? null
+    const objectId = projectionRef?.object_id ?? row?.contextCell.value.objectId ?? null
+    const envelopeRevision = projectionRef?.envelope_revision ?? row?.contextCell.value.envelopeRevision ?? 1
+    const pickerPaths = cell?.cvPickerPaths ?? []
+    if (!envelopeId || !objectId || pickerPaths.length === 0) {
+      return null
+    }
+    const activePickerPath = cvPickerTarget.initialPickerPath && pickerPaths.includes(cvPickerTarget.initialPickerPath)
+      ? cvPickerTarget.initialPickerPath
+      : pickerPaths[0]!
+    const scopeDescriptor = resolveCurationCvPickerScope(candidate, activePickerPath)
+    return {
+      envelopeId,
+      objectId,
+      envelopeRevision,
+      pickerPaths,
+      resolutionValues: cell?.resolution?.values ?? [],
+      recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
+      optionPresenter: getCurationCvOptionPresenter(candidate?.adapter_key),
+      scopeKey: scopeDescriptor?.key ?? null,
+      scopeLabel: scopeDescriptor?.label ?? null,
+    }
+  }, [candidates, cvPickerTarget, model])
+
+  useEffect(() => {
+    if (cvPickerTarget && !cvPickerContext) {
+      setCvPickerTarget(null)
+      setCvPickerError(null)
+    }
+  }, [cvPickerContext, cvPickerTarget])
+
+  useEffect(() => {
+    if (overrideTarget && overrideTargets.length === 0 && overrideCvPickerPaths.length === 0) {
+      setOverrideTarget(null)
+      setOverrideError(null)
+    }
+  }, [overrideCvPickerPaths.length, overrideTarget, overrideTargets.length])
+
+  const submitCvSelection = useCallback(async (
+    target: CvPickerTarget,
+    pickerPath: string,
+    candidateKey: string,
+    expectedRevision: number,
+  ): Promise<boolean> => {
+    setCvPickerSaving(true)
+    setCvPickerError(null)
+    try {
+      await autosave.submitEnvelopeEdit(target.candidateId, {
+        fieldPath: pickerPath,
+        operation: 'replace_identity',
+        candidateKey,
+        expectedRevision,
+      })
+      setCvPickerTarget(null)
+      return true
+    } catch (error) {
+      setCvPickerTarget(target)
+      setCvPickerError(error instanceof Error ? error.message : String(error))
+      return false
+    } finally {
+      setCvPickerSaving(false)
+    }
+  }, [autosave])
+
+  const submitCvElementRemoval = useCallback(async (
+    target: CvPickerTarget,
+    value: DomainEnvelopeReviewResolvedValue,
+    expectedRevision: number,
+  ) => {
+    setCvPickerSaving(true)
+    setCvPickerError(null)
+    try {
+      const patch = horizontalGridRemoveElementPatch(value)
+      await autosave.submitEnvelopeEdit(target.candidateId, {
+        fieldPath: patch.field_path,
+        operation: patch.operation,
+        before: patch.before,
+        value: patch.value,
+        expectedRevision,
+      })
+      setCvPickerTarget(null)
+    } catch (error) {
+      setCvPickerTarget(target)
+      setCvPickerError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setCvPickerSaving(false)
+    }
+  }, [autosave])
 
   // A curator override is one atomic edit of every identity key of one value
   // (horizontalGridOverridePatch), or all of them cleared to remove it. It goes
@@ -394,11 +513,15 @@ export default function InteractiveHorizontalCurationGrid({
         before: patch.before,
         value: patch.value,
       })
-      setOverrideTarget(null)
+      setOverrideTarget((current) => (current?.openedAt === target.openedAt ? null : current))
     } catch (error) {
-      // The editor opens (or stays open) on the value with the backend's words.
-      setOverrideTarget(target)
-      setOverrideError(error instanceof Error ? error.message : String(error))
+      // The editor opens (or stays open) on the backend's words unless superseded by another editor.
+      if (cvPickerTargetRef.current === null) {
+        setOverrideTarget((current) => (
+          current && current.openedAt !== target.openedAt ? current : target
+        ))
+        setOverrideError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
       setOverrideSaving(false)
     }
@@ -409,6 +532,18 @@ export default function InteractiveHorizontalCurationGrid({
     cell: HorizontalGridRow['cells'][number],
     editableField: CurationDraftField,
   ) => {
+    const cvPaths = cell.cvPickerPaths ?? []
+    if (cvPaths.length > 0 && cell.overrideTargets.length === 0) {
+      setCvPickerError(null)
+      setCvPickerTarget({
+        candidateId,
+        fieldPath: cell.fieldPath,
+        fieldLabel: editableField.label,
+        initialPickerPath: cvPaths[0] ?? null,
+        openedAt: Date.now(),
+      })
+      return
+    }
     if (cell.overrideTargets.length > 0) {
       setOverrideError(null)
       setOverrideTarget({
@@ -1058,6 +1193,8 @@ export default function InteractiveHorizontalCurationGrid({
       />
       {overrideTarget ? (
         <HorizontalGridOverrideEditorDialog
+          cvPickerPaths={overrideCvPickerPaths}
+          cvResolutionValues={overrideCvResolutionValues}
           error={overrideError}
           fieldLabel={overrideTarget.fieldLabel}
           fieldPath={overrideTarget.fieldPath}
@@ -1066,6 +1203,19 @@ export default function InteractiveHorizontalCurationGrid({
           onClose={() => {
             setOverrideTarget(null)
             setOverrideError(null)
+          }}
+          onOpenCvPicker={(pickerPath) => {
+            const current = overrideTarget
+            setOverrideTarget(null)
+            setOverrideError(null)
+            setCvPickerError(null)
+            setCvPickerTarget({
+              candidateId: current.candidateId,
+              fieldPath: current.fieldPath,
+              fieldLabel: current.fieldLabel,
+              initialPickerPath: pickerPath,
+              openedAt: Date.now(),
+            })
           }}
           onRemove={(value) => {
             void submitOverride(overrideTarget, horizontalGridRemoveOverridePatch(value))
@@ -1079,6 +1229,39 @@ export default function InteractiveHorizontalCurationGrid({
           onSelectValue={() => setOverrideError(null)}
           open
           targets={overrideTargets}
+        />
+      ) : null}
+      {cvPickerTarget && cvPickerContext ? (
+        <CVOptionPickerDialog
+          envelopeId={cvPickerContext.envelopeId}
+          envelopeRevision={cvPickerContext.envelopeRevision}
+          fieldLabel={cvPickerTarget.fieldLabel}
+          fieldPath={cvPickerTarget.fieldPath}
+          initialPickerPath={cvPickerTarget.initialPickerPath}
+          isSaving={cvPickerSaving}
+          key={`${cvPickerTarget.candidateId}:${cvPickerTarget.fieldPath}:${cvPickerTarget.openedAt}`}
+          objectId={cvPickerContext.objectId}
+          optionPresenter={cvPickerContext.optionPresenter}
+          onClearSaveError={() => setCvPickerError(null)}
+          onClose={() => {
+            setCvPickerTarget(null)
+            setCvPickerError(null)
+          }}
+          onRemoveElement={(value, expectedRevision) => {
+            void submitCvElementRemoval(cvPickerTarget, value, expectedRevision)
+          }}
+          onRevisionMismatch={() => onReviewChanged?.()}
+          onSave={(pickerPath, candidateKey, expectedRevision) =>
+            submitCvSelection(cvPickerTarget, pickerPath, candidateKey, expectedRevision)
+          }
+          open
+          pickerPaths={cvPickerContext.pickerPaths}
+          recordLabel={cvPickerContext.recordLabel}
+          resolutionValues={cvPickerContext.resolutionValues}
+          saveError={cvPickerError}
+          scopeKey={cvPickerContext.scopeKey}
+          scopeLabel={cvPickerContext.scopeLabel}
+          sessionId={session.session_id}
         />
       ) : null}
       <Menu

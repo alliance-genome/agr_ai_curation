@@ -2677,5 +2677,155 @@ describe('buildHorizontalGridModel', () => {
       // Emptied list never resurrects stale draft metadata
       expect(cellsByPath.get('with_gene_identifiers')?.displayPairs).toEqual([])
     })
+
+    it('projects server-declared cv_picker_paths onto cells, preserves mixed read-only composite targets, and blocks protected metadata leaves', () => {
+      const protectedRelation = resolvedValue({
+        value_path: 'disease_relation',
+        id_key: 'id',
+        label_key: 'name',
+        identity_field_paths: ['disease_relation.name', 'disease_relation.id', 'disease_relation.vocabulary'],
+        display_text: 'is_implicated_in',
+        primary_label: 'is_implicated_in',
+        identifier_text: null,
+        overridable: false,
+      })
+      const protectedProvider = resolvedValue({
+        value_path: 'data_provider',
+        id_key: 'abbreviation',
+        label_key: 'abbreviation',
+        identity_field_paths: ['data_provider.abbreviation'],
+        display_text: 'ORG_A',
+        primary_label: 'Model Organism DB A',
+        identifier_text: 'ORG_A',
+        overridable: false,
+      })
+      const conditionClass = resolvedValue({
+        value_path: 'condition_relations[0].conditions[0].condition_class',
+        id_key: 'curie',
+        label_key: 'name',
+        identity_field_paths: ['condition_relations[0].conditions[0].condition_class.curie'],
+        display_text: 'heat (ZECO:1)',
+        container_protected: false,
+        overridable: true,
+      })
+      const conditionRelType = resolvedValue({
+        value_path: 'condition_relations[0].condition_relation_type',
+        id_key: 'id',
+        label_key: 'name',
+        identity_field_paths: ['condition_relations[0].condition_relation_type.name'],
+        display_text: 'exposed to',
+        overridable: false,
+      })
+
+      const rowCandidate = candidate({
+        id: 'cand-cv',
+        objectId: 'obj-cv',
+        order: 0,
+        fields: [
+          draftField({ fieldKey: 'disease_relation.name', fieldPath: 'disease_relation.name', label: 'Disease relation', order: 0, value: 'is_implicated_in' }),
+          draftField({ fieldKey: 'disease_relation.notes', fieldPath: 'disease_relation.notes', label: 'Relation notes', order: 1, value: 'internal note', readOnly: true }),
+          draftField({ fieldKey: 'data_provider.abbreviation', fieldPath: 'data_provider.abbreviation', label: 'Data provider', order: 2, value: 'ORG_A', readOnly: true }),
+          // Real condition_relations container is read-only (lacks editable: true) while holding both CV and overridable ontology children
+          draftField({ fieldKey: 'condition_relations', fieldPath: 'condition_relations', label: 'Condition relations', order: 3, value: [{ conditions: [{ condition_class: 'ZECO:1' }], condition_relation_type: 'exposed to' }], readOnly: true }),
+          // Empty optional CV field (genetic_sex has no resolution reading yet)
+          draftField({ fieldKey: 'genetic_sex.name', fieldPath: 'genetic_sex.name', label: 'Genetic sex', order: 4, value: null, readOnly: false }),
+          draftField({ fieldKey: 'genetic_sex.mention', fieldPath: 'genetic_sex.mention', label: 'Genetic sex mention', order: 5, value: null, readOnly: true }),
+          draftField({ fieldKey: 'genetic_sex.resolution_state', fieldPath: 'genetic_sex.resolution_state', label: 'Genetic sex state', order: 6, value: null, readOnly: true }),
+          // Empty protected data_provider with explicit validator binding metadata
+          {
+            ...draftField({ fieldKey: 'empty_provider.abbreviation', fieldPath: 'empty_provider.abbreviation', label: 'Empty provider', order: 7, value: null, readOnly: true }),
+            metadata: { source_field_path: 'empty_provider.abbreviation', field_metadata: { validatable: true, validator_binding_id: 'provider_lookup' } },
+          },
+          draftField({ fieldKey: 'empty_provider.mention', fieldPath: 'empty_provider.mention', label: 'Empty provider mention', order: 8, value: null, readOnly: true }),
+          // Emptied hide_when_empty qualifier list omitted from review_row after final element removal
+          {
+            ...draftField({ fieldKey: 'disease_qualifier_names', fieldPath: 'disease_qualifier_names', label: 'Disease qualifiers', order: 9, value: [], readOnly: false }),
+            field_type: 'array',
+            metadata: { source_field_path: 'disease_qualifier_names', field_metadata: { hide_when_empty: true, multivalued: true } },
+          },
+        ],
+      })
+
+      const baseRow = reviewRowWithFields('obj-cv', [
+        {
+          path: 'disease_relation.name',
+          resolution: { display_text: 'is_implicated_in', values: [protectedRelation] },
+        },
+        {
+          path: 'disease_relation.notes',
+          resolution: null,
+        },
+        {
+          path: 'data_provider.abbreviation',
+          resolution: { display_text: 'ORG_A', values: [protectedProvider] },
+        },
+        {
+          path: 'condition_relations',
+          resolution: { display_text: 'exposed to: heat (ZECO:1)', values: [conditionClass, conditionRelType] },
+        },
+        { path: 'genetic_sex.name', resolution: null },
+        { path: 'genetic_sex.mention', resolution: null },
+        { path: 'genetic_sex.resolution_state', resolution: null },
+        { path: 'empty_provider.abbreviation', resolution: null },
+        { path: 'empty_provider.mention', resolution: null },
+      ])
+      const rowWithCvPaths = {
+        ...baseRow,
+        metadata: {
+          ...baseRow.metadata,
+          cv_picker_paths: [
+            'disease_relation',
+            'data_provider',
+            'condition_relations[0].condition_relation_type',
+            'genetic_sex',
+            'empty_provider',
+          ],
+        },
+      }
+
+      const model = modelForRows([workspaceRow({ candidate: rowCandidate, row: rowWithCvPaths })])
+      const cellsByPath = new Map(model.rows[0]!.cells.map((cell) => [cell.fieldPath, cell]))
+
+      // Protected CV field becomes editable via CV picker with zero manual overrideTargets
+      expect(cellsByPath.get('disease_relation.name')?.cvPickerPaths).toEqual(['disease_relation'])
+      expect(cellsByPath.get('disease_relation.name')?.overrideTargets).toEqual([])
+      expect(cellsByPath.get('disease_relation.name')?.readOnly).toBe(false)
+
+      // Non-identity sibling leaf of a populated CV field never gets a CV picker or unlocks
+      expect(cellsByPath.get('disease_relation.notes')?.cvPickerPaths).toEqual([])
+      expect(cellsByPath.get('disease_relation.notes')?.readOnly).toBe(true)
+
+      // Protected read_only data_provider.abbreviation is editable via CV picker
+      expect(cellsByPath.get('data_provider.abbreviation')?.cvPickerPaths).toEqual(['data_provider'])
+      expect(cellsByPath.get('data_provider.abbreviation')?.readOnly).toBe(false)
+
+      // Real read-only condition_relations container keeps BOTH its CV picker child AND its overridable ontology descendant
+      expect(cellsByPath.get('condition_relations')?.cvPickerPaths).toEqual([
+        'condition_relations[0].condition_relation_type',
+      ])
+      expect(cellsByPath.get('condition_relations')?.overrideTargets.map((t) => t.value_path)).toEqual([
+        'condition_relations[0].conditions[0].condition_class',
+      ])
+      expect(cellsByPath.get('condition_relations')?.readOnly).toBe(false)
+
+      // Empty optional CV field unlocks identity leaf only; protected metadata leaves stay read-only
+      expect(cellsByPath.get('genetic_sex.name')?.cvPickerPaths).toEqual(['genetic_sex'])
+      expect(cellsByPath.get('genetic_sex.name')?.readOnly).toBe(false)
+      expect(cellsByPath.get('genetic_sex.mention')?.cvPickerPaths).toEqual([])
+      expect(cellsByPath.get('genetic_sex.mention')?.readOnly).toBe(true)
+      expect(cellsByPath.get('genetic_sex.resolution_state')?.cvPickerPaths).toEqual([])
+      expect(cellsByPath.get('genetic_sex.resolution_state')?.readOnly).toBe(true)
+
+      // Empty protected validator-bound leaf unlocks; its mention leaf remains read-only
+      expect(cellsByPath.get('empty_provider.abbreviation')?.cvPickerPaths).toEqual(['empty_provider'])
+      expect(cellsByPath.get('empty_provider.abbreviation')?.readOnly).toBe(false)
+      expect(cellsByPath.get('empty_provider.mention')?.cvPickerPaths).toEqual([])
+      expect(cellsByPath.get('empty_provider.mention')?.readOnly).toBe(true)
+
+      // Emptied hide_when_empty collection field omitted by backend stays read-only (no unusable raw editor)
+      expect(cellsByPath.get('disease_qualifier_names')?.cvPickerPaths).toEqual([])
+      expect(cellsByPath.get('disease_qualifier_names')?.overrideTargets).toEqual([])
+      expect(cellsByPath.get('disease_qualifier_names')?.readOnly).toBe(true)
+    })
   })
 })

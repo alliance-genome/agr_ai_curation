@@ -47,11 +47,32 @@ export interface HorizontalGridOverrideEditorDialogProps {
   // The values this cell can override: one, or each element of a list. They
   // come from the current review row, so a refresh updates their stored state.
   targets: readonly DomainEnvelopeReviewResolvedValue[]
+  // Optional server-declared CV picker paths sharing this composite cell
+  // (e.g. condition_relations[0].condition_relation_type alongside condition_class).
+  cvPickerPaths?: readonly string[]
+  cvResolutionValues?: readonly DomainEnvelopeReviewResolvedValue[]
+  onOpenCvPicker?: (pickerPath: string) => void
 }
 
 function targetLabel(fieldPath: string, fieldLabel: string, value: DomainEnvelopeReviewResolvedValue): string {
   const name = horizontalGridOverrideTargetName(fieldPath, value) ?? fieldLabel
   return `${name}: ${horizontalGridOverrideTargetSummary(value)}`
+}
+
+function cvPickerTargetLabel(
+  fieldPath: string,
+  fieldLabel: string,
+  pickerPath: string,
+  resolutionValues: readonly DomainEnvelopeReviewResolvedValue[],
+): string {
+  const matched = resolutionValues.find((item) => item.value_path === pickerPath)
+  if (matched) {
+    return `${targetLabel(fieldPath, fieldLabel, matched)} (vocabulary)`
+  }
+  const relative = pickerPath.startsWith(fieldPath)
+    ? pickerPath.slice(fieldPath.length).replace(/^\./, '')
+    : pickerPath
+  return `${relative || fieldLabel} (vocabulary)`
 }
 
 /**
@@ -73,16 +94,35 @@ export default function HorizontalGridOverrideEditorDialog({
   onSelectValue,
   open,
   targets,
+  cvPickerPaths = [],
+  cvResolutionValues = [],
+  onOpenCvPicker,
 }: HorizontalGridOverrideEditorDialogProps) {
   const titleId = useId()
-  const [selectedPath, setSelectedPath] = useState(targets[0]?.value_path ?? '')
+  const [selectedPath, setSelectedPath] = useState(targets[0]?.value_path ?? cvPickerPaths[0] ?? '')
   // The curator's entries per value, kept across element switches and refreshes.
   const [entries, setEntries] = useState<Record<string, HorizontalGridOverrideIdentity>>({})
   const [problem, setProblem] = useState<string | null>(null)
-  // Removing a list element cannot be undone here, so it asks once more.
-  const [confirmingRemoval, setConfirmingRemoval] = useState(false)
+  // Removing a list element cannot be undone here, so it asks once more — bound
+  // to the exact path and stored item so a refresh cannot transfer confirmation.
+  const [confirmingRemovalKey, setConfirmingRemovalKey] = useState<string | null>(null)
 
-  const value = targets.find((target) => target.value_path === selectedPath) ?? null
+  const effectiveSelectedPath = (
+    cvPickerPaths.includes(selectedPath)
+    || targets.some((target) => target.value_path === selectedPath)
+  )
+    ? selectedPath
+    : targets[0]?.value_path ?? cvPickerPaths[0] ?? ''
+
+  const selectedCvPickerPath = cvPickerPaths.includes(effectiveSelectedPath) ? effectiveSelectedPath : null
+  const value = selectedCvPickerPath
+    ? null
+    : targets.find((target) => target.value_path === effectiveSelectedPath) ?? null
+  const removalBindingKey = value
+    ? JSON.stringify([value.value_path, value.stored_identity ?? null, value.stored_value ?? null])
+    : null
+  const confirmingRemoval = removalBindingKey !== null && confirmingRemovalKey === removalBindingKey
+  const totalChoices = targets.length + cvPickerPaths.length
   const identity = value ? entries[value.value_path] ?? horizontalGridOverrideIdentity(value) : {}
   const shownError = problem ?? error
   // Saving an unresolved value's identity as it stands vouches for it (e.g. a
@@ -96,7 +136,7 @@ export default function HorizontalGridOverrideEditorDialog({
       fullWidth
       maxWidth={false}
       onClose={onClose}
-      open={open && value !== null}
+      open={open && (value !== null || selectedCvPickerPath !== null)}
       slotProps={{ paper: {
         sx: (theme) => ({
           width: 'min(480px, calc(100vw - 32px))',
@@ -125,28 +165,54 @@ export default function HorizontalGridOverrideEditorDialog({
         </Stack>
       </Box>
       <DialogContent sx={{ p: '16px 20px 0 !important' }}>
-        {value ? (
+        {value || selectedCvPickerPath ? (
           <Stack spacing="12px">
-            {targets.length > 1 ? (
+            {totalChoices > 1 ? (
               <TextField
+                disabled={isSaving}
                 label="Value to override"
                 onChange={(event) => {
                   setSelectedPath(event.target.value)
                   setProblem(null)
-                  setConfirmingRemoval(false)
+                  setConfirmingRemovalKey(null)
                   onSelectValue()
                 }}
                 select
                 size="small"
-                value={value.value_path}
+                value={selectedCvPickerPath ?? value?.value_path ?? ''}
               >
                 {targets.map((target) => (
                   <MenuItem key={target.value_path} value={target.value_path}>
                     {targetLabel(fieldPath, fieldLabel, target)}
                   </MenuItem>
                 ))}
+                {cvPickerPaths.map((pickerPath) => (
+                  <MenuItem key={pickerPath} value={pickerPath}>
+                    {cvPickerTargetLabel(fieldPath, fieldLabel, pickerPath, cvResolutionValues)}
+                  </MenuItem>
+                ))}
               </TextField>
             ) : null}
+            {selectedCvPickerPath ? (
+              <Stack spacing={1.25} sx={{ py: 1 }}>
+                <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
+                  This field uses a controlled vocabulary. Choose a validated term from the allowed vocabulary list.
+                </Typography>
+                {onOpenCvPicker ? (
+                  <Button
+                    disabled={isSaving}
+                    onClick={() => onOpenCvPicker(selectedCvPickerPath)}
+                    size="small"
+                    sx={{ alignSelf: 'flex-start', textTransform: 'none' }}
+                    variant="contained"
+                  >
+                    Choose from allowed vocabulary…
+                  </Button>
+                ) : null}
+              </Stack>
+            ) : null}
+            {value ? (
+              <>
             <Box>
               {value.mention ? (
                 <Typography sx={{ fontSize: 12 }}>
@@ -196,6 +262,8 @@ export default function HorizontalGridOverrideEditorDialog({
               remain protected.
               {value.curator_override ? ' Removing the override returns the value to unresolved.' : ''}
             </Typography>
+              </>
+            ) : null}
           </Stack>
         ) : null}
       </DialogContent>
@@ -206,10 +274,11 @@ export default function HorizontalGridOverrideEditorDialog({
             disabled={isSaving}
             onClick={() => {
               if (confirmingRemoval) {
+                setConfirmingRemovalKey(null)
                 onRemoveElement(value)
                 return
               }
-              setConfirmingRemoval(true)
+              setConfirmingRemovalKey(removalBindingKey)
             }}
             variant="text"
           >

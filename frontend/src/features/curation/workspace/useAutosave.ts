@@ -79,12 +79,14 @@ interface PendingEnvelopeAutosave {
   fieldPatches: Map<string, PendingEnvelopeFieldPatch>
 }
 
-/** One envelope field edit sent as is (e.g. a curator override), outside the draft queue. */
+/** One envelope field edit sent as is (e.g. a curator override or CV selection), outside the draft queue. */
 export interface EnvelopeFieldEdit {
   fieldPath: string
   operation: CurationEnvelopeFieldPatchOperation
-  before: unknown
-  value: unknown
+  before?: unknown
+  value?: unknown
+  candidateKey?: string | null
+  expectedRevision?: number
 }
 
 interface FlushOptions {
@@ -1244,17 +1246,20 @@ export function useAutosave(
           setIsSaving(true)
         }
         try {
+          const isPickerSelection = typeof edit.candidateKey === 'string' && edit.candidateKey.length > 0
           const response = await patchCurationEnvelopeField({
             session_id: session.session_id,
             envelope_id: projectionRef.envelope_id,
             expected_revision:
-              envelopeRevisionsRef.current.get(projectionRef.envelope_id)
+              edit.expectedRevision
+              ?? envelopeRevisionsRef.current.get(projectionRef.envelope_id)
               ?? projectionRef.envelope_revision,
             object_id: projectionRef.object_id,
             field_path: edit.fieldPath,
             operation: edit.operation,
-            before: edit.before ?? null,
-            value: edit.value ?? null,
+            ...(isPickerSelection
+              ? { candidate_key: edit.candidateKey }
+              : { before: edit.before ?? null, value: edit.value ?? null }),
           })
           envelopeRevisionsRef.current.set(response.envelope_id, response.envelope_revision)
           if (mountedRef.current) {

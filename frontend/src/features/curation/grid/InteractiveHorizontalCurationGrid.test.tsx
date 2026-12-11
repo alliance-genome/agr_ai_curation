@@ -1965,4 +1965,420 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(within(dialog).getByLabelText(/Reason \(optional\)/i)).toHaveValue('Important curator audit reason')
     expect(within(dialog).getByRole('alert')).toBeInTheDocument()
   })
+
+  it('opens CVOptionPickerDialog for server-declared CV picker cells and submits candidate_key replace_identity', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const candidate = buildCandidate()
+    const relationResolved: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'disease_relation',
+      mention: 'implicated in',
+      display_text: 'UNRESOLVED',
+      primary_label: null,
+      identifier_text: null,
+      resolution_state: 'unresolved',
+      lookup_outcome: 'not_found',
+      lookup_result: 'Not found',
+      identity_field_paths: ['disease_relation.name'],
+      id_key: 'id',
+      label_key: 'name',
+      validated_keys: ['vocabulary', 'id'],
+      stored_identity: { name: null, vocabulary: null, id: null },
+      overridable: false,
+    }
+    const relationCandidate: CurationCandidate = {
+      ...candidate,
+      adapter_key: 'disease',
+      projection_ref: {
+        envelope_id: 'env-1',
+        envelope_revision: 3,
+        object_id: 'obj-1',
+      },
+      draft: {
+        ...candidate.draft,
+        fields: [
+          {
+            ...candidate.draft.fields[0]!,
+            field_key: 'disease_relation.name',
+            label: 'Disease relation',
+            value: null,
+            metadata: { source_field_path: 'disease_relation.name' },
+          },
+          {
+            ...candidate.draft.fields[0]!,
+            field_key: 'disease_annotation_subject.subject_type',
+            label: 'Subject type',
+            value: 'gene',
+            metadata: { source_field_path: 'disease_annotation_subject.subject_type' },
+          },
+        ],
+      },
+    }
+    const model: HorizontalGridModel = {
+      columns: [
+        { key: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY, fieldPath: null, label: 'Record', kind: 'context', order: 0, required: false, readOnly: true, groupKey: null, groupLabel: null },
+        { key: 'field:disease_relation.name', fieldPath: 'disease_relation.name', label: 'Disease relation', kind: 'field', order: 1, required: true, readOnly: false, groupKey: 'disease', groupLabel: 'Disease' },
+      ],
+      rows: [
+        {
+          candidateId: relationCandidate.candidate_id,
+          contextCell: {
+            columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+            value: {
+              candidateId: relationCandidate.candidate_id,
+              objectId: 'obj-1',
+              envelopeId: 'env-1',
+              envelopeRevision: 3,
+              objectType: 'DiseaseAnnotation',
+              objectRole: 'curatable_unit',
+              identityLabel: 'pax2a',
+              secondaryLabel: null,
+              candidateStatus: 'pending',
+              candidateSource: 'extracted',
+              candidateMetadata: {},
+              summaryFields: null,
+              reviewRowMetadata: null,
+              rationale: null,
+            },
+            evidence: [],
+            validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          },
+          cells: [
+            {
+              columnKey: 'field:disease_relation.name',
+              fieldKey: 'disease_relation.name',
+              fieldPath: 'disease_relation.name',
+              hasField: true,
+              value: null,
+              displayText: 'UNRESOLVED',
+              displayPairs: [],
+              resolution: { display_text: 'UNRESOLVED', values: [relationResolved] },
+              resolutionDetails: [relationResolved],
+              resolutionLinesId: null,
+              resolutionDescribedBy: [],
+              curatorOverride: false,
+              overrideDisagreements: [],
+              overrideTargets: [],
+              cvPickerPaths: ['disease_relation'],
+              required: true,
+              readOnly: false,
+              staleValidation: false,
+              state: 'needs-review',
+              fieldValidation: null,
+              evidence: [],
+              validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+              extractorComparison: null,
+            },
+          ],
+          evidence: [],
+          validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          unmappedEvidence: [],
+          unmappedValidation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          envelope_revision: 3,
+          options: [
+            {
+              candidate_key: 'cand-key-implicated',
+              label: 'is_implicated_in',
+              details: { term_name: 'is_implicated_in', vocabulary: 'Disease Relation', internal_id: 42 },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      renderGrid({ autosave, model, workspace: buildWorkspace(relationCandidate) })
+
+      await user.click(screen.getByRole('button', { name: /^Edit Disease relation: UNRESOLVED/ }))
+      const picker = await screen.findByTestId('cv-option-picker-dialog')
+      await waitFor(() => {
+        expect(within(picker).getByTestId('picker-scope-subtitle')).toHaveTextContent(
+          'Allowed relations for gene rows',
+        )
+      })
+      await user.click(within(picker).getByRole('radio', { name: /is_implicated_in/i }))
+      await user.click(within(picker).getByRole('button', { name: 'Save' }))
+
+      expect(autosave.submitEnvelopeEdit).toHaveBeenCalledWith(relationCandidate.candidate_id, {
+        fieldPath: 'disease_relation',
+        operation: 'replace_identity',
+        candidateKey: 'cand-key-implicated',
+        expectedRevision: 3,
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('cv-option-picker-dialog')).not.toBeInTheDocument()
+      })
+
+      // Opening from the Inspector Drawer ("Validation & Edit" -> "Edit / override field") also routes to CVOptionPickerDialog
+      await user.click(
+        screen.getByRole('button', { name: /^Show evidence and validation details for Disease relation:/ }),
+      )
+      const inspector = screen.getByRole('dialog', { name: /Disease relation:/ })
+      await user.click(within(inspector).getByRole('tab', { name: 'Validation & Edit' }))
+      await user.click(within(inspector).getByRole('button', { name: 'Edit / override field' }))
+      expect(await screen.findByTestId('cv-option-picker-dialog')).toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('hands off mixed composite CV targets from HorizontalGridOverrideEditorDialog into CVOptionPickerDialog', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const candidate = buildCandidate()
+    const condClass: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'condition_relations[0].conditions[0].condition_class',
+      display_text: 'heat (ZECO:1)',
+      resolution_state: 'resolved',
+      lookup_outcome: 'matched',
+      lookup_result: 'Matched',
+      identity_field_paths: ['condition_relations[0].conditions[0].condition_class.curie'],
+      stored_identity: { curie: 'ZECO:1', name: 'heat' },
+      id_key: 'curie',
+      label_key: 'name',
+      validated_keys: [],
+      overridable: true,
+    }
+    const condRelType: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'condition_relations[0].condition_relation_type',
+      display_text: 'exposed to',
+      resolution_state: 'resolved',
+      lookup_outcome: 'matched',
+      lookup_result: 'Matched',
+      identity_field_paths: ['condition_relations[0].condition_relation_type.name'],
+      stored_identity: { name: 'exposed to', vocabulary: 'Condition Relation Type', id: 7 },
+      id_key: 'id',
+      label_key: 'name',
+      validated_keys: ['vocabulary', 'id'],
+      overridable: false,
+    }
+    const mixedCandidate: CurationCandidate = {
+      ...candidate,
+      projection_ref: {
+        envelope_id: 'env-1',
+        envelope_revision: 6,
+        object_id: 'obj-1',
+      },
+      draft: {
+        ...candidate.draft,
+        fields: [
+          {
+            ...candidate.draft.fields[0]!,
+            field_key: 'condition_relations',
+            label: 'Condition relations',
+            value: [{ condition_relation_type: 'exposed to', conditions: [{ condition_class: 'ZECO:1' }] }],
+            read_only: true,
+            metadata: { source_field_path: 'condition_relations' },
+          },
+        ],
+      },
+    }
+    const model: HorizontalGridModel = {
+      columns: [
+        { key: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY, fieldPath: null, label: 'Record', kind: 'context', order: 0, required: false, readOnly: true, groupKey: null, groupLabel: null },
+        { key: 'field:condition_relations', fieldPath: 'condition_relations', label: 'Condition relations', kind: 'field', order: 1, required: false, readOnly: false, groupKey: 'conditions', groupLabel: 'Conditions' },
+      ],
+      rows: [
+        {
+          candidateId: mixedCandidate.candidate_id,
+          contextCell: {
+            columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+            value: {
+              candidateId: mixedCandidate.candidate_id,
+              objectId: 'obj-1',
+              envelopeId: 'env-1',
+              envelopeRevision: 6,
+              objectType: 'DiseaseAnnotation',
+              objectRole: 'curatable_unit',
+              identityLabel: 'pax2a',
+              secondaryLabel: null,
+              candidateStatus: 'pending',
+              candidateSource: 'extracted',
+              candidateMetadata: {},
+              summaryFields: null,
+              reviewRowMetadata: null,
+              rationale: null,
+            },
+            evidence: [],
+            validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          },
+          cells: [
+            {
+              columnKey: 'field:condition_relations',
+              fieldKey: 'condition_relations',
+              fieldPath: 'condition_relations',
+              hasField: true,
+              value: [{ condition_relation_type: 'exposed to' }],
+              displayText: 'exposed to: heat (ZECO:1)',
+              displayPairs: [],
+              resolution: { display_text: 'exposed to: heat (ZECO:1)', values: [condClass, condRelType] },
+              resolutionDetails: [condClass, condRelType],
+              resolutionLinesId: null,
+              resolutionDescribedBy: [],
+              curatorOverride: false,
+              overrideDisagreements: [],
+              overrideTargets: [condClass],
+              cvPickerPaths: ['condition_relations[0].condition_relation_type'],
+              required: false,
+              readOnly: false,
+              staleValidation: false,
+              state: 'resolved',
+              fieldValidation: null,
+              evidence: [],
+              validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+              extractorComparison: null,
+            },
+          ],
+          evidence: [],
+          validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          unmappedEvidence: [],
+          unmappedValidation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+        },
+      ],
+    }
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          envelope_revision: 6,
+          options: [
+            {
+              candidate_key: 'cand-rel-induced',
+              label: 'induced by',
+              details: { term_name: 'induced by', vocabulary: 'Condition Relation Type', internal_id: 8 },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    ))
+
+    try {
+      renderGrid({ autosave, model, workspace: buildWorkspace(mixedCandidate) })
+
+      await user.click(screen.getByRole('button', { name: /^Edit Condition relations:/ }))
+      const overrideDialog = screen.getByRole('dialog', { name: 'Set Condition relations by curator override' })
+      await user.click(within(overrideDialog).getByRole('combobox', { name: 'Value to override' }))
+      await user.click(screen.getByRole('option', { name: /\(vocabulary\)/i }))
+      await user.click(within(overrideDialog).getByRole('button', { name: 'Choose from allowed vocabulary…' }))
+
+      const picker = await screen.findByTestId('cv-option-picker-dialog')
+      await waitFor(() => {
+        expect(within(picker).getByRole('radio', { name: /induced by/i })).toBeInTheDocument()
+      })
+      await user.click(within(picker).getByRole('radio', { name: /induced by/i }))
+      await user.click(within(picker).getByRole('button', { name: 'Save' }))
+
+      expect(autosave.submitEnvelopeEdit).toHaveBeenCalledWith(mixedCandidate.candidate_id, {
+        fieldPath: 'condition_relations[0].condition_relation_type',
+        operation: 'replace_identity',
+        candidateKey: 'cand-rel-induced',
+        expectedRevision: 6,
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('disarms manual removal confirmation if the fallback target changes and disables mixed switching while saving', async () => {
+    const user = userEvent.setup()
+    const onRemoveElement = vi.fn()
+    const alpha: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'items[0]',
+      display_text: 'Alpha',
+      resolution_state: 'resolved',
+      lookup_outcome: 'matched',
+      lookup_result: 'Matched',
+      stored_identity: { curie: 'ONT:1', name: 'Alpha' },
+      stored_value: { curie: 'ONT:1', name: 'Alpha' },
+      overridable: true,
+    }
+    const beta: DomainEnvelopeReviewResolvedValue = {
+      ...alpha,
+      value_path: 'items[1]',
+      display_text: 'Beta',
+      stored_identity: { curie: 'ONT:2', name: 'Beta' },
+      stored_value: { curie: 'ONT:2', name: 'Beta' },
+    }
+    const { default: OverrideDialog } = await import('./HorizontalGridOverrideEditorDialog')
+
+    const { rerender } = render(
+      <OverrideDialog
+        cvPickerPaths={['items[2]']}
+        error={null}
+        fieldLabel="Items"
+        fieldPath="items"
+        isSaving={false}
+        onClose={vi.fn()}
+        onOpenCvPicker={vi.fn()}
+        onRemove={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={vi.fn()}
+        onSelectValue={vi.fn()}
+        open
+        targets={[alpha, beta]}
+      />,
+    )
+
+    // Select Beta and arm removal confirmation
+    await user.click(screen.getByRole('combobox', { name: 'Value to override' }))
+    await user.click(screen.getByRole('option', { name: /Item 2/i }))
+    await user.click(screen.getByRole('button', { name: 'Remove from the list' }))
+    expect(screen.getByRole('button', { name: 'Confirm removal from the list' })).toBeInTheDocument()
+
+    // Refresh removes Beta so effectiveSelectedPath falls back to Alpha: confirmation MUST disarm
+    rerender(
+      <OverrideDialog
+        cvPickerPaths={['items[2]']}
+        error={null}
+        fieldLabel="Items"
+        fieldPath="items"
+        isSaving={false}
+        onClose={vi.fn()}
+        onOpenCvPicker={vi.fn()}
+        onRemove={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={vi.fn()}
+        onSelectValue={vi.fn()}
+        open
+        targets={[alpha]}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Confirm removal from the list' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove from the list' })).toBeInTheDocument()
+    expect(onRemoveElement).not.toHaveBeenCalled()
+
+    // While isSaving is true, mixed target selector and CV handoff button are disabled
+    rerender(
+      <OverrideDialog
+        cvPickerPaths={['items[2]']}
+        error={null}
+        fieldLabel="Items"
+        fieldPath="items"
+        isSaving
+        onClose={vi.fn()}
+        onOpenCvPicker={vi.fn()}
+        onRemove={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={vi.fn()}
+        onSelectValue={vi.fn()}
+        open
+        targets={[alpha]}
+      />,
+    )
+    expect(screen.getByRole('combobox', { name: 'Value to override' })).toHaveAttribute('aria-disabled', 'true')
+  })
 })

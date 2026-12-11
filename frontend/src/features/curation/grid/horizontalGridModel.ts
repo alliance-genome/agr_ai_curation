@@ -120,6 +120,9 @@ export interface HorizontalGridFieldCell {
   // identity edit: the cell's own value, or each element of a list cell.
   // Empty when the cell cannot override any.
   overrideTargets: DomainEnvelopeReviewResolvedValue[]
+  // Server-declared controlled-vocabulary picker value paths belonging to this cell
+  // (from review_row.metadata.cv_picker_paths, ALL-1917).
+  cvPickerPaths?: string[]
   required: boolean | null
   readOnly: boolean | null
   staleValidation: boolean | null
@@ -887,30 +890,167 @@ function overriddenValues(
   return resolution.values.filter((value) => value.curator_override)
 }
 
+const RESOLVABLE_METADATA_LEAF_KEYS = new Set([
+  'mention',
+  'resolution_state',
+  'lookup_outcome',
+  'validator_explanation',
+  'validator_curator_message',
+  'curator_override',
+])
+
+function isResolvableMetadataLeafSuffix(suffix: string): boolean {
+  return (
+    RESOLVABLE_METADATA_LEAF_KEYS.has(suffix)
+    || suffix.startsWith('proposed_')
+    || suffix.startsWith('overruled_')
+  )
+}
+
+function isExplicitlyValidatableField(field: CurationDraftField): boolean {
+  const metadata = field.metadata
+  if (!metadata || typeof metadata !== 'object') {
+    return false
+  }
+  if (metadata.validatable === true || typeof metadata.validator_binding_id === 'string') {
+    return true
+  }
+  const nested = metadata.field_metadata
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    const nestedRecord = nested as Record<string, unknown>
+    if (nestedRecord.validatable === true || typeof nestedRecord.validator_binding_id === 'string') {
+      return true
+    }
+  }
+  return false
+}
+
+function isHideWhenEmptyField(field: CurationDraftField): boolean {
+  const metadata = field.metadata
+  if (!metadata || typeof metadata !== 'object') {
+    return false
+  }
+  if (metadata.hide_when_empty === true) {
+    return true
+  }
+  const nested = metadata.field_metadata
+  return Boolean(
+    nested
+    && typeof nested === 'object'
+    && !Array.isArray(nested)
+    && (nested as Record<string, unknown>).hide_when_empty === true,
+  )
+}
+
+function indexIdentityFieldPathsByValuePath(
+  resolutions: ReadonlyMap<string, DomainEnvelopeReviewFieldResolution>,
+): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>()
+  for (const resolution of resolutions.values()) {
+    for (const value of resolution.values) {
+      if (!value.value_path) {
+        continue
+      }
+      let paths = index.get(value.value_path)
+      if (!paths) {
+        paths = new Set<string>()
+        index.set(value.value_path, paths)
+      }
+      for (const identityPath of value.identity_field_paths) {
+        paths.add(identityPath)
+      }
+    }
+  }
+  return index
+}
+
+function readCvPickerPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const unique = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      unique.add(item.trim())
+    }
+  }
+  return [...unique]
+}
+
+function cvPickerPathsForCell(
+  fieldPath: string,
+  field: CurationDraftField,
+  rowCvPickerPaths: readonly string[],
+  identityPathsByValuePath: ReadonlyMap<string, ReadonlySet<string>>,
+  isLeafMetadataField: boolean,
+): string[] {
+  if (isLeafMetadataField || rowCvPickerPaths.length === 0) {
+    return []
+  }
+  const matches: string[] = []
+  for (const pickerPath of rowCvPickerPaths) {
+    if (
+      fieldPath === pickerPath
+      || pickerPath.startsWith(`${fieldPath}[`)
+      || pickerPath.startsWith(`${fieldPath}.`)
+    ) {
+      matches.push(pickerPath)
+      continue
+    }
+    if (fieldPath.startsWith(`${pickerPath}.`)) {
+      const suffix = fieldPath.slice(pickerPath.length + 1)
+      if (suffix.includes('.') || suffix.includes('[')) {
+        continue
+      }
+      const knownIdentityPaths = identityPathsByValuePath.get(pickerPath)
+      if (knownIdentityPaths) {
+        if (knownIdentityPaths.has(fieldPath)) {
+          matches.push(pickerPath)
+        }
+        continue
+      }
+      // Empty optional CV object with no reading yet: never unlock resolvable
+      // metadata leaves (mention/status/etc.); only match an editable or
+      // explicitly validator-bound identity leaf (e.g. data_provider.abbreviation).
+      if (
+        !isResolvableMetadataLeafSuffix(suffix)
+        && (!field.read_only || isExplicitlyValidatableField(field))
+      ) {
+        matches.push(pickerPath)
+      }
+    }
+  }
+  return matches
+}
+
 // A curator overrides one value, the object itself included, from a cell that
 // is that value, one of its identity keys, or a list or record holding it at
 // any depth (a list element, or e.g. one component of a condition). The
 // backend says which values take an override (overridable: an open value
-// field and editable identity fields).
+// field and editable identity fields). For mixed composite containers whose
+// wrapper field lacks editable: true (e.g. condition_relations), independently
+// overridable, non-container-protected descendants remain editable.
 function overrideTargets(
   fieldPath: string,
   resolution: DomainEnvelopeReviewFieldResolution | null,
-  readOnly: boolean,
+  isLeafMetadataField: boolean,
+  fieldReadOnly: boolean,
 ): DomainEnvelopeReviewResolvedValue[] {
-  if (readOnly || !resolution || resolution.leaf_key) {
+  if (isLeafMetadataField || !resolution || resolution.leaf_key) {
     return []
   }
-  return resolution.values.filter((value) => (
-    value.overridable
-    && !value.issue
-    && Boolean(value.id_key || value.label_key)
-    && (
-      fieldPath === value.value_path
-      || value.identity_field_paths.includes(fieldPath)
-      || value.value_path.startsWith(`${fieldPath}[`)
-      || value.value_path.startsWith(`${fieldPath}.`)
-    )
-  ))
+  return resolution.values.filter((value) => {
+    if (!value.overridable || value.issue || !(value.id_key || value.label_key)) {
+      return false
+    }
+    const isDirectTarget = fieldPath === value.value_path || value.identity_field_paths.includes(fieldPath)
+    if (isDirectTarget) {
+      return !fieldReadOnly
+    }
+    const isDescendantTarget =
+      value.value_path.startsWith(`${fieldPath}[`) || value.value_path.startsWith(`${fieldPath}.`)
+    return isDescendantTarget && !value.container_protected
+  })
 }
 
 function rationaleForCandidate(candidate: CurationCandidate): HorizontalGridRowContext['rationale'] {
@@ -988,6 +1128,9 @@ function projectRow(
     ))
   ))
 
+  const rowCvPickerPaths = readCvPickerPaths(row.reviewRow?.metadata?.cv_picker_paths)
+  const identityPathsByValuePath = indexIdentityFieldPathsByValuePath(row.resolutions)
+
   const cells = fieldColumns.map((column): HorizontalGridFieldCell => {
     const fieldPath = column.fieldPath
     if (fieldPath === null) {
@@ -1013,13 +1156,41 @@ function projectRow(
     const overridden = field ? overriddenValues(resolution) : []
     // A value's own leaves (paper wording, status, lookup result, validator
     // text) are set by extraction and validation; curators edit a value's
-    // identity through an override.
-    const baseReadOnly = Boolean(field?.read_only || resolution?.leaf_key)
-    const targets = field ? overrideTargets(fieldPath, resolution, baseReadOnly) : []
-    // A cell showing validated values edits them only through an override;
-    // with none it can override (e.g. none overridable) it is read-only, never
-    // a plain field edit.
-    const cellReadOnly = baseReadOnly || Boolean(resolution?.values.length && targets.length === 0)
+    // identity through a server-declared CV picker or a curator override.
+    const isLeafMetadataField = Boolean(resolution?.leaf_key)
+    const fieldReadOnly = Boolean(field?.read_only)
+    const baseReadOnly = fieldReadOnly || isLeafMetadataField
+    const cvPaths = field
+      ? cvPickerPathsForCell(
+        fieldPath,
+        field,
+        rowCvPickerPaths,
+        identityPathsByValuePath,
+        isLeafMetadataField,
+      )
+      : []
+    const cvPathSet = new Set(cvPaths)
+    const targets = field
+      ? overrideTargets(fieldPath, resolution, isLeafMetadataField, fieldReadOnly).filter(
+        (value) => !cvPathSet.has(value.value_path),
+      )
+      : []
+    const reviewField = field ? row.reviewFieldsByPath.get(fieldPath) ?? null : null
+    const emptiedOmittedCollection = Boolean(
+      field
+      && row.reviewRow !== null
+      && reviewField === null
+      && Array.isArray(field.value)
+      && field.value.length === 0
+      && isHideWhenEmptyField(field),
+    )
+    // Server-declared CV picker paths and independently overridable composite
+    // descendants remain editable even when the wrapper field is read-only.
+    // Emptied hide_when_empty collection fields omitted by the review projection
+    // stay read-only until a supported target exists.
+    const cellReadOnly = cvPaths.length > 0 || targets.length > 0
+      ? false
+      : baseReadOnly || emptiedOmittedCollection || Boolean(resolution?.values.length)
     const overrideDisagreements = overridden.flatMap((value) => value.override_disagreements)
     const projectedComparison = field
       ? extractorComparison(row.candidate, field, fieldPath, canonicalUnresolved)
@@ -1063,7 +1234,6 @@ function projectRow(
           : comparedState
 
     const computedDisplayText = cellDisplayText(field, resolution, comparison)
-    const reviewField = field ? row.reviewFieldsByPath.get(fieldPath) ?? null : null
 
     return {
       columnKey: column.key,
@@ -1087,6 +1257,7 @@ function projectRow(
       curatorOverride: overridden.length > 0,
       overrideDisagreements,
       overrideTargets: targets,
+      cvPickerPaths: cvPaths,
       required: field?.required ?? null,
       readOnly: field ? cellReadOnly : null,
       staleValidation: field?.stale_validation ?? null,

@@ -896,6 +896,18 @@ export interface CurationCandidateDraftUpdateResponse {
   action_log_entry?: CurationActionLogEntry | null
 }
 
+export interface CurationCVOption {
+  candidate_key: string
+  label: string
+  details: Record<string, unknown>
+}
+
+export interface CurationCVOptionsResponse {
+  envelope_revision: number
+  current_candidate_key?: string | null
+  options: CurationCVOption[]
+}
+
 export interface CurationEnvelopeFieldPatchRequest {
   session_id: string
   envelope_id: string
@@ -906,6 +918,7 @@ export interface CurationEnvelopeFieldPatchRequest {
   before?: unknown | null
   confirm_unresolved?: boolean
   value?: unknown | null
+  candidate_key?: string | null
   reason?: string | null
   patch_id?: string | null
 }

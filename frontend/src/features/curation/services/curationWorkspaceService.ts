@@ -12,6 +12,7 @@ import type {
   CurationManualCandidateCreateResponse,
   CurationCandidateDraftUpdateRequest,
   CurationCandidateDraftUpdateResponse,
+  CurationCVOptionsResponse,
   DomainEnvelopeReviewRowsResponse,
   FlowRunSetAsideRecordsResponse,
   CurationEnvelopeFieldPatchRequest,
@@ -252,6 +253,32 @@ export async function autosaveCurationCandidateDraft(
       method: 'PATCH',
       body: JSON.stringify(request),
       keepalive: options.keepalive,
+    },
+  )
+}
+
+export interface CurationCVOptionsRequest {
+  sessionId: string
+  envelopeId: string
+  objectId: string
+  fieldPath: string
+}
+
+export async function fetchCurationCVOptions(
+  request: CurationCVOptionsRequest,
+  options: CurationWorkspaceRequestOptions = {},
+): Promise<CurationCVOptionsResponse> {
+  const params = new URLSearchParams({
+    object_id: request.objectId,
+    field_path: request.fieldPath,
+  })
+  return fetchCurationWorkspaceJson<CurationCVOptionsResponse>(
+    `/api/curation-workspace/sessions/${encodeURIComponent(request.sessionId)}/envelopes/${
+      encodeURIComponent(request.envelopeId)
+    }/cv-options?${params.toString()}`,
+    {
+      method: 'GET',
+      signal: options.signal,
     },
   )
 }
