@@ -112,8 +112,8 @@ def test_root_override_checkpoint_withdraw_and_restore_preserve_original(scope, 
     assert read_published_projection(scope, x.reference)[0].extracted_objects[0].payload == x.original
 
 
-@pytest.mark.parametrize("selected_root", ["root", "nested"], indirect=True)
-def test_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(scope, selected_root, monkeypatch):
+@pytest.fixture
+def field_api(scope, selected_root, monkeypatch):
     from datetime import datetime, timezone
     from uuid import UUID
     from unittest.mock import AsyncMock
@@ -177,17 +177,51 @@ def test_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(scope, s
             payload.pop("before")
             payload.pop("value")
             payload.update(field_path="site.name", candidate_key=option["candidate_key"])
-            assert client.patch(url, json={**payload, "candidate_key": "unknown"}).status_code == 422
-            assert client.patch(url, json={**payload, "value": {"curie": "forged"}}).status_code == 422
-        result = client.patch(url, json=payload)
-        assert result.status_code == 200, result.text
-        assert result.json()["envelope_revision"] == x.revision + 1
-        before_stale = store.list_history(scope, x.aid)
-        stale = client.patch(url, json=payload)
-        assert stale.status_code == 409, stale.text
-        invalid = client.patch(url, json={**payload, "field_path": ""})
-        assert invalid.status_code == 422, invalid.text
+        yield client, url, payload
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("selected_root", ["nested"], indirect=True)
+def test_picker_restore_uses_published_identity_without_granting_verification(selected_root, field_api):
+    x = selected_root
+    client, url, payload = field_api
+    saved = client.patch(url, json=payload)
+    assert saved.status_code == 200, saved.text
+    edit = {key: value for key, value in payload.items() if key != "candidate_key"}
+    edit.update(expected_revision=saved.json()["envelope_revision"],
+                before={"curie": "G:1", "name": "curator"},
+                value={"curie": "G:2", "name": "forged"})
+    assert client.patch(url, json=edit).status_code == 422
+    edit.update(selected_value_action="restore_selected", selection_reference=x.reference)
+    restored = client.patch(url, json=edit)
+    assert restored.status_code == 200, restored.text
+    with store.SessionLocal() as db:
+        current = load_domain_envelope(db, x.env.envelope_id)
+        site = current.extracted_objects[0].payload["site"]
+        assert (site["curie"], site["name"]) == ("G:1", "original")
+        assert site["lookup_outcome"] == "curator_override"
+        assert "verified_on_server" not in site["curator_override"]
+        assert "selected_from" not in site["curator_override"]
+
+
+@pytest.mark.parametrize("selected_root", ["root", "nested"], indirect=True)
+def test_override_real_api_save_is_atomic_and_stale_edit_writes_nothing(scope, selected_root, field_api):
+    from src.lib.curation_workspace.models import DomainEnvelopeModel
+
+    x = selected_root
+    client, url, payload = field_api
+    picker = "site" in x.original
+    if picker:
+        assert client.patch(url, json={**payload, "candidate_key": "unknown"}).status_code == 422
+        assert client.patch(url, json={**payload, "value": {"curie": "forged"}}).status_code == 422
+    result = client.patch(url, json=payload)
+    assert result.status_code == 200, result.text
+    assert result.json()["envelope_revision"] == x.revision + 1
+    before_stale = store.list_history(scope, x.aid)
+    stale = client.patch(url, json=payload)
+    assert stale.status_code == 409, stale.text
+    invalid = client.patch(url, json={**payload, "field_path": ""})
+    assert invalid.status_code == 422, invalid.text
     assert store.list_history(scope, x.aid) == before_stale
     assert store.read_baseline(scope, x.aid) == x.baseline
     with store.SessionLocal() as db:

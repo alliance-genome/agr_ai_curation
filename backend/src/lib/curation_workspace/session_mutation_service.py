@@ -1096,8 +1096,10 @@ def patch_envelope_field(
             raise HTTPException(404, "Review object not found")
         target = require_picker(registry, envelope, target_object, request.field_path)
         patch_payload.update(resolve_selection(target, request.candidate_key))
-    elif target_object is not None and request.selected_value_action != "withdraw_override" and (
-        request.selected_value_action or patch_payload["operation"] != EnvelopeFieldPatchOperation.REMOVE
+    elif (
+        target_object is not None
+        and request.selected_value_action is None
+        and patch_payload["operation"] != EnvelopeFieldPatchOperation.REMOVE
     ):
         reject_manual_picker_edit(registry, target_object.object_type, request.field_path)
     if request.selected_value_action is not None:

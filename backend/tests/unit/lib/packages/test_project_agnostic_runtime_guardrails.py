@@ -135,6 +135,8 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     Path("backend/tests/integration/persistence/test_go_reviewed_policy.py"),
     # Selected-value authority exercises installed group-aware profile receipts.
     Path("backend/tests/integration/persistence/test_curator_selected_authority.py"),
+    # Picker publication replays the installed Disease Relation binding after a subject change.
+    Path("backend/tests/integration/persistence/test_root_curator_authority.py"),
     # ALL-1367 reproduces saved-flow authorization with the shipped restricted
     # RGD agent and provider-group mapping; generic lifecycle tests stay separate.
     Path("backend/tests/integration/test_alliance_flow_group_context.py"),
@@ -389,6 +391,7 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     # Contract, integration, and live suites intentionally exercise shipped deployment data.
     Path("backend/tests/contract/alliance/domain_packs/test_allele_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_alliance_gene_domain_pack.py"),
+    Path("backend/tests/contract/alliance/domain_packs/test_cv_picker.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_disease_builder_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_disease_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_export_submission_adapters.py"),

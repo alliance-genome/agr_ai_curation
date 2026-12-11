@@ -93,6 +93,11 @@ the regenerated findings. Replay adds no history events. Submission repeats
 the scope check. The original validator answer, its explanation and independent
 findings remain intact.
 
+For an editable picker field, `restore_selected` reads the identity from the
+referenced publication and retains the usual curator permission checks.
+Restoring a historical identity grants no new catalogue verification. Where
+manual overrides are disallowed, select a current option to verify the value.
+
 ## Curator revalidation authority
 
 A curator override is an immutable `curator_value` event, separate from source
