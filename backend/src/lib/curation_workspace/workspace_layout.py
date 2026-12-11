@@ -734,7 +734,7 @@ def apply_flow_curation_layout_to_session(
         else:
             session_owner = getattr(session_row, "created_by_id", None)
             session_doc_id = getattr(session_row, "document_id", None)
-            for row in db.execute(
+            for env_id, source_extraction_result_id, env_pack_key, env_json in db.execute(
                 select(
                     DomainEnvelopeModel.envelope_id,
                     DomainEnvelopeModel.source_extraction_result_id,
@@ -742,25 +742,22 @@ def apply_flow_curation_layout_to_session(
                     DomainEnvelopeModel.envelope_json,
                 ).where(DomainEnvelopeModel.envelope_id.in_(envelope_ids))
             ).all():
-                env_id, source_extraction_result_id, env_pack_key = row[0], row[1], row[2]
-                env_json = row[3] if len(row) > 3 else None
                 if source_extraction_result_id is not None:
                     source_result_id_by_envelope[str(env_id)] = str(source_extraction_result_id)
                 if env_pack_key is not None:
                     domain_pack_id_by_envelope[str(env_id)] = str(env_pack_key)
-                if len(row) > 3:
-                    states, verified = _object_validation_states_for_envelope_json(
-                        db,
-                        envelope_json=env_json,
-                        document_id=session_doc_id,
-                        user_id=session_owner,
-                    )
-                    if not verified:
-                        unverified_envelope_ids.add(str(env_id))
-                    else:
-                        verified_envelope_ids.add(str(env_id))
-                        for obj_id, state in states.items():
-                            object_validation_states[(str(env_id), obj_id)] = state
+                states, verified = _object_validation_states_for_envelope_json(
+                    db,
+                    envelope_json=env_json,
+                    document_id=session_doc_id,
+                    user_id=session_owner,
+                )
+                if not verified:
+                    unverified_envelope_ids.add(str(env_id))
+                else:
+                    verified_envelope_ids.add(str(env_id))
+                    for obj_id, state in states.items():
+                        object_validation_states[(str(env_id), obj_id)] = state
 
     in_memory_records: dict[str, CurationExtractionResultRecord] = {
         str(record.extraction_result_id): record for record in extraction_results
