@@ -1823,6 +1823,57 @@ describe('useAutosave', () => {
     expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
   })
 
+  it('submits candidate_key CV picker selections without manual before/value and uses the fetched revision', async () => {
+    const envelopeWorkspace = buildEnvelopeWorkspace()
+    serviceMocks.patchCurationEnvelopeField.mockResolvedValueOnce({
+      accepted: true,
+      envelope_id: 'envelope-1',
+      previous_revision: 7,
+      envelope_revision: 8,
+      object_id: 'object-1',
+      field_path: 'disease_relation.name',
+      operation: 'replace_identity',
+      projection_ref: {
+        envelope_id: 'envelope-1',
+        envelope_revision: 8,
+        object_id: 'object-1',
+        field_paths: ['disease_relation.name'],
+      },
+      candidates: [],
+      validation_findings: [],
+      errors: [],
+    })
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(envelopeWorkspace)
+
+    const { result } = renderHook(
+      () => useAutosave({ debounceMs: 60_000 }),
+      { wrapper: createWrapper(envelopeWorkspace) },
+    )
+
+    await act(async () => {
+      await result.current.submitEnvelopeEdit(envelopeWorkspace.candidates[0]!.candidate_id, {
+        fieldPath: 'disease_relation',
+        operation: 'replace_identity',
+        candidateKey: 'cand-key-implicated',
+        expectedRevision: 7,
+      })
+    })
+
+    const [request] = serviceMocks.patchCurationEnvelopeField.mock.calls[0]!
+    expect(request).toEqual({
+      session_id: 'session-1',
+      envelope_id: 'envelope-1',
+      expected_revision: 7,
+      object_id: 'object-1',
+      field_path: 'disease_relation',
+      operation: 'replace_identity',
+      candidate_key: 'cand-key-implicated',
+    })
+    expect('before' in request).toBe(false)
+    expect('value' in request).toBe(false)
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledWith('session-1')
+  })
+
   it('refreshes after a refused direct envelope edit and passes the backend\'s words on', async () => {
     const envelopeWorkspace = buildEnvelopeWorkspace()
     serviceMocks.patchCurationEnvelopeField.mockRejectedValue(Object.assign(

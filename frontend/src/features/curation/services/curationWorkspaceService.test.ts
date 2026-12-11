@@ -13,6 +13,7 @@ import {
   executeCurationSubmission,
   retryCurationSubmission,
   fetchBenchmarkDestinations,
+  fetchCurationCVOptions,
   fetchCurationWorkspaceEnvelopeReviewRows,
   fetchDomainEnvelopeReviewRows,
   fetchSubmissionPreview,
@@ -374,6 +375,83 @@ describe('curationWorkspaceService envelope review rows', () => {
       before: 'abc',
       value: 'def',
       patch_id: 'patch-1',
+    })
+  })
+
+  it('fetches binding-scoped CV options with encoded session, envelope, object, and field path', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+      envelope_revision: 7,
+      options: [
+        {
+          candidate_key: 'cand-key-1',
+          label: 'is_implicated_in',
+          details: { term_name: 'is_implicated_in', vocabulary: 'Disease Relation', internal_id: 12 },
+        },
+      ],
+    })))
+
+    const result = await fetchCurationCVOptions({
+      sessionId: 'session 1',
+      envelopeId: 'env/1',
+      objectId: 'obj-1',
+      fieldPath: 'disease_relation',
+    })
+
+    expect(result).toEqual({
+      envelope_revision: 7,
+      options: [
+        {
+          candidate_key: 'cand-key-1',
+          label: 'is_implicated_in',
+          details: { term_name: 'is_implicated_in', vocabulary: 'Disease Relation', internal_id: 12 },
+        },
+      ],
+    })
+    const [url, init] = vi.mocked(global.fetch).mock.calls[0]
+    expect(String(url)).toBe(
+      '/api/curation-workspace/sessions/session%201/envelopes/env%2F1/cv-options?object_id=obj-1&field_path=disease_relation',
+    )
+    expect(init?.method).toBe('GET')
+  })
+
+  it('sends candidate_key atomic replace_identity patches cleanly without manual before/value', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+      accepted: true,
+      envelope_id: 'env-1',
+      previous_revision: 7,
+      envelope_revision: 8,
+      object_id: 'obj-1',
+      field_path: 'disease_relation.name',
+      operation: 'replace_identity',
+      projection_ref: {
+        envelope_id: 'env-1',
+        envelope_revision: 8,
+        object_id: 'obj-1',
+        field_paths: ['disease_relation.name'],
+      },
+      validation_findings: [],
+      errors: [],
+    })))
+
+    await patchCurationEnvelopeField({
+      session_id: 'session-1',
+      envelope_id: 'env-1',
+      expected_revision: 7,
+      object_id: 'obj-1',
+      field_path: 'disease_relation',
+      operation: 'replace_identity',
+      candidate_key: 'cand-key-1',
+    })
+
+    const [, init] = vi.mocked(global.fetch).mock.calls[0]
+    expect(JSON.parse(String(init?.body))).toEqual({
+      session_id: 'session-1',
+      envelope_id: 'env-1',
+      expected_revision: 7,
+      object_id: 'obj-1',
+      field_path: 'disease_relation',
+      operation: 'replace_identity',
+      candidate_key: 'cand-key-1',
     })
   })
 })

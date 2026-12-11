@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
@@ -6,6 +6,7 @@ import {
   Alert,
   Box,
   Button,
+  CircularProgress,
   Dialog,
   Divider,
   IconButton,
@@ -34,6 +35,8 @@ export interface PickerOptionItem {
   label: string
   identifierText?: string | null
   description?: string | null
+  /** Optional extra searchable text (e.g. species, synonyms, canonical term name). */
+  searchText?: string | null
 }
 
 const UNSELECTED = Symbol('unselected')
@@ -114,6 +117,7 @@ function sameOptionValue(left: unknown, right: PickerOptionValue): boolean {
 function filterStaticOptions(
   options: readonly PickerOptionItem[],
   rawQuery: string,
+  matchRawValue: boolean,
 ): readonly PickerOptionItem[] {
   const q = rawQuery.trim().toLowerCase()
   if (!q) {
@@ -121,8 +125,10 @@ function filterStaticOptions(
   }
   return options.filter((option) => (
     stripScientificMarkup(option.label).toLowerCase().includes(q)
-    || (option.value !== null && String(option.value).toLowerCase().includes(q))
+    || (matchRawValue && option.value !== null && String(option.value).toLowerCase().includes(q))
     || (option.identifierText?.toLowerCase().includes(q) ?? false)
+    || (option.description?.toLowerCase().includes(q) ?? false)
+    || (option.searchText?.toLowerCase().includes(q) ?? false)
   ))
 }
 
@@ -138,6 +144,16 @@ export interface StaticOptionPickerDialogProps {
   fieldKey?: string
   fieldLabel: string
   recordLabel?: string | null
+  scopeSubtitle?: string | null
+  topSlot?: ReactNode
+  extraFooterAction?: ReactNode
+  loading?: boolean
+  loadError?: string | null
+  onRetryLoad?: () => void
+  saveError?: string | null
+  disableSave?: boolean
+  showValueTag?: boolean
+  testId?: string
   options: readonly PickerOptionItem[]
   currentValue: unknown
   seedValue?: unknown
@@ -155,6 +171,16 @@ export default function StaticOptionPickerDialog({
   fieldKey,
   fieldLabel,
   recordLabel = null,
+  scopeSubtitle = null,
+  topSlot = null,
+  extraFooterAction = null,
+  loading = false,
+  loadError = null,
+  onRetryLoad,
+  saveError = null,
+  disableSave = false,
+  showValueTag = true,
+  testId = 'static-option-picker-dialog',
   options,
   currentValue,
   seedValue,
@@ -169,6 +195,7 @@ export default function StaticOptionPickerDialog({
   const theme = useTheme()
   const titleId = useId()
   const listRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
   const optionsRef = useRef(options)
   optionsRef.current = options
 
@@ -178,9 +205,11 @@ export default function StaticOptionPickerDialog({
   const prevInitKeyRef = useRef<{
     open: boolean
     fieldKey: string | undefined
+    loading: boolean
   }>({
     open: false,
     fieldKey: undefined,
+    loading: false,
   })
 
   const hasUnresolvedAssessment = unresolvedAssessments.length > 0
@@ -189,31 +218,38 @@ export default function StaticOptionPickerDialog({
   const [selectedValue, setSelectedValue] = useState<SelectionState>(UNSELECTED)
   const [revertingToSeed, setRevertingToSeed] = useState(false)
 
-  // Initialize local state only when opening the dialog or switching to a different
-  // fieldKey. Do NOT re-initialize on currentValue transitions while open, because
-  // useAutosave optimistically updates field.value and rolls it back on rejection.
+  // Initialize local state only when opening the dialog, switching fieldKey,
+  // or finishing an async option load. Do NOT re-initialize on currentValue
+  // transitions while open, because useAutosave optimistically updates
+  // field.value and rolls it back on rejection.
   useEffect(() => {
     const prev = prevInitKeyRef.current
     if (!open) {
-      prevInitKeyRef.current = { open: false, fieldKey }
+      prevInitKeyRef.current = { open: false, fieldKey, loading }
       return
     }
-    const shouldInitialize = !prev.open || prev.fieldKey !== fieldKey
-    prevInitKeyRef.current = { open: true, fieldKey }
+    const openedOrSwitched = !prev.open || prev.fieldKey !== fieldKey
+    const finishedLoading = prev.loading && !loading
+    prevInitKeyRef.current = { open: true, fieldKey, loading }
 
-    if (!shouldInitialize) {
+    if (!openedOrSwitched && !finishedLoading) {
       return
     }
 
-    setQuery('')
-    setRevertingToSeed(false)
+    if (openedOrSwitched) {
+      setQuery('')
+      setRevertingToSeed(false)
+    }
     const matched = optionsRef.current.find((option) => sameOptionValue(currentValueRef.current, option.value))
     setSelectedValue(matched ? matched.value : UNSELECTED)
-  }, [fieldKey, open])
+    if (!loading && !loadError) {
+      inputRef.current?.focus()
+    }
+  }, [fieldKey, loadError, loading, open])
 
   const filteredOptions = useMemo(
-    () => filterStaticOptions(options, query),
-    [options, query],
+    () => filterStaticOptions(options, query, showValueTag),
+    [options, query, showValueTag],
   )
 
   const visibleSelectedOption = useMemo(
@@ -230,12 +266,12 @@ export default function StaticOptionPickerDialog({
     [options, seedValue],
   )
 
-  const canSave = !isSaving && (revertingToSeed || visibleSelectedOption !== null)
+  const canSave = !isSaving && !loading && !loadError && !disableSave && (revertingToSeed || visibleSelectedOption !== null)
 
   const handleQueryChange = (nextQuery: string) => {
     setQuery(nextQuery)
     setRevertingToSeed(false)
-    const nextFiltered = filterStaticOptions(options, nextQuery)
+    const nextFiltered = filterStaticOptions(options, nextQuery, showValueTag)
     if (nextFiltered.length === 1) {
       setSelectedValue(nextFiltered[0]!.value)
     } else if (
@@ -268,6 +304,10 @@ export default function StaticOptionPickerDialog({
   }
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null
+    if (target?.closest('[role="combobox"], [role="listbox"], select')) {
+      return
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (filteredOptions.length === 0) {
         return
@@ -290,7 +330,7 @@ export default function StaticOptionPickerDialog({
       }
     } else if (event.key === 'Enter') {
       // Avoid hijacking Enter when focus is inside a button (Cancel / Restore / Close).
-      if ((event.target as HTMLElement | null)?.closest('button')) {
+      if (target?.closest('button')) {
         return
       }
       if (canSave) {
@@ -316,7 +356,7 @@ export default function StaticOptionPickerDialog({
   return (
     <Dialog
       aria-labelledby={titleId}
-      data-testid="static-option-picker-dialog"
+      data-testid={testId}
       fullWidth
       maxWidth={false}
       onClose={onClose}
@@ -393,9 +433,14 @@ export default function StaticOptionPickerDialog({
 
       <Divider />
 
-      {/* Warnings (only rendered when present) */}
-      {(autosaveWarning || unresolvedAssessments.length > 0) ? (
+      {/* Warnings & errors (only rendered when present) */}
+      {(saveError || autosaveWarning || unresolvedAssessments.length > 0) ? (
         <Stack spacing={0.75} sx={{ px: 2.25, pt: 1.25, flexShrink: 0 }}>
+          {saveError ? (
+            <Alert data-testid="picker-save-error" severity="error" sx={{ py: 0.25, fontSize: '0.75rem' }}>
+              {saveError}
+            </Alert>
+          ) : null}
           {autosaveWarning ? (
             <Alert severity="warning" sx={{ py: 0.25, fontSize: '0.75rem' }}>
               {autosaveWarning}
@@ -409,8 +454,14 @@ export default function StaticOptionPickerDialog({
         </Stack>
       ) : null}
 
+      {topSlot ? (
+        <Box sx={{ px: 2.25, pt: 1.25, flexShrink: 0 }}>
+          {topSlot}
+        </Box>
+      ) : null}
+
       {/* Filter input */}
-      <Box sx={{ px: 2.25, pt: 1.5, pb: 1, flexShrink: 0 }}>
+      <Box sx={{ px: 2.25, pt: 1.25, pb: 0.875, flexShrink: 0 }}>
         <Box
           sx={{
             display: 'flex',
@@ -432,9 +483,11 @@ export default function StaticOptionPickerDialog({
           <SearchRoundedIcon sx={{ fontSize: 17, color: 'text.secondary', flexShrink: 0 }} />
           <InputBase
             autoFocus
+            disabled={loading || Boolean(loadError)}
             inputProps={{
               'aria-label': `Filter ${fieldLabel} values`,
             }}
+            inputRef={inputRef}
             onChange={(event) => handleQueryChange(event.target.value)}
             placeholder="Filter allowed values…"
             sx={{
@@ -458,18 +511,19 @@ export default function StaticOptionPickerDialog({
         </Box>
       </Box>
 
-      {/* Section label */}
+      {/* Section / scope label */}
       <Box sx={{ px: 2.25, pb: 0.5, flexShrink: 0 }}>
         <Typography
+          data-testid="picker-scope-subtitle"
           sx={{
             fontSize: '0.6875rem',
             fontWeight: 600,
             color: 'text.secondary',
-            letterSpacing: '0.03em',
-            textTransform: 'uppercase',
+            letterSpacing: scopeSubtitle ? 0 : '0.03em',
+            textTransform: scopeSubtitle ? 'none' : 'uppercase',
           }}
         >
-          Allowed values
+          {scopeSubtitle ?? 'Allowed values'}
         </Typography>
       </Box>
 
@@ -488,7 +542,44 @@ export default function StaticOptionPickerDialog({
           scrollbarWidth: 'thin',
         }}
       >
-        {filteredOptions.length === 0 ? (
+        {loading ? (
+          <Stack
+            data-testid="picker-loading-state"
+            spacing={1}
+            sx={{
+              height: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+              px: 2,
+            }}
+          >
+            <CircularProgress size={22} />
+            <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
+              Loading allowed values…
+            </Typography>
+          </Stack>
+        ) : loadError ? (
+          <Stack
+            data-testid="picker-load-error"
+            spacing={1.25}
+            sx={{
+              height: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+              px: 2,
+              textAlign: 'center',
+            }}
+          >
+            <Alert severity="error" sx={{ width: '100%', textAlign: 'left', fontSize: '0.75rem' }}>
+              {loadError}
+            </Alert>
+            {onRetryLoad ? (
+              <Button onClick={onRetryLoad} size="small" sx={{ textTransform: 'none' }} variant="outlined">
+                Retry
+              </Button>
+            ) : null}
+          </Stack>
+        ) : filteredOptions.length === 0 ? (
           <Box
             sx={{
               height: '100%',
@@ -500,14 +591,17 @@ export default function StaticOptionPickerDialog({
             }}
           >
             <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
-              No matching values for &ldquo;{query.trim()}&rdquo;
+              {query.trim()
+                ? <>No matching values for &ldquo;{query.trim()}&rdquo;</>
+                : 'No allowed values available for this record'}
             </Typography>
           </Box>
         ) : (
           <Stack spacing={0.25}>
             {filteredOptions.map((option, index) => {
               const checked = selectedValue !== UNSELECTED && option.value === selectedValue
-              const showValueTag = typeof option.value === 'string'
+              const showRawValueTag = showValueTag
+                && typeof option.value === 'string'
                 && option.value.trim().toLowerCase() !== stripScientificMarkup(option.label).toLowerCase()
               return (
                 <Box
@@ -546,7 +640,7 @@ export default function StaticOptionPickerDialog({
                     }}
                     size="small"
                     sx={{ p: 0.25, flexShrink: 0 }}
-                    value={optionKey(option.value)}
+                    value={showValueTag ? optionKey(option.value) : String(index)}
                   />
                   <Stack sx={{ minWidth: 0, flex: 1 }}>
                     <Typography
@@ -563,13 +657,14 @@ export default function StaticOptionPickerDialog({
                     {option.description ? (
                       <Typography
                         noWrap
+                        title={option.description}
                         sx={{ fontSize: '0.6875rem', color: 'text.secondary', lineHeight: 1.25 }}
                       >
                         {option.description}
                       </Typography>
                     ) : null}
                   </Stack>
-                  {(option.identifierText || showValueTag) ? (
+                  {(option.identifierText || showRawValueTag) ? (
                     <Typography
                       sx={{
                         fontFamily: MONO_FONT_FAMILY,
@@ -632,6 +727,7 @@ export default function StaticOptionPickerDialog({
               Restore extracted
             </Button>
           ) : null}
+          {extraFooterAction}
         </Box>
 
         <Stack direction="row" spacing={1} sx={{ flexShrink: 0 }}>

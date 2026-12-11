@@ -1,0 +1,494 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { resolveCurationCvPickerScope } from '@/features/curation/adapters'
+import type {
+  CurationCandidate,
+  CurationCVOptionsResponse,
+  DomainEnvelopeReviewResolvedValue,
+} from '@/features/curation/types'
+import CVOptionPickerDialog, {
+  deriveVocabularySubtitle,
+  mapCvOptionToPickerItem,
+  matchCurrentCvCandidateKey,
+} from './CVOptionPickerDialog'
+
+const serviceMocks = vi.hoisted(() => ({
+  fetchCurationCVOptions: vi.fn(),
+}))
+
+vi.mock('@/features/curation/services/curationWorkspaceService', async () => {
+  const actual = await vi.importActual<typeof import('@/features/curation/services/curationWorkspaceService')>(
+    '@/features/curation/services/curationWorkspaceService',
+  )
+  return {
+    ...actual,
+    fetchCurationCVOptions: serviceMocks.fetchCurationCVOptions,
+  }
+})
+
+function resolvedValue(overrides: Partial<DomainEnvelopeReviewResolvedValue> = {}): DomainEnvelopeReviewResolvedValue {
+  return {
+    value_path: 'disease_relation',
+    mention: 'implicated in',
+    display_text: 'is_implicated_in',
+    primary_label: 'is_implicated_in',
+    identifier_text: null,
+    resolution_state: 'resolved',
+    lookup_outcome: 'matched',
+    lookup_result: 'Matched',
+    override_disagreements: [],
+    identity_field_paths: ['disease_relation.name'],
+    id_key: 'id',
+    label_key: 'name',
+    validated_keys: ['vocabulary', 'id'],
+    stored_identity: { name: 'is_implicated_in', vocabulary: 'Disease Relation', id: 101 },
+    container_protected: false,
+    overridable: false,
+    ...overrides,
+  }
+}
+
+const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
+  envelope_revision: 4,
+  options: [
+    {
+      candidate_key: 'sha256-gene-implicated',
+      label: 'is_implicated_in',
+      details: { term_name: 'is_implicated_in', vocabulary: 'Disease Relation', internal_id: 101 },
+    },
+    {
+      candidate_key: 'sha256-gene-orthology',
+      label: 'is_marker_via_orthology',
+      details: { term_name: 'is_marker_via_orthology', vocabulary: 'Disease Relation', internal_id: 102 },
+    },
+  ],
+}
+
+const ALLELE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
+  envelope_revision: 5,
+  options: [
+    {
+      candidate_key: 'sha256-allele-model',
+      label: 'is_model_of',
+      details: { term_name: 'is_model_of', vocabulary: 'Disease Relation', internal_id: 201 },
+    },
+    {
+      candidate_key: 'sha256-allele-ameliorates',
+      label: 'ameliorates',
+      details: { term_name: 'ameliorates', vocabulary: 'Disease Relation', internal_id: 202 },
+    },
+  ],
+}
+
+function diseaseCandidateWithSubjectType(subjectType: string): CurationCandidate {
+  return {
+    adapter_key: 'disease',
+    draft: {
+      fields: [
+        {
+          field_key: 'disease_annotation_subject.subject_type',
+          value: subjectType,
+          metadata: { source_field_path: 'disease_annotation_subject.subject_type' },
+        },
+      ],
+    },
+  } as unknown as CurationCandidate
+}
+
+describe('CVOptionPickerDialog', () => {
+  beforeEach(() => {
+    serviceMocks.fetchCurationCVOptions.mockReset()
+  })
+
+  it('maps options cleanly, resolves adapter scopes, and never substitutes a retired canonical ID by name', () => {
+    const providerItem = mapCvOptionToPickerItem({
+      candidate_key: 'opaque-key-1',
+      label: 'ORG_A',
+      details: {
+        abbreviation: 'ORG_A',
+        display_name: 'Model Organism Database A',
+        species: ['Species alpha (NCBITaxon:1)', 'Species beta (NCBITaxon:2)', 'Species gamma (NCBITaxon:3)'],
+      },
+    })
+
+    expect(providerItem).toEqual({
+      value: 'opaque-key-1',
+      label: 'Model Organism Database A',
+      identifierText: 'ORG_A',
+      description: 'Species alpha (NCBITaxon:1), Species beta (NCBITaxon:2) +1',
+      searchText: 'ORG_A Model Organism Database A ORG_A Species alpha (NCBITaxon:1) Species beta (NCBITaxon:2) Species gamma (NCBITaxon:3)',
+    })
+
+    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('gene'), 'disease_relation')).toEqual({
+      key: 'disease_relation:gene',
+      label: 'Allowed relations for gene rows',
+    })
+    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('allele'), 'disease_relation')).toEqual({
+      key: 'disease_relation:allele',
+      label: 'Allowed relations for allele rows',
+    })
+    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('agm'), 'disease_relation')).toEqual({
+      key: 'disease_relation:agm',
+      label: 'Allowed relations for AGM rows',
+    })
+    expect(deriveVocabularySubtitle(GENE_RELATIONS_RESPONSE.options)).toBe(
+      'Allowed values · Disease Relation',
+    )
+
+    expect(
+      matchCurrentCvCandidateKey(resolvedValue(), GENE_RELATIONS_RESPONSE.options),
+    ).toBe('sha256-gene-implicated')
+    // Retired canonical ID (id: 999) sharing the same name must stay unselected (null)
+    expect(
+      matchCurrentCvCandidateKey(
+        resolvedValue({ stored_identity: { name: 'is_implicated_in', vocabulary: 'Disease Relation', id: 999 } }),
+        GENE_RELATIONS_RESPONSE.options,
+      ),
+    ).toBeNull()
+    expect(
+      matchCurrentCvCandidateKey(resolvedValue({ resolution_state: 'unresolved' }), GENE_RELATIONS_RESPONSE.options),
+    ).toBeNull()
+  })
+
+  it('loads scoped CV options, keeps candidate keys out of DOM attributes, and submits candidate_key with loaded revision', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn().mockResolvedValue(true)
+    serviceMocks.fetchCurationCVOptions.mockResolvedValue(GENE_RELATIONS_RESPONSE)
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onSave={onSave}
+        open
+        pickerPaths={['disease_relation']}
+        recordLabel="<i>pax2a</i><sup>tm1</sup>"
+        resolutionValues={[resolvedValue()]}
+        saveError={null}
+        scopeKey="disease_relation:gene"
+        scopeLabel="Allowed relations for gene rows"
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /is_implicated_in/i })).toBeChecked()
+    })
+
+    const dialog = screen.getByTestId('cv-option-picker-dialog')
+    expect(within(dialog).getByTestId('picker-scope-subtitle')).toHaveTextContent(
+      'Allowed relations for gene rows',
+    )
+    // Opaque candidate_key never leaks into visible text or DOM radio value attributes
+    expect(within(dialog).queryByText(/sha256-gene-/)).not.toBeInTheDocument()
+    for (const radio of within(dialog).getAllByRole('radio')) {
+      expect(radio.getAttribute('value')).not.toContain('sha256-gene')
+    }
+
+    const filterInput = within(dialog).getByRole('textbox', { name: 'Filter Disease relation values' })
+    expect(filterInput).toHaveFocus()
+
+    await user.type(filterInput, 'sha256-gene')
+    expect(within(dialog).getByText(/No matching values/i)).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    await user.clear(filterInput)
+    await user.type(filterInput, 'orthology')
+    expect(within(dialog).getByRole('radio', { name: /is_marker_via_orthology/i })).toBeChecked()
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    expect(onSave).toHaveBeenCalledWith('disease_relation', 'sha256-gene-orthology', 4)
+  })
+
+  it('refreshes options when scopeKey changes, blocks Save on revision mismatch, and reloads on rejected 422 save', async () => {
+    const user = userEvent.setup()
+    const onRevisionMismatch = vi.fn()
+    const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    serviceMocks.fetchCurationCVOptions
+      // Initial fetch returns revision 5 while displayed row is still at revision 4
+      .mockResolvedValueOnce(ALLELE_RELATIONS_RESPONSE)
+      // Workspace catches up to revision 5 -> fresh fetch at revision 5
+      .mockResolvedValueOnce(ALLELE_RELATIONS_RESPONSE)
+      // Same-revision 422 rejection -> automatic reload with updated catalogue
+      .mockResolvedValueOnce({
+        envelope_revision: 5,
+        options: [
+          {
+            candidate_key: 'sha256-allele-ameliorates-fresh',
+            label: 'ameliorates',
+            details: { term_name: 'ameliorates', vocabulary: 'Disease Relation', internal_id: 202 },
+          },
+        ],
+      })
+
+    const { rerender } = render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRevisionMismatch={onRevisionMismatch}
+        onSave={onSave}
+        open
+        pickerPaths={['disease_relation']}
+        resolutionValues={[resolvedValue()]}
+        saveError={null}
+        scopeKey="disease_relation:gene"
+        scopeLabel="Allowed relations for gene rows"
+        sessionId="session-1"
+      />,
+    )
+
+    // Lookup revision (5) !== displayed revision (4): triggers workspace refresh & blocks Save
+    await waitFor(() => {
+      expect(onRevisionMismatch).toHaveBeenCalledTimes(1)
+      expect(screen.getByText(/Waiting for the latest row state before saving/i)).toBeInTheDocument()
+    })
+    await user.click(screen.getByRole('radio', { name: /is_model_of/i }))
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    // Workspace refreshes to revision 5 and scopeKey updates to allele
+    rerender(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={5}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRevisionMismatch={onRevisionMismatch}
+        onSave={onSave}
+        open
+        pickerPaths={['disease_relation']}
+        resolutionValues={[resolvedValue({ stored_identity: { name: 'is_model_of', vocabulary: 'Disease Relation', id: 201 } })]}
+        saveError={null}
+        scopeKey="disease_relation:allele"
+        scopeLabel="Allowed relations for allele rows"
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /is_model_of/i })).toBeChecked()
+      expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    })
+
+    // First save is rejected (same-revision 422) -> automatically reloads fresh catalogue
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(serviceMocks.fetchCurationCVOptions).toHaveBeenCalledTimes(3)
+      expect(screen.queryByRole('radio', { name: /is_model_of/i })).not.toBeInTheDocument()
+      expect(screen.getByRole('radio', { name: /ameliorates/i })).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('protects item-selector keyboard navigation, disables selector while saving, and binds removal confirmation to item identity', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn().mockResolvedValue(true)
+    const onRemoveElement = vi.fn()
+    const alphaValue = resolvedValue({
+      value_path: 'qualifiers[0]',
+      display_text: 'Alpha',
+      primary_label: 'Alpha',
+      stored_identity: { name: 'Alpha' },
+      stored_value: { name: 'Alpha' },
+      id_key: null,
+      label_key: 'name',
+      validated_keys: [],
+      identity_field_paths: ['qualifiers[0].name'],
+    })
+    const betaValue = resolvedValue({
+      value_path: 'qualifiers[1]',
+      display_text: 'Beta',
+      primary_label: 'Beta',
+      stored_identity: { name: 'Beta' },
+      stored_value: { name: 'Beta' },
+      id_key: null,
+      label_key: 'name',
+      validated_keys: [],
+      identity_field_paths: ['qualifiers[1].name'],
+    })
+
+    serviceMocks.fetchCurationCVOptions.mockResolvedValue({
+      envelope_revision: 4,
+      options: [
+        { candidate_key: 'k-alpha', label: 'Alpha', details: { term_name: 'Alpha', vocabulary: 'Disease Qualifier' } },
+        { candidate_key: 'k-beta', label: 'Beta', details: { term_name: 'Beta', vocabulary: 'Disease Qualifier' } },
+      ],
+    })
+
+    const { rerender } = render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Qualifiers"
+        fieldPath="qualifiers"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={onSave}
+        open
+        pickerPaths={['qualifiers[0]', 'qualifiers[1]']}
+        resolutionValues={[alphaValue, betaValue]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /Alpha/i })).toBeChecked()
+    })
+
+    // Pressing Enter or ArrowDown on the Item to edit combobox opens the selector without submitting or hijacking radios
+    const combobox = screen.getByRole('combobox', { name: 'Item to edit' })
+    combobox.focus()
+    fireEvent.keyDown(combobox, { key: 'ArrowDown' })
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('radio', { name: /Alpha/i })).toBeChecked()
+
+    // Arm removal confirmation for Alpha at index 0
+    await user.click(screen.getByRole('button', { name: 'Remove item' }))
+    expect(screen.getByRole('button', { name: 'Confirm remove' })).toBeInTheDocument()
+
+    // Row refreshes so Beta now occupies qualifiers[0]: confirmation MUST disarm!
+    const betaAtZero = { ...betaValue, value_path: 'qualifiers[0]' }
+    rerender(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Qualifiers"
+        fieldPath="qualifiers"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={onSave}
+        open
+        pickerPaths={['qualifiers[0]']}
+        resolutionValues={[betaAtZero]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Confirm remove' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove item' })).toBeInTheDocument()
+
+    // Explicit 2-step removal on Beta passes the exact observed revision (4)
+    await user.click(screen.getByRole('button', { name: 'Remove item' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm remove' }))
+    expect(onRemoveElement).toHaveBeenCalledWith(betaAtZero, 4)
+
+    // Item selector is disabled during isSaving
+    rerender(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Qualifiers"
+        fieldPath="qualifiers"
+        isSaving
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRemoveElement={onRemoveElement}
+        onSave={onSave}
+        open
+        pickerPaths={['qualifiers[0]', 'qualifiers[1]']}
+        resolutionValues={[alphaValue, betaValue]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+    expect(screen.getByRole('combobox', { name: 'Item to edit' })).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('renders clean error state with Retry on fetch failure', async () => {
+    const user = userEvent.setup()
+    serviceMocks.fetchCurationCVOptions
+      .mockRejectedValueOnce(new Error('Vocabulary lookup timed out'))
+      .mockResolvedValueOnce(GENE_RELATIONS_RESPONSE)
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onSave={vi.fn().mockResolvedValue(true)}
+        open
+        pickerPaths={['disease_relation']}
+        resolutionValues={[resolvedValue()]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-load-error')).toHaveTextContent('Vocabulary lookup timed out')
+    })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /is_implicated_in/i })).toBeChecked()
+    })
+  })
+
+  it('catches revision-mismatch refresh failures cleanly with Retry instead of stranding the picker disabled', async () => {
+    const user = userEvent.setup()
+    const onRevisionMismatch = vi.fn()
+      .mockRejectedValueOnce(new Error('Save pending edits before refreshing'))
+      .mockResolvedValueOnce(undefined)
+    serviceMocks.fetchCurationCVOptions
+      .mockResolvedValueOnce(ALLELE_RELATIONS_RESPONSE)
+      .mockResolvedValueOnce(GENE_RELATIONS_RESPONSE)
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Disease relation"
+        fieldPath="disease_relation.name"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onRevisionMismatch={onRevisionMismatch}
+        onSave={vi.fn().mockResolvedValue(true)}
+        open
+        pickerPaths={['disease_relation']}
+        resolutionValues={[resolvedValue()]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-load-error')).toHaveTextContent(
+        'Save pending edits before refreshing',
+      )
+    })
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /is_implicated_in/i })).toBeChecked()
+    })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+})
