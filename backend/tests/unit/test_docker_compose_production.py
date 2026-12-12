@@ -1964,18 +1964,29 @@ def test_validation_review_deployment_contract_covers_every_getter():
 
 
 def test_workspace_review_concurrency_deployment_parity(monkeypatch):
-    from src.lib.openai_agents.config import get_workspace_review_concurrency
+    from src.lib.openai_agents.config import (
+        get_workspace_review_concurrency,
+        get_workspace_review_worker_enabled,
+    )
     key = "WORKSPACE_REVIEW_CONCURRENCY"
+    enabled_key = "WORKSPACE_REVIEW_WORKER_ENABLED"
     monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(enabled_key, raising=False)
     assert get_workspace_review_concurrency() == 1
+    assert get_workspace_review_worker_enabled() is True
     for path in (DEV_COMPOSE_PATH, COMPOSE_PATH):
         env = yaml.safe_load(path.read_text())["services"]["backend"]["environment"]
         if isinstance(env, list):
             env = _list_environment(env)
         assert env[key] == "${WORKSPACE_REVIEW_CONCURRENCY:-1}"
-    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "1"
+        assert env[enabled_key] == "${WORKSPACE_REVIEW_WORKER_ENABLED:-true}"
+    env_example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    assert env_example[key] == "1"
+    assert env_example[enabled_key] == "true"
     monkeypatch.setenv(key, "3")
+    monkeypatch.setenv(enabled_key, "false")
     assert get_workspace_review_concurrency() == 3
+    assert get_workspace_review_worker_enabled() is False
 
 
 QUICK_CHECK_CONTRACT = [

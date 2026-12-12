@@ -1,8 +1,12 @@
 """Lease-backed workspace queue; a process restart never repeats an unknown call."""
 
 import asyncio
+import logging
+
 from src.lib.curation_workspace import review_operations
 from src.lib.validation_review.audit import report_operational_failure
+
+logger = logging.getLogger(__name__)
 
 _tasks: list[asyncio.Task] = []
 
@@ -21,8 +25,14 @@ async def _worker():
 
 
 def start():
-    from src.lib.openai_agents.config import get_workspace_review_concurrency
+    from src.lib.openai_agents.config import (
+        get_workspace_review_concurrency,
+        get_workspace_review_worker_enabled,
+    )
 
+    if not get_workspace_review_worker_enabled():
+        logger.info("Workspace review worker disabled (WORKSPACE_REVIEW_WORKER_ENABLED=false)")
+        return
     if _tasks:
         raise RuntimeError("Workspace review worker is already running")
     _tasks.extend(

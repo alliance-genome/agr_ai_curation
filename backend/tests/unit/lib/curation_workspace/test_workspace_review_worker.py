@@ -56,3 +56,40 @@ def test_workspace_trace_has_durable_identity_without_a_langfuse_connection(
         assert "private-curator" not in saved
     assert get_current_trace_id() is None
     assert get_current_extraction_trace_run() is None
+
+
+@pytest.mark.asyncio
+async def test_workspace_review_worker_disabled_spawns_no_tasks_and_never_claims(monkeypatch):
+    from src.lib.curation_workspace import review_worker
+
+    monkeypatch.setenv("WORKSPACE_REVIEW_WORKER_ENABLED", "false")
+    claim_calls = 0
+
+    def fail_claim():
+        nonlocal claim_calls
+        claim_calls += 1
+        raise AssertionError("review_operations.claim must not run when worker is disabled")
+
+    monkeypatch.setattr(operations, "claim", fail_claim)
+    try:
+        review_worker.start()
+        assert review_worker._tasks == []
+        await asyncio.sleep(0.02)
+        assert claim_calls == 0
+    finally:
+        await review_worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_workspace_review_worker_enabled_spawns_configured_tasks(monkeypatch):
+    from src.lib.curation_workspace import review_worker
+
+    monkeypatch.setenv("WORKSPACE_REVIEW_WORKER_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_REVIEW_CONCURRENCY", "2")
+    monkeypatch.setattr(operations, "claim", lambda: None)
+    try:
+        review_worker.start()
+        assert len(review_worker._tasks) == 2
+    finally:
+        await review_worker.stop()
+        assert review_worker._tasks == []

@@ -5273,6 +5273,11 @@ def get_workspace_typeahead_signing_secret() -> str:
     return os.getenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "").strip()
 
 
+def get_workspace_review_worker_enabled() -> bool:
+    """Whether the in-process workspace review background worker polls the database."""
+    return _get_env_bool("WORKSPACE_REVIEW_WORKER_ENABLED", True)
+
+
 def get_workspace_review_concurrency() -> int:
     """Concurrent durable curator operations per backend process."""
     value = _get_env_int_with_fallback("WORKSPACE_REVIEW_CONCURRENCY", 1)
