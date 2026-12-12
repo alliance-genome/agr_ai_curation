@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
+  Alert,
   Button,
   Dialog,
   DialogActions,
@@ -24,6 +25,7 @@ export interface ManualObjectDraft {
 }
 
 export interface AddManualObjectDialogProps {
+  error?: string | null
   isCreating?: boolean
   onCancel: () => void
   onCreate: (draft: ManualObjectDraft) => void
@@ -38,6 +40,7 @@ const EMPTY_DRAFT: ManualObjectDraft = {
 }
 
 export default function AddManualObjectDialog({
+  error,
   isCreating = false,
   onCancel,
   onCreate,
@@ -62,7 +65,7 @@ export default function AddManualObjectDialog({
     [],
   )
 
-  const canCreate = draft.entity_name.trim() !== '' && draft.entity_type.trim() !== ''
+  const canCreate = open && draft.entity_name.trim() !== '' && draft.entity_type.trim() !== ''
 
   const handleSubmit = useCallback(() => {
     if (!canCreate || isCreating) {
@@ -87,6 +90,7 @@ export default function AddManualObjectDialog({
       <DialogTitle>Add object</DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ pt: 0.5 }}>
+          {error && <Alert severity="error">{error}</Alert>}
           <TextField
             autoFocus
             fullWidth

@@ -552,6 +552,32 @@ function refreshReview() {
   return reviewCompletion.mock.lastCall![1](new AbortController().signal)
 }
 
+function mixedWorkspace() {
+  const workspace = buildEnvelopeWorkspace()
+  workspace.candidates.push(buildWorkspace().candidates[1])
+  workspace.session.current_candidate_id = 'candidate-pending'
+  workspace.active_candidate_id = 'candidate-pending'
+  return workspace
+}
+
+async function editPendingCandidate() {
+  const row = await screen.findByRole('row', { name: /Pending candidate/i })
+  fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+  fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+  await waitFor(() => expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalled())
+}
+
+async function fillManualObject() {
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Add object' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Add object' })
+  await user.type(within(dialog).getByLabelText('Name'), 'manual gene')
+  await user.click(within(dialog).getByRole('combobox', { name: 'Type' }))
+  await user.click(screen.getByRole('option', { name: 'gene' }))
+  return dialog
+}
+
 function LocationProbe() {
   const location = useLocation()
   return (
@@ -960,11 +986,8 @@ describe('CurationWorkspacePage', () => {
   })
 
   it.each(['pending', 'failed', 'confirmed'])('keeps a %s edit made during review refresh', async (status) => {
-    const workspace = buildEnvelopeWorkspace()
-    const candidate = buildWorkspace().candidates[1]
-    workspace.candidates.push(candidate)
-    workspace.session.current_candidate_id = 'candidate-pending'
-    workspace.active_candidate_id = 'candidate-pending'
+    const workspace = mixedWorkspace()
+    const candidate = workspace.candidates[1]
     const read = createDeferredPromise<CurationWorkspace>()
     serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(workspace).mockReturnValueOnce(read.promise)
     const save = createDeferredPromise<unknown>()
@@ -974,14 +997,11 @@ describe('CurationWorkspacePage', () => {
       serviceMocks.autosaveCurationCandidateDraft.mockReturnValue(save.promise)
     }
     const { queryClient } = renderPage('/curation/session-1/candidate-pending')
-    const row = await screen.findByRole('row', { name: /Pending candidate/i })
+    await screen.findByRole('row', { name: /Pending candidate/i })
     const { signal } = new AbortController()
     const refresh = reviewCompletion.mock.lastCall![1](signal)
     await waitFor(() => expect(serviceMocks.fetchCurationWorkspace).toHaveBeenLastCalledWith('session-1', { signal }))
-    fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
-    fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
-    await waitFor(() => expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalled())
+    await editPendingCandidate()
     const updated = buildEnvelopeWorkspace()
     updated.candidates.push(candidate)
     updated.review_rows[0].rows[0].display_label = 'Updated during review'
@@ -1006,6 +1026,31 @@ describe('CurationWorkspacePage', () => {
     expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
     const cached = queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
     expect(cached?.candidates[1].draft.fields[0].value).toBe('APOE2')
+  })
+
+  it.each(['pending', 'failed'])('keeps a %s edit and its cached rows when a late reopen resolves', async (status) => {
+    const workspace = mixedWorkspace()
+    const client = createQueryClient()
+    const key = ['curation-workspace', 'session-1']
+    const { queryKey } = curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace)
+    client.setQueryData(key, workspace, { updatedAt: Date.now() - 61_000 })
+    const read = createDeferredPromise<CurationWorkspace>()
+    serviceMocks.fetchCurationWorkspace.mockReturnValue(read.promise)
+    if (status === 'pending') {
+      serviceMocks.autosaveCurationCandidateDraft.mockReturnValue(createDeferredPromise<unknown>().promise)
+    } else {
+      serviceMocks.autosaveCurationCandidateDraft.mockRejectedValue(new Error('offline'))
+    }
+    renderPage('/curation/session-1/candidate-pending', client)
+    await editPendingCandidate()
+    if (status === 'failed') await screen.findAllByText(/Your draft changes remain local/)
+    const older = mixedWorkspace()
+    older.review_rows[0].rows[0].display_label = 'Older row'
+    await act(async () => read.resolve(older))
+    expect(client.getQueryData<CurationWorkspace>(key)?.candidates[1].draft.fields[0].value).toBe('APOE2')
+    expect(client.getQueryData(queryKey)).toEqual(workspace.review_rows)
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
   })
 
   it('reopens a stale cached workspace with a single GET including its rows', async () => {
@@ -1122,6 +1167,62 @@ describe('CurationWorkspacePage', () => {
     expect(screen.queryByRole('button', { name: 'Waive finding' })).not.toBeInTheDocument()
   })
 
+  it('waits for a failed draft save to recover before creating and selecting one manual object', async () => {
+    const workspace = mixedWorkspace()
+    const refreshed = mixedWorkspace()
+    const saved = refreshed.candidates[1]
+    saved.draft.fields[0].value = 'APOE2'
+    saved.draft.version = 2
+    const manual = {
+      ...saved, candidate_id: 'new-object', display_label: 'manual gene',
+      draft: { ...saved.draft, candidate_id: 'new-object', draft_id: 'new-draft' },
+    }
+    refreshed.candidates.push(manual)
+    serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(workspace).mockResolvedValue(refreshed)
+    serviceMocks.createManualCurationCandidate.mockResolvedValue({ candidate: manual })
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...refreshed.session, current_candidate_id: manual.candidate_id }, action_log_entry: null,
+    })
+    serviceMocks.autosaveCurationCandidateDraft.mockRejectedValue(new Error('offline'))
+    const { queryClient } = renderPage('/curation/session-1/candidate-pending')
+    await editPendingCandidate()
+    await screen.findAllByText(/Your draft changes remain local/)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    const dialog = await fillManualObject()
+    const submit = within(dialog).getByRole('button', { name: 'Add object' })
+    fireEvent.click(submit)
+    await within(dialog).findByText(/Save your current edits/)
+    expect(serviceMocks.createManualCurationCandidate).not.toHaveBeenCalled()
+    const draftValue = () => queryClient.getQueryData<CurationWorkspace>(
+      ['curation-workspace', 'session-1'],
+    )?.candidates[1].draft.fields[0].value
+    expect(draftValue()).toBe('APOE2')
+
+    serviceMocks.autosaveCurationCandidateDraft.mockResolvedValue({ candidate: saved, draft: saved.draft })
+    fireEvent.click(submit)
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/new-object'))
+    expect(await screen.findByRole('row', { selected: true })).toHaveTextContent('manual gene')
+    expect(draftValue()).toBe('APOE2')
+    expect(serviceMocks.createManualCurationCandidate).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
+    expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
+  })
+
+  it('closes the manual object dialog after a confirmed creation even when the refresh fails', async () => {
+    serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(buildEnvelopeWorkspace())
+      .mockRejectedValueOnce(new Error('offline'))
+    serviceMocks.createManualCurationCandidate.mockResolvedValue({ candidate: { candidate_id: 'new-object' } })
+    renderPage('/curation/session-1')
+    const dialog = await fillManualObject()
+    const submit = within(dialog).getByRole('button', { name: 'Add object' })
+    fireEvent.click(submit)
+    await screen.findAllByText(/object was created.*offline/i)
+    // A second click during the dialog's exit transition must not repeat the POST.
+    fireEvent.click(submit)
+    await waitFor(() => expect(dialog).not.toBeInTheDocument())
+    expect(serviceMocks.createManualCurationCandidate).toHaveBeenCalledTimes(1)
+  })
+
   it('creates a manual object from the envelope work pane toolbar', async () => {
     const user = userEvent.setup()
     const workspace = buildEnvelopeWorkspace()
@@ -1197,12 +1298,7 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1')
 
-    await user.click(await screen.findByRole('button', { name: 'Add object' }))
-
-    const dialog = await screen.findByRole('dialog', { name: 'Add object' })
-    await user.type(within(dialog).getByLabelText('Name'), 'manual gene')
-    await user.click(within(dialog).getByRole('combobox', { name: 'Type' }))
-    await user.click(screen.getByRole('option', { name: 'gene' }))
+    const dialog = await fillManualObject()
     await user.type(within(dialog).getByLabelText('Species'), 'NCBITaxon:7955')
     await user.type(within(dialog).getByLabelText('Topic'), 'gene expression')
     await user.click(within(dialog).getByRole('button', { name: 'Add object' }))
