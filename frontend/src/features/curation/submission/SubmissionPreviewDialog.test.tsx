@@ -740,6 +740,7 @@ describe('SubmissionPreviewDialog', () => {
       ],
     }
     const previewResponse: CurationSubmissionPreviewResponse = {
+      preview_proof: 'proof-1',
       confirmation_summary: {
         ...topicConfirmation('Has data', 'Expression data confirmed in Fig 2.'),
         ready_context: 'In corpus',
@@ -891,6 +892,7 @@ describe('SubmissionPreviewDialog', () => {
       session_validation: null,
     }
     const readyPreview: CurationSubmissionPreviewResponse = {
+      preview_proof: 'proof-1',
       ...blockedPreview,
       confirmation_summary: { ...topicConfirmation('No data (negated)'), ready_context: 'In corpus' },
       submission: {
@@ -971,6 +973,60 @@ describe('SubmissionPreviewDialog', () => {
     const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
     expect(receiptAlert).toHaveTextContent('#991122')
     expect(receiptAlert).toHaveTextContent('Unchanged')
+  })
+
+  it('discards a stale confirmation after a 409 and waits for an explicit re-check and submit', async () => {
+    const user = userEvent.setup()
+    const preview = {
+      ...buildResponse({ mode: 'direct_submit', readyCandidateIds: ['candidate-ready', 'candidate-pending'] }),
+      confirmation_summary: topicConfirmation('Has data', 'Old note'),
+      preview_proof: 'proof-1',
+    }
+    const fresh = {
+      ...preview,
+      submission: { ...preview.submission, submission_id: 'submission-2' },
+      confirmation_summary: topicConfirmation('Has data', 'Edited note'),
+      preview_proof: 'proof-2',
+    }
+    serviceMocks.fetchSubmissionPreview.mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
+    const onSubmit = vi.fn().mockRejectedValueOnce(Object.assign(new Error('Conflict'), { status: 409 }))
+    renderDialog({ initialMode: 'direct_submit', onSubmit })
+    await screen.findByText('Old note')
+    const submit = screen.getByRole('button', { name: 'Submit' })
+    await user.click(submit)
+    expect(await screen.findByTestId('submission-dialog-error-alert')).toHaveTextContent(/re-check/i)
+    expect(screen.queryByText('Old note')).not.toBeInTheDocument()
+    expect(submit).toBeDisabled()
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    await screen.findByText('Edited note')
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    await user.click(submit)
+    expect(onSubmit).toHaveBeenLastCalledWith(fresh)
+  })
+
+  it('invalidates a preview when only the draft version changes', async () => {
+    const candidates = buildCandidates()
+    const session = buildSession()
+    const onSubmit = vi.fn()
+    const dialog = () => (
+      <ThemeProvider theme={theme}>
+        <SubmissionPreviewDialog open session={session} candidates={candidates}
+          initialMode="direct_submit" onClose={vi.fn()} onSubmit={onSubmit} />
+      </ThemeProvider>
+    )
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue({
+      ...buildResponse({ mode: 'direct_submit', readyCandidateIds: ['candidate-ready', 'candidate-pending'] }),
+      confirmation_summary: topicConfirmation('Has data', 'Old note'),
+      preview_proof: 'proof-1',
+    })
+    const { rerender } = render(dialog())
+    await screen.findByText('Old note')
+    candidates[0].draft.version += 1
+    rerender(dialog())
+    expect(screen.queryByText('Old note')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+    expect(onSubmit).not.toHaveBeenCalled()
   })
 
   it('renders structured HTTP 400 validation_errors cleanly without [object Object]', async () => {
@@ -1058,6 +1114,7 @@ describe('SubmissionPreviewDialog', () => {
       session_validation: null,
     }
     const readyDirectPreview: CurationSubmissionPreviewResponse = {
+      preview_proof: 'proof-1',
       ...blockedDirectPreview,
       confirmation_summary: { ...topicConfirmation('Has data'), ready_context: 'In corpus' },
       submission: {

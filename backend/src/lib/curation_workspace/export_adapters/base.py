@@ -30,11 +30,11 @@ class ExportBundleArtifact:
 
 @runtime_checkable
 class SubmissionConfirmationProvider(Protocol):
-    """Optional payload-builder capability used only for direct-submit previews."""
+    """Direct submissions from this adapter require a confirmed preview before first send."""
 
     def build_confirmation_summary(
         self, *, payload: SubmissionPayloadContract, submission_state: Mapping[str, Any]
-    ) -> SubmissionConfirmationSummary | None: ...
+    ) -> SubmissionConfirmationSummary: ...
 
 
 class DeterministicExportAdapter(ABC):

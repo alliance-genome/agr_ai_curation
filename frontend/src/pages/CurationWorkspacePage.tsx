@@ -676,6 +676,7 @@ function CurationWorkspacePageContent({
     const response = await executeCurationSubmission({
       session_id: requestSessionId,
       idempotency_key: previewResponse.submission.submission_id,
+      preview_proof: previewResponse.preview_proof ?? null,
       target_key: previewResponse.submission.target_key,
       candidate_ids: submissionPayload.candidate_ids,
       mode: 'direct_submit',
@@ -814,6 +815,7 @@ function CurationWorkspacePageContent({
     await refreshWorkspace(activeCandidateId)
   }, [autosave, activeCandidateId, refreshWorkspace])
 
+  const [referenceChangeCount, setReferenceChangeCount] = useState(0)
   const referenceSyncSeqRef = useRef(0)
   const appliedReferenceSyncSeqRef = useRef(0)
   const latestSessionRef = useRef({
@@ -986,6 +988,8 @@ function CurationWorkspacePageContent({
       if (changedDocumentId !== currentDocumentId) {
         return
       }
+      // Invalidate confirmation immediately, even if refreshing the workspace fails.
+      setReferenceChangeCount((count) => count + 1)
       // Fetch fresh session metadata and merge only document reference fields plus monotonic
       // session_version so pending or in-flight candidate edits and drafts are never overwritten.
       const seq = ++referenceSyncSeqRef.current
@@ -2041,6 +2045,7 @@ function CurationWorkspacePageContent({
           destinationLabel={submissionDestinationLabel}
           expectedEnvelopeRevisions={expectedEnvelopeRevisions}
           initialMode={submissionDialogInitialMode}
+          referenceChangeCount={referenceChangeCount}
           onClose={() => setSubmissionDialogOpen(false)}
           onRetry={handleRetrySubmission}
           onSubmit={handleSubmitPreview}

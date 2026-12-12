@@ -585,6 +585,18 @@ describe('curationWorkspaceService submission requests', () => {
     )
   })
 
+  it('rejects a ready confirmation without a server proof', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      confirmation_summary: { groups: [{ fields: [{ label: 'Reference', value: 'A' }] }] },
+      submission: { status: 'preview_ready', payload: { candidate_ids: ['candidate-1'] } },
+    })))
+    await expect(fetchSubmissionPreview({
+      session_id: 'session-1',
+      mode: 'direct_submit',
+      include_payload: true,
+    })).rejects.toThrow(/Re-check the preview/)
+  })
+
   it('posts direct submission requests to the session submit endpoint', async () => {
     const fetchMock = vi.fn(async () =>
       jsonResponse({
@@ -645,6 +657,7 @@ describe('curationWorkspaceService submission requests', () => {
     await executeCurationSubmission({
       session_id: 'session-1',
       idempotency_key: 'submission-1',
+      preview_proof: 'proof-1',
       target_key: 'review_export_bundle',
       candidate_ids: ['candidate-1'],
       mode: 'direct_submit',
@@ -661,6 +674,7 @@ describe('curationWorkspaceService submission requests', () => {
         body: JSON.stringify({
           session_id: 'session-1',
           idempotency_key: 'submission-1',
+          preview_proof: 'proof-1',
           target_key: 'review_export_bundle',
           candidate_ids: ['candidate-1'],
           mode: 'direct_submit',
@@ -727,6 +741,20 @@ describe('curationWorkspaceService submission requests', () => {
     )
   })
 
+  it('surfaces a preview conflict without repeating the send', async () => {
+    const detail = { error: 'submission_preview_conflict', message: 'Refresh the submission preview.' }
+    const fetchMock = vi.fn(async () => jsonResponse({ detail }, { status: 409 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(executeCurationSubmission({
+      session_id: 'session-1',
+      idempotency_key: 'submission-1',
+      preview_proof: 'proof-1',
+      target_key: 'abc_topic_entity_tag_validate',
+    })).rejects.toMatchObject({ status: 409, code: detail.error, message: detail.message })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('preserves structured validation_errors on HTTP 400 direct-submit failures', async () => {
     const blocker = 'This paper is not yet in the ORG1 corpus in ABC.'
     const fetchMock = vi.fn(async () =>
@@ -747,6 +775,7 @@ describe('curationWorkspaceService submission requests', () => {
       await executeCurationSubmission({
         session_id: 'session-1',
         idempotency_key: 'submission-1',
+        preview_proof: 'proof-1',
         target_key: 'abc_topic_entity_tag_validate',
         candidate_ids: ['candidate-1'],
         mode: 'direct_submit',

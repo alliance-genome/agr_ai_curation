@@ -230,6 +230,10 @@ def _abc_validate_tag_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
         "mod_abbreviation": fields.get("mod_abbreviation"),
         "negated": fields.get("negated"),
     }
+    if isinstance(tag["topic"], str):
+        tag["topic"] = tag["topic"].strip()
+    if isinstance(tag["mod_abbreviation"], str):
+        tag["mod_abbreviation"] = tag["mod_abbreviation"].strip().upper()
     raw_note = fields.get("note")
     if isinstance(raw_note, str):
         stripped_note = raw_note.strip()

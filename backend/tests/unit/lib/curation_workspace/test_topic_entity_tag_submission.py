@@ -34,7 +34,7 @@ from src.lib.openai_agents.config import (
     get_abc_topic_tag_submission_timeout_seconds,
 )
 from src.lib.observability.sentry import before_send
-from src.models.sql.pdf_document import PDFDocument
+from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.schemas.curation_workspace import (
     CurationCandidateStatus,
     CurationSessionStatus,
@@ -980,6 +980,7 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
         auth_context=_wb_auth_context(),
     )
 
+    assert blocked_preview.preview_proof is None
     assert blocked_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
     assert blocked_preview.submission.status is CurationSubmissionStatus.VALIDATION_ERRORS
     assert blocked_preview.submission.validation_errors == [
@@ -1015,6 +1016,7 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
         actor_claims=ACTOR_CLAIMS,
         auth_context=_wb_auth_context(),
     )
+    assert ready_preview.preview_proof
     assert ready_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
     assert ready_preview.submission.validation_errors == []
     assert ready_preview.submission.submission_state["in_corpus"] is True
@@ -1022,6 +1024,190 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
     assert ready_preview.confirmation_summary.ready_context == "In corpus"
     assert ready_preview.confirmation_summary.groups == summary.groups
     assert SECRET_TOKEN not in ready_preview.model_dump_json()
+
+
+def _preview_request(db, seeded):
+    preview = submission_module.submission_preview(
+        db,
+        seeded["session_id"],
+        CurationSubmissionPreviewRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            candidate_ids=[seeded["first_candidate_id"]],
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
+    db.commit()
+    return CurationSubmissionExecuteRequest(
+        session_id=seeded["session_id"],
+        idempotency_key=preview.submission.submission_id,
+        preview_proof=preview.preview_proof,
+        target_key=preview.submission.target_key,
+        candidate_ids=preview.submission.payload.candidate_ids,
+    )
+
+
+@pytest.fixture
+def linked_preview(db_session, monkeypatch):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=None, note="Before")
+    session = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
+    link = DocumentReferenceLink(
+        document_id=session.document_id, provider="abc",
+        reference_curie=REFERENCE_CURIE, linked_at=seeds._now(),
+    )
+    db_session.add(link)
+    db_session.commit()
+    posts = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+            )
+        body = json.loads(request.content)
+        posts.append(body)
+        return httpx.Response(201, json=_abc_validate_response_body(
+            tag_id=5234602, outcome="created", note=body.get("note"), negated=body["negated"],
+        ))
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module, "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+    request = _preview_request(db_session, seeded)
+
+    def execute(current):
+        return submission_module.execute_submission(
+            db_session, seeded["session_id"], current,
+            actor_claims=ACTOR_CLAIMS, auth_context=_wb_auth_context(),
+        )
+
+    return seeded, link, request, posts, execute
+
+
+@pytest.mark.parametrize("change", [
+    "relink", "note", "negated", "topic", "missing", "altered", "malformed", "key", "target", "selection",
+])
+def test_first_send_requires_current_preview(db_session, linked_preview, change):
+    seeded, link, request, posts, execute = linked_preview
+    edits = {"note": "After", "negated": True, "topic": "ATP:0000042"}
+    if change == "relink":
+        link.reference_curie = "AGRKB:101000000055785"
+    elif change in edits:
+        draft = db_session.get(CurationCandidate, UUID(seeded["first_candidate_id"])).draft
+        draft.fields = [
+            {**field, "value": edits[change]} if field["field_key"] == change else field
+            for field in draft.fields
+        ]
+        draft.version += 1
+    else:
+        request = request.model_copy(update={
+            "missing": {"preview_proof": None},
+            "altered": {"preview_proof": str(uuid4())},
+            "malformed": {"preview_proof": "invalid"},
+            "key": {"idempotency_key": str(uuid4())},
+            "target": {"target_key": "other"},
+            "selection": {"candidate_ids": [seeded["second_candidate_id"]]},
+        }[change])
+    db_session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        execute(request)
+    assert exc.value.status_code == 409
+    assert "preview" in str(exc.value.detail).lower()
+    assert posts == []
+    assert db_session.scalars(select(SubmissionModel)).all() == []
+
+    fresh = _preview_request(db_session, seeded)
+    result = execute(fresh)
+    assert result.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert execute(fresh).submission.submission_id == result.submission.submission_id
+    assert posts == [{
+        "reference_curie": link.reference_curie,
+        "topic": "ATP:0000042" if change == "topic" else "ATP:0000041",
+        "mod_abbreviation": "WB",
+        "note": "After" if change == "note" else "Before",
+        "negated": change == "negated",
+    }]
+
+
+def test_relink_during_staging_cannot_replace_the_checked_body(linked_preview, monkeypatch):
+    _, link, request, posts, execute = linked_preview
+    set_state = submission_module._set_attempt_state
+
+    def relink_when_staged(row, state, **kwargs):
+        if state == CurationSubmissionAttemptState.PENDING:
+            link.reference_curie = "AGRKB:101000000055785"
+        set_state(row, state, **kwargs)
+
+    monkeypatch.setattr(submission_module, "_set_attempt_state", relink_when_staged)
+    receipt = execute(request)
+    assert link.reference_curie != REFERENCE_CURIE
+    assert receipt.submission.payload.payload_json["reference_curie"] == REFERENCE_CURIE
+    assert [post["reference_curie"] for post in posts] == [REFERENCE_CURIE]
+
+
+def test_interrupted_send_reconciles_the_stored_preview_after_relink(db_session, linked_preview):
+    _, link, request, posts, execute = linked_preview
+    first = execute(request)
+    db_session.rollback()  # The POST landed but the caller's finalization commit failed.
+    assert db_session.scalar(select(SubmissionModel)).attempt_state == CurationSubmissionAttemptState.SENDING
+    link.reference_curie = "AGRKB:101000000055785"
+    db_session.commit()
+
+    reconciled = execute(request)
+    assert reconciled.submission.submission_id == first.submission.submission_id
+    assert reconciled.submission.attempt_state == CurationSubmissionAttemptState.UNKNOWN
+    assert reconciled.submission.payload.payload_json["reference_curie"] == REFERENCE_CURIE
+    assert len(posts) == 1
+
+
+def test_preview_tracks_canonical_fields_and_cannot_be_reused_after_cleanup(db_session, linked_preview):
+    seeded, _, request, posts, execute = linked_preview
+    draft = db_session.get(CurationCandidate, UUID(seeded["first_candidate_id"])).draft
+    edits = {"topic": " ATP:0000041 ", "note": " Before ", "mod_abbreviation": " wb ", "rationale": "Edited"}
+    draft.fields = [
+        {**field, "value": edits[field["field_key"]]} if field["field_key"] in edits else field
+        for field in draft.fields
+    ]
+    draft.version += 1
+    db_session.commit()
+    assert execute(request).submission.status is CurationSubmissionStatus.ACCEPTED
+    db_session.commit()
+    expires = db_session.scalar(select(SubmissionModel.retention_expires_at))
+    assert submission_module.purge_expired_submission_attempts(db_session, before=expires) == 1
+    db_session.commit()
+    with pytest.raises(HTTPException) as exc:
+        execute(request)
+    assert exc.value.status_code == 409
+    assert len(posts) == 1
+
+
+def test_preview_does_not_authorize_another_owner_or_session(db_session, linked_preview):
+    seeded, link, request, posts, _ = linked_preview
+    with pytest.raises(HTTPException) as exc:
+        submission_module.execute_submission(
+            db_session, seeded["session_id"], request,
+            actor_claims={**ACTOR_CLAIMS, "sub": "other-owner"}, auth_context=_wb_auth_context(),
+        )
+    assert exc.value.status_code == 404
+    other = seeds._create_review_session(
+        db_session, document_id=str(link.document_id), flow_run_id=None,
+        status=CurationSessionStatus.NEW, prepared_at=seeds._now(), last_worked_at=None,
+        reviewed_candidates=0, pending_candidates=1,
+    )
+    with pytest.raises(HTTPException) as exc:
+        submission_module.execute_submission(
+            db_session, other.id,
+            request.model_copy(update={"session_id": str(other.id)}),
+            actor_claims=ACTOR_CLAIMS, auth_context=_wb_auth_context(),
+        )
+    assert exc.value.status_code == 409
+    assert posts == []
 
 
 def test_execute_submission_blocks_before_persisting_when_preflight_fails(
@@ -1096,16 +1282,12 @@ def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
         lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
     )
 
-    idempotency_key = str(uuid4())
+    request = _preview_request(db_session, seeded)
     with caplog.at_level(logging.DEBUG):
         first = submission_module.execute_submission(
             db_session,
             seeded["session_id"],
-            CurationSubmissionExecuteRequest(
-                session_id=seeded["session_id"],
-                idempotency_key=idempotency_key,
-                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-            ),
+            request,
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),
         )
@@ -1298,15 +1480,11 @@ def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
         lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
     )
 
-    first_key = str(uuid4())
+    request = _preview_request(db_session, seeded)
     first = submission_module.execute_submission(
         db_session,
         seeded["session_id"],
-        CurationSubmissionExecuteRequest(
-            session_id=seeded["session_id"],
-            idempotency_key=first_key,
-            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-        ),
+        request,
         actor_claims=ACTOR_CLAIMS,
         auth_context=_wb_auth_context(),
     )
@@ -1334,26 +1512,18 @@ def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
         submission_module.execute_submission(
             db_session,
             seeded["session_id"],
-            CurationSubmissionExecuteRequest(
-                session_id=seeded["session_id"],
-                idempotency_key=first_key,
-                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-            ),
+            request,
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),
         )
     assert exc.value.status_code == 409
     assert len(posted_bodies) == 1
 
-    # Submitting with a fresh idempotency key sends the updated fields -> outcome "updated".
+    # A newly confirmed preview sends the edited fields.
     second = submission_module.execute_submission(
         db_session,
         seeded["session_id"],
-        CurationSubmissionExecuteRequest(
-            session_id=seeded["session_id"],
-            idempotency_key=str(uuid4()),
-            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-        ),
+        _preview_request(db_session, seeded),
         actor_claims=ACTOR_CLAIMS,
         auth_context=_wb_auth_context(),
     )
