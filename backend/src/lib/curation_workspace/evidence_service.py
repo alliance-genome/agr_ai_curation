@@ -307,6 +307,11 @@ def resolve_evidence(
         _ensure_field_keys_exist(candidate, [field_key])
 
     file_row = require_paper_file(db, document_id=session.document_id, file_id=request.file_id)
+    evidence_row = (
+        _replacement_evidence_record(candidate, field_key)
+        if request.replace_existing
+        else None
+    )
     now = datetime.now(timezone.utc)
     resolved_anchor, warnings = _resolve_anchor_against_document(
         db,
@@ -319,11 +324,6 @@ def resolve_evidence(
         prep_extraction_result_id=_prep_extraction_result_id(candidate),
     )
 
-    evidence_row = (
-        _matching_evidence_record(candidate, field_key)
-        if request.replace_existing
-        else None
-    )
     if evidence_row is None:
         is_primary = (
             field_key is not None
@@ -554,7 +554,7 @@ def _prep_extraction_result_id(candidate: CandidateModel) -> str:
     )
 
 
-def _matching_evidence_record(
+def _replacement_evidence_record(
     candidate: CandidateModel,
     field_key: str | None,
 ) -> EvidenceRecordModel | None:
@@ -569,14 +569,37 @@ def _matching_evidence_record(
     if not matches:
         return None
 
-    return sorted(
+    # Select first: a shared primary must not redirect the write to a secondary.
+    selected = min(
         matches,
         key=lambda evidence_row: (
             not evidence_row.is_primary,
             evidence_row.created_at,
             evidence_row.id,
         ),
-    )[0]
+    )
+    draft = candidate.draft
+    assert draft is not None  # _ensure_field_keys_exist requires a draft for field writes.
+    anchor_id = str(selected.id)
+    if any(key != field_key for key in selected.field_keys) or any(
+        field.get("field_key") != field_key
+        and (
+            anchor_id in field.get("evidence_anchor_ids", [])
+            or field.get("group_key") in selected.field_group_keys
+        )
+        for field in draft.fields
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "shared_evidence",
+                "message": (
+                    "Another field uses this evidence. "
+                    "Set replace_existing to false to add evidence separately."
+                ),
+            },
+        )
+    return selected
 
 
 def _resolve_anchor_against_document(

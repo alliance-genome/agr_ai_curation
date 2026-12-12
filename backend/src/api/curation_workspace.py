@@ -1014,12 +1014,33 @@ async def post_manual_evidence(
     )
 
 
-@router.post("/evidence/resolve", dependencies=[Depends(owned_session_in_evidence_resolve)], response_model=CurationEvidenceResolveResponse)
+@router.post(
+    "/evidence/resolve",
+    dependencies=[Depends(owned_session_in_evidence_resolve)],
+    response_model=CurationEvidenceResolveResponse,
+    responses={
+        409: {
+            "description": (
+                "The file is unavailable for resolution or the selected evidence is shared. "
+                "When `detail.code` is `shared_evidence`, no changes were saved. "
+                "Retry with `replace_existing=false` to add evidence separately."
+            ),
+        },
+    },
+)
 async def post_evidence_resolve(
     request: CurationEvidenceResolveRequest,
     user: dict = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> CurationEvidenceResolveResponse:
+    """Resolve a quote and add it as new evidence by default.
+
+    With `replace_existing=true`, the oldest primary match for `field_key` takes
+    precedence, followed by the oldest non-primary match. No match creates a new
+    record. If another field shares the selected record through a field key,
+    draft anchor ID, or field group, the request returns 409 without trying
+    another match.
+    """
     await provision_user_async(principal_from_claims(user))
     user_id = _require_current_user_id(user)
     return _run_curation_mutation(

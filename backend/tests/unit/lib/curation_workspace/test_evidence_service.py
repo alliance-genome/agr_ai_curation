@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgresUUID
@@ -14,6 +16,8 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from src.api import curation_workspace as api
+from src.api.auth import _get_user_from_cookie_impl
 from src.lib.curation_workspace import evidence_service as module
 from src.lib.curation_workspace.session_service import PreparedEvidenceRecordInput
 from src.lib.curation_workspace.models import (
@@ -27,7 +31,7 @@ from src.lib.curation_workspace.models import (
     CurationSubmissionRecord as SubmissionModel,
     CurationValidationSnapshot as ValidationSnapshotModel,
 )
-from src.models.sql.database import Base
+from src.models.sql.database import Base, get_db
 from src.models.sql.user import User
 from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.models.sql.pdf_document import PDFDocumentFile
@@ -389,6 +393,172 @@ def test_create_manual_evidence_flushes_record_updates_draft_and_logs_action(
     stored_action = db_session.scalars(select(SessionActionLogModel)).one()
     assert stored_action.action_type is CurationActionType.EVIDENCE_MANUAL_ADDED
     assert commit_calls == 0
+
+
+@pytest.fixture
+def shared_evidence(db_session, monkeypatch):
+    document = _create_document(db_session)
+    supplement = PDFDocumentFile(
+        role="supplement", display_name="Table.pdf", status="ready", tab_order=1,
+        display_mode="local_pdf", page_count=2, file_path="owner/Table.pdf",
+        file_hash=uuid4().hex * 2, file_size=1024, added_at=_now(),
+        chunk_index_start=10, chunk_index_end=11, chunk_count=2,
+    )
+    document.files.append(supplement)
+    session = _create_session(db_session, document_id=document.id, total_candidates=1)
+    candidate, draft = _create_candidate(
+        db_session, session=session, extraction_result_id=None,
+        source=CurationCandidateSource.MANUAL, order=0,
+    )
+    independent = _add_evidence(
+        db_session, candidate=candidate, draft=draft, source=CurationEvidenceSource.MANUAL,
+        source_file_id=document.main_file.id, is_primary=False,
+    )
+    shared = _add_evidence(
+        db_session, candidate=candidate, draft=draft, source=CurationEvidenceSource.MANUAL,
+        source_file_id=document.main_file.id, anchor=_anchor(snippet_text="Shared quote."),
+    )
+    shared.created_at = _now() + timedelta(seconds=1)
+    shared.field_keys = ["gene.symbol", "gene.name"]
+    shared.field_group_keys = ["gene"]
+    shared.warnings = ["Original warning"]
+    symbol = draft.fields[0]
+    draft.fields = [
+        {**symbol, "evidence_anchor_ids": [str(shared.id), str(independent.id)]},
+        {
+            **symbol,
+            "field_key": "gene.name",
+            "label": "Name",
+            "order": 1,
+            "evidence_anchor_ids": [str(shared.id)],
+        },
+    ]
+    db_session.commit()
+    monkeypatch.setattr(
+        module, "_resolve_anchor_against_document",
+        lambda *args, **kwargs: (kwargs["anchor"], ["Replacement warning"]),
+    )
+    request = CurationEvidenceResolveRequest(
+        session_id=str(session.id), candidate_id=str(candidate.id), field_key="gene.symbol",
+        file_id=str(supplement.id), anchor=_anchor(snippet_text="Replacement quote."),
+        replace_existing=True,
+    )
+    return request, shared, independent, draft
+
+
+def _stored_evidence_state(db_session):
+    # Read all columns directly from SQLite, including timestamps and JSON links.
+    return {
+        model: {row.id: row for row in db_session.execute(select(model.__table__))}
+        for model in (ReviewSessionModel, CandidateModel, DraftModel, EvidenceRecordModel)
+    }
+
+
+@pytest.mark.parametrize("link", ["all", "field", "draft", "group"])
+def test_resolve_rejects_shared_replacement_without_writes(db_session, shared_evidence, link):
+    request, shared, independent, draft = shared_evidence
+    if link in ("draft", "group"):
+        shared.field_keys = ["gene.symbol"]
+    if link in ("field", "draft"):
+        shared.field_group_keys = []
+    if link in ("field", "group"):
+        draft.fields = [draft.fields[0], {**draft.fields[1], "evidence_anchor_ids": []}]
+    if link == "field":
+        # Without a primary, the oldest matching record is the replacement target.
+        shared.is_primary = False
+        shared.created_at = independent.created_at - timedelta(seconds=1)
+    db_session.commit()
+    db_session.expire_all()
+    before = _stored_evidence_state(db_session)
+    for _ in range(2):
+        with pytest.raises(HTTPException) as exc:
+            module.resolve_evidence(request, current_user_id="curator-1", db=db_session)
+        assert exc.value.status_code == 409
+        # Commit deliberately so a route rollback cannot hide partial service writes.
+        db_session.commit()
+        db_session.expire_all()
+        assert _stored_evidence_state(db_session) == before
+
+
+def test_resolve_replaces_only_selected_single_field_match(db_session, shared_evidence):
+    request, shared, independent, draft = shared_evidence
+    shared.is_primary = False
+    independent.is_primary = True
+    independent.field_group_keys = ["symbol_only"]
+    draft.fields = [{**draft.fields[0], "group_key": "symbol_only"}, draft.fields[1]]
+    db_session.commit()
+    db_session.expire_all()
+    before = _stored_evidence_state(db_session)
+
+    result = module.resolve_evidence(request, current_user_id="curator-1", db=db_session)
+    db_session.commit()
+    db_session.expire_all()
+
+    assert result.evidence_record.anchor_id == str(independent.id)
+    assert independent.anchor["snippet_text"] == "Replacement quote."
+    assert str(independent.source_file_id) == request.file_id
+    after = _stored_evidence_state(db_session)
+    assert after[DraftModel] == before[DraftModel]
+    assert after[EvidenceRecordModel][shared.id] == before[EvidenceRecordModel][shared.id]
+
+
+@pytest.mark.parametrize("missing_match", [False, True], ids=["default-add", "replace-no-match"])
+def test_resolve_adds_without_overwriting_shared_evidence(db_session, shared_evidence, missing_match):
+    request, shared, independent, draft = shared_evidence
+    payload = request.model_dump(exclude={"replace_existing"})
+    if missing_match:
+        draft.fields = [
+            *draft.fields,
+            {**draft.fields[0], "field_key": "other", "order": 2, "evidence_anchor_ids": []},
+        ]
+        payload.update(field_key="other", replace_existing=True)
+    db_session.commit()
+    # Keep the seed timestamps in UTC alongside the new row until the write.
+    # SQLite drops timezone information on reload.
+    before = _stored_evidence_state(db_session)[EvidenceRecordModel]
+    sibling = draft.fields[1]
+    result = module.resolve_evidence(
+        CurationEvidenceResolveRequest(**payload), current_user_id="curator-1", db=db_session,
+    )
+    db_session.commit()
+    db_session.expire_all()
+    added = result.evidence_record
+    rows = _stored_evidence_state(db_session)[EvidenceRecordModel]
+    new_row = rows.pop(UUID(added.anchor_id))
+    assert new_row.anchor["snippet_text"] == "Replacement quote."
+    assert rows == before
+    assert added.is_primary is missing_match
+    previous_ids = [] if missing_match else [str(shared.id), str(independent.id)]
+    assert draft.fields[2 if missing_match else 0]["evidence_anchor_ids"] == [*previous_ids, added.anchor_id]
+    assert draft.fields[1] == sibling
+
+
+def test_resolve_route_rejects_shared_replacement_only_after_access_and_validation(
+    db_session, shared_evidence, monkeypatch,
+):
+    request, *_ = shared_evidence
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[_get_user_from_cookie_impl] = lambda: {"sub": "curator-1"}
+    monkeypatch.setattr(api, "provision_user_async", AsyncMock())
+    url = "/api/curation-workspace/evidence/resolve"
+    payload = request.model_dump(mode="json")
+    before = _stored_evidence_state(db_session)
+    with TestClient(app) as client:
+        for invalid in ({"field_key": None}, {"field_key": "unknown"}, {"file_id": str(uuid4())}):
+            assert client.post(url, json={**payload, **invalid}).status_code == 400
+        response = client.post(url, json=payload)
+        assert response.status_code == 409
+        assert response.json()["detail"] == {
+            "code": "shared_evidence",
+            "message": "Another field uses this evidence. Set replace_existing to false to add evidence separately.",
+        }
+        app.dependency_overrides[_get_user_from_cookie_impl] = lambda: {"sub": "curator-2"}
+        hidden = client.post(url, json=payload)
+        assert hidden.status_code == 404
+        assert hidden.json() == {"detail": f"Curation review session {request.session_id} not found"}
+    assert _stored_evidence_state(db_session) == before
 
 
 def test_resolve_evidence_replaces_matching_record_in_place(db_session, monkeypatch):
