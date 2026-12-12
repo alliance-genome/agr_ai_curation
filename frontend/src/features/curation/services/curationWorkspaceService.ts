@@ -292,6 +292,7 @@ export interface CurationTypeaheadSearchRequest {
   fieldPath: string
   query: string
   scopeChoice?: string | null
+  routeChoice?: string | null
   includeCurrentStatus?: boolean
 }
 
@@ -304,6 +305,7 @@ export async function searchCurationTypeahead(
     field_path: request.fieldPath,
     query: request.query,
     scope_choice: request.scopeChoice ?? null,
+    route_choice: request.routeChoice ?? null,
     include_current_status: Boolean(request.includeCurrentStatus),
   }
   return fetchCurationWorkspaceJson<CurationTypeaheadResponse>(

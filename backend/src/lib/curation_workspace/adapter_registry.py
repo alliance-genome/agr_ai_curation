@@ -36,6 +36,7 @@ class TypeaheadContext:
     literal_inputs: Mapping[str, Any]
     row_inputs: Mapping[str, Any]
     scope_choice: str | None = None
+    route_choice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,9 @@ class TypeaheadScope:
     scope_data: Mapping[str, Any] = field(default_factory=dict)
     scope_label: str | None = None
     unsupported_reason: str | None = None
+    scope_toggle_label: str | None = None
+    scope_toggle_active: bool = False
+    scope_toggle_choice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class TypeaheadHit:
     locator: str
     label: str
     identifier: str | None = None
+    secondary_locator: str | None = None
     synonyms: tuple[str, ...] = ()
     matched_synonym: str | None = None
     details: Mapping[str, Any] = field(default_factory=dict)
@@ -76,7 +81,13 @@ class TypeaheadProvider(Protocol):
 
     def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]: ...
 
-    def resolve(self, scope: TypeaheadScope, locator: str) -> Mapping[str, Any] | None: ...
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ) -> Mapping[str, Any] | None: ...
 
     def check_current(
         self, scope: TypeaheadScope, current_identity: Mapping[str, Any]

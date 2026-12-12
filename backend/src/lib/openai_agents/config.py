@@ -5203,6 +5203,11 @@ def get_workspace_typeahead_max_results() -> int:
     return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MAX_RESULTS", 15))
 
 
+def get_workspace_typeahead_verify_max_results() -> int:
+    """Maximum upstream records fetched during exact-ID reference verification (min 2 for ambiguity detection)."""
+    return max(2, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_VERIFY_MAX_RESULTS", 2))
+
+
 def get_workspace_typeahead_search_concurrency() -> int:
     """Maximum concurrent in-flight live typeahead searches per backend process."""
     return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8))

@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_terms
-from agr_ai_curation_alliance.typeahead import ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER
+from agr_ai_curation_alliance.typeahead import (
+    ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
+    ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
+    ALLIANCE_GENE_TYPEAHEAD_PROVIDER,
+    ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER,
+    ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER,
+)
 from agr_ai_curation_alliance.domain_packs.allele import (
     AllelePaperEvidenceExportAdapter,
     AllelePaperEvidenceSubmissionAdapter,
@@ -160,6 +166,26 @@ def register_curation_adapters(registry) -> None:
         ALLIANCE_PACKAGE_ID,
         "ontology_term_validation",
         ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER,
+    )
+    registry.register_typeahead_provider(
+        ALLIANCE_PACKAGE_ID,
+        "gene_validation",
+        ALLIANCE_GENE_TYPEAHEAD_PROVIDER,
+    )
+    registry.register_typeahead_provider(
+        ALLIANCE_PACKAGE_ID,
+        "allele_validation",
+        ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
+    )
+    registry.register_typeahead_provider(
+        ALLIANCE_PACKAGE_ID,
+        "agm_validation",
+        ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
+    )
+    registry.register_typeahead_provider(
+        ALLIANCE_PACKAGE_ID,
+        "reference_validation",
+        ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER,
     )
     registry.register_validation_prefetch_planner(
         package_id=ALLIANCE_PACKAGE_ID,

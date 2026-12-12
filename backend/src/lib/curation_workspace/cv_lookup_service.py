@@ -128,22 +128,124 @@ def reject_manual_picker_edit(
 ) -> None:
     """Cover leaf, tuple and parent collection writes, including currently empty arrays."""
     bare = _bare_path(path)
-    target = _resolvable_target(path, declared_resolvable_fields(registry.domain_pack.metadata, object_type))
-    if target is not None and target[0]:
+    specs = declared_resolvable_fields(registry.domain_pack.metadata, object_type)
+    target = _resolvable_target(path, specs)
+    is_identity_edit = target is not None and (target[2] is None or target[2] in target[1].identity_keys)
+    if is_identity_edit and target is not None and target[0]:
         bare = _bare_path(target[0])
     adapters = load_curation_adapter_registry()
+
+    def _ta_target_scopes(ta_target: Any) -> list[Any]:
+        if ta_target.routes:
+            return [ta_target.resolve_scope(route_choice=r.route_value) for r in ta_target.routes]
+        return [ta_target.resolve_scope()]
+
+    # Mirrored identities (e.g. an association mirroring a linked mention's validator binding)
+    # resolve their typeahead provider through typeahead_targets() on the concrete envelope.
+    if is_identity_edit and envelope is not None and obj is not None:
+        from src.lib.curation_workspace.typeahead_service import typeahead_targets
+
+        assert target is not None
+        target_value_path = target[0]
+        matching_targets = [
+            ta_target
+            for ta_target in typeahead_targets(registry, envelope, obj)
+            if ta_target.value_path == target_value_path
+        ]
+        if matching_targets:
+            all_scopes = [scope for ta_target in matching_targets for scope in _ta_target_scopes(ta_target)]
+            if all(not scope.supported for scope in all_scopes):
+                binding = matching_targets[0].match.binding
+                if binding.curator_override_allowed and not binding.allow_protected_picker:
+                    return
+                reason = next(
+                    (scope.unsupported_reason for scope in all_scopes if scope.unsupported_reason),
+                    None,
+                )
+                raise HTTPException(
+                    422,
+                    reason
+                    or "Live lookup is not supported for this field scope and manual overrides are not allowed",
+                )
+            raise HTTPException(422, "Select a candidate_key to replace this lookup identity")
+
+    # Also enforce mirrored bindings when called without a concrete envelope/obj.
+    if is_identity_edit and target is not None:
+        obj_def = registry.object_definitions_by_type.get(object_type)
+        field_defs = {f.field_path: f for f in (obj_def.fields if obj_def else ())}
+        prefix = f"{_bare_path(target[0])}." if target[0] else ""
+        mirrored_ids = {
+            field_defs[f"{prefix}{k}"].metadata.get("validation_result_binding_id")
+            if f"{prefix}{k}" in field_defs
+            else None
+            for k in target[1].identity_keys
+        }
+        if len(mirrored_ids) == 1 and None not in mirrored_ids:
+            mirrored_binding_id = next(iter(mirrored_ids))
+            mirrored_binding = next(
+                (
+                    b
+                    for b in registry.bindings
+                    if b.binding_id == mirrored_binding_id and b.state == ValidationBindingState.ACTIVE
+                ),
+                None,
+            )
+            if mirrored_binding is not None and mirrored_binding.validator_agent is not None:
+                if adapters.get_typeahead_provider(
+                    mirrored_binding.validator_agent.package_id,
+                    mirrored_binding.validator_agent.agent_id,
+                ):
+                    raise HTTPException(422, "Select a candidate_key to replace this lookup identity")
+
     for binding in registry.bindings:
-        agent = binding.validator_agent
-        if not agent or binding.state != ValidationBindingState.ACTIVE:
+        if binding.state != ValidationBindingState.ACTIVE:
             continue
-        if not any(isinstance(dest, str) and (dest == bare or dest.startswith(bare + "."))
-                   for dest in binding.expected_result_fields.values()):
+        if object_type not in binding.object_types:
             continue
-        if not any(binding in registry.bindings_for_field(object_type, p) for p in binding.field_paths):
+        effective_bindings = (
+            [binding.for_route(route_key) for route_key in binding.routes]
+            if binding.routes is not None
+            else [binding]
+        )
+        matching_agents = []
+        for eff in effective_bindings:
+            agent = eff.validator_agent
+            if not agent:
+                continue
+            dest_paths = (
+                *eff.expected_result_fields.values(),
+                *(eff.optional_result_fields or {}).values(),
+            )
+            if not any(
+                isinstance(dest, str) and (dest == bare or dest.startswith(bare + "."))
+                for dest in dest_paths
+            ):
+                continue
+            matching_agents.append(agent)
+        if not matching_agents:
             continue
-        if adapters.get_cv_provider(agent.package_id, agent.agent_id):
+        if binding.field_paths:
+            if not any(binding in registry.bindings_for_field(object_type, p) for p in binding.field_paths):
+                continue
+            overlaps_target = any(
+                _bare_path(p) == bare
+                or _bare_path(p).startswith(bare + ".")
+                or bare.startswith(_bare_path(p) + ".")
+                for p in binding.field_paths
+            )
+            backs_mirrored_picker = any(
+                other_field.metadata.get("validation_result_binding_id") == binding.binding_id
+                and other_field.metadata.get("validation_result_field")
+                for other_obj in registry.domain_pack.metadata.object_definitions
+                for other_field in other_obj.fields
+            )
+            if not overlaps_target and not backs_mirrored_picker:
+                continue
+        elif not (is_identity_edit and target is not None and target[0] == ""):
+            continue
+        if any(adapters.get_cv_provider(agent.package_id, agent.agent_id) for agent in matching_agents):
             raise HTTPException(422, "Select a candidate_key to replace this vocabulary identity")
-        if adapters.get_typeahead_provider(agent.package_id, agent.agent_id):
+        if any(adapters.get_typeahead_provider(agent.package_id, agent.agent_id) for agent in matching_agents):
             # Only permit manual edits on unsupported row scopes when the binding
             # permits free-text curator overrides; bindings requiring verified options
             # must reject manual edits cleanly rather than trapping submission later.
@@ -154,10 +256,16 @@ def reject_manual_picker_edit(
                     ta_target
                     for ta_target in typeahead_targets(registry, envelope, obj)
                     if ta_target.match.binding.binding_id == binding.binding_id
-                    and (path == ta_target.value_path or path.startswith(ta_target.value_path + "."))
+                    and (
+                        (ta_target.value_path == "" and path in set(ta_target.spec.identity_keys))
+                        or (
+                            ta_target.value_path != ""
+                            and (path == ta_target.value_path or path.startswith(ta_target.value_path + "."))
+                        )
+                    )
                 ]
                 if concrete:
-                    scopes = [ta_target.resolve_scope() for ta_target in concrete]
+                    scopes = [scope for ta_target in concrete for scope in _ta_target_scopes(ta_target)]
                     if all(not scope.supported for scope in scopes):
                         if binding.curator_override_allowed and not binding.allow_protected_picker:
                             continue

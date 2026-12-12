@@ -20,15 +20,17 @@ from src.lib.domain_packs.resolvable_values import (
     LOOKUP_OUTCOME_KEY,
     OVERRULED_KEY_PREFIX,
     RESOLUTION_STATE_KEY,
+    RESOLVED,
     ResolvableSpec,
     ResolvableValueError,
     apply_curator_identity,
     declared_resolvable_fields,
     declared_spec_for,
     has_resolution_state,
+    is_curator_override,
     typed_identity_input,
 )
-from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry, ValidationBindingState
 from src.schemas.domain_envelope import (
     CuratableObjectEnvelope,
     DomainEnvelope,
@@ -38,6 +40,7 @@ from src.schemas.domain_envelope import (
     HistoryEventKind,
     ObjectRef,
     ValidationFinding,
+    ValidationFindingSeverity,
     ValidationFindingStatus,
     parse_field_path,
     validate_field_path_syntax,
@@ -46,6 +49,7 @@ from src.schemas.domain_pack_metadata import DomainPackFieldDefinition
 from src.lib.agent_studio.profile_conformance import ResolvedGenericProfile
 
 _MISSING = object()
+ABSENT_COMPANION = object()  # Internal server-only sentinel for restoring a historically absent companion field.
 
 
 def is_generic_attribute_path(path: str) -> bool:
@@ -91,6 +95,7 @@ class EnvelopeFieldPatch:
     preserve_curator_authority: bool = False  # Internal server-resolved authority, never public input.
     verified_candidate_key: str | None = None  # Only after a live binding-scoped catalogue read.
     verified_binding_id: str | None = None
+    companion_updates: Mapping[str, Any] = field(default_factory=dict)  # Server-resolved only; never a public request field.
     selected_value_action: str | None = None
     selection_reference: Mapping[str, Any] | None = None
     selected_state: Mapping[str, Any] | None = None  # Server-resolved only; never a public request field.
@@ -252,6 +257,46 @@ def apply_curator_field_patch(
             errors.append(
                 f"before does not match current value for field_path '{patch.field_path}'"
             )
+        if patch.companion_updates:
+            if patch.verified_candidate_key is None and patch.selected_value_action is None:
+                errors.append("companion_updates require a server-verified selection")
+            else:
+                for companion_path, companion_value in patch.companion_updates.items():
+                    try:
+                        validate_field_path_syntax(companion_path)
+                    except ValueError as exc:
+                        errors.append(f"companion field_path '{companion_path}' is invalid: {exc}")
+                        continue
+                    if _field_definition_for(validation_registry, domain_object.object_type, companion_path) is None:
+                        errors.append(
+                            f"companion field_path '{companion_path}' is not declared for object_type "
+                            f"'{domain_object.object_type}'"
+                        )
+                        continue
+                    bare_companion = _bare_path(companion_path)
+                    routed_matches = [
+                        binding
+                        for binding in validation_registry.bindings
+                        if domain_object.object_type in binding.object_types
+                        and binding.routes is not None
+                        and binding.route_by_path is not None
+                        and _bare_path(binding.route_by_path) == bare_companion
+                    ]
+                    if patch.verified_candidate_key is not None:
+                        valid_picker_route = any(
+                            binding.binding_id == patch.verified_binding_id
+                            and isinstance(companion_value, str)
+                            and companion_value in (binding.routes or {})
+                            for binding in routed_matches
+                        )
+                        if not valid_picker_route:
+                            errors.append(
+                                f"companion field_path '{companion_path}' does not match verified binding route"
+                            )
+                    elif not routed_matches:
+                        errors.append(
+                            f"companion field_path '{companion_path}' is not a routed binding selector"
+                        )
 
     from src.lib.validation_history.assessments import open_assessments, settle_assessments
     assessment_fields = open_assessments(envelope, domain_object, patch.field_path,
@@ -327,6 +372,7 @@ def apply_curator_field_patch(
                 actor_display_name=actor_display_name,
                 at=datetime.now(timezone.utc).isoformat(),
             )
+    companion_audit: dict[str, dict[str, Any]] = {}
     try:
         if patch.selected_value_action == "withdraw_override":
             pass  # Already resolved through authorized current-selection history.
@@ -348,6 +394,35 @@ def apply_curator_field_patch(
             )
             if not handled:
                 set_payload_value(staged_payload, patch.field_path, patch.value)
+        if patch.companion_updates:
+            for companion_path, companion_value in patch.companion_updates.items():
+                prior_companion = _payload_value(staged_payload, companion_path)
+                if companion_value is ABSENT_COMPANION:
+                    parts = parse_field_path(companion_path)
+                    container = staged_payload
+                    for part in parts[:-1]:
+                        if isinstance(container, dict) and isinstance(part, str) and part in container:
+                            container = container[part]
+                        elif isinstance(container, list) and isinstance(part, int) and 0 <= part < len(container):
+                            container = container[part]
+                        else:
+                            container = None
+                            break
+                    if isinstance(container, dict) and parts and isinstance(parts[-1], str):
+                        container.pop(parts[-1], None)
+                    companion_audit[companion_path] = {
+                        "before": None if prior_companion is _MISSING else copy.deepcopy(prior_companion),
+                        "after": None,
+                        "present": False,
+                    }
+                else:
+                    set_payload_value(staged_payload, companion_path, copy.deepcopy(companion_value))
+                    companion_audit[companion_path] = {
+                        "before": None if prior_companion is _MISSING else copy.deepcopy(prior_companion),
+                        "after": copy.deepcopy(companion_value),
+                    }
+            if override_audit is not None:
+                override_audit = {**override_audit, "companion_updates": companion_audit}
     except (ValueError, ResolvableValueError) as exc:
         rejected = _with_rejection_history(
             envelope=envelope,
@@ -399,6 +474,17 @@ def apply_curator_field_patch(
         # Objects that mirror this value (fields naming a binding that validates it)
         # follow the curator's identity now, as the next validator run would.
         settled_envelope = _follow_mirrors(settled_envelope, updated_object, domain_pack, validation_registry)
+    changed_companion_paths = {
+        cpath for cpath, change in companion_audit.items() if change["before"] != change["after"]
+    }
+    if changed_companion_paths:
+        settled_envelope = flag_dependent_scope_changes(
+            settled_envelope,
+            updated_object,
+            prior_payload=domain_object.payload,
+            registry=validation_registry,
+            changed_paths=changed_companion_paths,
+        )
 
     # Parent editors may show several plain leaves. Only explicit confirmation
     # acknowledges all shown findings; ordinary edits settle changed leaves only.
@@ -501,6 +587,8 @@ def apply_curator_field_patch(
     }
     if curator_value is not None:
         details["curator_value"] = curator_value
+    if companion_audit:
+        details["companion_updates"] = companion_audit
     if history_edits:
         details["validation_history_edits"] = {"actor_id": actor_id,
             "reason": patch.reason or "Curator changed source values", "objects": history_edits}
@@ -1130,7 +1218,11 @@ def settle_value_findings(
     ref_keys = set(domain_object.ref_keys())
     resolvable_fields = declared_resolvable_fields(registry.domain_pack.metadata, domain_object.object_type)
     spec = declared_spec_for(resolvable_fields, parse_field_path(value_path) if value_path else ())
-    identity_paths = {f"{value_path}.{key}" for key in spec.identity_keys} if spec else set()
+    identity_paths = (
+        {f"{value_path}.{key}" if value_path else key for key in spec.identity_keys}
+        if spec
+        else set()
+    )
     root_keys = set(CONTRACT_KEYS) | set(spec.identity_keys if spec is not None else ())
     object_definition = registry.object_definitions_by_type.get(domain_object.object_type)
 
@@ -1166,6 +1258,30 @@ def settle_value_findings(
             )
         )
 
+    routed_route_paths: set[str] = set()
+    picker_target_paths: set[str] = set()
+    if picker_binding_id is not None:
+        for binding in registry.bindings:
+            if (
+                binding.binding_id == picker_binding_id
+                and domain_object.object_type in binding.object_types
+            ):
+                if binding.routes is not None and binding.route_by_path:
+                    concrete_route_path = _concrete_mirror_path(binding.route_by_path, value_path)
+                    current_route = _payload_value(domain_object.payload, concrete_route_path)
+                    if isinstance(current_route, str) and current_route in binding.routes:
+                        routed_route_paths.add(concrete_route_path)
+                if binding.field_paths:
+                    resolved_binding = binding.for_payload(domain_object.payload)
+                    expected_dests = {
+                        _concrete_mirror_path(dest, value_path)
+                        for dest in resolved_binding.expected_result_fields.values()
+                        if isinstance(dest, str)
+                    }
+                    if expected_dests and expected_dests.issubset(identity_paths):
+                        for target_field in binding.field_paths:
+                            picker_target_paths.add(_concrete_mirror_path(target_field, value_path))
+
     def picker_covers(finding: ValidationFinding, binding_id: str) -> bool:
         # A separate binding may check the same leaf. Review assessments
         # have their own acknowledgement rules at edit and replay time.
@@ -1175,7 +1291,12 @@ def settle_value_findings(
             return False
         if finding.field_ref is not None:
             path = finding.field_ref.field_path
-            return path == value_path or path in identity_paths
+            return (
+                path == value_path
+                or path in identity_paths
+                or path in routed_route_paths
+                or (owner == binding_id and path in picker_target_paths)
+            )
         return owner == binding_id and settled_binding(finding)
 
     findings: list[ValidationFinding] = []
@@ -1209,6 +1330,171 @@ def settle_value_findings(
                 events.append(_history_event_for_resolved_finding(envelope=envelope, finding=finding, actor_id=actor_id))
         findings.append(finding)
     return envelope.model_copy(update={"validation_findings": findings, "history": [*envelope.history, *events]})
+
+
+DEPENDENT_SCOPE_CHANGED_CODE = "domain_envelope.dependent_scope_changed"
+
+
+def flag_dependent_scope_changes(
+    envelope: DomainEnvelope,
+    updated_object: CuratableObjectEnvelope,
+    *,
+    prior_payload: Mapping[str, Any],
+    registry: DomainPackValidationRegistry,
+    changed_paths: set[str],
+) -> DomainEnvelope:
+    """Require renewed verification when a companion edit changes a dependent binding's literal scope.
+
+    Preserves the historical validated value untouched in the payload while emitting
+    an open blocking finding owned by the dependent binding so submission blocks
+    until the curator picks an option in the new scope or revalidates.
+    """
+    from src.lib.domain_packs.input_selectors import binding_literal_inputs
+
+    if not changed_paths:
+        return envelope
+    changed_bare = {_bare_path(path) for path in changed_paths}
+    dependent_binding_ids = {
+        binding.binding_id
+        for binding in registry.bindings
+        if binding.state is ValidationBindingState.ACTIVE
+        and updated_object.object_type in binding.object_types
+        and any(
+            selector.source == "payload_keyed_literal"
+            and selector.path
+            and _bare_path(selector.path) in changed_bare
+            for selector in binding.input_fields.values()
+        )
+    }
+    if not dependent_binding_ids:
+        return envelope
+
+    specs = declared_resolvable_fields(registry.domain_pack.metadata, updated_object.object_type)
+    before_obj = updated_object.model_copy(update={"payload": copy.deepcopy(dict(prior_payload))})
+    before_row = envelope.model_copy(update={"extracted_objects": [before_obj]})
+    after_row = envelope.model_copy(update={"extracted_objects": [updated_object]})
+    before_matches = {
+        (m.binding.binding_id, m.field_path): m
+        for m in registry.match_bindings(before_row, states=[ValidationBindingState.ACTIVE])
+        if m.binding.binding_id in dependent_binding_ids and m.object_envelope is before_obj and m.field_path
+    }
+    after_matches = [
+        m
+        for m in registry.match_bindings(after_row, states=[ValidationBindingState.ACTIVE])
+        if m.binding.binding_id in dependent_binding_ids and m.object_envelope is updated_object and m.field_path
+    ]
+    ref_keys = set(updated_object.ref_keys())
+    findings = list(envelope.validation_findings)
+    seen_targets: set[tuple[str, str]] = set()
+    changed = False
+
+    for after_match in after_matches:
+        before_match = before_matches.get((after_match.binding.binding_id, after_match.field_path))
+        before_scope = binding_literal_inputs(before_match) if before_match is not None else None
+        after_scope = binding_literal_inputs(after_match)
+        if before_scope == after_scope:
+            continue
+        target = _resolvable_target(after_match.field_path, specs)
+        if target is None:
+            continue
+        dep_path, _, _ = target
+        dedup = (after_match.binding.binding_id, dep_path)
+        if dedup in seen_targets:
+            continue
+        seen_targets.add(dedup)
+
+        # Maintain at most one active dependent-scope blocker per (object, binding, dep_path):
+        # preserve its original verified previous_scope across intermediate route hops, and
+        # resolve it cleanly if the original scope is restored.
+        existing_idx: int | None = None
+        for idx, existing in enumerate(findings):
+            if (
+                existing.status is ValidationFindingStatus.OPEN
+                and existing.code == DEPENDENT_SCOPE_CHANGED_CODE
+                and existing.field_ref is not None
+                and existing.field_ref.object_ref.ref_key() in ref_keys
+                and existing.field_ref.field_path == dep_path
+                and (existing.details.get("validation_metadata") or {}).get("validator_binding_id")
+                == after_match.binding.binding_id
+            ):
+                existing_idx = idx
+                break
+        if existing_idx is not None:
+            existing = findings[existing_idx]
+            if existing.details.get("previous_scope") == after_scope:
+                findings[existing_idx] = existing.model_copy(
+                    update={"status": ValidationFindingStatus.RESOLVED}
+                )
+            else:
+                updated_details = {
+                    **existing.details,
+                    "validation_metadata": after_match.binding.identity_details(),
+                    "changed_paths": sorted(changed_paths),
+                    "current_scope": after_scope,
+                }
+                findings[existing_idx] = existing.model_copy(
+                    update={
+                        "message": (
+                            f"{dep_path} must be re-verified after {', '.join(sorted(changed_paths))} changed."
+                        ),
+                        "details": updated_details,
+                    }
+                )
+            changed = True
+            continue
+
+        dep_val = _payload_value(updated_object.payload, dep_path) if dep_path else updated_object.payload
+        if not isinstance(dep_val, Mapping) or dep_val.get(RESOLUTION_STATE_KEY) != RESOLVED:
+            continue
+
+        # If the dependent value is already a curator override verified against the new scope
+        # (e.g. during history rebuild after the curator replaced the dependent relation), no
+        # stale-scope blocker is needed.
+        if is_curator_override(dep_val):
+            from src.lib.curation_workspace.cv_lookup_service import picker_targets
+            from src.lib.curation_workspace.typeahead_service import typeahead_targets
+
+            already_verified_for_new_scope = any(
+                picker.value_path == dep_path and picker.verified(dep_val)
+                for picker in (
+                    *picker_targets(registry, after_row, updated_object),
+                    *typeahead_targets(registry, after_row, updated_object),
+                )
+            )
+            if already_verified_for_new_scope:
+                continue
+
+        deterministic_id = (
+            f"dependent-scope:{updated_object.object_id or updated_object.pending_ref_id}:"
+            f"{after_match.binding.binding_id}:{dep_path}"
+        )
+        new_finding = ValidationFinding(
+            finding_id=deterministic_id,
+            code=DEPENDENT_SCOPE_CHANGED_CODE,
+            severity=ValidationFindingSeverity.BLOCKER,
+            status=ValidationFindingStatus.OPEN,
+            field_ref=FieldRef(object_ref=updated_object.to_object_ref(), field_path=dep_path),
+            message=(
+                f"{dep_path} must be re-verified after {', '.join(sorted(changed_paths))} changed."
+            ),
+            details={
+                "validation_metadata": after_match.binding.identity_details(),
+                "changed_paths": sorted(changed_paths),
+                "previous_scope": before_scope,
+                "current_scope": after_scope,
+            },
+        )
+        replaced_idx = next(
+            (i for i, existing in enumerate(findings) if existing.finding_id == deterministic_id),
+            None,
+        )
+        if replaced_idx is not None:
+            findings[replaced_idx] = new_finding
+        else:
+            findings.append(new_finding)
+        changed = True
+
+    return envelope.model_copy(update={"validation_findings": findings}) if changed else envelope
 
 
 def _removed_element_finding(finding: ValidationFinding, removed_path: str) -> ValidationFinding:

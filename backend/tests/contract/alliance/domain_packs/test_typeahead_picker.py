@@ -24,7 +24,7 @@ from src.lib.curation_workspace.adapter_registry import (
     TypeaheadScope,
     TypeaheadUnavailableError,
 )
-from src.lib.curation_workspace.models import CurationCandidate, CurationReviewSession
+from src.lib.curation_workspace.models import CurationCandidate, CurationDraft, CurationReviewSession
 from src.lib.curation_workspace.session_submission_service import _field_policy_blockers
 from src.lib.domain_envelopes.patches import (
     EnvelopeFieldPatch,
@@ -630,7 +630,13 @@ def test_stale_revision_returns_409_even_when_list_element_was_removed(
         def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
             return [TypeaheadHit(locator="ECO:0000314", label="IDA", identifier="ECO:0000314")]
 
-        def resolve(self, scope: TypeaheadScope, locator: str):
+        def resolve(
+            self,
+            scope: TypeaheadScope,
+            locator: str,
+            *,
+            secondary_locator: str | None = None,
+        ):
             return {"curie": locator, "label": "IDA"}
 
         def check_current(self, scope: TypeaheadScope, current_identity):
@@ -763,3 +769,1587 @@ def test_stale_revision_returns_409_even_when_list_element_was_removed(
             )
         )
     assert conflict_exc.value.status_code == 409
+
+
+def test_alliance_entity_and_reference_providers_registered_with_shared_client_pool():
+    from agr_ai_curation_alliance.typeahead import (
+        ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
+        ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
+        ALLIANCE_GENE_TYPEAHEAD_PROVIDER,
+        ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER,
+        ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER,
+    )
+    from src.lib.curation_workspace.adapter_registry import build_curation_adapter_registry
+
+    registry = build_curation_adapter_registry()
+    assert registry.get_typeahead_provider("agr.alliance", "ontology_term_validation") is ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER
+    assert registry.get_typeahead_provider("agr.alliance", "gene_validation") is ALLIANCE_GENE_TYPEAHEAD_PROVIDER
+    assert registry.get_typeahead_provider("agr.alliance", "allele_validation") is ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER
+    assert registry.get_typeahead_provider("agr.alliance", "agm_validation") is ALLIANCE_AGM_TYPEAHEAD_PROVIDER
+    assert registry.get_typeahead_provider("agr.alliance", "reference_validation") is ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER
+    # All five module singletons share one client container (bounded verify + search pools).
+    shared = ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER._clients
+    for provider in (
+        ALLIANCE_GENE_TYPEAHEAD_PROVIDER,
+        ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
+        ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
+        ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER,
+    ):
+        assert provider._clients is shared
+
+
+def test_alliance_entity_typeahead_species_scope_cross_species_and_compact_allele():
+    from agr_ai_curation_alliance.typeahead import AllianceEntityTypeaheadProvider
+
+    search_calls: list[dict] = []
+    exact_calls: list[dict] = []
+
+    class _FakeEntityAPI:
+        def autocomplete_entities(self, entity_type, query, **kwargs):
+            search_calls.append({"entity_type": entity_type, "query": query, **kwargs})
+            return [
+                SimpleNamespace(
+                    locator="FB:FBal0001815",
+                    secondary_locator="AGRKB:101000000123456",
+                    label="crb<sup>4</sup>",
+                    identifier="FB:FBal0001815",
+                    taxon_curie="NCBITaxon:7227",
+                    synonyms=["crb4"],
+                    details={},
+                )
+            ]
+
+    class _FakeEntityDB:
+        def get_entity_exact(self, identifier, **kwargs):
+            exact_calls.append({"identifier": identifier, **kwargs})
+            if kwargs.get("include_obsolete"):
+                return SimpleNamespace(
+                    id=1,
+                    entity_type=kwargs["entity_type"],
+                    curie="AGRKB:101000000123456",
+                    primary_external_id=identifier,
+                    symbol="crb<sup>4</sup>",
+                    format_text="crb<up>4</up>",
+                    taxon_curie="NCBITaxon:7227",
+                    data_provider="FB",
+                    obsolete=(identifier == "FB:FBal0000000"),
+                    internal=False,
+                )
+            if kwargs.get("secondary_identifier") != "AGRKB:101000000123456":
+                return None
+            return SimpleNamespace(
+                id=1,
+                entity_type=kwargs["entity_type"],
+                curie="AGRKB:101000000123456",
+                primary_external_id="FB:FBal0001815",
+                symbol="crb<sup>4</sup>",
+                format_text="crb<up>4</up>",
+                taxon_curie="NCBITaxon:7227",
+                data_provider="FB",
+                obsolete=False,
+                internal=False,
+            )
+
+    fake_client = SimpleNamespace(api=_FakeEntityAPI(), db=_FakeEntityDB())
+    allele_provider = AllianceEntityTypeaheadProvider("allele", client_factory=lambda: fake_client)
+
+    # Default row-species scope (FB -> NCBITaxon:7227) with All species toggle OFF.
+    fb_scope = allele_provider.scope(
+        TypeaheadContext(
+            domain_pack_id="agr.alliance.disease",
+            binding_id="disease_subject_materialization",
+            object_type="DiseaseAnnotation",
+            value_path="disease_annotation_subject",
+            literal_inputs={},
+            row_inputs={"data_provider_hint": "FB"},
+        )
+    )
+    assert fb_scope.supported is True
+    assert fb_scope.scope_data["taxa"] == ["NCBITaxon:7227"]
+    assert fb_scope.scope_toggle_label == "All species"
+    assert fb_scope.scope_toggle_active is False
+    assert fb_scope.scope_toggle_choice == "all"
+
+    hits = allele_provider.search(fb_scope, "crb4", 15)
+    assert len(hits) == 1
+    assert hits[0].label == "crb<sup>4</sup>"
+    assert hits[0].locator == "FB:FBal0001815"
+    assert hits[0].secondary_locator == "AGRKB:101000000123456"
+    assert search_calls[-1]["expand_compact_allele"] is True
+    assert search_calls[-1]["taxa"] == ("NCBITaxon:7227",)
+
+    resolved = allele_provider.resolve(
+        fb_scope,
+        "FB:FBal0001815",
+        secondary_locator="AGRKB:101000000123456",
+    )
+    assert resolved is not None
+    assert resolved["curie"] == "FB:FBal0001815"
+    assert resolved["symbol"] == "crb<sup>4</sup>"
+    assert exact_calls[-1]["secondary_identifier"] == "AGRKB:101000000123456"
+    assert exact_calls[-1]["taxa"] == ("NCBITaxon:7227",)
+
+    # Disagreement on secondary_locator fails closed.
+    assert allele_provider.resolve(fb_scope, "FB:FBal0001815", secondary_locator="AGRKB:999") is None
+
+    # Obsolete entity check_current surfaces warning.
+    obs_check = allele_provider.check_current(fb_scope, {"subject_identifier": "FB:FBal0000000"})
+    assert obs_check is not None and obs_check.status == "obsolete"
+
+    # Cross-species with_gene_identifiers defaults to All species ON, with toggle to narrow to row species.
+    gene_provider = AllianceEntityTypeaheadProvider("gene", client_factory=lambda: fake_client)
+    cross_scope = gene_provider.scope(
+        TypeaheadContext(
+            domain_pack_id="agr.alliance.disease",
+            binding_id="disease_with_gene_validation",
+            object_type="DiseaseAnnotation",
+            value_path="with_gene_identifiers[0]",
+            literal_inputs={},
+            row_inputs={"data_provider": "MGI"},
+        )
+    )
+    assert cross_scope.scope_data["taxa"] == []
+    assert cross_scope.scope_toggle_label == "All species"
+    assert cross_scope.scope_toggle_active is True
+    assert cross_scope.scope_toggle_choice == "narrow"
+
+    narrowed = gene_provider.scope(
+        TypeaheadContext(
+            domain_pack_id="agr.alliance.disease",
+            binding_id="disease_with_gene_validation",
+            object_type="DiseaseAnnotation",
+            value_path="with_gene_identifiers[0]",
+            literal_inputs={},
+            row_inputs={"data_provider": "MGI"},
+            scope_choice="narrow",
+        )
+    )
+    assert narrowed.scope_data["taxa"] == ["NCBITaxon:10090"]
+    assert narrowed.scope_toggle_active is False
+    assert narrowed.scope_toggle_choice == "default"
+
+
+def test_disease_subject_routed_typeahead_syncs_subject_type_and_lineage(
+    db_session, monkeypatch  # noqa: F811
+):
+    from agr_ai_curation_alliance.domain_packs.loader import get_alliance_domain_pack
+    from agr_ai_curation_alliance.typeahead import AllianceEntityTypeaheadProvider
+    from src.lib.curation_workspace import session_mutation_service as mutation_module
+    from src.lib.curation_workspace.models import DomainEnvelopeModel
+    from src.schemas.curation_workspace import (
+        CurationEnvelopeFieldPatchOperation,
+        CurationEnvelopeFieldPatchRequest,
+    )
+
+    pack = get_alliance_domain_pack("agr.alliance.disease")
+    now = datetime.now(timezone.utc)
+    doc = _create_document(db_session)
+    session = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.IN_PROGRESS,
+        adapter_key="disease",
+        document_id=doc.id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session)
+    db_session.flush()
+
+    envelope = DomainEnvelope(
+        envelope_id="env-dis-subj-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="dis-subj-1",
+                object_type="DiseaseAnnotation",
+                payload={
+                    "data_provider": {"abbreviation": "FB", "mention": "FlyBase"},
+                    "disease_annotation_subject": {
+                        "subject_type": "gene",
+                        "subject_identifier": "FB:FBgn0000370",
+                        "subject_label": "crb",
+                        "mention": "crb4",
+                    },
+                },
+                metadata={},
+            )
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="agr",
+            envelope=envelope,
+            expected_revision=0,
+            document_id=doc.id,
+            session_id=session.id,
+            adapter_key="disease",
+        ),
+    )
+    candidate = CurationCandidate(
+        id=uuid4(),
+        session_id=session.id,
+        source=CurationCandidateSource.EXTRACTED,
+        status=CurationCandidateStatus.PENDING,
+        order=0,
+        adapter_key="disease",
+        object_id="dis-subj-1",
+        envelope_id="env-dis-subj-1",
+        envelope_revision=1,
+        display_label="Disease row",
+        normalized_payload={},
+        candidate_metadata={},
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(candidate)
+    db_session.flush()
+    db_session.add(
+        CurationDraft(
+            id=uuid4(),
+            candidate_id=candidate.id,
+            adapter_key="disease",
+            version=1,
+            title="Disease row",
+            fields=[],
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    class _FakeAPI:
+        def autocomplete_entities(self, entity_type, query, **kwargs):
+            return [
+                SimpleNamespace(
+                    locator="FB:FBal0001815",
+                    secondary_locator="AGRKB:101000000123456",
+                    label="crb<sup>4</sup>",
+                    identifier="FB:FBal0001815",
+                    taxon_curie="NCBITaxon:7227",
+                    synonyms=["crb4"],
+                    details={},
+                )
+            ]
+
+    class _FakeDB:
+        def get_entity_exact(self, identifier, **kwargs):
+            return SimpleNamespace(
+                id=42,
+                entity_type=kwargs["entity_type"],
+                curie="AGRKB:101000000123456",
+                primary_external_id="FB:FBal0001815",
+                symbol="crb<sup>4</sup>",
+                format_text="crb<up>4</up>",
+                taxon_curie="NCBITaxon:7227",
+                data_provider="FB",
+                obsolete=False,
+                internal=False,
+            )
+
+    fake_client = SimpleNamespace(api=_FakeAPI(), db=_FakeDB())
+    adapters = CurationAdapterRegistry()
+    adapters.register_typeahead_provider("agr.alliance", "gene_validation", AllianceEntityTypeaheadProvider("gene", client_factory=lambda: fake_client))
+    adapters.register_typeahead_provider("agr.alliance", "allele_validation", AllianceEntityTypeaheadProvider("allele", client_factory=lambda: fake_client))
+    adapters.register_typeahead_provider("agr.alliance", "agm_validation", AllianceEntityTypeaheadProvider("agm", client_factory=lambda: fake_client))
+    monkeypatch.setattr(ta, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "disease-subject-secret")
+
+    resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-dis-subj-1",
+            CurationTypeaheadRequest(
+                object_id="dis-subj-1",
+                field_path="disease_annotation_subject",
+                query="crb4",
+                route_choice="allele",
+            ),
+        )
+    )
+    assert [(r.value, r.label) for r in resp.available_routes] == [
+        ("gene", "Gene"),
+        ("allele", "Allele"),
+        ("agm", "Affected genomic model"),
+    ]
+    assert resp.active_route == "allele"
+    assert resp.scope_label == "Fruit fly (FB) alleles"
+    token = resp.options[0].candidate_key
+
+    pre_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-dis-subj-1",
+            object_id="dis-subj-1",
+            field_path="disease_annotation_subject",
+            expected_revision=1,
+            candidate_key=token,
+        )
+    )
+    assert pre_resolved["value"] == {
+        "subject_identifier": "FB:FBal0001815",
+        "subject_label": "crb<sup>4</sup>",
+    }
+    assert pre_resolved["companion_updates"] == {"disease_annotation_subject.subject_type": "allele"}
+
+    actor = {"sub": "curator-1", "email": "curator@example.org"}
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        CurationEnvelopeFieldPatchRequest(
+            session_id=str(session.id),
+            envelope_id="env-dis-subj-1",
+            object_id="dis-subj-1",
+            expected_revision=1,
+            operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            field_path="disease_annotation_subject.subject_identifier",
+            candidate_key=token,
+        ),
+        actor,
+        pre_resolved_picker=pre_resolved,
+    )
+
+    stored = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-dis-subj-1").envelope_json)
+    subj = stored.extracted_objects[0].payload["disease_annotation_subject"]
+    assert subj["subject_type"] == "allele"
+    assert subj["subject_identifier"] == "FB:FBal0001815"
+    assert subj["subject_label"] == "crb<sup>4</sup>"
+    assert subj["curator_override"]["verified_on_server"] is True
+    lineage_obj = envelope.extracted_objects[0].model_copy(
+        update={"metadata": {"validation_history": {"target_id": "tgt-dis-subj-1", "fields": {}}}}
+    )
+    lineage_res = apply_curator_field_patch(
+        envelope.model_copy(update={"extracted_objects": [lineage_obj]}),
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dis-subj-1",
+            expected_revision=1,
+            object_id="dis-subj-1",
+            field_path=pre_resolved["field_path"],
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before=pre_resolved["before"],
+            value=pre_resolved["value"],
+            verified_candidate_key=pre_resolved["verified_candidate_key"],
+            verified_binding_id=pre_resolved["verified_binding_id"],
+            companion_updates=pre_resolved["companion_updates"],
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert lineage_res.accepted
+    lineage_paths = {c["path"] for c in lineage_res.envelope.history[-1].details["curator_value"]["changes"]}
+    assert "disease_annotation_subject.subject_type" in lineage_paths
+    assert "disease_annotation_subject.subject_identifier" in lineage_paths
+    reg = DomainPackValidationRegistry.from_domain_pack(pack)
+    assert ta.require_typeahead_picker(reg, stored, stored.extracted_objects[0], "disease_annotation_subject").verified(subj) is True
+
+
+def test_gene_expression_reference_two_step_resolution_and_mirror(
+    db_session, monkeypatch  # noqa: F811
+):
+    from agr_ai_curation_alliance.domain_packs.loader import get_alliance_domain_pack
+    from agr_ai_curation_alliance.typeahead import AllianceReferenceTypeaheadProvider
+    from src.lib.curation_workspace import session_mutation_service as mutation_module
+    from src.lib.curation_workspace.models import DomainEnvelopeModel
+    from src.schemas.curation_workspace import (
+        CurationEnvelopeFieldPatchOperation,
+        CurationEnvelopeFieldPatchRequest,
+    )
+
+    pack = get_alliance_domain_pack("agr.alliance.gene_expression")
+    now = datetime.now(timezone.utc)
+    doc = _create_document(db_session)
+    session = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.IN_PROGRESS,
+        adapter_key="gene_expression",
+        document_id=doc.id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session)
+    db_session.flush()
+
+    envelope = DomainEnvelope(
+        envelope_id="env-expr-ref-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="expr-1",
+                object_type="GeneExpressionAnnotation",
+                payload={
+                    "single_reference": {
+                        "reference_id": None,
+                        "curie": None,
+                        "title": None,
+                        "mention": "Smith et al., 2024",
+                    },
+                    "expression_experiment": {
+                        "single_reference": {
+                            "reference_id": None,
+                            "curie": None,
+                            "title": None,
+                        }
+                    },
+                },
+                metadata={},
+            )
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="agr",
+            envelope=envelope,
+            expected_revision=0,
+            document_id=doc.id,
+            session_id=session.id,
+            adapter_key="gene_expression",
+        ),
+    )
+    candidate = CurationCandidate(
+        id=uuid4(),
+        session_id=session.id,
+        source=CurationCandidateSource.EXTRACTED,
+        status=CurationCandidateStatus.PENDING,
+        order=0,
+        adapter_key="gene_expression",
+        object_id="expr-1",
+        envelope_id="env-expr-ref-1",
+        envelope_revision=1,
+        display_label="Expression row",
+        normalized_payload={},
+        candidate_metadata={},
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(candidate)
+    db_session.flush()
+    db_session.add(
+        CurationDraft(
+            id=uuid4(),
+            candidate_id=candidate.id,
+            adapter_key="gene_expression",
+            version=1,
+            title="Expression row",
+            fields=[],
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    ref_db_calls: list[dict] = []
+
+    class _FakeRefAPI:
+        def autocomplete_references(self, query, *, limit=15):
+            return [
+                SimpleNamespace(
+                    locator="AGRKB:101000000999888",
+                    secondary_locator="PMID:38123456",
+                    label="Expression of crb in Drosophila embryos",
+                    identifier="PMID:38123456",
+                    details={
+                        "title": "Expression of crb in Drosophila embryos",
+                        "short_citation": "Smith et al., 2024",
+                        "cross_references": ["PMID:38123456", "DOI:10.1000/test"],
+                    },
+                )
+            ]
+
+    class _FakeRefDB:
+        def get_reference_exact(self, curie, **kwargs):
+            ref_db_calls.append({"curie": curie, **kwargs})
+            if curie != "AGRKB:101000000999888":
+                return None
+            return SimpleNamespace(
+                reference_id=987654,
+                curie="AGRKB:101000000999888",
+                short_citation="Smith et al., 2024",
+                cross_references=[],
+                source="curation_db",
+                obsolete=False,
+            )
+
+    fake_client = SimpleNamespace(api=_FakeRefAPI(), db=_FakeRefDB())
+    ref_provider = AllianceReferenceTypeaheadProvider(client_factory=lambda: fake_client)
+    adapters = CurationAdapterRegistry()
+    adapters.register_typeahead_provider("agr.alliance", "reference_validation", ref_provider)
+    monkeypatch.setattr(ta, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "expr-ref-secret")
+
+    search_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-expr-ref-1",
+            CurationTypeaheadRequest(
+                object_id="expr-1",
+                field_path="single_reference",
+                query="38123456",
+            ),
+        )
+    )
+    assert search_resp.status == "ok"
+    assert search_resp.options[0].identifier == "PMID:38123456"
+    assert "Smith et al., 2024" in str(search_resp.options[0].details.get("subtitle"))
+    assert "AGRKB:101000000999888" in str(search_resp.options[0].details.get("subtitle"))
+    token = search_resp.options[0].candidate_key
+
+    # Two-step save-time resolution: exact curation-db integer reference.id + canonical literature metadata.
+    pre_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-expr-ref-1",
+            object_id="expr-1",
+            field_path="single_reference",
+            expected_revision=1,
+            candidate_key=token,
+        )
+    )
+    assert ref_db_calls[-1]["curie"] == "AGRKB:101000000999888"
+    assert ref_db_calls[-1]["include_obsolete"] is False
+    assert pre_resolved["value"] == {
+        "reference_id": 987654,
+        "curie": "AGRKB:101000000999888",
+        "title": "Expression of crb in Drosophila embryos",
+    }
+
+    actor = {"sub": "curator-1", "email": "curator@example.org"}
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        CurationEnvelopeFieldPatchRequest(
+            session_id=str(session.id),
+            envelope_id="env-expr-ref-1",
+            object_id="expr-1",
+            expected_revision=1,
+            operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            field_path="single_reference.reference_id",
+            candidate_key=token,
+        ),
+        actor,
+        pre_resolved_picker=pre_resolved,
+    )
+
+    stored = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-expr-ref-1").envelope_json)
+    payload = stored.extracted_objects[0].payload
+    assert payload["single_reference"]["reference_id"] == 987654
+    assert isinstance(payload["single_reference"]["reference_id"], int)
+    assert payload["single_reference"]["curie"] == "AGRKB:101000000999888"
+    assert payload["single_reference"]["title"] == "Expression of crb in Drosophila embryos"
+    # Experiment mirror updated cleanly alongside single_reference.
+    mirror = payload["expression_experiment"]["single_reference"]
+    assert mirror["reference_id"] == 987654
+    assert mirror["curie"] == "AGRKB:101000000999888"
+    assert mirror["title"] == "Expression of crb in Drosophila embryos"
+    assert mirror["curator_override"]["verified_on_server"] is True
+    # Lineage records both single_reference and mirrored expression_experiment.single_reference changes.
+    lineage_obj = envelope.extracted_objects[0].model_copy(
+        update={"metadata": {"validation_history": {"target_id": "tgt-expr-1", "fields": {}}}}
+    )
+    lineage_res = apply_curator_field_patch(
+        envelope.model_copy(update={"extracted_objects": [lineage_obj]}),
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-expr-ref-1",
+            expected_revision=1,
+            object_id="expr-1",
+            field_path=pre_resolved["field_path"],
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before=pre_resolved["before"],
+            value=pre_resolved["value"],
+            verified_candidate_key=pre_resolved["verified_candidate_key"],
+            verified_binding_id=pre_resolved["verified_binding_id"],
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert lineage_res.accepted
+    lineage_paths = {c["path"] for c in lineage_res.envelope.history[-1].details["curator_value"]["changes"]}
+    assert "single_reference.reference_id" in lineage_paths
+    assert "expression_experiment.single_reference.reference_id" in lineage_paths
+    reg = DomainPackValidationRegistry.from_domain_pack(pack)
+    assert ta.require_typeahead_picker(reg, stored, stored.extracted_objects[0], "single_reference").verified(payload["single_reference"]) is True
+
+    # Fail closed if secondary PMID became obsolete / disappeared between search and save.
+    assert ref_provider.resolve(
+        ref_provider.scope(
+            TypeaheadContext("agr.alliance.gene_expression", "source_reference_validation", "GeneExpressionAnnotation", "single_reference", {}, {})
+        ),
+        "AGRKB:101000000999888",
+        secondary_locator="PMID:99999999",
+    ) is None
+
+
+def test_standalone_gene_root_level_typeahead_and_materialization(db_session, monkeypatch):  # noqa: F811
+    from agr_ai_curation_alliance.domain_packs.loader import get_alliance_domain_pack
+    from agr_ai_curation_alliance.typeahead import AllianceEntityTypeaheadProvider
+    from src.lib.curation_workspace import session_mutation_service as mutation_module
+    from src.lib.curation_workspace.models import DomainEnvelopeModel
+    from src.lib.domain_packs.materialization import (
+        DomainPackMetadataReviewRowMaterializer,
+        materialize_persisted_envelope_review_rows,
+    )
+    from src.schemas.curation_workspace import (
+        CurationEnvelopeFieldPatchOperation,
+        CurationEnvelopeFieldPatchRequest,
+    )
+
+    from src.schemas.domain_envelope import (
+        FieldRef,
+        ObjectRef,
+        ValidationFinding,
+        ValidationFindingSeverity,
+        ValidationFindingStatus,
+    )
+
+    pack = get_alliance_domain_pack("gene")
+    now = datetime.now(timezone.utc)
+    doc = _create_document(db_session)
+    session = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.IN_PROGRESS,
+        adapter_key="gene",
+        document_id=doc.id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session)
+    db_session.flush()
+
+    envelope = DomainEnvelope(
+        envelope_id="env-gene-root-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="gene-1",
+                object_type="gene_mention_evidence",
+                payload={
+                    "mention": "daf-16",
+                    "gene_symbol": "daf-16",
+                    "primary_external_id": "WB:WBGene00000912",
+                    "taxon": "NCBITaxon:6239",
+                    "taxon_hint": "NCBITaxon:6239",
+                    "data_provider_hint": "WB",
+                    "identity_resolution_notes": ["matched"],
+                    "confidence": "high",
+                    "evidence_record_id": "ev-1",
+                    "verified_quote": "daf-16 regulates longevity",
+                    "page": 1,
+                    "section": "Abstract",
+                    "chunk_id": "chunk-1",
+                },
+            )
+        ],
+        validation_findings=[
+            ValidationFinding(
+                finding_id="f-gene-id",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="gene-1", object_type="gene_mention_evidence"),
+                    field_path="primary_external_id",
+                ),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="validator_unresolved",
+                message="Gene ID unresolved",
+                details={"validation_metadata": {"validator_binding_id": "alliance_gene_reference_lookup"}},
+            ),
+            ValidationFinding(
+                finding_id="f-gene-sym",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="gene-1", object_type="gene_mention_evidence"),
+                    field_path="gene_symbol",
+                ),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="validator_unresolved",
+                message="Gene symbol unresolved",
+                details={"validation_metadata": {"validator_binding_id": "alliance_gene_reference_lookup"}},
+            ),
+            ValidationFinding(
+                finding_id="f-gene-obj",
+                object_ref=ObjectRef(object_id="gene-1", object_type="gene_mention_evidence"),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="validator_unresolved",
+                message="Gene validation incomplete",
+                details={
+                    "validation_metadata": {"validator_binding_id": "alliance_gene_reference_lookup"},
+                    "validation_request": {
+                        "expected_result_fields": {
+                            "curie": "primary_external_id",
+                            "symbol": "gene_symbol",
+                            "taxon": "taxon",
+                        }
+                    },
+                    "validation_result": {
+                        "field_resolution_statuses": {
+                            "primary_external_id": "not_found",
+                            "gene_symbol": "not_found",
+                            "taxon": "not_found",
+                        }
+                    },
+                },
+            ),
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="agr",
+            envelope=envelope,
+            expected_revision=0,
+            document_id=doc.id,
+            session_id=session.id,
+            adapter_key="gene",
+        ),
+    )
+    candidate = CurationCandidate(
+        id=uuid4(),
+        session_id=session.id,
+        source=CurationCandidateSource.EXTRACTED,
+        status=CurationCandidateStatus.PENDING,
+        order=0,
+        adapter_key="gene",
+        object_id="gene-1",
+        envelope_id="env-gene-root-1",
+        envelope_revision=1,
+        display_label="daf-16",
+        normalized_payload={},
+        candidate_metadata={},
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(candidate)
+    db_session.flush()
+    db_session.add(
+        CurationDraft(
+            id=uuid4(),
+            candidate_id=candidate.id,
+            adapter_key="gene",
+            version=1,
+            title="daf-16",
+            fields=[],
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    class _FakeGeneAPI:
+        def autocomplete_entities(self, entity_type, query, **kwargs):
+            return [
+                SimpleNamespace(
+                    locator="WB:WBGene00000913",
+                    secondary_locator="AGRKB:101000000000913",
+                    label="daf-18",
+                    identifier="WB:WBGene00000913",
+                    taxon_curie="NCBITaxon:6239",
+                    synonyms=["PTEN"],
+                    details={},
+                )
+            ]
+
+    class _FakeGeneDB:
+        def get_entity_exact(self, identifier, **kwargs):
+            return SimpleNamespace(
+                id=913,
+                entity_type="gene",
+                curie="AGRKB:101000000000913",
+                primary_external_id="WB:WBGene00000913",
+                symbol="daf-18",
+                format_text="daf-18",
+                taxon_curie="NCBITaxon:6239",
+                data_provider="WB",
+                obsolete=False,
+                internal=False,
+            )
+
+    fake_client = SimpleNamespace(api=_FakeGeneAPI(), db=_FakeGeneDB())
+    adapters = CurationAdapterRegistry()
+    adapters.register_typeahead_provider("agr.alliance", "gene_validation", AllianceEntityTypeaheadProvider("gene", client_factory=lambda: fake_client))
+    monkeypatch.setattr(ta, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "gene-root-secret")
+
+    review = materialize_persisted_envelope_review_rows(
+        db_session,
+        "env-gene-root-1",
+        materializer=DomainPackMetadataReviewRowMaterializer(pack.metadata),
+    )
+    assert review.rows[0].metadata["typeahead_picker_paths"] == [""]
+
+    # Unsigned manual edit on root gene identity MUST be rejected.
+    reg = DomainPackValidationRegistry.from_domain_pack(pack)
+    with pytest.raises(HTTPException) as err:
+        cv.reject_manual_picker_edit(
+            reg, "gene_mention_evidence", "primary_external_id", envelope=envelope, obj=envelope.extracted_objects[0]
+        )
+    assert err.value.status_code == 422
+
+    resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-gene-root-1",
+            CurationTypeaheadRequest(object_id="gene-1", field_path="primary_external_id", query="daf-18"),
+        )
+    )
+    assert resp.status == "ok"
+    assert resp.scope_label == "Worm (NCBITaxon:6239) genes"
+    token = resp.options[0].candidate_key
+
+    pre_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-gene-root-1",
+            object_id="gene-1",
+            field_path="primary_external_id",
+            expected_revision=1,
+            candidate_key=token,
+        )
+    )
+    assert pre_resolved["value"] == {
+        "primary_external_id": "WB:WBGene00000913",
+        "gene_symbol": "daf-18",
+        "taxon": "NCBITaxon:6239",
+    }
+
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        CurationEnvelopeFieldPatchRequest(
+            session_id=str(session.id),
+            envelope_id="env-gene-root-1",
+            object_id="gene-1",
+            expected_revision=1,
+            operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            field_path="primary_external_id",
+            candidate_key=token,
+        ),
+        {"sub": "curator-1", "email": "curator@example.org"},
+        pre_resolved_picker=pre_resolved,
+    )
+    stored = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-gene-root-1").envelope_json)
+    stored_obj = stored.extracted_objects[0]
+    assert stored_obj.payload["primary_external_id"] == "WB:WBGene00000913"
+    assert stored_obj.payload["gene_symbol"] == "daf-18"
+    assert ta.require_typeahead_picker(reg, stored, stored_obj, "primary_external_id").verified(stored_obj.payload) is True
+    # All root-level identity AND object-level validator findings MUST settle to RESOLVED.
+    assert stored.validation_findings
+    assert all(f.status is ValidationFindingStatus.RESOLVED for f in stored.validation_findings)
+
+
+def test_standalone_allele_mirrored_review_row_typeahead_and_non_identity_leaf_policy(
+    db_session, monkeypatch  # noqa: F811
+):
+    from agr_ai_curation_alliance.domain_packs.loader import get_alliance_domain_pack
+    from agr_ai_curation_alliance.typeahead import AllianceEntityTypeaheadProvider
+    from src.lib.curation_workspace import session_mutation_service as mutation_module
+    from src.lib.curation_workspace.models import DomainEnvelopeModel
+    from src.lib.domain_packs.materialization import (
+        DomainPackMetadataReviewRowMaterializer,
+        materialize_persisted_envelope_review_rows,
+    )
+    from src.schemas.curation_workspace import (
+        CurationEnvelopeFieldPatchOperation,
+        CurationEnvelopeFieldPatchRequest,
+    )
+    from src.schemas.domain_envelope import (
+        FieldRef,
+        ObjectRef,
+        ValidationFinding,
+        ValidationFindingSeverity,
+        ValidationFindingStatus,
+    )
+
+    pack = get_alliance_domain_pack("agr.alliance.allele")
+    now = datetime.now(timezone.utc)
+    doc = _create_document(db_session)
+    session = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.IN_PROGRESS,
+        adapter_key="allele",
+        document_id=doc.id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session)
+    db_session.flush()
+
+    mention_obj = CuratableObjectEnvelope(
+        object_id="mention-1",
+        object_type="AlleleMention",
+        payload={
+            "mention": {"text": "crb4"},
+            "taxon": {"curie": "NCBITaxon:7227"},
+            "allele": {
+                "primary_external_id": "FB:FBal0000000",
+                "allele_symbol": "old-crb",
+                "taxon": "NCBITaxon:7227",
+            },
+        },
+    )
+    assoc_obj = CuratableObjectEnvelope(
+        object_id="assoc-1",
+        object_type="AllelePaperEvidenceAssociation",
+        object_refs=[ObjectRef(object_id="mention-1", object_type="AlleleMention")],
+        payload={
+            "association_kind": "allele_paper_evidence",
+            "allele_identifier": "FB:FBal0000000",
+            "allele_label": "old-crb",
+            "allele_taxon": "NCBITaxon:7227",
+            "mention": "crb4",
+            "rationale": "Studied allele",
+        },
+    )
+    envelope = DomainEnvelope(
+        envelope_id="env-allele-mirror-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[mention_obj, assoc_obj],
+        validation_findings=[
+            ValidationFinding(
+                finding_id="f-allele-mention-text",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="mention-1", object_type="AlleleMention"),
+                    field_path="mention.text",
+                ),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="validator_unresolved",
+                message="Allele mention unresolved",
+                details={"validation_metadata": {"validator_binding_id": "allele_mention_reference_validation"}},
+            ),
+            ValidationFinding(
+                finding_id="f-allele-id",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="mention-1", object_type="AlleleMention"),
+                    field_path="allele.primary_external_id",
+                ),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="validator_unresolved",
+                message="Allele ID unresolved",
+                details={"validation_metadata": {"validator_binding_id": "allele_mention_reference_validation"}},
+            ),
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="agr",
+            envelope=envelope,
+            expected_revision=0,
+            document_id=doc.id,
+            session_id=session.id,
+            adapter_key="allele",
+        ),
+    )
+    candidate = CurationCandidate(
+        id=uuid4(),
+        session_id=session.id,
+        source=CurationCandidateSource.EXTRACTED,
+        status=CurationCandidateStatus.PENDING,
+        order=0,
+        adapter_key="allele",
+        object_id="assoc-1",
+        envelope_id="env-allele-mirror-1",
+        envelope_revision=1,
+        display_label="old-crb",
+        normalized_payload={},
+        candidate_metadata={},
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(candidate)
+    db_session.flush()
+    db_session.add(
+        CurationDraft(
+            id=uuid4(),
+            candidate_id=candidate.id,
+            adapter_key="allele",
+            version=1,
+            title="old-crb",
+            fields=[],
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    class _FakeAlleleAPI:
+        def autocomplete_entities(self, entity_type, query, **kwargs):
+            return [
+                SimpleNamespace(
+                    locator="FB:FBal0001815",
+                    secondary_locator="AGRKB:101000000123456",
+                    label="crb<sup>4</sup>",
+                    identifier="FB:FBal0001815",
+                    taxon_curie="NCBITaxon:7227",
+                    synonyms=["crb4"],
+                    details={},
+                )
+            ]
+
+    class _FakeAlleleDB:
+        def get_entity_exact(self, identifier, **kwargs):
+            if kwargs.get("include_obsolete") and identifier == "FB:FBal0000000":
+                return SimpleNamespace(
+                    id=1,
+                    entity_type="allele",
+                    curie="AGRKB:101000000000000",
+                    primary_external_id="FB:FBal0000000",
+                    symbol="old-crb",
+                    format_text="old-crb",
+                    taxon_curie="NCBITaxon:7227",
+                    data_provider="FB",
+                    obsolete=True,
+                    internal=False,
+                )
+            return SimpleNamespace(
+                id=2,
+                entity_type="allele",
+                curie="AGRKB:101000000123456",
+                primary_external_id="FB:FBal0001815",
+                symbol="crb<sup>4</sup>",
+                format_text="crb<up>4</up>",
+                taxon_curie="NCBITaxon:7227",
+                data_provider="FB",
+                obsolete=False,
+                internal=False,
+            )
+
+    fake_client = SimpleNamespace(api=_FakeAlleleAPI(), db=_FakeAlleleDB())
+    adapters = CurationAdapterRegistry()
+    adapters.register_typeahead_provider("agr.alliance", "allele_validation", AllianceEntityTypeaheadProvider("allele", client_factory=lambda: fake_client))
+    monkeypatch.setattr(ta, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "allele-mirror-secret")
+
+    review = materialize_persisted_envelope_review_rows(
+        db_session,
+        "env-allele-mirror-1",
+        materializer=DomainPackMetadataReviewRowMaterializer(pack.metadata),
+    )
+    assoc_row = next(r for r in review.rows if r.object_id == "assoc-1")
+    assert assoc_row.metadata["typeahead_picker_paths"] == [""]
+
+    # Unsigned manual edit on BOTH mirrored AllelePaperEvidenceAssociation AND backing
+    # AlleleMention.allele MUST be rejected (no free-text bypass of mirrored picker!).
+    reg = DomainPackValidationRegistry.from_domain_pack(pack)
+    with pytest.raises(HTTPException) as err:
+        cv.reject_manual_picker_edit(
+            reg, "AllelePaperEvidenceAssociation", "allele_identifier", envelope=envelope, obj=assoc_obj
+        )
+    assert err.value.status_code == 422
+    with pytest.raises(HTTPException) as mention_err:
+        cv.reject_manual_picker_edit(
+            reg, "AlleleMention", "allele.primary_external_id", envelope=envelope, obj=mention_obj
+        )
+    assert mention_err.value.status_code == 422
+
+    # Initial check_current reads allele_identifier and flags obsolete current allele.
+    init_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-allele-mirror-1",
+            CurationTypeaheadRequest(
+                object_id="assoc-1",
+                field_path="allele_identifier",
+                query="",
+                include_current_status=True,
+            ),
+        )
+    )
+    assert init_resp.current_status == "obsolete"
+    assert "FB:FBal0000000" in (init_resp.current_warning or "")
+
+    # Search, resolve, and save through _mirror_pass_through updates BOTH AlleleMention and AllelePaperEvidenceAssociation.
+    search_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-allele-mirror-1",
+            CurationTypeaheadRequest(object_id="assoc-1", field_path="allele_identifier", query="crb4"),
+        )
+    )
+    token = search_resp.options[0].candidate_key
+    pre_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-allele-mirror-1",
+            object_id="assoc-1",
+            field_path="allele_identifier",
+            expected_revision=1,
+            candidate_key=token,
+        )
+    )
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        CurationEnvelopeFieldPatchRequest(
+            session_id=str(session.id),
+            envelope_id="env-allele-mirror-1",
+            object_id="assoc-1",
+            expected_revision=1,
+            operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            field_path="allele_identifier",
+            candidate_key=token,
+        ),
+        {"sub": "curator-1", "email": "curator@example.org"},
+        pre_resolved_picker=pre_resolved,
+    )
+    stored = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-allele-mirror-1").envelope_json)
+    stored_mention = next(o for o in stored.extracted_objects if o.object_id == "mention-1")
+    stored_assoc = next(o for o in stored.extracted_objects if o.object_id == "assoc-1")
+    assert stored_mention.payload["allele"]["primary_external_id"] == "FB:FBal0001815"
+    assert stored_mention.payload["allele"]["allele_symbol"] == "crb<sup>4</sup>"
+    assert stored_assoc.payload["allele_identifier"] == "FB:FBal0001815"
+    assert stored_assoc.payload["allele_label"] == "crb<sup>4</sup>"
+    assert stored_assoc.payload["allele_taxon"] == "NCBITaxon:7227"
+    assert ta.require_typeahead_picker(reg, stored, stored_assoc, "allele_identifier").verified(stored_assoc.payload) is True
+    # Mirrored selection MUST settle both allele identity findings AND the owning mention.text finding!
+    assert stored.validation_findings
+    assert all(f.status is ValidationFindingStatus.RESOLVED for f in stored.validation_findings)
+
+    # Editable non-identity leaves on GeneExpressionAnnotation.single_reference (pmid, doi) MUST stay allowed.
+    expr_reg, expr_env, expr_obj = _context(
+        "gene_expression",
+        "GeneExpressionAnnotation",
+        {"single_reference": {"reference_id": 1, "curie": "AGRKB:1", "title": "Paper", "pmid": "PMID:1", "doi": "DOI:1"}},
+    )
+    cv.reject_manual_picker_edit(expr_reg, "GeneExpressionAnnotation", "single_reference.pmid", envelope=expr_env, obj=expr_obj)
+    cv.reject_manual_picker_edit(expr_reg, "GeneExpressionAnnotation", "single_reference.doi", envelope=expr_env, obj=expr_obj)
+
+
+def test_disease_subject_switch_flags_dependent_relation_scope_and_settles_unrouted_blocker():
+    from src.lib.curation_workspace.session_submission_service import _finding_blocks_readiness
+    from src.schemas.domain_envelope import (
+        FieldRef,
+        ValidationFinding,
+        ValidationFindingSeverity,
+        ValidationFindingStatus,
+    )
+
+    registry, envelope, obj = _context(
+        "disease",
+        "DiseaseAnnotation",
+        {
+            "data_provider": {"abbreviation": "MGI", "mention": "MGI"},
+            "disease_annotation_subject": {
+                "subject_type": "unknown",
+                "subject_identifier": None,
+                "subject_label": None,
+                "mention": "Snca",
+            },
+            "disease_relation": {
+                "id": "REL:model",
+                "name": "is_model_of",
+                "resolution_state": "resolved",
+                "lookup_outcome": "matched",
+            },
+        },
+    )
+    envelope = envelope.model_copy(
+        update={
+            "validation_findings": [
+                ValidationFinding(
+                    finding_id="f-dis-unrouted",
+                    field_ref=FieldRef(
+                        object_ref=obj.to_object_ref(),
+                        field_path="disease_annotation_subject.subject_type",
+                    ),
+                    severity=ValidationFindingSeverity.BLOCKER,
+                    status=ValidationFindingStatus.OPEN,
+                    code="selector_unrouted",
+                    message="Subject type 'unknown' is unrouted.",
+                    details={"validation_metadata": {"validator_binding_id": "disease_subject_materialization"}},
+                )
+            ]
+        }
+    )
+
+    # Selecting a Gene subject settles selector_unrouted AND preserves 'is_model_of' while
+    # opening a domain_envelope.dependent_scope_changed BLOCKER on disease_relation that
+    # ACTUALLY blocks submission readiness (_finding_blocks_readiness == True)!
+    res = apply_curator_field_patch(
+        envelope,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=envelope.envelope_id,
+            expected_revision=1,
+            object_id=obj.object_id,
+            field_path="disease_annotation_subject.subject_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_identifier": None, "subject_label": None},
+            value={"subject_identifier": "MGI:1277151", "subject_label": "Snca"},
+            verified_candidate_key="verified-gene-key",
+            verified_binding_id="disease_subject_materialization",
+            companion_updates={"disease_annotation_subject.subject_type": "gene"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert res.accepted, res.errors
+    unrouted = next(f for f in res.envelope.validation_findings if f.finding_id == "f-dis-unrouted")
+    assert unrouted.status is ValidationFindingStatus.RESOLVED
+    assert res.envelope.extracted_objects[0].payload["disease_relation"]["name"] == "is_model_of"
+    dep = [f for f in res.envelope.validation_findings if f.code == "domain_envelope.dependent_scope_changed"]
+    assert len(dep) == 1
+    assert dep[0].status is ValidationFindingStatus.OPEN
+    assert dep[0].severity is ValidationFindingSeverity.BLOCKER
+    assert _finding_blocks_readiness(dep[0]) is True
+    assert dep[0].field_ref is not None
+    assert dep[0].field_ref.field_path == "disease_relation"
+
+    # Multi-hop switch allele -> gene -> agm -> allele MUST keep a single active finding
+    # and resolve cleanly when returning to the original 'allele' scope!
+    _, allele_env, allele_obj = _context(
+        "disease",
+        "DiseaseAnnotation",
+        {
+            "data_provider": {"abbreviation": "MGI", "mention": "MGI"},
+            "disease_annotation_subject": {
+                "subject_type": "allele",
+                "subject_identifier": "MGI:1",
+                "subject_label": "Snca<tm1>",
+                "mention": "Snca",
+            },
+            "disease_relation": {
+                "id": "REL:imp",
+                "name": "is_implicated_in",
+                "vocabulary": "Disease Relation",
+                "resolution_state": "resolved",
+                "lookup_outcome": "matched",
+            },
+        },
+    )
+    hop1 = apply_curator_field_patch(
+        allele_env,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=allele_env.envelope_id,
+            expected_revision=1,
+            object_id=allele_obj.object_id,
+            field_path="disease_annotation_subject.subject_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_identifier": "MGI:1", "subject_label": "Snca<tm1>"},
+            value={"subject_identifier": "MGI:2", "subject_label": "Snca"},
+            verified_candidate_key="k1",
+            verified_binding_id="disease_subject_materialization",
+            companion_updates={"disease_annotation_subject.subject_type": "gene"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert hop1.accepted
+    hop2 = apply_curator_field_patch(
+        hop1.envelope,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=allele_env.envelope_id,
+            expected_revision=2,
+            object_id=allele_obj.object_id,
+            field_path="disease_annotation_subject.subject_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_identifier": "MGI:2", "subject_label": "Snca"},
+            value={"subject_identifier": "MGI:3", "subject_label": "Snca-AGM"},
+            verified_candidate_key="k2",
+            verified_binding_id="disease_subject_materialization",
+            companion_updates={"disease_annotation_subject.subject_type": "agm"},
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert hop2.accepted
+    open_after_hop2 = [
+        f
+        for f in hop2.envelope.validation_findings
+        if f.code == "domain_envelope.dependent_scope_changed" and f.status is ValidationFindingStatus.OPEN
+    ]
+    assert len(open_after_hop2) == 1
+    hop3 = apply_curator_field_patch(
+        hop2.envelope,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=allele_env.envelope_id,
+            expected_revision=3,
+            object_id=allele_obj.object_id,
+            field_path="disease_annotation_subject.subject_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_identifier": "MGI:3", "subject_label": "Snca-AGM"},
+            value={"subject_identifier": "MGI:1", "subject_label": "Snca<tm1>"},
+            verified_candidate_key="k3",
+            verified_binding_id="disease_subject_materialization",
+            companion_updates={"disease_annotation_subject.subject_type": "allele"},
+        ),
+        current_revision=3,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert hop3.accepted
+    assert all(
+        f.status is ValidationFindingStatus.RESOLVED
+        for f in hop3.envelope.validation_findings
+        if f.code == "domain_envelope.dependent_scope_changed"
+    )
+
+    # Derived dependent-scope findings MUST be stripped by projection.derived_finding on rebuild,
+    # and once disease_relation is replaced by a verified override for the new scope, repeated
+    # flag_dependent_scope_changes calls MUST NOT emit or accumulate duplicate findings.
+    from src.lib.domain_envelopes.patches import flag_dependent_scope_changes
+    from src.lib.validation_history.projection import derived_finding
+
+    assert derived_finding(dep[0]) is True
+    assert dep[0].finding_id == f"dependent-scope:{obj.object_id}:disease_relation_cv_lookup:disease_relation"
+
+    gene_env = hop1.envelope
+    gene_obj = gene_env.extracted_objects[0]
+    rel_picker = next(p for p in cv.picker_targets(registry, gene_env, gene_obj) if p.value_path == "disease_relation")
+    from src.lib.domain_packs.input_selectors import binding_literal_inputs
+    rel_scope = binding_literal_inputs(rel_picker.match)
+    assert rel_scope is not None
+    rel_identity = {"name": "is_implicated_in", "id": "REL:imp", "vocabulary": "Disease Relation"}
+    rel_key = rel_picker.candidate_key(rel_scope, rel_identity)
+    replaced = apply_curator_field_patch(
+        gene_env,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=gene_env.envelope_id,
+            expected_revision=2,
+            object_id=gene_obj.object_id,
+            field_path="disease_relation.name",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"name": "is_implicated_in", "id": "REL:imp", "vocabulary": "Disease Relation"},
+            value=rel_identity,
+            verified_candidate_key=rel_key,
+            verified_binding_id=rel_picker.match.binding.binding_id,
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert replaced.accepted, replaced.errors
+    stripped_env = replaced.envelope.model_copy(
+        update={
+            "validation_findings": [
+                f for f in replaced.envelope.validation_findings if not derived_finding(f)
+            ]
+        }
+    )
+    for _ in range(3):
+        stripped_env = flag_dependent_scope_changes(
+            stripped_env,
+            stripped_env.extracted_objects[0],
+            prior_payload=allele_obj.payload,
+            registry=registry,
+            changed_paths={"disease_annotation_subject.subject_type"},
+        )
+    assert not any(
+        f.code == "domain_envelope.dependent_scope_changed"
+        for f in stripped_env.validation_findings
+    )
+
+    # Historical restoration (`restore_selected`) switching Allele -> Gene MUST retain the
+    # dependent-scope blocker across `apply_overlays()` replay so submission remains blocked.
+    from unittest.mock import patch as mock_patch
+    from src.lib.validation_history import curator_authority
+
+    vh_allele_obj = allele_obj.model_copy(
+        update={
+            "payload": {
+                **allele_obj.payload,
+                "disease_relation": {
+                    "id": "REL:model",
+                    "name": "is_model_of",
+                    "vocabulary": "Disease Relation",
+                    "resolution_state": "resolved",
+                    "lookup_outcome": "matched",
+                },
+            },
+            "metadata": {"validation_history": {"target_id": "t-dis-1", "fields": {}}},
+        }
+    )
+    vh_allele_env = allele_env.model_copy(update={"extracted_objects": [vh_allele_obj]})
+    restored_res = apply_curator_field_patch(
+        vh_allele_env,
+        registry.domain_pack,
+        EnvelopeFieldPatch(
+            envelope_id=vh_allele_env.envelope_id,
+            expected_revision=1,
+            object_id=vh_allele_obj.object_id,
+            field_path="disease_annotation_subject.subject_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_identifier": "MGI:1", "subject_label": "Snca<tm1>"},
+            value={"subject_identifier": "MGI:2", "subject_label": "Snca"},
+            selected_value_action="restore_selected",
+            selection_reference={"artifact_id": "art-1", "publication_id": "pub-1"},
+            companion_updates={"disease_annotation_subject.subject_type": "gene"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert restored_res.accepted, restored_res.errors
+    restore_body = restored_res.envelope.history[-1].details["curator_value"]
+    assert restore_body["action"] == "restore_selected"
+    with (
+        mock_patch.object(curator_authority, "active_overlays", return_value=[(1, restore_body)]),
+        mock_patch.object(curator_authority.store, "_require_active_target", return_value=None),
+    ):
+        replayed = curator_authority.apply_overlays(
+            None, "art-1", vh_allele_env, {}, registry=registry
+        )
+    replayed_dep = [
+        f
+        for f in replayed.validation_findings
+        if f.code == "domain_envelope.dependent_scope_changed" and f.status is ValidationFindingStatus.OPEN
+    ]
+    assert len(replayed_dep) == 1
+    assert _finding_blocks_readiness(replayed_dep[0]) is True
+
+
+def test_entity_and_reference_providers_fail_closed_on_missing_canonical_fields_and_respect_verify_limit(
+    monkeypatch,
+):
+    from agr_ai_curation_alliance.typeahead import (
+        AllianceEntityTypeaheadProvider,
+        AllianceReferenceTypeaheadProvider,
+    )
+
+    # 1) Entity provider MUST NOT substitute canonical_id when symbol and format_text are both missing.
+    fake_entity_db = SimpleNamespace(
+        get_entity_exact=lambda identifier, **kw: SimpleNamespace(
+            id=1,
+            entity_type="gene",
+            curie="AGRKB:101000000000001",
+            primary_external_id="MGI:1",
+            symbol=None,
+            format_text=None,
+            taxon_curie="NCBITaxon:10090",
+            data_provider="MGI",
+            obsolete=False,
+            internal=False,
+        )
+    )
+    entity_provider = AllianceEntityTypeaheadProvider(
+        "gene", client_factory=lambda: SimpleNamespace(api=MagicMock(), db=fake_entity_db)
+    )
+    gene_scope = entity_provider.scope(
+        TypeaheadContext("agr.alliance.disease", "disease_subject_materialization", "DiseaseAnnotation", "disease_annotation_subject", {}, {})
+    )
+    resolved_entity = entity_provider.resolve(gene_scope, "MGI:1")
+    assert resolved_entity is not None
+    assert resolved_entity["symbol"] is None
+    assert resolved_entity["label"] is None
+
+    # 2) Reference provider MUST NOT substitute short_citation for missing title, MUST pass
+    # include_internal=False in check_current, and MUST respect WORKSPACE_TYPEAHEAD_VERIFY_MAX_RESULTS.
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_VERIFY_MAX_RESULTS", "5")
+    seen_ref_limits: list[int] = []
+    seen_check_kwargs: list[dict] = []
+
+    class _RefAPI:
+        def autocomplete_references(self, query, *, limit=15):
+            seen_ref_limits.append(limit)
+            return [
+                SimpleNamespace(
+                    locator="AGRKB:101000000999888",
+                    secondary_locator=None,
+                    label="Smith et al., 2024",
+                    identifier="AGRKB:101000000999888",
+                    details={"title": None, "short_citation": "Smith et al., 2024", "cross_references": []},
+                )
+            ]
+
+    class _RefDB:
+        def get_reference_exact(self, curie, **kwargs):
+            seen_check_kwargs.append(kwargs)
+            return SimpleNamespace(
+                reference_id=123,
+                curie=curie,
+                short_citation="Smith et al., 2024",
+                obsolete=False,
+            )
+
+    ref_provider = AllianceReferenceTypeaheadProvider(
+        client_factory=lambda: SimpleNamespace(api=_RefAPI(), db=_RefDB())
+    )
+    ref_scope = ref_provider.scope(
+        TypeaheadContext("agr.alliance.gene_expression", "source_reference_validation", "GeneExpressionAnnotation", "single_reference", {}, {})
+    )
+    resolved_ref = ref_provider.resolve(ref_scope, "AGRKB:101000000999888")
+    assert seen_ref_limits == [5]
+    assert resolved_ref is not None
+    assert resolved_ref["title"] is None
+    assert resolved_ref["short_citation"] == "Smith et al., 2024"
+
+    ref_provider.check_current(ref_scope, {"curie": "AGRKB:101000000999888"})
+    assert seen_check_kwargs[-1]["include_internal"] is False
+    assert seen_check_kwargs[-1]["include_obsolete"] is True

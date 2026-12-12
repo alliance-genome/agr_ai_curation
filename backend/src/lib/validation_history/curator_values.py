@@ -12,7 +12,20 @@ def _value(payload, path):
     return value
 
 
-def resolve_curator_identity(scope, *, envelope, object_id, value_path, identity_keys, action, reference, include_state=False, authenticated_groups=()):
+def resolve_curator_identity(
+    scope,
+    *,
+    envelope,
+    object_id,
+    value_path,
+    identity_keys,
+    action,
+    reference,
+    include_state=False,
+    authenticated_groups=(),
+    companion_paths=(),
+    companion_updates_out=None,
+):
     def result(value):
         if not include_state:
             return {key: deepcopy(value.get(key)) for key in identity_keys}
@@ -29,7 +42,16 @@ def resolve_curator_identity(scope, *, envelope, object_id, value_path, identity
     elif action == "withdraw_override":
         if reference is not None:
             raise store.HistoryConflict("Withdrawal cannot choose an arbitrary historical value")
-        underlying = projection.read_underlying_curator_value(scope, envelope, object_id=object_id, value_path=value_path, identity_keys=identity_keys, authenticated_groups=authenticated_groups)
+        underlying = projection.read_underlying_curator_value(
+            scope,
+            envelope,
+            object_id=object_id,
+            value_path=value_path,
+            identity_keys=identity_keys,
+            authenticated_groups=authenticated_groups,
+            companion_paths=companion_paths,
+            companion_updates_out=companion_updates_out,
+        )
         if underlying is not None:
             return result(underlying)
         reference = projection.latest_publication_reference(scope, artifact_id)
@@ -53,6 +75,16 @@ def resolve_curator_identity(scope, *, envelope, object_id, value_path, identity
         raise store.HistoryConflict("Historical selected identity is unavailable") from exc
     if not isinstance(value, dict) or any(key not in value for key in identity_keys):
         raise store.HistoryConflict("Selected identity does not match the declared field contract")
+    if companion_updates_out is not None and companion_paths:
+        from src.lib.domain_envelopes.patches import ABSENT_COMPANION
+
+        for cpath in companion_paths:
+            try:
+                companion_updates_out[cpath] = deepcopy(_value(obj.payload, cpath))
+            except KeyError:
+                companion_updates_out[cpath] = ABSENT_COMPANION
+            except (IndexError, TypeError):
+                continue
     if action == "withdraw_override" and value.get("curator_override") is not None:
         return result({})
     return result(value)
