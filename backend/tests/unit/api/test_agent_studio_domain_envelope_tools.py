@@ -46,6 +46,10 @@ def test_get_all_opus_tools_includes_domain_envelope_inspection_tools():
     assert tools_by_name["get_domain_envelope_review_rows"]["input_schema"][
         "properties"
     ]["section"]["enum"] == ["rows"]
+    row_description = tools_by_name["get_domain_envelope_review_rows"]["description"]
+    assert "cv_picker_paths" in row_description
+    assert "typeahead_picker_paths" in row_description
+    assert "without live search or edits" in row_description
     assert tools_by_name["get_export_submission_readiness"]["input_schema"][
         "properties"
     ]["section"]["enum"] == ["candidates", "blockers"]

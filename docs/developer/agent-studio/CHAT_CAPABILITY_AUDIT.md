@@ -182,3 +182,11 @@ or notification bodies.
 ## Release 0.14.1 updates
 
 - **Validation prefetch provenance (`prefetched_lookups`):** TraceReview's compact-validator analysis (`get_trace_view(view_name="tool_calls", section="tool_calls")`) now indexes invocation-scoped top-level `prefetched_lookups` from validator `GENERATION` model-call inputs and tags matched reference sources in `compact_validation[].references[].sources[]` with `source_kind: "prefetch"` and (when available) `source_observation_id`; updated Studio guide topics `validator_inputs` and `domain_envelopes` so AI Chat explains 1-turn pre-seeded validator runs (`VALIDATION_PREFETCH_ENABLED`) without misdiagnosing zero live lookup tool calls as skipped database checks.
+
+## Release 0.15.0 updates
+
+See the [Studio readiness ledger](../release-evidence/v0.15.0/studio-readiness.md) for the surveyed revision and outstanding deployment checks.
+
+- **Review & Curate.** `get_domain_envelope_review_rows` exposes display pairs, static options and eligible vocabulary or typeahead paths for a saved revision. Studio can explain a picker, but the curator searches and saves in the workspace. Use history for prior decisions and readiness for outstanding blockers.
+- **Curation Handoff.** Studio can propose layouts for supported built-in domain steps and custom profiles. Inspect `curation_handoff_layout` and the handoff's `source_fields` before proposing `update_step.curation_layout`. The workspace's interactive filters do not change a saved layout.
+- **Guided files.** `get_tool_details` describes `requested_identifier_refs` on the formatter's `finalize_and_save`. The formatter checks the saved identifiers in rendered output. The separate flow evidence download carries file and fragment provenance.

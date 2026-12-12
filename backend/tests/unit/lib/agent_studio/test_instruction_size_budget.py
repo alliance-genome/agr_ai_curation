@@ -40,6 +40,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -244,6 +245,21 @@ def _read_topic(template: str, topic_id: str) -> str:
     return result["content"]
 
 
+@pytest.mark.parametrize("package", ["core", "alliance"])
+def test_every_listed_guide_topic_returns_its_complete_rendered_text(package):
+    template = (REPO_ROOT / f"packages/{package}/config/agent_studio_system_prompt.md").read_text()
+    listing = studio_guide.read_studio_guide(
+        template=template, render_diagnostic_tools=lambda: DIAGNOSTIC_TOOLS_TEXT,
+    )
+    topics = studio_guide.studio_guide_topics(template)
+    assert [item["topic"] for item in listing["topics"]] == [topic.topic_id for topic in topics]
+    for item, topic in zip(listing["topics"], topics, strict=True):
+        assert item["detail_call"] == {"tool": "read_studio_guide", "arguments": {"topic": topic.topic_id}}
+        expected = topic.content.replace("{{PACKAGE_DIAGNOSTIC_TOOLS}}", DIAGNOSTIC_TOOLS_TEXT)
+        assert item["total_chars"] == len(expected)
+        assert _read_topic(template, topic.topic_id) == expected
+
+
 def test_guide_reads_are_bounded_and_hash_pinned(monkeypatch):
     template = _alliance_template()
     text = _read_topic(template, "trace_investigation")
@@ -304,9 +320,11 @@ def test_supervisor_base_prompt_and_runtime_note_stay_deduplicated():
     assert content.count('"Uploaded Document"') == 1
     assert "Use `inspect_results(target=\"latest\")`" not in content
 
+    specialist = Mock()
+    specialist.name = "ask_pdf_extraction_specialist"
     note = _build_runtime_tool_availability_note(
         tool_specs=[],
-        available_specialist_tools=[SimpleNamespace(name="ask_pdf_extraction_specialist")],
+        available_specialist_tools=[specialist],
         document_loaded=True,
     )
     assert "CURATION PREP HANDOFF" not in note

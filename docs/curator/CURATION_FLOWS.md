@@ -93,6 +93,8 @@ For CSV, TSV, and JSON, choose how to build the file:
 - **Use selected fields** fixes the columns across runs. Open **Choose output fields**, select details from the connected agents, rename or reorder the columns, then choose **Use these fields**. Apply the output-step changes and save the flow.
 - **Let AI arrange the output** uses your **Output instructions** to choose a layout from the available results. This is useful for exploratory work; columns can vary between runs.
 
+When asking AI to arrange a file, name the identifiers you want to keep. For example, ask for both the entity ID and its evidence ID if you need both. The formatter checks that requested IDs keep their saved values. An empty ID stays empty. If the source has no field for a required ID, review the extractor's available fields.
+
 **Export structured data directly — faster** skips the extra AI call and copies your selected fields into the file. Turn it on only when you want the values unchanged. Agent prompts, group prompts and output instructions do not run in this mode; your instruction text is kept and becomes available again when you turn direct export off. Renaming and reordering columns are supported; combining or rewriting values is not.
 
 The field picker works with saved custom structures and packaged field declarations. It shows each connected source separately. For a stock extractor, you might select **Stock name**, then the **Supplier name** and **Catalog number** parts of Source. Select the whole Source answer instead if you want to keep its parts together.
@@ -108,6 +110,14 @@ For Chat Output, use **Output instructions** to describe the summary or table. F
 A formatter arranges collected information. If you need a new biological field, add it to a suitable custom extractor first; putting its name in the CSV instructions is not enough.
 
 For an allele mention summary, use **Let AI arrange the output** and ask for one row per allele mention, including unresolved mentions. The formatter can select the original mention, saved validated ID/symbol, lookup status, and supporting evidence from the same extraction. Lookup resolution does not mean curator acceptance or writeback, and it is not a numeric confidence score. Paper-stated identifiers remain separate from validated identifiers. Declared unresolved identities show **UNRESOLVED** in readable output; a genuinely absent answer is different. Include paper wording and the validator's explanation in separate columns when useful. Separate extractions are not merged by matching names. **Use selected fields** also exposes these summary columns but retains all source objects, including evidence and association rows; it does not filter to mentions. Existing saved allele field layouts must be reviewed and saved again when their source schema fingerprint changes.
+
+#### Curation window layout
+
+Open **Curation Handoff → Choose fields and rows** to set the columns, order and **Hide rows when** rules for future review sessions. You can configure one handoff per flow. Choose earlier built-in domain extractors or extractors with a saved custom structure. Free-form extraction without a structure keeps its full view.
+
+Hide rules match exact values, ignoring capitalization and surrounding spaces. List each spelling you want to hide. Choose **Use this layout**, apply the step changes and save the flow. Existing sessions and file layouts keep their settings.
+
+Open **Hidden records** in the Curation window footer to inspect hidden rows. They remain pending. For built-in steps included in the layout, clean supporting references appear there automatically and still supply links on submission. References with blocking issues stay visible. A hidden column can also reappear when a visible record needs attention.
 
 #### Output variable and agent information
 
@@ -160,6 +170,8 @@ Test on one representative paper before using [batch processing](BATCH_PROCESSIN
 | JSON | Preserve structured or grouped information |
 
 Download files from their cards in the chat. Keep copies of results you need for later work.
+
+The separate flow evidence download includes `file_id`, `file_name`, `source_span_ids` and `source_fragments` in CSV and TSV. Use them to trace a quote to the main paper or a supplement. Cells containing lists or objects use JSON.
 
 An extraction that explicitly finalizes with zero objects is saved as a **no-results outcome**, not a missing-output failure. Chat retains the explanation, and successful results from other steps remain available. A completed formatter whose selected sources are all empty may return a no-results message instead of a file. This does not accept any annotation, perform writeback, or prove that the paper contains no relevant findings; missing, invalid, or unfinished extraction output still fails.
 

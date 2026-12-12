@@ -14,6 +14,31 @@ ROOT = Path(__file__).resolve().parents[5]
 
 
 @pytest.mark.parametrize("query,topic,requirements", [
+    ("pickers", "review_history", [
+        "get_domain_envelope_review_rows", "primary_label", "identifier_text",
+        "cv_picker_paths", "typeahead_picker_paths", "cannot save the choice",
+    ]),
+    ("shared_evidence", "review_history", ["replace_existing=false", "Nothing changed"]),
+    ("status check", "review_history", ["same round", "Retry this request", "review request ID"]),
+    ("live ontology search", "domain_workflows", [
+        "subject type", "synonym or ID", "provider and taxon", "unavailable service",
+    ]),
+    ("Reference CURIE", "domain_workflows", [
+        "Has data", "No data (negated)", "Re-check", "confirm again", "without silent replay",
+    ]),
+    ("manual uploads", "paper_files_and_supplements", [
+        "eligible upload group", "machine reader cannot authorize writes", "Local-only uploads",
+    ]),
+    ("requested_identifier_refs", "output_values_and_columns", [
+        "finalize_and_save", "[] for none", "Fixed layouts may omit", "rendered cells",
+    ]),
+    ("flow evidence download", "output_values_and_columns", [
+        "file_id", "file_name", "source_span_ids", "source_fragments", "JSON inside cells",
+    ]),
+    ("supporting reference rows", "flow_design", [
+        "curation_layout_supported", "object.pack.<type>.<path>", "curation_locked",
+        "Blocking supporting rows stay visible", "reference links on submit",
+    ]),
     ("split", "output_values_and_columns", ["header_template", "{n}", "NOT JSON", "never extra rows", "not permission to discard"]),
     ("UNRESOLVED", "output_values_and_columns", ["paper wording is a separate", "An open finding never changes a cell", "declared label path"]),
     ("inspect_results", "bounded_results_and_contracts", ["NOT a callable Studio tool", "get_domain_envelope_state", "next_request/next_call", "not a free run"]),

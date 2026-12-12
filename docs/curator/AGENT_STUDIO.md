@@ -187,4 +187,6 @@ Studio AI Chat helps configure and explain agents and flows. The main chat is wh
 
 In a CSV, TSV, or JSON flow step, **Use selected fields** lets you choose columns from connected agents without writing formatting instructions. AI Chat can inspect those fields and propose the same layout for you. Review and apply the proposal, then save the flow. See [output steps](CURATION_FLOWS.md#output-steps) for grouped answers, missing values, and multiple sources.
 
+To change what appears in Review & Curate, open **Curation Handoff** and choose **Need help with your layout? Chat with AI**. Tell Chat which columns to keep, their order and the exact values to hide. Review the [Curation window layout](CURATION_FLOWS.md#curation-window-layout) before saving. For a question about an existing row, Chat can explain the saved label, identifier and available [picker controls](validation-history.md#finding-and-editing-values). Make the selection yourself in Review & Curate.
+
 For a custom CSV, TSV or JSON exporter, **Use direct export for new flow steps** saves a default with that agent revision. New steps start in direct mode; choose their source fields in the flow. Existing flow steps keep their settings. Direct export skips the exporter’s AI call and does not run its prompts. Turn direct mode off on a step when its output needs AI instructions.

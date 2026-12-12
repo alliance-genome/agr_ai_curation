@@ -14,6 +14,18 @@ If a status check temporarily fails, the workspace keeps checking the same round
 
 Accepting or rejecting a saved validator answer records your reason and updates the selected value through the shared history. Rejecting a replacement preserves an earlier accepted selection. These scientific decisions are separate from accepting or rejecting an annotation row for submission. Finishing one record's review does not claim that every record is ready to submit.
 
+## Finding and editing values
+
+Use the column heading to sort and the filter icon to search by name, ID or paper wording. Clear column filters if a record seems to be missing. These controls only change your view. A flow can also move rows into [Hidden records](CURATION_FLOWS.md#curation-window-layout).
+
+Where a name and ID appear together, check both before saving. Depending on the field, you may see fixed choices, a controlled vocabulary list or live ontology search. For example, the disease relations offered depend on the subject type. If **Item to edit** appears, select the item first.
+
+For live search, check the scope above the results and enter at least the displayed minimum number of characters from a name, synonym or ID. If the service is unavailable, choose **Retry**. If the scope is unsupported, check the row's provider and taxon. A failed search tells you nothing about whether the term exists.
+
+Select a result and choose **Save** or **Save and confirm** as shown. If the record changed, wait for the latest row and select again. The server checks the selected vocabulary or ontology value when saving. Other findings may still need review.
+
+If another field uses the same evidence, replacing it for just one field is refused. The original evidence stays in place. Add separate evidence for the field instead.
+
 ## Retired extraction records
 
 A targeted re-check can recommend that a record does not belong in the results.

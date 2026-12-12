@@ -1293,7 +1293,9 @@ GET_DOMAIN_ENVELOPE_REVIEW_ROWS_TOOL = {
     "name": "get_domain_envelope_review_rows",
     "description": (
         "Summarize review rows from a persisted domain envelope revision, then retrieve "
-        "bounded revision-pinned row pages. Follow next_request until complete."
+        "bounded revision-pinned row pages. Inspect display labels, identifiers, fixed options "
+        "and picker paths (cv_picker_paths, typeahead_picker_paths) where present. "
+        "Read-only, without live search or edits. Follow next_request until complete."
     ),
     "input_schema": {
         "type": "object",
