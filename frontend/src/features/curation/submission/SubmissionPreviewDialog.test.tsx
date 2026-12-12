@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '@mui/material/styles'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -213,10 +213,10 @@ function buildResponse({
   }
 }
 
-function topicConfirmation(verdict: string, note?: string): SubmissionConfirmationSummary {
+function topicConfirmation(verdict: string, note?: string, reference = 'AGRKB:101000000055784'): SubmissionConfirmationSummary {
   return {
     groups: [
-      { fields: [{ label: 'Reference CURIE', value: 'AGRKB:101000000055784' }] },
+      { fields: [{ label: 'Reference CURIE', value: reference }] },
       {
         fields: [
           { label: 'Topic', value: 'ATP:0000005' },
@@ -232,7 +232,7 @@ function topicConfirmation(verdict: string, note?: string): SubmissionConfirmati
 function renderDialog(
   props: Partial<ComponentProps<typeof SubmissionPreviewDialog>> = {},
 ) {
-  return render(
+  const dialog = (overrides: Partial<ComponentProps<typeof SubmissionPreviewDialog>>) => (
     <ThemeProvider theme={theme}>
       <SubmissionPreviewDialog
         candidates={buildCandidates()}
@@ -240,9 +240,12 @@ function renderDialog(
         open
         session={buildSession()}
         {...props}
+        {...overrides}
       />
-    </ThemeProvider>,
+    </ThemeProvider>
   )
+  const { rerender } = render(dialog({}))
+  return (overrides: Partial<ComponentProps<typeof SubmissionPreviewDialog>>) => rerender(dialog(overrides))
 }
 
 beforeEach(() => {
@@ -951,20 +954,28 @@ describe('SubmissionPreviewDialog', () => {
       response_message: 'Topic entity tag 991122 is already up to date (unchanged).',
       submission_state: { outcome: 'unchanged', topic_entity_tag_id: 991122 },
     }
-    const onSubmit = vi.fn().mockResolvedValue(pendingRecord)
+    let resolveSubmit!: (record: CurationSubmissionRecord) => void
+    const onSubmit = vi.fn(() => new Promise<CurationSubmissionRecord>((resolve) => {
+      resolveSubmit = resolve
+    }))
     const onRetry = vi.fn().mockResolvedValue(reconciledRecord)
     serviceMocks.fetchSubmissionPreview.mockResolvedValue(readyPreview)
 
-    renderDialog({
+    const rerenderDialog = renderDialog({
       initialMode: 'direct_submit',
       onSubmit,
       onRetry,
     })
 
     await user.click(await screen.findByRole('button', { name: 'Submit' }))
+    rerenderDialog({ referenceChangeCount: 1 })
+    await act(async () => resolveSubmit(pendingRecord))
 
     const pendingAlert = await screen.findByTestId('direct-submit-pending-alert')
     expect(pendingAlert).toHaveTextContent('Timed out waiting for confirmation')
+    expect(screen.queryByRole('button', { name: 'Re-check' })).not.toBeInTheDocument()
+    expect(onRetry).not.toHaveBeenCalled()
+    expect(onSubmit).toHaveBeenCalledTimes(1)
 
     const retryBtn = screen.getByRole('button', { name: 'Retry submission' })
     await user.click(retryBtn)
@@ -973,6 +984,71 @@ describe('SubmissionPreviewDialog', () => {
     const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
     expect(receiptAlert).toHaveTextContent('#991122')
     expect(receiptAlert).toHaveTextContent('Unchanged')
+  })
+
+  it('discards a relinked confirmation when an in-flight submit fails preflight', async () => {
+    const user = userEvent.setup()
+    const session = buildSession()
+    session.document.reference_curie = 'AGRKB:101000000055784'
+    const relinked = structuredClone(session)
+    relinked.document.reference_curie = 'AGRKB:101000000055785'
+    const preview = {
+      ...buildResponse({ mode: 'direct_submit', readyCandidateIds: ['candidate-ready', 'candidate-pending'] }),
+      confirmation_summary: topicConfirmation('Has data', 'Reviewed note', session.document.reference_curie),
+      preview_proof: 'proof-1',
+    }
+    const fresh = {
+      ...preview,
+      submission: { ...preview.submission, submission_id: 'submission-2' },
+      confirmation_summary: topicConfirmation('Has data', 'Reviewed note', relinked.document.reference_curie),
+      preview_proof: 'proof-2',
+    }
+    serviceMocks.fetchSubmissionPreview.mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
+    let rejectSubmit!: (error: Error) => void
+    const onSubmit = vi.fn().mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectSubmit = reject
+    }))
+    const rerenderDialog = renderDialog({ initialMode: 'direct_submit', session, onSubmit })
+    await screen.findByText(session.document.reference_curie)
+    await user.click(screen.getByRole('button', { name: 'Submit' }))
+    rerenderDialog({ session: relinked, referenceChangeCount: 1 })
+    await act(async () => rejectSubmit(Object.assign(new Error('Preflight failed'), {
+      status: 400, validationErrors: ['Link an eligible reference.'],
+    })))
+    const alert = screen.getByTestId('submission-dialog-error-alert')
+    expect(alert).toHaveTextContent(/re-check/i)
+    expect(alert).toHaveTextContent('Link an eligible reference.')
+    expect(screen.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    await screen.findByText(relinked.document.reference_curie)
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(preview)
+    await user.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(onSubmit).toHaveBeenLastCalledWith(fresh)
+  })
+
+  it('clears confirmation and preserves recovery instructions for other 409 conflicts', async () => {
+    const user = userEvent.setup()
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue({
+      ...buildResponse({ mode: 'direct_submit', readyCandidateIds: ['candidate-ready', 'candidate-pending'] }),
+      confirmation_summary: topicConfirmation('Has data', 'Old note'),
+    })
+    const onSubmit = vi.fn().mockRejectedValue(Object.assign(new Error('Restore retired records before validation'), {
+      status: 409, code: null, validationErrors: ['The selected record was retired.'],
+    }))
+    renderDialog({ initialMode: 'direct_submit', onSubmit })
+    await screen.findByText('Old note')
+    await user.click(screen.getByRole('button', { name: 'Submit' }))
+    const alert = await screen.findByTestId('submission-dialog-error-alert')
+    expect(alert).toHaveTextContent('Restore retired records before validation')
+    expect(alert).toHaveTextContent('The selected record was retired.')
+    expect(alert).not.toHaveTextContent(/preview is no longer current/i)
+    expect(screen.queryByText('Old note')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Re-check' })).toBeEnabled()
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
   })
 
   it('discards a stale confirmation after a 409 and waits for an explicit re-check and submit', async () => {
@@ -989,7 +1065,9 @@ describe('SubmissionPreviewDialog', () => {
       preview_proof: 'proof-2',
     }
     serviceMocks.fetchSubmissionPreview.mockResolvedValueOnce(preview).mockResolvedValueOnce(fresh)
-    const onSubmit = vi.fn().mockRejectedValueOnce(Object.assign(new Error('Conflict'), { status: 409 }))
+    const onSubmit = vi.fn().mockRejectedValueOnce(Object.assign(new Error('Conflict'), {
+      status: 409, code: 'submission_preview_conflict',
+    }))
     renderDialog({ initialMode: 'direct_submit', onSubmit })
     await screen.findByText('Old note')
     const submit = screen.getByRole('button', { name: 'Submit' })

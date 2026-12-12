@@ -3372,7 +3372,9 @@ describe('CurationWorkspacePage', () => {
       expect(reopened.getByTestId('direct-submit-summary-card')).toHaveTextContent('AGRKB:101000000055785')
       expect(serviceMocks.executeCurationSubmission).not.toHaveBeenCalled()
 
-      serviceMocks.executeCurationSubmission.mockRejectedValueOnce(Object.assign(new Error('Conflict'), { status: 409 }))
+      serviceMocks.executeCurationSubmission.mockRejectedValueOnce(Object.assign(new Error('Conflict'), {
+        status: 409, code: 'submission_preview_conflict',
+      }))
       await user.click(reopened.getByRole('button', { name: 'Submit' }))
       expect(await reopened.findByTestId('submission-dialog-error-alert')).toHaveTextContent(/re-check/i)
       expect(reopened.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
