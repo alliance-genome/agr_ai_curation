@@ -31,6 +31,11 @@ from src.api.curation_workspace_access import (
 )
 from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
 from src.lib.curation_workspace.cv_lookup_service import get_cv_options
+from src.lib.curation_workspace.typeahead_service import (
+    is_typeahead_candidate_key,
+    resolve_typeahead_selection,
+    search_typeahead,
+)
 from src.lib.curation_workspace.session_serializers import CurationCandidateEnvelopeMissingError
 from src.lib.curation_workspace.bootstrap_service import (
     bootstrap_document_session,
@@ -135,6 +140,8 @@ from src.schemas.curation_workspace import (
     CurationEvidenceResolveRequest,
     CurationEvidenceResolveResponse,
     CurationCVOptionsResponse,
+    CurationTypeaheadRequest,
+    CurationTypeaheadResponse,
     CurationEnvelopeFieldPatchRequest,
     CurationEnvelopeFieldPatchResponse,
     CurationFlowRunListRequest,
@@ -1189,6 +1196,20 @@ def review_cv_options(
     return get_cv_options(db, session_id, envelope_id, object_id, field_path)
 
 
+@router.post(
+    "/sessions/{session_id}/envelopes/{envelope_id}/typeahead",
+    dependencies=[Depends(owned_session_in_path)],
+    response_model=CurationTypeaheadResponse,
+)
+async def review_typeahead_search(
+    session_id: UUID,
+    envelope_id: str,
+    request: CurationTypeaheadRequest,
+    db: Session = Depends(get_db),
+) -> CurationTypeaheadResponse:
+    return await search_typeahead(db, session_id, envelope_id, request)
+
+
 @router.patch(
     "/sessions/{session_id}/envelopes/{envelope_id}/field",
     dependencies=[Depends(owned_session_in_path)],
@@ -1207,6 +1228,18 @@ async def patch_review_envelope_field(
             status_code=400,
             detail="Path envelope_id does not match request body envelope_id",
         )
+    pre_resolved_picker = None
+    if is_typeahead_candidate_key(request.candidate_key):
+        assert request.candidate_key is not None
+        pre_resolved_picker = await resolve_typeahead_selection(
+            db,
+            session_id,
+            envelope_id,
+            object_id=request.object_id,
+            field_path=request.field_path,
+            expected_revision=request.expected_revision,
+            candidate_key=request.candidate_key,
+        )
     return await run_in_threadpool(
         _run_curation_mutation,
         db,
@@ -1215,6 +1248,7 @@ async def patch_review_envelope_field(
             session_id,
             request,
             user,
+            pre_resolved_picker=pre_resolved_picker,
         ),
     )
 

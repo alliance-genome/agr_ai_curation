@@ -5188,6 +5188,91 @@ def get_workspace_cv_query_timeout_seconds() -> int:
     return max(1, _get_env_int_with_fallback("WORKSPACE_CV_QUERY_TIMEOUT_SECONDS", 10))
 
 
+def is_workspace_typeahead_enabled() -> bool:
+    """Feature kill-switch for live curator workspace typeahead search."""
+    return _get_env_bool("WORKSPACE_TYPEAHEAD_ENABLED", True)
+
+
+def get_workspace_typeahead_min_query_chars() -> int:
+    """Minimum trimmed query length before dispatching live typeahead search."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MIN_QUERY_CHARS", 3))
+
+
+def get_workspace_typeahead_max_results() -> int:
+    """Maximum candidate hits returned per live typeahead search."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MAX_RESULTS", 15))
+
+
+def get_workspace_typeahead_search_concurrency() -> int:
+    """Maximum concurrent in-flight live typeahead searches per backend process."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8))
+
+
+def get_workspace_typeahead_verify_concurrency() -> int:
+    """Maximum concurrent save-time exact-ID verifications per backend process."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_VERIFY_CONCURRENCY", 4))
+
+
+def get_workspace_typeahead_acquire_timeout_ms() -> int:
+    """Maximum wait for a typeahead concurrency slot before failing fast (milliseconds)."""
+    return max(10, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_ACQUIRE_TIMEOUT_MS", 150))
+
+
+def get_workspace_typeahead_connect_timeout_ms() -> int:
+    """HTTP connect timeout for live typeahead search requests (milliseconds)."""
+    return max(50, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500))
+
+
+def get_workspace_typeahead_read_timeout_ms() -> int:
+    """HTTP read timeout for live typeahead search requests (milliseconds)."""
+    return max(100, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500))
+
+
+def get_workspace_typeahead_db_pool_size() -> int:
+    """Isolated read-only SQL pool size for save-time exact-ID verification."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_DB_POOL_SIZE", 4))
+
+
+def get_workspace_typeahead_db_pool_timeout_ms() -> int:
+    """Isolated read-only SQL pool checkout timeout (milliseconds)."""
+    return max(50, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_DB_POOL_TIMEOUT_MS", 250))
+
+
+def get_workspace_typeahead_db_statement_timeout_ms() -> int:
+    """Server-side SQL statement_timeout for exact-ID verification (milliseconds)."""
+    return max(100, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_DB_STATEMENT_TIMEOUT_MS", 750))
+
+
+def get_workspace_typeahead_token_ttl_seconds() -> int:
+    """Lifetime of stateless HMAC-signed typeahead selection tokens (seconds)."""
+    return max(30, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_TOKEN_TTL_SECONDS", 600))
+
+
+def get_workspace_typeahead_debounce_ms() -> int:
+    """Client debounce interval for live typeahead search requests (milliseconds)."""
+    return max(0, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_DEBOUNCE_MS", 300))
+
+
+def get_workspace_typeahead_max_synonyms() -> int:
+    """Maximum synonyms included per live typeahead option payload."""
+    return max(0, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5))
+
+
+def get_workspace_typeahead_max_query_chars() -> int:
+    """Maximum characters accepted in a live typeahead search query."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MAX_QUERY_CHARS", 256))
+
+
+def get_workspace_typeahead_max_scope_choice_chars() -> int:
+    """Maximum characters accepted in a live typeahead scope_choice parameter."""
+    return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_MAX_SCOPE_CHOICE_CHARS", 128))
+
+
+def get_workspace_typeahead_signing_secret() -> str:
+    """Optional shared HMAC secret for multi-worker stateless typeahead tokens."""
+    return os.getenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "").strip()
+
+
 def get_workspace_review_concurrency() -> int:
     """Concurrent durable curator operations per backend process."""
     value = _get_env_int_with_fallback("WORKSPACE_REVIEW_CONCURRENCY", 1)

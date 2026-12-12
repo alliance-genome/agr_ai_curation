@@ -24,6 +24,7 @@ from src.lib.curation_workspace.export_adapters import (
 from src.lib.curation_workspace.export_adapters.base import SubmissionConfirmationProvider
 from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
 from src.lib.curation_workspace.cv_lookup_service import picker_targets
+from src.lib.curation_workspace.typeahead_service import typeahead_targets
 from src.lib.domain_packs.resolvable_values import LOOKUP_OUTCOME_KEY, OUTCOME_CURATOR_OVERRIDE
 from src.lib.curation_workspace.extraction_results import (
     canonical_extraction_payload_hash,
@@ -706,7 +707,7 @@ def _field_policy_blockers(
     # unverified override. Check the current value and scope, never old audit entries.
     picker_fields: dict[str, list[str]] = {}
     if registry is not None:
-        for target in picker_targets(registry, envelope, domain_object):
+        for target in (*picker_targets(registry, envelope, domain_object), *typeahead_targets(registry, envelope, domain_object)):
             match = target.match
             assert match.field_definition is not None and match.field_path is not None
             picker_fields.setdefault(match.field_definition.field_path, []).append(match.field_path)
@@ -718,7 +719,7 @@ def _field_policy_blockers(
                     envelope_id=envelope.envelope_id, object_id=object_id,
                     field_path=match.field_path, severity=ValidationFindingSeverity.BLOCKER.value,
                     status_value="open", code="domain_envelope.curator_override_not_allowed",
-                    message=f"Select a verified vocabulary option for {target.value_path}.",
+                    message=f"Select a verified option for {target.value_path}.",
                     projection_ref=projection_ref,
                 ))
 

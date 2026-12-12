@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol
 
 from src.lib.packages import (
     load_package_curation_adapter_exports,
@@ -14,6 +15,72 @@ from src.lib.packages.paths import get_runtime_packages_dir
 
 
 CVProvider = Callable[[Mapping[str, Any], int], list[dict[str, Any]]]
+
+
+class TypeaheadUnavailableError(RuntimeError):
+    """Raised by a typeahead provider when upstream search or verification is unavailable."""
+
+
+class TypeaheadRateLimitError(TypeaheadUnavailableError):
+    """Raised by a typeahead provider when upstream search rate-limits requests."""
+
+
+@dataclass(frozen=True)
+class TypeaheadContext:
+    """Domain-neutral row and binding context passed to a TypeaheadProvider."""
+
+    domain_pack_id: str
+    binding_id: str
+    object_type: str
+    value_path: str
+    literal_inputs: Mapping[str, Any]
+    row_inputs: Mapping[str, Any]
+    scope_choice: str | None = None
+
+
+@dataclass(frozen=True)
+class TypeaheadScope:
+    """Provider-derived canonical scope used for both discovery and save-time verification."""
+
+    supported: bool
+    scope_digest: str
+    scope_data: Mapping[str, Any] = field(default_factory=dict)
+    scope_label: str | None = None
+    unsupported_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TypeaheadHit:
+    """One live typeahead candidate returned by a TypeaheadProvider."""
+
+    locator: str
+    label: str
+    identifier: str | None = None
+    synonyms: tuple[str, ...] = ()
+    matched_synonym: str | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TypeaheadCurrentCheck:
+    """Optional verification status for a field's currently persisted identity."""
+
+    status: str  # "valid", "obsolete", or "unverified"
+    warning: str | None = None
+
+
+class TypeaheadProvider(Protocol):
+    """Domain-neutral live typeahead discovery + save-time exact verification contract."""
+
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope: ...
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]: ...
+
+    def resolve(self, scope: TypeaheadScope, locator: str) -> Mapping[str, Any] | None: ...
+
+    def check_current(
+        self, scope: TypeaheadScope, current_identity: Mapping[str, Any]
+    ) -> TypeaheadCurrentCheck | None: ...
 
 
 class CurationAdapterRegistry:
@@ -33,6 +100,7 @@ class CurationAdapterRegistry:
         self._builder_candidate_materializers_by_pack_id: dict[str, Any] = {}
         self._validation_prefetch_planners_by_package_id: dict[str, Any] = {}
         self._cv_providers: dict[tuple[str, str], CVProvider] = {}
+        self._typeahead_providers: dict[tuple[str, str], TypeaheadProvider] = {}
 
     def register_adapter(
         self,
@@ -203,6 +271,18 @@ class CurationAdapterRegistry:
 
     def get_cv_provider(self, package_id: str, agent_id: str) -> CVProvider | None:
         return self._cv_providers.get((package_id, agent_id))
+
+    def register_typeahead_provider(
+        self, package_id: str, agent_id: str, provider: TypeaheadProvider
+    ) -> None:
+        """Register a live typeahead + exact save verification provider."""
+        key = (package_id, agent_id)
+        if key in self._typeahead_providers:
+            raise ValueError(f"Duplicate typeahead provider for {key}")
+        self._typeahead_providers[key] = provider
+
+    def get_typeahead_provider(self, package_id: str, agent_id: str) -> TypeaheadProvider | None:
+        return self._typeahead_providers.get((package_id, agent_id))
 
     def register_validation_prefetch_planner(
         self,
