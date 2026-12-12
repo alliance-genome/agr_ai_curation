@@ -29,7 +29,7 @@ psycopg2-binary
 alembic
 agr-abc-document-parsers>=1.8.0
 markdown-it-py>=4.3.0  # CommonMark parser for the stored-text Markdown clean-up; 4.3.0 fixes quadratic-time inline parsing.
-agr-curation-api-client==0.16.1  # query reference directly instead of removed informationcontententity; opensearch-py client.
+agr-curation-api-client==0.18.0  # pooled REST transport, typed autocomplete_ontology, exact get_ontology_term_exact, opensearch-py client.
 
 # Ontology processing
 pronto  # OBO file parsing for biological ontologies

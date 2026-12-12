@@ -153,6 +153,14 @@ export interface StaticOptionPickerDialogProps {
   saveError?: string | null
   disableSave?: boolean
   showValueTag?: boolean
+  remoteSearch?: boolean
+  query?: string
+  onQueryChange?: (nextQuery: string) => void
+  searchPlaceholder?: string
+  loadingMessage?: string
+  emptyStateMessage?: string | null
+  warningBanner?: string | null
+  unsupportedMessage?: string | null
   testId?: string
   options: readonly PickerOptionItem[]
   currentValue: unknown
@@ -180,6 +188,14 @@ export default function StaticOptionPickerDialog({
   saveError = null,
   disableSave = false,
   showValueTag = true,
+  remoteSearch = false,
+  query: controlledQuery,
+  onQueryChange,
+  searchPlaceholder,
+  loadingMessage,
+  emptyStateMessage = null,
+  warningBanner = null,
+  unsupportedMessage = null,
   testId = 'static-option-picker-dialog',
   options,
   currentValue,
@@ -214,7 +230,8 @@ export default function StaticOptionPickerDialog({
 
   const hasUnresolvedAssessment = unresolvedAssessments.length > 0
 
-  const [query, setQuery] = useState('')
+  const [internalQuery, setInternalQuery] = useState('')
+  const query = controlledQuery !== undefined ? controlledQuery : internalQuery
   const [selectedValue, setSelectedValue] = useState<SelectionState>(UNSELECTED)
   const [revertingToSeed, setRevertingToSeed] = useState(false)
 
@@ -237,19 +254,23 @@ export default function StaticOptionPickerDialog({
     }
 
     if (openedOrSwitched) {
-      setQuery('')
+      if (controlledQuery === undefined) {
+        setInternalQuery('')
+      }
       setRevertingToSeed(false)
     }
     const matched = optionsRef.current.find((option) => sameOptionValue(currentValueRef.current, option.value))
     setSelectedValue(matched ? matched.value : UNSELECTED)
-    if (!loading && !loadError) {
+    if (openedOrSwitched && !loadError && !unsupportedMessage && (remoteSearch || !loading)) {
+      inputRef.current?.focus()
+    } else if (!remoteSearch && finishedLoading && !loadError && !unsupportedMessage) {
       inputRef.current?.focus()
     }
-  }, [fieldKey, loadError, loading, open])
+  }, [controlledQuery, fieldKey, loadError, loading, open, remoteSearch, unsupportedMessage])
 
   const filteredOptions = useMemo(
-    () => filterStaticOptions(options, query, showValueTag),
-    [options, query, showValueTag],
+    () => (remoteSearch ? options : filterStaticOptions(options, query, showValueTag)),
+    [options, query, remoteSearch, showValueTag],
   )
 
   const visibleSelectedOption = useMemo(
@@ -266,11 +287,23 @@ export default function StaticOptionPickerDialog({
     [options, seedValue],
   )
 
-  const canSave = !isSaving && !loading && !loadError && !disableSave && (revertingToSeed || visibleSelectedOption !== null)
+  const canSave = !isSaving
+    && !loading
+    && !loadError
+    && !unsupportedMessage
+    && !disableSave
+    && (revertingToSeed || visibleSelectedOption !== null)
 
   const handleQueryChange = (nextQuery: string) => {
-    setQuery(nextQuery)
+    if (controlledQuery === undefined) {
+      setInternalQuery(nextQuery)
+    }
+    onQueryChange?.(nextQuery)
     setRevertingToSeed(false)
+    if (remoteSearch) {
+      setSelectedValue(UNSELECTED)
+      return
+    }
     const nextFiltered = filterStaticOptions(options, nextQuery, showValueTag)
     if (nextFiltered.length === 1) {
       setSelectedValue(nextFiltered[0]!.value)
@@ -434,11 +467,16 @@ export default function StaticOptionPickerDialog({
       <Divider />
 
       {/* Warnings & errors (only rendered when present) */}
-      {(saveError || autosaveWarning || unresolvedAssessments.length > 0) ? (
+      {(saveError || warningBanner || autosaveWarning || unresolvedAssessments.length > 0) ? (
         <Stack spacing={0.75} sx={{ px: 2.25, pt: 1.25, flexShrink: 0 }}>
           {saveError ? (
             <Alert data-testid="picker-save-error" severity="error" sx={{ py: 0.25, fontSize: '0.75rem' }}>
               {saveError}
+            </Alert>
+          ) : null}
+          {warningBanner ? (
+            <Alert data-testid="picker-current-warning" severity="warning" sx={{ py: 0.25, fontSize: '0.75rem' }}>
+              {warningBanner}
             </Alert>
           ) : null}
           {autosaveWarning ? (
@@ -483,13 +521,16 @@ export default function StaticOptionPickerDialog({
           <SearchRoundedIcon sx={{ fontSize: 17, color: 'text.secondary', flexShrink: 0 }} />
           <InputBase
             autoFocus
-            disabled={loading || Boolean(loadError)}
+            disabled={Boolean(unsupportedMessage) || (!remoteSearch && (loading || Boolean(loadError)))}
             inputProps={{
-              'aria-label': `Filter ${fieldLabel} values`,
+              'aria-label': remoteSearch ? `Search ${fieldLabel}` : `Filter ${fieldLabel} values`,
             }}
             inputRef={inputRef}
             onChange={(event) => handleQueryChange(event.target.value)}
-            placeholder="Filter allowed values…"
+            placeholder={
+              searchPlaceholder
+                ?? (remoteSearch ? 'Search by term name, synonym, or ID…' : 'Filter allowed values…')
+            }
             sx={{
               flex: 1,
               minWidth: 0,
@@ -542,7 +583,22 @@ export default function StaticOptionPickerDialog({
           scrollbarWidth: 'thin',
         }}
       >
-        {loading ? (
+        {unsupportedMessage ? (
+          <Stack
+            data-testid="picker-unsupported-state"
+            spacing={1}
+            sx={{
+              height: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+              px: 2,
+            }}
+          >
+            <Alert severity="info" sx={{ width: '100%', textAlign: 'left', fontSize: '0.75rem' }}>
+              {unsupportedMessage}
+            </Alert>
+          </Stack>
+        ) : loading ? (
           <Stack
             data-testid="picker-loading-state"
             spacing={1}
@@ -555,7 +611,7 @@ export default function StaticOptionPickerDialog({
           >
             <CircularProgress size={22} />
             <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
-              Loading allowed values…
+              {loadingMessage ?? (remoteSearch ? 'Searching…' : 'Loading allowed values…')}
             </Typography>
           </Stack>
         ) : loadError ? (
@@ -591,9 +647,11 @@ export default function StaticOptionPickerDialog({
             }}
           >
             <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
-              {query.trim()
-                ? <>No matching values for &ldquo;{query.trim()}&rdquo;</>
-                : 'No allowed values available for this record'}
+              {emptyStateMessage ?? (
+                query.trim()
+                  ? <>No matching values for &ldquo;{query.trim()}&rdquo;</>
+                  : 'No allowed values available for this record'
+              )}
             </Typography>
           </Box>
         ) : (
@@ -715,7 +773,10 @@ export default function StaticOptionPickerDialog({
             <Button
               disabled={isSaving}
               onClick={() => {
-                setQuery('')
+                if (controlledQuery === undefined) {
+                  setInternalQuery('')
+                }
+                onQueryChange?.('')
                 setSelectedValue(seedMatchedOption ? seedMatchedOption.value : UNSELECTED)
                 setRevertingToSeed(true)
               }}

@@ -447,13 +447,23 @@ def materialize_persisted_envelope_review_rows(
     )
     if domain_pack is not None and profile_context is None:
         from src.lib.curation_workspace.cv_lookup_service import picker_targets
+        from src.lib.curation_workspace.typeahead_service import typeahead_targets
 
         registry = DomainPackValidationRegistry.from_domain_pack(domain_pack)
         objects = {stable_object_id(obj): obj for obj in envelope.extracted_objects}
         for row in rows:
-            paths = [target.value_path for target in picker_targets(registry, envelope, objects[row.object_id])]
-            if paths:
-                row.metadata["cv_picker_paths"] = paths
+            cv_paths = [target.value_path for target in picker_targets(registry, envelope, objects[row.object_id])]
+            if cv_paths:
+                row.metadata["cv_picker_paths"] = cv_paths
+            ta_paths = [
+                target.value_path
+                for target in typeahead_targets(registry, envelope, objects[row.object_id])
+                if not target.match.binding.curator_override_allowed
+                or target.match.binding.allow_protected_picker
+                or target.resolve_scope().supported
+            ]
+            if ta_paths:
+                row.metadata["typeahead_picker_paths"] = ta_paths
     return DomainEnvelopeReviewRowsResponse(
         envelope_id=envelope.envelope_id,
         envelope_revision=envelope_row.revision,

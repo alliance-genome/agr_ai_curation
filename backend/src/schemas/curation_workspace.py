@@ -2424,6 +2424,71 @@ class CurationCVOptionsResponse(CurationWorkspaceBaseModel):
     options: list[CurationCVOption]
 
 
+class CurationTypeaheadRequest(CurationWorkspaceBaseModel):
+    """Request payload for live remote typeahead search in Review & Curate."""
+
+    object_id: str = Field(min_length=1, description="Target review object identifier")
+    field_path: str = Field(min_length=1, description="Resolvable value or identity leaf path")
+    query: str = Field(default="", description="Curator search text")
+    scope_choice: str | None = Field(default=None, description="Optional caller-selected scope mode")
+    include_current_status: bool = Field(
+        default=False,
+        description="When true, verify whether the currently persisted value is obsolete",
+    )
+
+    @field_validator("field_path")
+    @classmethod
+    def _validate_field_path(cls, value: str) -> str:
+        return validate_field_path_syntax(value)
+
+    @field_validator("query")
+    @classmethod
+    def _validate_query_length(cls, value: str) -> str:
+        from src.lib.openai_agents.config import get_workspace_typeahead_max_query_chars
+
+        max_chars = get_workspace_typeahead_max_query_chars()
+        if len(value) > max_chars:
+            raise ValueError(f"Typeahead query must be at most {max_chars} characters.")
+        return value
+
+    @field_validator("scope_choice")
+    @classmethod
+    def _validate_scope_choice_length(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from src.lib.openai_agents.config import get_workspace_typeahead_max_scope_choice_chars
+
+        max_chars = get_workspace_typeahead_max_scope_choice_chars()
+        if len(value) > max_chars:
+            raise ValueError(f"Typeahead scope_choice must be at most {max_chars} characters.")
+        return value
+
+
+class CurationTypeaheadOption(CurationWorkspaceBaseModel):
+    """One selectable live typeahead option carrying a stateless signed candidate_key."""
+
+    candidate_key: str
+    label: str
+    identifier: str | None = None
+    synonyms: list[str] = Field(default_factory=list)
+    matched_synonym: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CurationTypeaheadResponse(CurationWorkspaceBaseModel):
+    """Response payload for live remote typeahead search."""
+
+    status: Literal["ok", "no_match", "query_too_short", "unsupported"]
+    envelope_revision: int
+    min_query_chars: int
+    debounce_ms: int = 300
+    scope_label: str | None = None
+    unsupported_reason: str | None = None
+    current_status: Literal["valid", "obsolete", "unverified"] | None = None
+    current_warning: str | None = None
+    options: list[CurationTypeaheadOption] = Field(default_factory=list)
+
+
 class CurationEnvelopeFieldPatchRequest(CurationWorkspaceBaseModel):
     """Request contract for curator field-path patches against an envelope object."""
 

@@ -47,11 +47,13 @@ export interface HorizontalGridOverrideEditorDialogProps {
   // The values this cell can override: one, or each element of a list. They
   // come from the current review row, so a refresh updates their stored state.
   targets: readonly DomainEnvelopeReviewResolvedValue[]
-  // Optional server-declared CV picker paths sharing this composite cell
+  // Optional server-declared CV / typeahead picker paths sharing this composite cell
   // (e.g. condition_relations[0].condition_relation_type alongside condition_class).
   cvPickerPaths?: readonly string[]
+  typeaheadPickerPaths?: readonly string[]
   cvResolutionValues?: readonly DomainEnvelopeReviewResolvedValue[]
   onOpenCvPicker?: (pickerPath: string) => void
+  onOpenTypeaheadPicker?: (pickerPath: string) => void
 }
 
 function targetLabel(fieldPath: string, fieldLabel: string, value: DomainEnvelopeReviewResolvedValue): string {
@@ -64,15 +66,16 @@ function cvPickerTargetLabel(
   fieldLabel: string,
   pickerPath: string,
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[],
+  kindLabel: string = 'vocabulary',
 ): string {
   const matched = resolutionValues.find((item) => item.value_path === pickerPath)
   if (matched) {
-    return `${targetLabel(fieldPath, fieldLabel, matched)} (vocabulary)`
+    return `${targetLabel(fieldPath, fieldLabel, matched)} (${kindLabel})`
   }
   const relative = pickerPath.startsWith(fieldPath)
     ? pickerPath.slice(fieldPath.length).replace(/^\./, '')
     : pickerPath
-  return `${relative || fieldLabel} (vocabulary)`
+  return `${relative || fieldLabel} (${kindLabel})`
 }
 
 /**
@@ -95,11 +98,15 @@ export default function HorizontalGridOverrideEditorDialog({
   open,
   targets,
   cvPickerPaths = [],
+  typeaheadPickerPaths = [],
   cvResolutionValues = [],
   onOpenCvPicker,
+  onOpenTypeaheadPicker,
 }: HorizontalGridOverrideEditorDialogProps) {
   const titleId = useId()
-  const [selectedPath, setSelectedPath] = useState(targets[0]?.value_path ?? cvPickerPaths[0] ?? '')
+  const [selectedPath, setSelectedPath] = useState(
+    targets[0]?.value_path ?? cvPickerPaths[0] ?? typeaheadPickerPaths[0] ?? '',
+  )
   // The curator's entries per value, kept across element switches and refreshes.
   const [entries, setEntries] = useState<Record<string, HorizontalGridOverrideIdentity>>({})
   const [problem, setProblem] = useState<string | null>(null)
@@ -109,20 +116,24 @@ export default function HorizontalGridOverrideEditorDialog({
 
   const effectiveSelectedPath = (
     cvPickerPaths.includes(selectedPath)
+    || typeaheadPickerPaths.includes(selectedPath)
     || targets.some((target) => target.value_path === selectedPath)
   )
     ? selectedPath
-    : targets[0]?.value_path ?? cvPickerPaths[0] ?? ''
+    : targets[0]?.value_path ?? cvPickerPaths[0] ?? typeaheadPickerPaths[0] ?? ''
 
   const selectedCvPickerPath = cvPickerPaths.includes(effectiveSelectedPath) ? effectiveSelectedPath : null
-  const value = selectedCvPickerPath
+  const selectedTypeaheadPickerPath = !selectedCvPickerPath && typeaheadPickerPaths.includes(effectiveSelectedPath)
+    ? effectiveSelectedPath
+    : null
+  const value = selectedCvPickerPath || selectedTypeaheadPickerPath
     ? null
     : targets.find((target) => target.value_path === effectiveSelectedPath) ?? null
   const removalBindingKey = value
     ? JSON.stringify([value.value_path, value.stored_identity ?? null, value.stored_value ?? null])
     : null
   const confirmingRemoval = removalBindingKey !== null && confirmingRemovalKey === removalBindingKey
-  const totalChoices = targets.length + cvPickerPaths.length
+  const totalChoices = targets.length + cvPickerPaths.length + typeaheadPickerPaths.length
   const identity = value ? entries[value.value_path] ?? horizontalGridOverrideIdentity(value) : {}
   const shownError = problem ?? error
   // Saving an unresolved value's identity as it stands vouches for it (e.g. a
@@ -136,7 +147,7 @@ export default function HorizontalGridOverrideEditorDialog({
       fullWidth
       maxWidth={false}
       onClose={onClose}
-      open={open && (value !== null || selectedCvPickerPath !== null)}
+      open={open && (value !== null || selectedCvPickerPath !== null || selectedTypeaheadPickerPath !== null)}
       slotProps={{ paper: {
         sx: (theme) => ({
           width: 'min(480px, calc(100vw - 32px))',
@@ -165,7 +176,7 @@ export default function HorizontalGridOverrideEditorDialog({
         </Stack>
       </Box>
       <DialogContent sx={{ p: '16px 20px 0 !important' }}>
-        {value || selectedCvPickerPath ? (
+        {value || selectedCvPickerPath || selectedTypeaheadPickerPath ? (
           <Stack spacing="12px">
             {totalChoices > 1 ? (
               <TextField
@@ -179,7 +190,7 @@ export default function HorizontalGridOverrideEditorDialog({
                 }}
                 select
                 size="small"
-                value={selectedCvPickerPath ?? value?.value_path ?? ''}
+                value={selectedCvPickerPath ?? selectedTypeaheadPickerPath ?? value?.value_path ?? ''}
               >
                 {targets.map((target) => (
                   <MenuItem key={target.value_path} value={target.value_path}>
@@ -188,7 +199,12 @@ export default function HorizontalGridOverrideEditorDialog({
                 ))}
                 {cvPickerPaths.map((pickerPath) => (
                   <MenuItem key={pickerPath} value={pickerPath}>
-                    {cvPickerTargetLabel(fieldPath, fieldLabel, pickerPath, cvResolutionValues)}
+                    {cvPickerTargetLabel(fieldPath, fieldLabel, pickerPath, cvResolutionValues, 'vocabulary')}
+                  </MenuItem>
+                ))}
+                {typeaheadPickerPaths.map((pickerPath) => (
+                  <MenuItem key={pickerPath} value={pickerPath}>
+                    {cvPickerTargetLabel(fieldPath, fieldLabel, pickerPath, cvResolutionValues, 'ontology lookup')}
                   </MenuItem>
                 ))}
               </TextField>
@@ -207,6 +223,24 @@ export default function HorizontalGridOverrideEditorDialog({
                     variant="contained"
                   >
                     Choose from allowed vocabulary…
+                  </Button>
+                ) : null}
+              </Stack>
+            ) : null}
+            {selectedTypeaheadPickerPath ? (
+              <Stack spacing={1.25} sx={{ py: 1 }}>
+                <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
+                  This field uses live ontology lookup. Search and select a verified ontology term.
+                </Typography>
+                {onOpenTypeaheadPicker ? (
+                  <Button
+                    disabled={isSaving}
+                    onClick={() => onOpenTypeaheadPicker(selectedTypeaheadPickerPath)}
+                    size="small"
+                    sx={{ alignSelf: 'flex-start', textTransform: 'none' }}
+                    variant="contained"
+                  >
+                    Search live ontology…
                   </Button>
                 ) : null}
               </Stack>

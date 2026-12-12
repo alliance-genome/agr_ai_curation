@@ -97,6 +97,10 @@ from src.lib.domain_packs.validation_registry import DomainPackValidationRegistr
 from src.lib.curation_workspace.cv_lookup_service import (
     reject_manual_picker_edit, require_picker, resolve_selection,
 )
+from src.lib.curation_workspace.typeahead_service import (
+    is_typeahead_candidate_key,
+    resolve_typeahead_selection_sync,
+)
 from src.schemas.curation_workspace import (
     CurationBulkAcceptRequest,
     CurationBulkAcceptResponse,
@@ -851,7 +855,13 @@ def _materialize_candidate_draft_changes_into_envelope(
     for key in changed_field_keys:
         field = field_by_key[key]
         for path in (_draft_field_projection_paths(field)[0], *_draft_field_materializes_to_paths(field)):
-            reject_manual_picker_edit(registry, domain_object.object_type, path)
+            reject_manual_picker_edit(
+                registry,
+                domain_object.object_type,
+                path,
+                envelope=working_envelope,
+                obj=domain_object,
+            )
 
     for step in _draft_patch_steps(
         changed_field_keys,
@@ -1005,6 +1015,8 @@ def patch_envelope_field(
     session_id: str | UUID,
     request: CurationEnvelopeFieldPatchRequest,
     actor_claims: dict[str, Any],
+    *,
+    pre_resolved_picker: Mapping[str, Any] | None = None,
 ) -> CurationEnvelopeFieldPatchResponse:
     """Patch an envelope and projections without committing the supplied session."""
 
@@ -1094,14 +1106,35 @@ def patch_envelope_field(
             raise HTTPException(409, "Envelope revision changed. Reload the vocabulary options.")
         if target_object is None or not any(c.object_id in target_object_ids for c in envelope_candidates):
             raise HTTPException(404, "Review object not found")
-        target = require_picker(registry, envelope, target_object, request.field_path)
-        patch_payload.update(resolve_selection(target, request.candidate_key))
+        if pre_resolved_picker is not None:
+            patch_payload.update(pre_resolved_picker)
+        elif is_typeahead_candidate_key(request.candidate_key):
+            patch_payload.update(
+                resolve_typeahead_selection_sync(
+                    db,
+                    normalized_session_id,
+                    request.envelope_id,
+                    object_id=request.object_id,
+                    field_path=request.field_path,
+                    expected_revision=request.expected_revision,
+                    candidate_key=request.candidate_key,
+                )
+            )
+        else:
+            target = require_picker(registry, envelope, target_object, request.field_path)
+            patch_payload.update(resolve_selection(target, request.candidate_key))
     elif (
         target_object is not None
         and request.selected_value_action is None
         and patch_payload["operation"] != EnvelopeFieldPatchOperation.REMOVE
     ):
-        reject_manual_picker_edit(registry, target_object.object_type, request.field_path)
+        reject_manual_picker_edit(
+            registry,
+            target_object.object_type,
+            request.field_path,
+            envelope=envelope,
+            obj=target_object,
+        )
     if request.selected_value_action is not None:
         from src.lib.validation_history.curator_values import resolve_curator_identity
         from src.lib.validation_history.store import HistoryScope, HistoryConflict, HistoryAccessError

@@ -56,6 +56,7 @@ import {
   type ColumnSortState,
 } from './gridColumnFilterSort'
 import CVOptionPickerDialog from './CVOptionPickerDialog'
+import TypeaheadOptionPickerDialog from './TypeaheadOptionPickerDialog'
 import HorizontalGridOverrideEditorDialog from './HorizontalGridOverrideEditorDialog'
 import RemoveRecordDialog from './RemoveRecordDialog'
 import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
@@ -241,6 +242,12 @@ export default function InteractiveHorizontalCurationGrid({
   const [cvPickerSaving, setCvPickerSaving] = useState(false)
   const cvPickerTargetRef = useRef<CvPickerTarget | null>(null)
   cvPickerTargetRef.current = cvPickerTarget
+  const [typeaheadPickerTarget, setTypeaheadPickerTarget] = useState<CvPickerTarget | null>(null)
+  const [typeaheadPickerError, setTypeaheadPickerError] = useState<string | null>(null)
+  const [typeaheadPickerSaving, setTypeaheadPickerSaving] = useState(false)
+  const typeaheadPickerTargetRef = useRef<CvPickerTarget | null>(null)
+  typeaheadPickerTargetRef.current = typeaheadPickerTarget
+  const typeaheadSaveSeqRef = useRef(0)
   const [inspectorState, setInspectorState] = useState<InspectorState | null>(null)
   const [rowMenuTarget, setRowMenuTarget] = useState<RowMenuTarget | null>(null)
   const [removeTarget, setRemoveTarget] = useState<RemoveRecordTarget | null>(null)
@@ -397,6 +404,7 @@ export default function InteractiveHorizontalCurationGrid({
 
   const overrideTargets = overrideCell?.overrideTargets ?? []
   const overrideCvPickerPaths = overrideCell?.cvPickerPaths ?? []
+  const overrideTypeaheadPickerPaths = overrideCell?.typeaheadPickerPaths ?? []
   const overrideCvResolutionValues = overrideCell?.resolution?.values ?? []
 
   const cvPickerContext = useMemo(() => {
@@ -431,6 +439,31 @@ export default function InteractiveHorizontalCurationGrid({
     }
   }, [candidates, cvPickerTarget, model])
 
+  const typeaheadPickerContext = useMemo(() => {
+    if (!typeaheadPickerTarget) {
+      return null
+    }
+    const row = model.rows.find((item) => item.candidateId === typeaheadPickerTarget.candidateId)
+    const cell = row?.cells.find((item) => item.fieldPath === typeaheadPickerTarget.fieldPath) ?? null
+    const candidate = candidates.find((item) => item.candidate_id === typeaheadPickerTarget.candidateId) ?? null
+    const projectionRef = candidate?.projection_ref ?? null
+    const envelopeId = projectionRef?.envelope_id ?? row?.contextCell.value.envelopeId ?? null
+    const objectId = projectionRef?.object_id ?? row?.contextCell.value.objectId ?? null
+    const envelopeRevision = projectionRef?.envelope_revision ?? row?.contextCell.value.envelopeRevision ?? 1
+    const pickerPaths = cell?.typeaheadPickerPaths ?? []
+    if (!envelopeId || !objectId || pickerPaths.length === 0) {
+      return null
+    }
+    return {
+      envelopeId,
+      objectId,
+      envelopeRevision,
+      pickerPaths,
+      resolutionValues: cell?.resolution?.values ?? [],
+      recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
+    }
+  }, [candidates, model, typeaheadPickerTarget])
+
   useEffect(() => {
     if (cvPickerTarget && !cvPickerContext) {
       setCvPickerTarget(null)
@@ -439,11 +472,28 @@ export default function InteractiveHorizontalCurationGrid({
   }, [cvPickerContext, cvPickerTarget])
 
   useEffect(() => {
-    if (overrideTarget && overrideTargets.length === 0 && overrideCvPickerPaths.length === 0) {
+    if (typeaheadPickerTarget && !typeaheadPickerContext) {
+      setTypeaheadPickerTarget(null)
+      setTypeaheadPickerError(null)
+    }
+  }, [typeaheadPickerContext, typeaheadPickerTarget])
+
+  useEffect(() => {
+    if (
+      overrideTarget
+      && overrideTargets.length === 0
+      && overrideCvPickerPaths.length === 0
+      && overrideTypeaheadPickerPaths.length === 0
+    ) {
       setOverrideTarget(null)
       setOverrideError(null)
     }
-  }, [overrideCvPickerPaths.length, overrideTarget, overrideTargets.length])
+  }, [
+    overrideCvPickerPaths.length,
+    overrideTarget,
+    overrideTargets.length,
+    overrideTypeaheadPickerPaths.length,
+  ])
 
   const submitCvSelection = useCallback(async (
     target: CvPickerTarget,
@@ -496,6 +546,65 @@ export default function InteractiveHorizontalCurationGrid({
     }
   }, [autosave])
 
+  const submitTypeaheadSelection = useCallback(async (
+    target: CvPickerTarget,
+    pickerPath: string,
+    candidateKey: string,
+    expectedRevision: number,
+  ): Promise<boolean> => {
+    const saveSeq = ++typeaheadSaveSeqRef.current
+    setTypeaheadPickerSaving(true)
+    setTypeaheadPickerError(null)
+    try {
+      await autosave.submitEnvelopeEdit(target.candidateId, {
+        fieldPath: pickerPath,
+        operation: 'replace_identity',
+        candidateKey,
+        expectedRevision,
+      })
+      setTypeaheadPickerTarget((current) => (current?.openedAt === target.openedAt ? null : current))
+      return true
+    } catch (error) {
+      if (typeaheadPickerTargetRef.current?.openedAt === target.openedAt) {
+        setTypeaheadPickerError(error instanceof Error ? error.message : String(error))
+      }
+      return false
+    } finally {
+      if (typeaheadSaveSeqRef.current === saveSeq) {
+        setTypeaheadPickerSaving(false)
+      }
+    }
+  }, [autosave])
+
+  const submitTypeaheadElementRemoval = useCallback(async (
+    target: CvPickerTarget,
+    value: DomainEnvelopeReviewResolvedValue,
+    expectedRevision: number,
+  ) => {
+    const saveSeq = ++typeaheadSaveSeqRef.current
+    setTypeaheadPickerSaving(true)
+    setTypeaheadPickerError(null)
+    try {
+      const patch = horizontalGridRemoveElementPatch(value)
+      await autosave.submitEnvelopeEdit(target.candidateId, {
+        fieldPath: patch.field_path,
+        operation: patch.operation,
+        before: patch.before,
+        value: patch.value,
+        expectedRevision,
+      })
+      setTypeaheadPickerTarget((current) => (current?.openedAt === target.openedAt ? null : current))
+    } catch (error) {
+      if (typeaheadPickerTargetRef.current?.openedAt === target.openedAt) {
+        setTypeaheadPickerError(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (typeaheadSaveSeqRef.current === saveSeq) {
+        setTypeaheadPickerSaving(false)
+      }
+    }
+  }, [autosave])
+
   // A curator override is one atomic edit of every identity key of one value
   // (horizontalGridOverridePatch), or all of them cleared to remove it. It goes
   // through autosave, at the envelope's latest revision. A rejection (e.g. a
@@ -516,7 +625,7 @@ export default function InteractiveHorizontalCurationGrid({
       setOverrideTarget((current) => (current?.openedAt === target.openedAt ? null : current))
     } catch (error) {
       // The editor opens (or stays open) on the backend's words unless superseded by another editor.
-      if (cvPickerTargetRef.current === null) {
+      if (cvPickerTargetRef.current === null && typeaheadPickerTargetRef.current === null) {
         setOverrideTarget((current) => (
           current && current.openedAt !== target.openedAt ? current : target
         ))
@@ -533,7 +642,8 @@ export default function InteractiveHorizontalCurationGrid({
     editableField: CurationDraftField,
   ) => {
     const cvPaths = cell.cvPickerPaths ?? []
-    if (cvPaths.length > 0 && cell.overrideTargets.length === 0) {
+    const typeaheadPaths = cell.typeaheadPickerPaths ?? []
+    if (cvPaths.length > 0 && typeaheadPaths.length === 0 && cell.overrideTargets.length === 0) {
       setCvPickerError(null)
       setCvPickerTarget({
         candidateId,
@@ -544,7 +654,18 @@ export default function InteractiveHorizontalCurationGrid({
       })
       return
     }
-    if (cell.overrideTargets.length > 0) {
+    if (typeaheadPaths.length > 0 && cvPaths.length === 0 && cell.overrideTargets.length === 0) {
+      setTypeaheadPickerError(null)
+      setTypeaheadPickerTarget({
+        candidateId,
+        fieldPath: cell.fieldPath,
+        fieldLabel: editableField.label,
+        initialPickerPath: typeaheadPaths[0] ?? null,
+        openedAt: Date.now(),
+      })
+      return
+    }
+    if (cell.overrideTargets.length > 0 || cvPaths.length > 0 || typeaheadPaths.length > 0) {
       setOverrideError(null)
       setOverrideTarget({
         candidateId,
@@ -1194,6 +1315,7 @@ export default function InteractiveHorizontalCurationGrid({
       {overrideTarget ? (
         <HorizontalGridOverrideEditorDialog
           cvPickerPaths={overrideCvPickerPaths}
+          typeaheadPickerPaths={overrideTypeaheadPickerPaths}
           cvResolutionValues={overrideCvResolutionValues}
           error={overrideError}
           fieldLabel={overrideTarget.fieldLabel}
@@ -1210,6 +1332,19 @@ export default function InteractiveHorizontalCurationGrid({
             setOverrideError(null)
             setCvPickerError(null)
             setCvPickerTarget({
+              candidateId: current.candidateId,
+              fieldPath: current.fieldPath,
+              fieldLabel: current.fieldLabel,
+              initialPickerPath: pickerPath,
+              openedAt: Date.now(),
+            })
+          }}
+          onOpenTypeaheadPicker={(pickerPath) => {
+            const current = overrideTarget
+            setOverrideTarget(null)
+            setOverrideError(null)
+            setTypeaheadPickerError(null)
+            setTypeaheadPickerTarget({
               candidateId: current.candidateId,
               fieldPath: current.fieldPath,
               fieldLabel: current.fieldLabel,
@@ -1261,6 +1396,36 @@ export default function InteractiveHorizontalCurationGrid({
           saveError={cvPickerError}
           scopeKey={cvPickerContext.scopeKey}
           scopeLabel={cvPickerContext.scopeLabel}
+          sessionId={session.session_id}
+        />
+      ) : null}
+      {typeaheadPickerTarget && typeaheadPickerContext ? (
+        <TypeaheadOptionPickerDialog
+          envelopeId={typeaheadPickerContext.envelopeId}
+          envelopeRevision={typeaheadPickerContext.envelopeRevision}
+          fieldLabel={typeaheadPickerTarget.fieldLabel}
+          fieldPath={typeaheadPickerTarget.fieldPath}
+          initialPickerPath={typeaheadPickerTarget.initialPickerPath}
+          isSaving={typeaheadPickerSaving}
+          key={`${typeaheadPickerTarget.candidateId}:${typeaheadPickerTarget.fieldPath}:${typeaheadPickerTarget.openedAt}`}
+          objectId={typeaheadPickerContext.objectId}
+          onClearSaveError={() => setTypeaheadPickerError(null)}
+          onClose={() => {
+            setTypeaheadPickerTarget(null)
+            setTypeaheadPickerError(null)
+          }}
+          onRemoveElement={(value, expectedRevision) => {
+            void submitTypeaheadElementRemoval(typeaheadPickerTarget, value, expectedRevision)
+          }}
+          onRevisionMismatch={() => onReviewChanged?.()}
+          onSave={(pickerPath, candidateKey, expectedRevision) =>
+            submitTypeaheadSelection(typeaheadPickerTarget, pickerPath, candidateKey, expectedRevision)
+          }
+          open
+          pickerPaths={typeaheadPickerContext.pickerPaths}
+          recordLabel={typeaheadPickerContext.recordLabel}
+          resolutionValues={typeaheadPickerContext.resolutionValues}
+          saveError={typeaheadPickerError}
           sessionId={session.session_id}
         />
       ) : null}

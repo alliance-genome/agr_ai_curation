@@ -908,6 +908,37 @@ export interface CurationCVOptionsResponse {
   options: CurationCVOption[]
 }
 
+export interface CurationTypeaheadRequest {
+  object_id: string
+  field_path: string
+  query: string
+  scope_choice?: string | null
+  include_current_status?: boolean
+}
+
+export interface CurationTypeaheadOption {
+  candidate_key: string
+  label: string
+  identifier?: string | null
+  synonyms?: string[]
+  matched_synonym?: string | null
+  details?: Record<string, unknown>
+}
+
+export type CurationTypeaheadStatus = 'ok' | 'no_match' | 'query_too_short' | 'unsupported'
+
+export interface CurationTypeaheadResponse {
+  status: CurationTypeaheadStatus
+  envelope_revision: number
+  min_query_chars: number
+  debounce_ms?: number
+  scope_label?: string | null
+  unsupported_reason?: string | null
+  current_status?: 'valid' | 'obsolete' | 'unverified' | null
+  current_warning?: string | null
+  options: CurationTypeaheadOption[]
+}
+
 export interface CurationEnvelopeFieldPatchRequest {
   session_id: string
   envelope_id: string
