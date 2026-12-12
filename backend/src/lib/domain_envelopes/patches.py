@@ -1447,6 +1447,23 @@ def flag_dependent_scope_changes(
         if not isinstance(dep_val, Mapping) or dep_val.get(RESOLUTION_STATE_KEY) != RESOLVED:
             continue
 
+        # Do not add a duplicate dependent-scope blocker when this binding already has
+        # an open blocking validation finding on the same object (for example, during
+        # history replay when an out-of-scope verified pick no longer settles the base
+        # unresolved findings).
+        already_blocked = any(
+            existing.status is ValidationFindingStatus.OPEN
+            and existing.severity is ValidationFindingSeverity.BLOCKER
+            and existing.code != DEPENDENT_SCOPE_CHANGED_CODE
+            and existing.field_ref is not None
+            and existing.field_ref.object_ref.ref_key() in ref_keys
+            and (existing.details.get("validation_metadata") or {}).get("validator_binding_id")
+            == after_match.binding.binding_id
+            for existing in findings
+        )
+        if already_blocked:
+            continue
+
         # If the dependent value is already a curator override verified against the new scope
         # (e.g. during history rebuild after the curator replaced the dependent relation), no
         # stale-scope blocker is needed.
