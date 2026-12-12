@@ -1155,6 +1155,25 @@ def patch_envelope_field(
             raise HTTPException(status_code=403, detail="An authenticated curator is required")
         if not isinstance(history, dict) or not history.get("session_id"):
             raise HTTPException(status_code=409, detail="Selected history is unavailable for this envelope")
+        companion_paths: list[str] = []
+        if profile is None:
+            from src.lib.domain_envelopes.patches import _bare_path, _concrete_mirror_path
+
+            bare_vp = _bare_path(value_path)
+            for binding in registry.bindings:
+                if (
+                    obj.object_type in binding.object_types
+                    and binding.routes is not None
+                    and binding.route_by_path
+                    and any(
+                        _bare_path(fp) == bare_vp or _bare_path(fp).startswith(f"{bare_vp}.")
+                        for fp in binding.field_paths
+                    )
+                ):
+                    concrete_route_path = _concrete_mirror_path(binding.route_by_path, value_path)
+                    if concrete_route_path not in companion_paths:
+                        companion_paths.append(concrete_route_path)
+        companion_updates_out: dict[str, Any] = {}
         try:
             selected_state = resolve_curator_identity(
                 HistoryScope(owner_id, str(envelope_row.document_id), history["session_id"]),
@@ -1162,8 +1181,12 @@ def patch_envelope_field(
                 identity_keys=keys, action=request.selected_value_action,
                 reference=request.selection_reference, include_state=True,
                 authenticated_groups=active_groups_from_actor_claims(actor_claims),
+                companion_paths=tuple(companion_paths),
+                companion_updates_out=companion_updates_out,
             )
             patch_payload["value"] = {key: selected_state.get(key) for key in keys}
+            if companion_updates_out:
+                patch_payload["companion_updates"] = companion_updates_out
             if request.selected_value_action == "withdraw_override":
                 patch_payload["selected_state"] = selected_state
         except HistoryAccessError as exc:

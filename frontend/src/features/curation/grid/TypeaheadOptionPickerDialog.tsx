@@ -1,10 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import { Button, MenuItem, TextField } from '@mui/material'
+import {
+  Button,
+  FormControlLabel,
+  MenuItem,
+  Stack,
+  Switch,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
+} from '@mui/material'
 
 import { searchCurationTypeahead } from '@/features/curation/services/curationWorkspaceService'
 import type {
   CurationTypeaheadOption,
+  CurationTypeaheadRouteOption,
   DomainEnvelopeReviewResolvedValue,
 } from '@/features/curation/types'
 import {
@@ -20,15 +30,18 @@ const DEFAULT_DEBOUNCE_MS = 300
 const DEFAULT_MIN_QUERY_CHARS = 3
 
 export function mapTypeaheadOptionToPickerItem(option: CurationTypeaheadOption): PickerOptionItem {
-  const description = option.matched_synonym
-    ? `Synonym: ${option.matched_synonym}`
+  const subtitle = typeof option.details?.subtitle === 'string' && option.details.subtitle.trim()
+    ? option.details.subtitle.trim()
     : null
+  const description = option.matched_synonym
+    ? (subtitle ? `Synonym: ${option.matched_synonym} · ${subtitle}` : `Synonym: ${option.matched_synonym}`)
+    : subtitle
   return {
     value: option.candidate_key,
     label: option.label,
     identifierText: option.identifier ?? null,
     description,
-    searchText: [option.label, option.identifier ?? '', ...(option.synonyms ?? [])].join(' '),
+    searchText: [option.label, option.identifier ?? '', subtitle ?? '', ...(option.synonyms ?? [])].join(' '),
   }
 }
 
@@ -79,12 +92,16 @@ export default function TypeaheadOptionPickerDialog({
   onRemoveElement,
   onSave,
 }: TypeaheadOptionPickerDialogProps) {
-  const resolvedInitialPath = initialPickerPath && pickerPaths.includes(initialPickerPath)
+  const resolvedInitialPath = initialPickerPath !== null && pickerPaths.includes(initialPickerPath)
     ? initialPickerPath
     : pickerPaths[0] ?? fieldPath
 
   const [selectedPickerPath, setSelectedPickerPath] = useState(resolvedInitialPath)
+  const effectiveRequestFieldPath = selectedPickerPath || fieldPath
   const [query, setQuery] = useState('')
+  const [scopeChoice, setScopeChoice] = useState<string | null>(null)
+  const [routeChoice, setRouteChoice] = useState<string | null>(null)
+  const [controlSelectionNonce, setControlSelectionNonce] = useState(0)
   const [initRevision, setInitRevision] = useState<number | null>(null)
   const [searchResult, setSearchResult] = useState<{
     revision: number
@@ -93,9 +110,14 @@ export default function TypeaheadOptionPickerDialog({
   const [minQueryChars, setMinQueryChars] = useState<number>(DEFAULT_MIN_QUERY_CHARS)
   const [serverDebounceMs, setServerDebounceMs] = useState<number>(DEFAULT_DEBOUNCE_MS)
   const [scopeLabel, setScopeLabel] = useState<string | null>(null)
+  const [scopeToggleLabel, setScopeToggleLabel] = useState<string | null>(null)
+  const [scopeToggleActive, setScopeToggleActive] = useState<boolean>(false)
+  const [scopeToggleChoice, setScopeToggleChoice] = useState<string | null>(null)
+  const [availableRoutes, setAvailableRoutes] = useState<CurationTypeaheadRouteOption[]>([])
+  const [activeRoute, setActiveRoute] = useState<string | null>(null)
   const [unsupportedReason, setUnsupportedReason] = useState<string | null>(null)
   const [currentWarning, setCurrentWarning] = useState<string | null>(null)
-  const [initLoading, setInitLoading] = useState(() => Boolean(open && resolvedInitialPath))
+  const [initLoading, setInitLoading] = useState(() => Boolean(open && effectiveRequestFieldPath))
   const [searchLoading, setSearchLoading] = useState(false)
   const [initError, setInitError] = useState<string | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
@@ -106,8 +128,14 @@ export default function TypeaheadOptionPickerDialog({
 
   const initSeqRef = useRef(0)
   const searchSeqRef = useRef(0)
+  const controlEpochRef = useRef(0)
+  const lastDispatchedControlNonceRef = useRef(0)
   const latestRevisionRef = useRef<number | null>(null)
   const mismatchNotifiedRevisionRef = useRef<number | null>(null)
+  const scopeChoiceRef = useRef<string | null>(scopeChoice)
+  scopeChoiceRef.current = scopeChoice
+  const routeChoiceRef = useRef<string | null>(routeChoice)
+  routeChoiceRef.current = routeChoice
   const onRevisionMismatchRef = useRef(onRevisionMismatch)
   onRevisionMismatchRef.current = onRevisionMismatch
 
@@ -124,18 +152,26 @@ export default function TypeaheadOptionPickerDialog({
     if (!pickerPaths.includes(selectedPickerPath)) {
       setSelectedPickerPath(resolvedInitialPath)
       setQuery('')
+      setScopeChoice(null)
+      setRouteChoice(null)
       setConfirmingRemovalKey(null)
     }
   }, [pickerPaths, resolvedInitialPath, selectedPickerPath])
 
   // Initial metadata + obsolete current-value check on open, target change, or revision change.
   useEffect(() => {
-    if (!open || !selectedPickerPath) {
+    if (!open || !effectiveRequestFieldPath) {
       setInitLoading(false)
       return
     }
     const controller = new AbortController()
     const seq = ++initSeqRef.current
+    const startControlEpoch = controlEpochRef.current
+    const sentScopeChoice = scopeChoiceRef.current
+    const sentRouteChoice = routeChoiceRef.current
+    // Record that init already covers the current control selection so Effect 2 does not
+    // send a duplicate empty-query metadata request on revision bump or retry.
+    lastDispatchedControlNonceRef.current = controlSelectionNonce
     // Invalidate any in-flight search from the previous target/revision.
     searchSeqRef.current += 1
     latestRevisionRef.current = null
@@ -155,8 +191,10 @@ export default function TypeaheadOptionPickerDialog({
         sessionId,
         envelopeId,
         objectId,
-        fieldPath: selectedPickerPath,
+        fieldPath: effectiveRequestFieldPath,
         query: '',
+        scopeChoice: sentScopeChoice,
+        routeChoice: sentRouteChoice,
         includeCurrentStatus: true,
       },
       { signal: controller.signal },
@@ -167,16 +205,27 @@ export default function TypeaheadOptionPickerDialog({
         }
         const newerAlreadySeen =
           latestRevisionRef.current !== null && response.envelope_revision < latestRevisionRef.current
+        const controlsStillMatch =
+          controlEpochRef.current === startControlEpoch
+          && scopeChoiceRef.current === sentScopeChoice
+          && routeChoiceRef.current === sentRouteChoice
         if (!newerAlreadySeen) {
           latestRevisionRef.current = response.envelope_revision
-          setMinQueryChars(response.min_query_chars || DEFAULT_MIN_QUERY_CHARS)
-          if (typeof response.debounce_ms === 'number' && response.debounce_ms >= 0) {
-            setServerDebounceMs(response.debounce_ms)
-          }
-          setScopeLabel(response.scope_label ?? null)
           setCurrentWarning(response.current_warning ?? null)
-          if (response.status === 'unsupported') {
-            setUnsupportedReason(response.unsupported_reason ?? 'Live lookup is not supported for this field.')
+          if (controlsStillMatch) {
+            setMinQueryChars(response.min_query_chars || DEFAULT_MIN_QUERY_CHARS)
+            if (typeof response.debounce_ms === 'number' && response.debounce_ms >= 0) {
+              setServerDebounceMs(response.debounce_ms)
+            }
+            setScopeLabel(response.scope_label ?? null)
+            setScopeToggleLabel(response.scope_toggle_label ?? null)
+            setScopeToggleActive(Boolean(response.scope_toggle_active))
+            setScopeToggleChoice(response.scope_toggle_choice ?? null)
+            setAvailableRoutes(response.available_routes ?? [])
+            setActiveRoute(response.active_route ?? null)
+            if (response.status === 'unsupported') {
+              setUnsupportedReason(response.unsupported_reason ?? 'Live lookup is not supported for this field.')
+            }
           }
         }
         setInitRevision((prev) => (prev === null ? response.envelope_revision : Math.max(prev, response.envelope_revision)))
@@ -196,23 +245,88 @@ export default function TypeaheadOptionPickerDialog({
     return () => {
       controller.abort()
     }
-  }, [envelopeId, envelopeRevision, initRetryNonce, objectId, open, selectedPickerPath, sessionId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveRequestFieldPath, envelopeId, envelopeRevision, initRetryNonce, objectId, open, sessionId])
 
-  // Debounced live remote search with AbortController cancellation.
+  // Debounced live remote search (and scope/route metadata refresh) with AbortController cancellation.
   useEffect(() => {
-    if (!open || !selectedPickerPath || unsupportedReason) {
+    if (!open || !effectiveRequestFieldPath || unsupportedReason) {
       setSearchLoading(false)
       return
     }
     const trimmed = query.trim()
     if (trimmed.length === 0 || trimmed.length < minQueryChars) {
-      searchSeqRef.current += 1
+      const needsControlMetadataRefresh = controlSelectionNonce > lastDispatchedControlNonceRef.current
+      if (!needsControlMetadataRefresh) {
+        searchSeqRef.current += 1
+        setSearchResult(null)
+        setSearchError(null)
+        setSearchLoading(false)
+        return
+      }
+      lastDispatchedControlNonceRef.current = controlSelectionNonce
+      const controller = new AbortController()
+      const seq = ++searchSeqRef.current
       setSearchResult(null)
       setSearchError(null)
-      setSearchLoading(false)
-      return
+      setSearchLoading(true)
+      void searchCurationTypeahead(
+        {
+          sessionId,
+          envelopeId,
+          objectId,
+          fieldPath: effectiveRequestFieldPath,
+          query: '',
+          scopeChoice,
+          routeChoice,
+          includeCurrentStatus: false,
+        },
+        { signal: controller.signal },
+      )
+        .then((response) => {
+          if (controller.signal.aborted || searchSeqRef.current !== seq) {
+            return
+          }
+          if (latestRevisionRef.current === null || response.envelope_revision >= latestRevisionRef.current) {
+            latestRevisionRef.current = response.envelope_revision
+          }
+          setInitError(null)
+          setMinQueryChars(response.min_query_chars || DEFAULT_MIN_QUERY_CHARS)
+          if (typeof response.debounce_ms === 'number' && response.debounce_ms >= 0) {
+            setServerDebounceMs(response.debounce_ms)
+          }
+          setScopeLabel(response.scope_label ?? null)
+          setScopeToggleLabel(response.scope_toggle_label ?? null)
+          setScopeToggleActive(Boolean(response.scope_toggle_active))
+          setScopeToggleChoice(response.scope_toggle_choice ?? null)
+          if (response.available_routes !== undefined) {
+            setAvailableRoutes(response.available_routes)
+          }
+          if (response.active_route !== undefined) {
+            setActiveRoute(response.active_route ?? null)
+          }
+          if (response.status === 'unsupported') {
+            setUnsupportedReason(response.unsupported_reason ?? 'Live lookup is not supported for this field.')
+          }
+          setInitRevision((prev) => (prev === null ? response.envelope_revision : Math.max(prev, response.envelope_revision)))
+          setSearchLoading(false)
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+            return
+          }
+          if (searchSeqRef.current !== seq) {
+            return
+          }
+          setSearchError(error instanceof Error ? error.message : 'Live lookup service is temporarily unavailable.')
+          setSearchLoading(false)
+        })
+      return () => {
+        controller.abort()
+      }
     }
 
+    lastDispatchedControlNonceRef.current = controlSelectionNonce
     const controller = new AbortController()
     const seq = ++searchSeqRef.current
     setSearchLoading(true)
@@ -224,8 +338,10 @@ export default function TypeaheadOptionPickerDialog({
           sessionId,
           envelopeId,
           objectId,
-          fieldPath: selectedPickerPath,
+          fieldPath: effectiveRequestFieldPath,
           query: trimmed,
+          scopeChoice,
+          routeChoice,
           includeCurrentStatus: false,
         },
         { signal: controller.signal },
@@ -244,6 +360,21 @@ export default function TypeaheadOptionPickerDialog({
           }
           if (response.scope_label !== undefined) {
             setScopeLabel(response.scope_label ?? null)
+          }
+          if (response.scope_toggle_label !== undefined) {
+            setScopeToggleLabel(response.scope_toggle_label ?? null)
+          }
+          if (response.scope_toggle_active !== undefined) {
+            setScopeToggleActive(Boolean(response.scope_toggle_active))
+          }
+          if (response.scope_toggle_choice !== undefined) {
+            setScopeToggleChoice(response.scope_toggle_choice ?? null)
+          }
+          if (response.available_routes !== undefined) {
+            setAvailableRoutes(response.available_routes)
+          }
+          if (response.active_route !== undefined) {
+            setActiveRoute(response.active_route ?? null)
           }
           if (response.status === 'unsupported') {
             setUnsupportedReason(response.unsupported_reason ?? 'Live lookup is not supported for this field.')
@@ -270,7 +401,7 @@ export default function TypeaheadOptionPickerDialog({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [effectiveDebounceMs, envelopeId, envelopeRevision, initRetryNonce, minQueryChars, objectId, open, query, searchRetryNonce, selectedPickerPath, sessionId, unsupportedReason])
+  }, [controlSelectionNonce, effectiveDebounceMs, effectiveRequestFieldPath, envelopeId, envelopeRevision, initRetryNonce, minQueryChars, objectId, open, query, routeChoice, scopeChoice, searchRetryNonce, sessionId, unsupportedReason])
 
   const optionsRevisionMismatch = searchResult !== null && searchResult.revision !== envelopeRevision
   const revisionMismatch = (loadedRevision !== null && loadedRevision !== envelopeRevision) || optionsRevisionMismatch
@@ -326,8 +457,8 @@ export default function TypeaheadOptionPickerDialog({
 
   const trimmedQuery = query.trim()
   const emptyStateMessage = trimmedQuery.length < minQueryChars
-    ? `Type at least ${minQueryChars} characters to search by term name, synonym, or ID.`
-    : `No matching ontology terms for "${trimmedQuery}".`
+    ? `Type at least ${minQueryChars} characters to search by name, synonym, or ID.`
+    : `No matching records for "${trimmedQuery}".`
 
   const targetSelector = pickerPaths.length > 1 ? (
     <TextField
@@ -337,6 +468,8 @@ export default function TypeaheadOptionPickerDialog({
       onChange={(event) => {
         setSelectedPickerPath(event.target.value)
         setQuery('')
+        setScopeChoice(null)
+        setRouteChoice(null)
         setConfirmingRemovalKey(null)
         onClearSaveError?.()
       }}
@@ -356,6 +489,91 @@ export default function TypeaheadOptionPickerDialog({
         )
       })}
     </TextField>
+  ) : null
+
+  const effectiveRouteValue = routeChoice ?? activeRoute ?? availableRoutes[0]?.value ?? ''
+
+  const scopeAndRouteControls = (availableRoutes.length > 1 || scopeToggleLabel) ? (
+    <Stack
+      direction="row"
+      spacing={1}
+      sx={{
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        justifyContent: 'space-between',
+      }}
+      useFlexGap
+    >
+      {availableRoutes.length > 1 ? (
+        <ToggleButtonGroup
+          aria-label="Lookup target type"
+          data-testid="typeahead-route-selector"
+          disabled={isSaving}
+          exclusive
+          onChange={(_event, nextRoute: string | null) => {
+            if (!nextRoute || nextRoute === effectiveRouteValue) {
+              return
+            }
+            controlEpochRef.current += 1
+            setRouteChoice(nextRoute)
+            setActiveRoute(nextRoute)
+            setControlSelectionNonce((current) => current + 1)
+            setUnsupportedReason(null)
+            setSearchResult(null)
+            setSearchError(null)
+            onClearSaveError?.()
+          }}
+          size="small"
+          value={effectiveRouteValue}
+        >
+          {availableRoutes.map((route) => (
+            <ToggleButton
+              key={route.value}
+              sx={{ py: 0.25, px: 1.125, fontSize: '0.75rem', textTransform: 'none' }}
+              value={route.value}
+            >
+              {route.label}
+            </ToggleButton>
+          ))}
+        </ToggleButtonGroup>
+      ) : null}
+      {scopeToggleLabel ? (
+        <FormControlLabel
+          control={(
+            <Switch
+              checked={scopeToggleActive}
+              data-testid="typeahead-scope-toggle"
+              disabled={isSaving}
+              onChange={() => {
+                const priorChoice = scopeChoice ?? 'default'
+                const nextActive = !scopeToggleActive
+                const nextChoice = scopeToggleChoice ?? (nextActive ? 'all' : 'default')
+                controlEpochRef.current += 1
+                setScopeChoice(nextChoice)
+                setScopeToggleActive(nextActive)
+                setScopeToggleChoice(priorChoice)
+                setControlSelectionNonce((current) => current + 1)
+                setUnsupportedReason(null)
+                setSearchResult(null)
+                setSearchError(null)
+                onClearSaveError?.()
+              }}
+              size="small"
+            />
+          )}
+          label={scopeToggleLabel}
+          slotProps={{ typography: { sx: { fontSize: '0.75rem', color: 'text.secondary' } } }}
+          sx={{ ml: 0, mr: 0 }}
+        />
+      ) : null}
+    </Stack>
+  ) : null
+
+  const topSlot = (targetSelector || scopeAndRouteControls) ? (
+    <Stack spacing={1}>
+      {targetSelector}
+      {scopeAndRouteControls}
+    </Stack>
   ) : null
 
   const removableAction = activeResolvedValue
@@ -392,12 +610,12 @@ export default function TypeaheadOptionPickerDialog({
       disableSave={revisionMismatch || searchResult === null || searchResult.revision !== envelopeRevision}
       emptyStateMessage={emptyStateMessage}
       extraFooterAction={removableAction}
-      fieldKey={`${objectId}:${selectedPickerPath}:${envelopeRevision}`}
+      fieldKey={`${objectId}:${selectedPickerPath}:${envelopeRevision}:${effectiveRouteValue}:${scopeChoice ?? 'default'}`}
       fieldLabel={fieldLabel}
       isSaving={isSaving}
       loadError={loadError ?? revisionRefreshError}
       loading={listLoading}
-      loadingMessage="Searching ontology terms…"
+      loadingMessage="Searching…"
       onClose={onClose}
       onQueryChange={(next) => {
         setQuery(next)
@@ -425,7 +643,7 @@ export default function TypeaheadOptionPickerDialog({
           return false
         }
         setConfirmingRemovalKey(null)
-        const saved = await onSave(selectedPickerPath, value, searchResult.revision)
+        const saved = await onSave(effectiveRequestFieldPath, value, searchResult.revision)
         if (!saved && query.trim().length >= minQueryChars) {
           // Refresh signed candidate tokens cleanly after a rejected/expired save attempt.
           setSearchRetryNonce((current) => current + 1)
@@ -438,11 +656,11 @@ export default function TypeaheadOptionPickerDialog({
       recordLabel={recordLabel}
       remoteSearch
       saveError={saveError}
-      scopeSubtitle={scopeLabel ?? 'Live ontology search'}
-      searchPlaceholder="Search by term name, synonym, or ID…"
+      scopeSubtitle={scopeLabel ?? 'Live lookup'}
+      searchPlaceholder="Search by name, synonym, or ID…"
       showValueTag={false}
       testId="typeahead-option-picker-dialog"
-      topSlot={targetSelector}
+      topSlot={topSlot}
       unsupportedMessage={unsupportedReason}
       warningBanner={currentWarning}
     />

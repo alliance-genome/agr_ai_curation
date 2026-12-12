@@ -27,10 +27,11 @@ def derived_finding(finding):
     reference, the pending review marker and the assessment code.
     """
     from .assessments import FINDING_CODE
+    from src.lib.domain_envelopes.patches import DEPENDENT_SCOPE_CHANGED_CODE
 
     return (bool(finding.details.get("validation_result_ref"))
             or finding.details.get("machine_review") == "pending"
-            or finding.code == FINDING_CODE)
+            or finding.code in (FINDING_CODE, DEPENDENT_SCOPE_CHANGED_CODE))
 
 
 def with_resolvable_history(envelope, absent):
@@ -876,7 +877,17 @@ def republish_curator_checkpoint(db, envelope, *, revision, authenticated_groups
         manifest=manifest, envelope=projected, envelope_revision=revision)
 
 
-def read_underlying_curator_value(scope, envelope, *, object_id, value_path, identity_keys, authenticated_groups=()):
+def read_underlying_curator_value(
+    scope,
+    envelope,
+    *,
+    object_id,
+    value_path,
+    identity_keys,
+    authenticated_groups=(),
+    companion_paths=(),
+    companion_updates_out=None,
+):
     """Resolve the current selected value without replaying curator overlays."""
     from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
     from src.lib.domain_packs.profile_validation import resolve_envelope_profile_validation
@@ -940,6 +951,20 @@ def read_underlying_curator_value(scope, envelope, *, object_id, value_path, ide
         if obj is None:
             return {}
         from src.schemas.domain_envelope import parse_field_path
+        if companion_updates_out is not None and companion_paths:
+            from src.lib.domain_envelopes.patches import ABSENT_COMPANION
+
+            for cpath in companion_paths:
+                cval = obj.payload
+                try:
+                    for part in parse_field_path(cpath):
+                        cval = cval[part]
+                except KeyError:
+                    companion_updates_out[cpath] = ABSENT_COMPANION
+                    continue
+                except (IndexError, TypeError):
+                    continue
+                companion_updates_out[cpath] = deepcopy(cval)
         value = obj.payload
         try:
             for part in parse_field_path(value_path) if value_path != "" else []:

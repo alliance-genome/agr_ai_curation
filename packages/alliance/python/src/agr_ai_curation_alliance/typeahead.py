@@ -1,8 +1,11 @@
-"""Thin Alliance typeahead adapter backed by agr_curation_api_client (0.18.0+).
+"""Thin Alliance typeahead adapters backed by agr_curation_api_client (0.18.0+).
 
-Discovery uses A-Team OpenSearch REST endpoints via ``client.api.autocomplete_ontology``.
+Discovery uses A-Team OpenSearch REST endpoints via
+``client.api.autocomplete_ontology``, ``client.api.autocomplete_entities``, and
+``client.api.autocomplete_references``.
 Save-time canonicalization and obsolete checks use exact B-tree SQL lookups via
-``client.db.get_ontology_term_exact`` on an isolated read-only PostgreSQL pool
+``client.db.get_ontology_term_exact``, ``client.db.get_entity_exact``, and
+``client.db.get_reference_exact`` on an isolated read-only PostgreSQL pool
 (``max_overflow=0``) so interactive curator traffic never shares validator pools.
 """
 
@@ -12,9 +15,10 @@ from datetime import timedelta
 import hashlib
 import json
 import os
+import re
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from src.lib.curation_workspace.adapter_registry import (
     TypeaheadContext,
@@ -76,6 +80,52 @@ _MANDATORY_SUBSET_BY_TERM_TYPE: dict[str, str] = {
 _ZFIN_UNSUPPORTED_PHENOTYPE_REASON = (
     "ZFIN post-composed Entity-Quality phenotypes are not supported for live ontology lookup yet."
 )
+
+_NCBI_TAXON_RE = re.compile(r"^NCBITaxon:\d+$")
+
+_PROVIDER_TO_TAXA: dict[str, tuple[tuple[str, ...], str]] = {
+    "MGI": (("NCBITaxon:10090",), "Mouse (MGI)"),
+    "FB": (("NCBITaxon:7227",), "Fruit fly (FB)"),
+    "WB": (("NCBITaxon:6239",), "Worm (WB)"),
+    "ZFIN": (("NCBITaxon:7955",), "Zebrafish (ZFIN)"),
+    "RGD": (("NCBITaxon:10116",), "Rat (RGD)"),
+    "SGD": (("NCBITaxon:559292", "NCBITaxon:4932"), "Yeast (SGD)"),
+    "HGNC": (("NCBITaxon:9606",), "Human (HGNC)"),
+    "XB": (("NCBITaxon:8355", "NCBITaxon:8364"), "Xenopus (XB)"),
+}
+
+_TAXON_DISPLAY_LABELS: dict[str, str] = {
+    "NCBITaxon:10090": "Mouse (NCBITaxon:10090)",
+    "NCBITaxon:7227": "Fruit fly (NCBITaxon:7227)",
+    "NCBITaxon:6239": "Worm (NCBITaxon:6239)",
+    "NCBITaxon:7955": "Zebrafish (NCBITaxon:7955)",
+    "NCBITaxon:10116": "Rat (NCBITaxon:10116)",
+    "NCBITaxon:559292": "Yeast (NCBITaxon:559292)",
+    "NCBITaxon:4932": "Yeast (NCBITaxon:4932)",
+    "NCBITaxon:9606": "Human (NCBITaxon:9606)",
+    "NCBITaxon:8355": "Xenopus laevis (NCBITaxon:8355)",
+    "NCBITaxon:8364": "Xenopus tropicalis (NCBITaxon:8364)",
+}
+
+# Cross-species entity fields default to All species (curators can narrow to row species if known).
+_CROSS_SPECIES_BINDING_IDS: frozenset[str] = frozenset(
+    {
+        "disease_with_gene_validation",
+        "go_with_from_gene_validation",
+    }
+)
+
+_ENTITY_PLURAL_LABELS: dict[str, str] = {
+    "gene": "genes",
+    "allele": "alleles",
+    "agm": "affected genomic models",
+}
+
+_ENTITY_SINGULAR_LABELS: dict[str, str] = {
+    "gene": "gene",
+    "allele": "allele",
+    "agm": "affected genomic model",
+}
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -219,8 +269,32 @@ def _slim_match_rank(query_cf: str, *, curie: str, name: str, synonyms: list[str
     return None
 
 
-class AllianceOntologyTypeaheadProvider:
-    """Alliance ontology discovery (A-Team OpenSearch) + exact verification (curation-db)."""
+def _translate_typeahead_exception(exc: Exception, *, label: str = "Alliance lookup") -> Exception:
+    if isinstance(exc, (TypeaheadRateLimitError, TypeaheadUnavailableError)):
+        return exc
+    name = type(exc).__name__
+    if name == "AGRRateLimitError":
+        return TypeaheadRateLimitError(f"Upstream {label} rate-limited")
+    if name in (
+        "AGRAPIError",
+        "AGRTimeoutError",
+        "AGRConnectionError",
+        "AGRAuthenticationError",
+        "AGRServiceUnavailableError",
+        "AGRValidationError",
+    ) or isinstance(exc, (TimeoutError, ConnectionError, RuntimeError, OSError)):
+        return TypeaheadUnavailableError(f"{label} unavailable ({name})")
+    return exc
+
+
+class _AllianceTypeaheadClients:
+    """Shared isolated API + verify-DB + search-DB client pool container.
+
+    Sharing one container across all Alliance typeahead providers keeps total
+    DB connections bounded (two isolated pools per worker: save-time verification
+    and interactive search/current checks) while allowing per-instance factory
+    injection in tests.
+    """
 
     def __init__(
         self,
@@ -235,13 +309,8 @@ class AllianceOntologyTypeaheadProvider:
         self._lock = threading.Lock()
         self._injected_client: Any | None = None
         self._api_client: Any | None = None
-        # Dedicated read-only DB pools: save-time exact verification never shares pool
-        # connections with interactive check_current or slim allowlist discovery queries.
         self._verify_db_client: Any | None = None
         self._search_db_client: Any | None = None
-        # In-process TTL cache + per-scope single-flight locks for small explicit allowlists.
-        self._slim_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-        self._slim_fill_locks: dict[str, threading.Lock] = {}
 
     def _get_injected_client(self) -> Any:
         assert self._client_factory is not None
@@ -250,7 +319,7 @@ class AllianceOntologyTypeaheadProvider:
                 self._injected_client = self._client_factory()
             return self._injected_client
 
-    def _get_api(self) -> Any:
+    def get_api(self) -> Any:
         if self._client_factory is not None:
             return self._get_injected_client().api
         with self._lock:
@@ -258,7 +327,7 @@ class AllianceOntologyTypeaheadProvider:
                 self._api_client = _build_default_api_client()
             return self._api_client.api
 
-    def _get_verify_db(self) -> Any:
+    def get_verify_db(self) -> Any:
         if self._verify_db_factory is not None:
             with self._lock:
                 if self._verify_db_client is None:
@@ -271,7 +340,7 @@ class AllianceOntologyTypeaheadProvider:
                 self._verify_db_client = _build_default_db_client()
             return self._verify_db_client
 
-    def _get_search_db(self) -> Any:
+    def get_search_db(self) -> Any:
         if self._search_db_factory is not None:
             with self._lock:
                 if self._search_db_client is None:
@@ -296,11 +365,49 @@ class AllianceOntologyTypeaheadProvider:
             self._api_client = None
             self._verify_db_client = None
             self._search_db_client = None
-            self._slim_cache.clear()
-            self._slim_fill_locks.clear()
         for client in clients:
             if client is not None and callable(getattr(client, "close", None)):
                 client.close()
+
+
+class AllianceOntologyTypeaheadProvider:
+    """Alliance ontology discovery (A-Team OpenSearch) + exact verification (curation-db)."""
+
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[[], Any] | None = None,
+        verify_db_factory: Callable[[], Any] | None = None,
+        search_db_factory: Callable[[], Any] | None = None,
+        clients: _AllianceTypeaheadClients | None = None,
+    ) -> None:
+        if any(f is not None for f in (client_factory, verify_db_factory, search_db_factory)):
+            self._clients = _AllianceTypeaheadClients(
+                client_factory=client_factory,
+                verify_db_factory=verify_db_factory,
+                search_db_factory=search_db_factory,
+            )
+        else:
+            self._clients = clients or _AllianceTypeaheadClients()
+        self._lock = threading.Lock()
+        # In-process TTL cache + per-scope single-flight locks for small explicit allowlists.
+        self._slim_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._slim_fill_locks: dict[str, threading.Lock] = {}
+
+    def _get_api(self) -> Any:
+        return self._clients.get_api()
+
+    def _get_verify_db(self) -> Any:
+        return self._clients.get_verify_db()
+
+    def _get_search_db(self) -> Any:
+        return self._clients.get_search_db()
+
+    def close(self) -> None:
+        with self._lock:
+            self._slim_cache.clear()
+            self._slim_fill_locks.clear()
+        self._clients.close()
 
     def scope(self, context: TypeaheadContext) -> TypeaheadScope:
         literals = context.literal_inputs
@@ -424,21 +531,7 @@ class AllianceOntologyTypeaheadProvider:
         )
 
     def _translate_exception(self, exc: Exception) -> Exception:
-        if isinstance(exc, (TypeaheadRateLimitError, TypeaheadUnavailableError)):
-            return exc
-        name = type(exc).__name__
-        if name == "AGRRateLimitError":
-            return TypeaheadRateLimitError("Upstream ontology search rate-limited")
-        if name in (
-            "AGRAPIError",
-            "AGRTimeoutError",
-            "AGRConnectionError",
-            "AGRAuthenticationError",
-            "AGRServiceUnavailableError",
-            "AGRValidationError",
-        ) or isinstance(exc, (TimeoutError, ConnectionError, RuntimeError, OSError)):
-            return TypeaheadUnavailableError(f"Alliance ontology lookup unavailable ({name})")
-        return exc
+        return _translate_typeahead_exception(exc, label="Alliance ontology lookup")
 
     def _fetch_allowed_slim_terms(self, scope: TypeaheadScope) -> list[dict[str, Any]]:
         allowed_curies = list(scope.scope_data.get("allowed_term_curies") or ())
@@ -607,7 +700,13 @@ class AllianceOntologyTypeaheadProvider:
                 break
         return results
 
-    def resolve(self, scope: TypeaheadScope, locator: str) -> Mapping[str, Any] | None:
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ) -> Mapping[str, Any] | None:
         if not scope.supported:
             return None
         curie = locator.strip()
@@ -699,4 +798,482 @@ class AllianceOntologyTypeaheadProvider:
         return TypeaheadCurrentCheck(status="valid", warning=None)
 
 
-ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER = AllianceOntologyTypeaheadProvider()
+def _normalize_taxon_curie(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if _NCBI_TAXON_RE.match(cleaned) else None
+
+
+def _taxon_display_label(taxon_curie: str | None) -> str | None:
+    if not taxon_curie:
+        return None
+    return _TAXON_DISPLAY_LABELS.get(taxon_curie, taxon_curie)
+
+
+def _derive_row_taxa(context: TypeaheadContext) -> tuple[tuple[str, ...], str | None]:
+    """Derive field/row species taxa and human-readable label from structured inputs."""
+    row_inputs = context.row_inputs
+    literals = context.literal_inputs
+
+    for source in (row_inputs, literals):
+        for key in ("taxon_hint", "taxon_id", "taxon", "proposed_taxon", "subject_taxon"):
+            taxon = _normalize_taxon_curie(source.get(key))
+            if taxon is not None:
+                return (taxon,), _taxon_display_label(taxon)
+
+    for source in (row_inputs, literals):
+        for key in ("data_provider", "data_provider_hint", "provider_context"):
+            provider = _normalize_provider(source.get(key))
+            if provider and provider in _PROVIDER_TO_TAXA:
+                return _PROVIDER_TO_TAXA[provider]
+
+    return (), None
+
+
+class AllianceEntityTypeaheadProvider:
+    """Alliance Gene / Allele / AGM live typeahead + exact B-tree DB verification."""
+
+    def __init__(
+        self,
+        entity_type: Literal["gene", "allele", "agm"],
+        *,
+        client_factory: Callable[[], Any] | None = None,
+        verify_db_factory: Callable[[], Any] | None = None,
+        search_db_factory: Callable[[], Any] | None = None,
+        clients: _AllianceTypeaheadClients | None = None,
+    ) -> None:
+        self._entity_type = entity_type
+        if any(f is not None for f in (client_factory, verify_db_factory, search_db_factory)):
+            self._clients = _AllianceTypeaheadClients(
+                client_factory=client_factory,
+                verify_db_factory=verify_db_factory,
+                search_db_factory=search_db_factory,
+            )
+        else:
+            self._clients = clients or _AllianceTypeaheadClients()
+
+    def close(self) -> None:
+        self._clients.close()
+
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope:
+        plural = _ENTITY_PLURAL_LABELS[self._entity_type]
+        raw_choice = (context.scope_choice or "").strip().lower() or "default"
+        if raw_choice not in ("default", "all", "narrow"):
+            return TypeaheadScope(
+                supported=False,
+                scope_digest=_scope_digest(
+                    {"supported": False, "entity_type": self._entity_type, "scope_choice": raw_choice}
+                ),
+                unsupported_reason=f"Unsupported scope choice '{raw_choice}' for {plural} lookup.",
+            )
+
+        row_taxa, row_species_label = _derive_row_taxa(context)
+        is_cross_species = context.binding_id in _CROSS_SPECIES_BINDING_IDS
+
+        if row_taxa:
+            if is_cross_species:
+                if raw_choice == "narrow":
+                    active_taxa = row_taxa
+                    scope_label = f"{row_species_label} {plural}"
+                    toggle_active = False
+                    toggle_choice = "default"
+                else:
+                    active_taxa = ()
+                    scope_label = f"All species {plural}"
+                    toggle_active = True
+                    toggle_choice = "narrow"
+            else:
+                if raw_choice == "all":
+                    active_taxa = ()
+                    scope_label = f"All species {plural}"
+                    toggle_active = True
+                    toggle_choice = "default"
+                else:
+                    active_taxa = row_taxa
+                    scope_label = f"{row_species_label} {plural}"
+                    toggle_active = False
+                    toggle_choice = "all"
+            toggle_label: str | None = "All species"
+        else:
+            active_taxa = ()
+            scope_label = f"All species {plural}"
+            toggle_label = None
+            toggle_active = False
+            toggle_choice = None
+
+        scope_data: dict[str, Any] = {
+            "entity_type": self._entity_type,
+            "taxa": list(active_taxa),
+        }
+        return TypeaheadScope(
+            supported=True,
+            scope_digest=_scope_digest(scope_data),
+            scope_data=scope_data,
+            scope_label=scope_label,
+            scope_toggle_label=toggle_label,
+            scope_toggle_active=toggle_active,
+            scope_toggle_choice=toggle_choice,
+        )
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        if not scope.supported:
+            return []
+        taxa = tuple(scope.scope_data.get("taxa") or ())
+        max_synonyms = _env_int("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, minimum=0)
+
+        try:
+            api = self._clients.get_api()
+            raw_hits = api.autocomplete_entities(
+                self._entity_type,
+                query,
+                limit=limit,
+                taxa=taxa or None,
+                include_obsolete=False,
+                include_internal=False,
+                expand_compact_allele=True,
+            )
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label=f"Alliance {self._entity_type} lookup") from None
+
+        results: list[TypeaheadHit] = []
+        for item in raw_hits:
+            locator = str(item.locator or "").strip()
+            if not locator:
+                continue
+            synonyms = [str(s).strip() for s in (item.synonyms or []) if isinstance(s, str) and s.strip()]
+            matched_syn = _find_matched_synonym(query, item.label, locator, synonyms)
+            taxon_curie = str(item.taxon_curie).strip() if getattr(item, "taxon_curie", None) else None
+            secondary = str(item.secondary_locator).strip() if getattr(item, "secondary_locator", None) else None
+            subtitle = _taxon_display_label(taxon_curie)
+            results.append(
+                TypeaheadHit(
+                    locator=locator,
+                    secondary_locator=secondary,
+                    label=item.label or locator,
+                    identifier=item.identifier or locator,
+                    synonyms=tuple(synonyms[:max_synonyms]) if max_synonyms > 0 else (),
+                    matched_synonym=matched_syn,
+                    details={
+                        "entity_type": self._entity_type,
+                        "taxon_curie": taxon_curie,
+                        "secondary_locator": secondary,
+                        "subtitle": subtitle,
+                    },
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        if not scope.supported:
+            return None
+        cleaned = locator.strip()
+        if not cleaned:
+            return None
+        taxa = tuple(scope.scope_data.get("taxa") or ())
+
+        try:
+            db = self._clients.get_verify_db()
+            record = db.get_entity_exact(
+                cleaned,
+                entity_type=self._entity_type,
+                secondary_identifier=secondary_locator,
+                taxa=taxa or None,
+                include_obsolete=False,
+                include_internal=False,
+            )
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label=f"Alliance {self._entity_type} verification") from None
+
+        if record is None:
+            return None
+
+        canonical_id = str(record.primary_external_id or record.curie or "").strip()
+        if not canonical_id:
+            return None
+        canonical_symbol = str(record.symbol or record.format_text or "").strip() or None
+        return {
+            "primary_external_id": canonical_id,
+            "curie": canonical_id,
+            "agm_id": canonical_id,
+            "symbol": canonical_symbol,
+            "gene_symbol": canonical_symbol,
+            "label": canonical_symbol,
+            "taxon": record.taxon_curie,
+            "data_provider": record.data_provider,
+            "alliance_curie": record.curie,
+        }
+
+    def check_current(
+        self, scope: TypeaheadScope, current_identity: Mapping[str, Any]
+    ) -> TypeaheadCurrentCheck | None:
+        if not scope.supported:
+            return None
+        ident = ""
+        for key in ("subject_identifier", "primary_external_id", "allele_identifier", "curie", "agm_id"):
+            raw = current_identity.get(key)
+            if isinstance(raw, str) and raw.strip():
+                ident = raw.strip()
+                break
+        if not ident:
+            return None
+
+        singular = _ENTITY_SINGULAR_LABELS[self._entity_type]
+        try:
+            db = self._clients.get_search_db()
+            record = db.get_entity_exact(
+                ident,
+                entity_type=self._entity_type,
+                include_obsolete=True,
+                include_internal=True,
+            )
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label=f"Alliance {self._entity_type} verification") from None
+
+        if record is None:
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current {singular} {ident} was not found in Alliance records.",
+            )
+        display_name = record.symbol or record.primary_external_id or record.curie
+        if getattr(record, "obsolete", False):
+            return TypeaheadCurrentCheck(
+                status="obsolete",
+                warning=f"Current {singular} {ident} ({display_name}) is obsolete. Select a replacement.",
+            )
+        if getattr(record, "internal", False):
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current {singular} {ident} ({display_name}) is internal and cannot be submitted.",
+            )
+        return TypeaheadCurrentCheck(status="valid", warning=None)
+
+
+def _extract_reference_xrefs(cross_references: Any) -> tuple[str | None, str | None, list[str]]:
+    pmid: str | None = None
+    doi: str | None = None
+    cleaned_list: list[str] = []
+    if not isinstance(cross_references, (list, tuple)):
+        return None, None, cleaned_list
+    for raw in cross_references:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        cleaned_list.append(cleaned)
+        upper = cleaned.upper()
+        if pmid is None and upper.startswith("PMID:"):
+            pmid = cleaned
+        elif doi is None and upper.startswith("DOI:"):
+            doi = cleaned
+    return pmid, doi, cleaned_list
+
+
+class AllianceReferenceTypeaheadProvider:
+    """Alliance literature reference discovery + two-step exact curation-db reference.id resolution."""
+
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[[], Any] | None = None,
+        verify_db_factory: Callable[[], Any] | None = None,
+        search_db_factory: Callable[[], Any] | None = None,
+        clients: _AllianceTypeaheadClients | None = None,
+    ) -> None:
+        if any(f is not None for f in (client_factory, verify_db_factory, search_db_factory)):
+            self._clients = _AllianceTypeaheadClients(
+                client_factory=client_factory,
+                verify_db_factory=verify_db_factory,
+                search_db_factory=search_db_factory,
+            )
+        else:
+            self._clients = clients or _AllianceTypeaheadClients()
+
+    def close(self) -> None:
+        self._clients.close()
+
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope:
+        raw_choice = (context.scope_choice or "").strip().lower() or "default"
+        if raw_choice != "default":
+            return TypeaheadScope(
+                supported=False,
+                scope_digest=_scope_digest({"supported": False, "entity_type": "reference", "scope_choice": raw_choice}),
+                unsupported_reason=f"Unsupported scope choice '{raw_choice}' for reference lookup.",
+            )
+        scope_data = {"entity_type": "reference"}
+        return TypeaheadScope(
+            supported=True,
+            scope_digest=_scope_digest(scope_data),
+            scope_data=scope_data,
+            scope_label="Alliance Literature References (AGRKB / PMID / DOI)",
+        )
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        if not scope.supported:
+            return []
+        try:
+            api = self._clients.get_api()
+            raw_hits = api.autocomplete_references(query, limit=limit)
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label="Alliance reference lookup") from None
+
+        results: list[TypeaheadHit] = []
+        for item in raw_hits:
+            curie = str(item.locator or "").strip()
+            if not curie:
+                continue
+            details = item.details if isinstance(item.details, Mapping) else {}
+            title = str(details.get("title") or "").strip() or None
+            short_citation = str(details.get("short_citation") or details.get("citation") or "").strip() or None
+            pmid, doi, xrefs = _extract_reference_xrefs(details.get("cross_references"))
+            if pmid is None and getattr(item, "secondary_locator", None):
+                sec = str(item.secondary_locator).strip()
+                if sec.upper().startswith("PMID:"):
+                    pmid = sec
+            label = title or short_citation or str(item.label or "").strip() or curie
+            identifier = pmid or curie
+            subtitle_parts = [part for part in (short_citation, curie if identifier != curie else None) if part]
+            subtitle = " · ".join(subtitle_parts) if subtitle_parts else None
+            results.append(
+                TypeaheadHit(
+                    locator=curie,
+                    secondary_locator=pmid,
+                    label=label,
+                    identifier=identifier,
+                    details={
+                        "curie": curie,
+                        "pmid": pmid,
+                        "doi": doi,
+                        "title": title,
+                        "short_citation": short_citation,
+                        "cross_references": xrefs,
+                        "subtitle": subtitle,
+                    },
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ) -> Mapping[str, Any] | None:
+        if not scope.supported:
+            return None
+        curie = locator.strip()
+        if not curie:
+            return None
+
+        # Step 1: exact B-tree SQL lookup in curation-db for authoritative integer reference.id.
+        try:
+            db = self._clients.get_verify_db()
+            db_ref = db.get_reference_exact(
+                curie,
+                include_obsolete=False,
+                include_internal=False,
+            )
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label="Alliance reference verification") from None
+
+        if db_ref is None or db_ref.reference_id is None or not db_ref.curie:
+            return None
+        canonical_curie = str(db_ref.curie).strip()
+
+        # Step 2: exact curie.keyword literature lookup for canonical title + active PMID/DOI xrefs.
+        verify_limit = _env_int("WORKSPACE_TYPEAHEAD_VERIFY_MAX_RESULTS", 2, minimum=2)
+        try:
+            api = self._clients.get_api()
+            raw_hits = api.autocomplete_references(canonical_curie, limit=verify_limit)
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label="Alliance reference metadata verification") from None
+
+        exact_hits = [
+            hit for hit in raw_hits
+            if str(getattr(hit, "locator", "") or "").strip().casefold() == canonical_curie.casefold()
+        ]
+        if len(exact_hits) != 1:
+            return None
+
+        matched = exact_hits[0]
+        details = matched.details if isinstance(matched.details, Mapping) else {}
+        pmid, doi, xrefs = _extract_reference_xrefs(details.get("cross_references"))
+        if pmid is None and getattr(matched, "secondary_locator", None):
+            sec = str(matched.secondary_locator).strip()
+            if sec.upper().startswith("PMID:"):
+                pmid = sec
+                if sec.casefold() not in {x.casefold() for x in xrefs}:
+                    xrefs.append(sec)
+
+        if secondary_locator:
+            expected_sec = secondary_locator.strip().casefold()
+            active_xrefs_cf = {x.casefold() for x in xrefs}
+            if expected_sec and expected_sec not in active_xrefs_cf:
+                return None
+
+        title = str(details.get("title") or "").strip() or None
+        short_citation = (
+            str(details.get("short_citation") or details.get("citation") or "").strip()
+            or str(db_ref.short_citation or "").strip()
+            or None
+        )
+        return {
+            "reference_id": int(db_ref.reference_id),
+            "curie": canonical_curie,
+            "title": title,
+            "short_citation": short_citation,
+            "pmid": pmid,
+            "doi": doi,
+        }
+
+    def check_current(
+        self, scope: TypeaheadScope, current_identity: Mapping[str, Any]
+    ) -> TypeaheadCurrentCheck | None:
+        if not scope.supported:
+            return None
+        curie = str(current_identity.get("curie") or "").strip()
+        if not curie:
+            return None
+
+        try:
+            db = self._clients.get_search_db()
+            record = db.get_reference_exact(
+                curie,
+                include_obsolete=True,
+                include_internal=False,
+            )
+        except Exception as exc:
+            raise _translate_typeahead_exception(exc, label="Alliance reference verification") from None
+
+        if record is None:
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current reference {curie} was not found in Alliance records.",
+            )
+        if getattr(record, "obsolete", False):
+            label = record.short_citation or curie
+            return TypeaheadCurrentCheck(
+                status="obsolete",
+                warning=f"Current reference {curie} ({label}) is obsolete. Select a replacement.",
+            )
+        return TypeaheadCurrentCheck(status="valid", warning=None)
+
+
+_SHARED_TYPEAHEAD_CLIENTS = _AllianceTypeaheadClients()
+ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER = AllianceOntologyTypeaheadProvider(clients=_SHARED_TYPEAHEAD_CLIENTS)
+ALLIANCE_GENE_TYPEAHEAD_PROVIDER = AllianceEntityTypeaheadProvider("gene", clients=_SHARED_TYPEAHEAD_CLIENTS)
+ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER = AllianceEntityTypeaheadProvider("allele", clients=_SHARED_TYPEAHEAD_CLIENTS)
+ALLIANCE_AGM_TYPEAHEAD_PROVIDER = AllianceEntityTypeaheadProvider("agm", clients=_SHARED_TYPEAHEAD_CLIENTS)
+ALLIANCE_REFERENCE_TYPEAHEAD_PROVIDER = AllianceReferenceTypeaheadProvider(clients=_SHARED_TYPEAHEAD_CLIENTS)

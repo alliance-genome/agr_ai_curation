@@ -951,7 +951,7 @@ function indexIdentityFieldPathsByValuePath(
   const index = new Map<string, Set<string>>()
   for (const resolution of resolutions.values()) {
     for (const value of resolution.values) {
-      if (!value.value_path) {
+      if (typeof value.value_path !== 'string') {
         continue
       }
       let paths = index.get(value.value_path)
@@ -967,14 +967,17 @@ function indexIdentityFieldPathsByValuePath(
   return index
 }
 
-function readCvPickerPaths(raw: unknown): string[] {
+function readCvPickerPaths(raw: unknown, { allowEmptyRoot = false }: { allowEmptyRoot?: boolean } = {}): string[] {
   if (!Array.isArray(raw)) {
     return []
   }
   const unique = new Set<string>()
   for (const item of raw) {
-    if (typeof item === 'string' && item.trim().length > 0) {
-      unique.add(item.trim())
+    if (typeof item === 'string') {
+      const trimmed = item.trim()
+      if (trimmed.length > 0 || (allowEmptyRoot && item === '')) {
+        unique.add(trimmed)
+      }
     }
   }
   return [...unique]
@@ -992,6 +995,13 @@ function cvPickerPathsForCell(
   }
   const matches: string[] = []
   for (const pickerPath of rowCvPickerPaths) {
+    if (pickerPath === '') {
+      const rootIdentityPaths = identityPathsByValuePath.get('')
+      if (rootIdentityPaths?.has(fieldPath)) {
+        matches.push(pickerPath)
+      }
+      continue
+    }
     if (
       fieldPath === pickerPath
       || pickerPath.startsWith(`${fieldPath}[`)
@@ -1132,7 +1142,10 @@ function projectRow(
   ))
 
   const rowCvPickerPaths = readCvPickerPaths(row.reviewRow?.metadata?.cv_picker_paths)
-  const rowTypeaheadPickerPaths = readCvPickerPaths(row.reviewRow?.metadata?.typeahead_picker_paths)
+  const rowTypeaheadPickerPaths = readCvPickerPaths(
+    row.reviewRow?.metadata?.typeahead_picker_paths,
+    { allowEmptyRoot: true },
+  )
   const identityPathsByValuePath = indexIdentityFieldPathsByValuePath(row.resolutions)
 
   const cells = fieldColumns.map((column): HorizontalGridFieldCell => {

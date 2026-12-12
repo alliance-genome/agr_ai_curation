@@ -294,8 +294,11 @@ def _atomic_identity_anchors(db, artifact_id, body, checkpoints):
     if not isinstance(audit.get("identity"), dict) or not audit["identity"]:
         raise store.HistoryConflict("Atomic curator identity has no exact complete identity audit")
     prefix = body["value_path"] + "." if body["value_path"] else ""
-    return [anchor_for_path(obj.metadata["validation_history"], prefix + member)
-            for member in audit["identity"]]
+    anchors = [anchor_for_path(obj.metadata["validation_history"], prefix + member)
+               for member in audit["identity"]]
+    for companion_path in sorted((audit.get("companion_updates") or {}).keys()):
+        anchors.append(anchor_for_path(obj.metadata["validation_history"], companion_path))
+    return anchors
 
 
 def record_revalidation_intent(binding, *, envelope, episode_id, object_id, field_paths, actor_id, guidance=None):
@@ -512,6 +515,7 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
     result.metadata.pop(NOT_APPLIED_METADATA_KEY, None)
     not_applied = []
     identities = {}
+    scope_reconcile_targets = set()
     objects = {obj.metadata["validation_history"]["target_id"]: obj for obj in result.extracted_objects}
     by_object = {obj.object_id or obj.pending_ref_id: obj for obj in result.extracted_objects}
     for _, body in active_overlays(db, artifact_id):
@@ -522,10 +526,14 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
         if edited is None:
             not_applied.append(_not_applied(db, artifact_id, body, selected_answers))
             continue
-        if registry is not None and body.get("atomic") and body["action"] == "override":
+        if registry is not None and body.get("atomic"):
             refs = edited.metadata["validation_history"]
-            path = overlay_path(refs, body, body["anchor"], body["value_path"])
-            identities.setdefault(refs["target_id"], set()).add(path)
+            if body["action"] == "override":
+                path = overlay_path(refs, body, body["anchor"], body["value_path"])
+                identities.setdefault(refs["target_id"], set()).add(path)
+                scope_reconcile_targets.add(refs["target_id"])
+            elif body["action"] == "restore_selected":
+                scope_reconcile_targets.add(refs["target_id"])
         for change in body["changes"]:
             try:
                 store._require_active_target(db, artifact_id, change["anchor"]["target_id"])
@@ -565,21 +573,108 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
             })
     # Selected answers regenerate their findings. Check the final row after all
     # edits, since another overlay can change the scope of a picker selection.
-    if registry is not None and identities and result.validation_findings:
+    if registry is not None and (identities or scope_reconcile_targets):
         from src.lib.curation_workspace.cv_lookup_service import picker_targets
-        from src.lib.curation_workspace.typeahead_service import typeahead_targets
+        from src.lib.curation_workspace.typeahead_service import (
+            has_mirrored_picker_definitions,
+            typeahead_targets,
+        )
+        from src.lib.domain_envelopes.patches import flag_dependent_scope_changes
+
+        baseline_by_target = {
+            obj.metadata["validation_history"]["target_id"]: obj.payload
+            for obj in envelope.extracted_objects
+            if "validation_history" in obj.metadata
+        }
+        objects_by_ref = (
+            {ref_key: item for item in result.extracted_objects for ref_key in item.ref_keys()}
+            if identities and has_mirrored_picker_definitions(registry)
+            else None
+        )
+        mirrored_by_backing = {}
+        if objects_by_ref is not None:
+            for mirror_obj in result.extracted_objects:
+                for mirror_picker in typeahead_targets(
+                    registry, result, mirror_obj, objects_by_ref=objects_by_ref
+                ):
+                    backing_obj = mirror_picker.match.object_envelope
+                    if backing_obj is None or backing_obj is mirror_obj:
+                        continue
+                    backing_vh = backing_obj.metadata.get("validation_history")
+                    if not isinstance(backing_vh, dict) or "target_id" not in backing_vh:
+                        continue
+                    backing_paths = {
+                        dest.rpartition(".")[0]
+                        for dest in mirror_picker.match.binding.for_payload(
+                            backing_obj.payload
+                        ).expected_result_fields.values()
+                        if isinstance(dest, str)
+                    }
+                    if len(backing_paths) == 1:
+                        mirrored_by_backing.setdefault(
+                            (backing_vh["target_id"], next(iter(backing_paths))),
+                            [],
+                        ).append((mirror_obj, mirror_picker))
+
+        for target_id in scope_reconcile_targets:
+            obj = objects[target_id]
+            prior_payload = baseline_by_target.get(target_id)
+            if prior_payload is not None:
+                routed_changed = {
+                    binding.route_by_path
+                    for binding in registry.bindings
+                    if obj.object_type in binding.object_types
+                    and binding.routes is not None
+                    and binding.route_by_path
+                    and _payload_value(prior_payload, binding.route_by_path)
+                    != _payload_value(obj.payload, binding.route_by_path)
+                }
+                if routed_changed:
+                    result = flag_dependent_scope_changes(
+                        result,
+                        obj,
+                        prior_payload=prior_payload,
+                        registry=registry,
+                        changed_paths=routed_changed,
+                    )
 
         for target_id, paths in identities.items():
             obj = objects[target_id]
-            for picker in (*picker_targets(registry, result, obj), *typeahead_targets(registry, result, obj)):
+            if not result.validation_findings:
+                continue
+            for picker in (
+                *picker_targets(registry, result, obj),
+                *typeahead_targets(registry, result, obj, objects_by_ref=objects_by_ref),
+            ):
                 if picker.value_path not in paths:
                     continue
-                value = _payload_value(obj.payload, picker.value_path)
+                value = obj.payload if picker.value_path == "" else _payload_value(obj.payload, picker.value_path)
                 if isinstance(value, dict) and picker.verified(value):
                     result = settle_value_findings(
                         result, obj, value_path=picker.value_path, action="override",
                         registry=registry, actor_id=None, picker_binding_id=picker.match.binding.binding_id,
                     )
+            # Mirrored picker targets live on a linked review object while the verified
+            # override and binding findings live on this source object.
+            for backing_value_path in paths:
+                for mirror_obj, mirror_picker in mirrored_by_backing.get(
+                    (target_id, backing_value_path), ()
+                ):
+                    mirror_value = (
+                        mirror_obj.payload
+                        if mirror_picker.value_path == ""
+                        else _payload_value(mirror_obj.payload, mirror_picker.value_path)
+                    )
+                    if isinstance(mirror_value, dict) and mirror_picker.verified(mirror_value):
+                        result = settle_value_findings(
+                            result,
+                            obj,
+                            value_path=backing_value_path,
+                            action="override",
+                            registry=registry,
+                            actor_id=None,
+                            picker_binding_id=mirror_picker.match.binding.binding_id,
+                        )
     if not_applied:
         result.metadata[NOT_APPLIED_METADATA_KEY] = not_applied
     return result

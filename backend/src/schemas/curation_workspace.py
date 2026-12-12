@@ -2424,6 +2424,13 @@ class CurationCVOptionsResponse(CurationWorkspaceBaseModel):
     options: list[CurationCVOption]
 
 
+class CurationTypeaheadRouteOption(CurationWorkspaceBaseModel):
+    """One selectable target route for a routed live typeahead binding."""
+
+    value: str
+    label: str
+
+
 class CurationTypeaheadRequest(CurationWorkspaceBaseModel):
     """Request payload for live remote typeahead search in Review & Curate."""
 
@@ -2431,6 +2438,10 @@ class CurationTypeaheadRequest(CurationWorkspaceBaseModel):
     field_path: str = Field(min_length=1, description="Resolvable value or identity leaf path")
     query: str = Field(default="", description="Curator search text")
     scope_choice: str | None = Field(default=None, description="Optional caller-selected scope mode")
+    route_choice: str | None = Field(
+        default=None,
+        description="Optional caller-selected route for routed bindings",
+    )
     include_current_status: bool = Field(
         default=False,
         description="When true, verify whether the currently persisted value is obsolete",
@@ -2451,16 +2462,16 @@ class CurationTypeaheadRequest(CurationWorkspaceBaseModel):
             raise ValueError(f"Typeahead query must be at most {max_chars} characters.")
         return value
 
-    @field_validator("scope_choice")
+    @field_validator("scope_choice", "route_choice")
     @classmethod
-    def _validate_scope_choice_length(cls, value: str | None) -> str | None:
+    def _validate_choice_length(cls, value: str | None) -> str | None:
         if value is None:
             return None
         from src.lib.openai_agents.config import get_workspace_typeahead_max_scope_choice_chars
 
         max_chars = get_workspace_typeahead_max_scope_choice_chars()
         if len(value) > max_chars:
-            raise ValueError(f"Typeahead scope_choice must be at most {max_chars} characters.")
+            raise ValueError(f"Typeahead choice must be at most {max_chars} characters.")
         return value
 
 
@@ -2483,6 +2494,11 @@ class CurationTypeaheadResponse(CurationWorkspaceBaseModel):
     min_query_chars: int
     debounce_ms: int = 300
     scope_label: str | None = None
+    scope_toggle_label: str | None = None
+    scope_toggle_active: bool = False
+    scope_toggle_choice: str | None = None
+    available_routes: list[CurationTypeaheadRouteOption] = Field(default_factory=list)
+    active_route: str | None = None
     unsupported_reason: str | None = None
     current_status: Literal["valid", "obsolete", "unverified"] | None = None
     current_warning: str | None = None

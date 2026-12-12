@@ -2827,5 +2827,52 @@ describe('buildHorizontalGridModel', () => {
       expect(cellsByPath.get('disease_qualifier_names')?.overrideTargets).toEqual([])
       expect(cellsByPath.get('disease_qualifier_names')?.readOnly).toBe(true)
     })
+
+    it('projects root-level empty-string typeahead_picker_paths onto root identity leaves only', () => {
+      const rootIdentity = resolvedValue({
+        value_path: '',
+        id_key: 'primary_external_id',
+        label_key: 'record_symbol',
+        identity_field_paths: ['primary_external_id', 'record_symbol'],
+        display_text: 'recA (REC:1)',
+        primary_label: 'recA',
+        identifier_text: 'REC:1',
+        overridable: false,
+      })
+
+      const rowCandidate = candidate({
+        id: 'cand-root-ta',
+        objectId: 'obj-root-ta',
+        order: 0,
+        fields: [
+          draftField({ fieldKey: 'primary_external_id', fieldPath: 'primary_external_id', label: 'Record ID', order: 0, value: 'REC:1', readOnly: true }),
+          draftField({ fieldKey: 'record_symbol', fieldPath: 'record_symbol', label: 'Record Symbol', order: 1, value: 'recA', readOnly: true }),
+          draftField({ fieldKey: 'notes', fieldPath: 'notes', label: 'Notes', order: 2, value: 'Extracted note', readOnly: true }),
+        ],
+      })
+
+      const baseRow = reviewRowWithFields('obj-root-ta', [
+        { path: 'primary_external_id', resolution: { display_text: 'recA (REC:1)', values: [rootIdentity] } },
+        { path: 'record_symbol', resolution: { display_text: 'recA (REC:1)', values: [rootIdentity] } },
+        { path: 'notes', resolution: null },
+      ])
+      const rowWithRootTa = {
+        ...baseRow,
+        metadata: {
+          ...baseRow.metadata,
+          typeahead_picker_paths: [''],
+        },
+      }
+
+      const model = modelForRows([workspaceRow({ candidate: rowCandidate, row: rowWithRootTa })])
+      const cellsByPath = new Map(model.rows[0]!.cells.map((cell) => [cell.fieldPath, cell]))
+
+      expect(cellsByPath.get('primary_external_id')?.typeaheadPickerPaths).toEqual([''])
+      expect(cellsByPath.get('primary_external_id')?.readOnly).toBe(false)
+      expect(cellsByPath.get('record_symbol')?.typeaheadPickerPaths).toEqual([''])
+      expect(cellsByPath.get('record_symbol')?.readOnly).toBe(false)
+      expect(cellsByPath.get('notes')?.typeaheadPickerPaths).toEqual([])
+      expect(cellsByPath.get('notes')?.readOnly).toBe(true)
+    })
   })
 })

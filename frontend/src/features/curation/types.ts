@@ -908,11 +908,17 @@ export interface CurationCVOptionsResponse {
   options: CurationCVOption[]
 }
 
+export interface CurationTypeaheadRouteOption {
+  value: string
+  label: string
+}
+
 export interface CurationTypeaheadRequest {
   object_id: string
   field_path: string
   query: string
   scope_choice?: string | null
+  route_choice?: string | null
   include_current_status?: boolean
 }
 
@@ -933,6 +939,11 @@ export interface CurationTypeaheadResponse {
   min_query_chars: number
   debounce_ms?: number
   scope_label?: string | null
+  scope_toggle_label?: string | null
+  scope_toggle_active?: boolean
+  scope_toggle_choice?: string | null
+  available_routes?: CurationTypeaheadRouteOption[]
+  active_route?: string | null
   unsupported_reason?: string | null
   current_status?: 'valid' | 'obsolete' | 'unverified' | null
   current_warning?: string | null

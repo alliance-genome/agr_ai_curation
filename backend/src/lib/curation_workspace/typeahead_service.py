@@ -11,7 +11,7 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterator, Mapping
 from uuid import UUID
 from weakref import WeakKeyDictionary
@@ -63,6 +63,7 @@ from src.schemas.curation_workspace import (
     CurationTypeaheadOption,
     CurationTypeaheadRequest,
     CurationTypeaheadResponse,
+    CurationTypeaheadRouteOption,
 )
 from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope, validate_field_path_syntax
 
@@ -236,43 +237,129 @@ def _row_inputs_for_match(
 
 
 @dataclass(frozen=True)
+class TypeaheadRouteTarget:
+    """One selectable route inside a routed live typeahead binding."""
+
+    route_value: str
+    label: str
+    match: ValidatorBindingMatch
+    provider: TypeaheadProvider
+    outputs: dict[str, str]
+    optional_outputs: dict[str, str]
+
+
+@dataclass(frozen=True)
 class TypeaheadTarget:
     """Resolved live typeahead picker binding for one concrete embedded identity field."""
 
     match: ValidatorBindingMatch
-    provider: TypeaheadProvider
+    provider: TypeaheadProvider | None
     value_path: str
     spec: ResolvableSpec
     outputs: dict[str, str]
     resolvable_specs: Mapping[str, ResolvableSpec]
+    optional_outputs: dict[str, str] = field(default_factory=dict)
+    routes: tuple[TypeaheadRouteTarget, ...] = ()
+    route_by_path: str | None = None
 
-    def build_context(self, *, scope_choice: str | None = None) -> TypeaheadContext:
-        obj = self.match.object_envelope
+    @property
+    def default_route(self) -> str | None:
+        if not self.routes:
+            return None
+        current = self.match.binding.route_value
+        if current and any(route.route_value == current for route in self.routes):
+            return current
+        return self.routes[0].route_value
+
+    def available_route_options(self) -> list[CurationTypeaheadRouteOption]:
+        return [
+            CurationTypeaheadRouteOption(value=route.route_value, label=route.label)
+            for route in self.routes
+        ]
+
+    def select_route(
+        self, route_choice: str | None = None
+    ) -> tuple[str | None, ValidatorBindingMatch, TypeaheadProvider, dict[str, str], dict[str, str]]:
+        if not self.routes:
+            if route_choice is not None:
+                raise HTTPException(422, "Route selection is not supported for this typeahead field")
+            assert self.provider is not None
+            return (
+                None,
+                self.match,
+                self.provider,
+                dict(self.outputs),
+                dict(self.optional_outputs),
+            )
+        chosen = route_choice if route_choice is not None else self.default_route
+        for route in self.routes:
+            if route.route_value == chosen:
+                return (
+                    route.route_value,
+                    route.match,
+                    route.provider,
+                    dict(route.outputs),
+                    dict(route.optional_outputs),
+                )
+        raise HTTPException(422, "Invalid typeahead route choice for this field")
+
+    def build_context(
+        self,
+        *,
+        scope_choice: str | None = None,
+        route_choice: str | None = None,
+    ) -> tuple[str | None, TypeaheadProvider, TypeaheadContext]:
+        active_route, effective_match, effective_provider, _, _ = self.select_route(route_choice)
+        obj = effective_match.object_envelope
         assert obj is not None
-        literals = binding_literal_inputs(self.match) or {}
-        row_inputs = _row_inputs_for_match(self.match, self.resolvable_specs)
-        return TypeaheadContext(
-            domain_pack_id=self.match.envelope.domain_pack_id,
-            binding_id=self.match.binding.binding_id,
+        literals = binding_literal_inputs(effective_match) or {}
+        row_inputs = _row_inputs_for_match(effective_match, self.resolvable_specs)
+        context = TypeaheadContext(
+            domain_pack_id=effective_match.envelope.domain_pack_id,
+            binding_id=effective_match.binding.binding_id,
             object_type=obj.object_type,
             value_path=self.value_path,
             literal_inputs=literals,
             row_inputs=row_inputs,
             scope_choice=scope_choice,
+            route_choice=active_route,
         )
+        return active_route, effective_provider, context
 
-    def resolve_scope(self, *, scope_choice: str | None = None) -> TypeaheadScope:
-        return self.provider.scope(self.build_context(scope_choice=scope_choice))
+    def resolve_scope(
+        self,
+        *,
+        scope_choice: str | None = None,
+        route_choice: str | None = None,
+    ) -> TypeaheadScope:
+        _, provider, context = self.build_context(scope_choice=scope_choice, route_choice=route_choice)
+        return provider.scope(context)
 
-    def durable_fingerprint(self, scope_digest: str, identity: Mapping[str, Any]) -> str:
+    def durable_fingerprint(
+        self,
+        scope_digest: str,
+        identity: Mapping[str, Any],
+        *,
+        route_choice: str | None = None,
+    ) -> str:
         """Deterministic durable selected_from fingerprint (zero network calls, never expires)."""
-        data = [
-            "typeahead:v1",
-            self.match.envelope.domain_pack_id,
-            self.match.binding.binding_id,
-            scope_digest,
-            identity,
-        ]
+        if route_choice is not None:
+            data: list[Any] = [
+                "typeahead:v1",
+                self.match.envelope.domain_pack_id,
+                self.match.binding.binding_id,
+                route_choice,
+                scope_digest,
+                identity,
+            ]
+        else:
+            data = [
+                "typeahead:v1",
+                self.match.envelope.domain_pack_id,
+                self.match.binding.binding_id,
+                scope_digest,
+                identity,
+            ]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
     def verified(self, value: Mapping[str, Any]) -> bool:
@@ -282,17 +369,185 @@ class TypeaheadTarget:
         override = value.get("curator_override")
         if not isinstance(override, Mapping) or override.get("verified_on_server") is not True:
             return False
-        scope = self.resolve_scope()
-        if not scope.supported:
-            return False
+        active_route: str | None = None
+        if self.routes:
+            current_route = self.match.binding.route_value
+            if not current_route or not any(route.route_value == current_route for route in self.routes):
+                return False
+            active_route = current_route
+        default_scope = self.resolve_scope(route_choice=active_route, scope_choice=None)
+        candidate_scopes = [default_scope]
+        if default_scope.supported and default_scope.scope_toggle_choice:
+            candidate_scopes.append(
+                self.resolve_scope(
+                    route_choice=active_route,
+                    scope_choice=default_scope.scope_toggle_choice,
+                )
+            )
         identity = {key: value.get(key) for key in self.spec.identity_keys}
-        return override.get("selected_from") == self.durable_fingerprint(scope.scope_digest, identity)
+        selected_from = override.get("selected_from")
+        return any(
+            scope.supported
+            and selected_from == self.durable_fingerprint(
+                scope.scope_digest,
+                identity,
+                route_choice=active_route,
+            )
+            for scope in candidate_scopes
+        )
+
+
+def _outputs_for_binding(
+    match: ValidatorBindingMatch,
+    path: str,
+    spec: ResolvableSpec,
+) -> tuple[dict[str, str], dict[str, str]] | None:
+    def _dest_key(dest: Any) -> str | None:
+        if not isinstance(dest, str):
+            return None
+        resolved = match.resolve_input_path(dest)
+        parent, sep, leaf = resolved.rpartition(".")
+        if path == "":
+            return resolved if not sep else None
+        return leaf if sep and parent == path else None
+
+    required_outputs: dict[str, str] = {}
+    for name, dest in match.binding.expected_result_fields.items():
+        key = _dest_key(dest)
+        if key is not None:
+            required_outputs[key] = name
+    optional_outputs: dict[str, str] = {}
+    for name, dest in (match.binding.optional_result_fields or {}).items():
+        key = _dest_key(dest)
+        if key is not None and key not in required_outputs:
+            optional_outputs[key] = name
+    if (set(required_outputs) | set(optional_outputs)) != set(spec.identity_keys):
+        return None
+    return required_outputs, optional_outputs
+
+
+def _route_display_label(
+    registry: DomainPackValidationRegistry,
+    fields: Mapping[str, Any],
+    route_by_path: str | None,
+    route_value: str,
+) -> str:
+    if route_by_path:
+        field_def = fields.get(route_by_path)
+        enum_ref = getattr(field_def, "enum_ref", None) if field_def is not None else None
+        if enum_ref:
+            enum_def = next(
+                (item for item in registry.domain_pack.metadata.enum_definitions if item.enum_id == enum_ref),
+                None,
+            )
+            if enum_def is not None:
+                for entry in enum_def.values:
+                    if entry.value == route_value and entry.label:
+                        return entry.label
+    return route_value.replace("_", " ").title()
+
+
+def has_mirrored_picker_definitions(registry: DomainPackValidationRegistry) -> bool:
+    """Return True iff the pack declares any mirrored validation result fields."""
+    return any(
+        field.metadata.get("validation_result_binding_id")
+        and field.metadata.get("validation_result_field")
+        for obj_def in registry.domain_pack.metadata.object_definitions
+        for field in obj_def.fields
+    )
+
+
+def _mirrored_typeahead_target(
+    registry: DomainPackValidationRegistry,
+    envelope: DomainEnvelope,
+    obj: CuratableObjectEnvelope,
+    fields: Mapping[str, Any],
+    path: str,
+    spec: ResolvableSpec,
+    adapters: Any,
+    *,
+    objects_by_ref: Mapping[tuple[str, str], CuratableObjectEnvelope] | None = None,
+) -> TypeaheadTarget | None:
+    """Resolve a live typeahead target for a value that mirrors a linked object's binding."""
+    prefix = f"{path}." if path else ""
+    mirrored = {key: fields.get(f"{prefix}{key}") for key in spec.identity_keys}
+    binding_ids = {
+        field.metadata.get("validation_result_binding_id") if field is not None else None
+        for field in mirrored.values()
+    }
+    if len(binding_ids) != 1 or None in binding_ids or not all(
+        field is not None and field.metadata.get("validation_result_field")
+        for field in mirrored.values()
+    ):
+        return None
+    binding_id = str(next(iter(binding_ids)))
+    binding = next(
+        (
+            item
+            for item in registry.bindings
+            if item.binding_id == binding_id and item.state is ValidationBindingState.ACTIVE
+        ),
+        None,
+    )
+    if binding is None or binding.routes is not None or binding.validator_agent is None:
+        return None
+    provider = adapters.get_typeahead_provider(
+        binding.validator_agent.package_id,
+        binding.validator_agent.agent_id,
+    )
+    if provider is None:
+        return None
+    if not (
+        binding.allow_protected_picker
+        or curator_override_allowed(fields, path, spec)["overridable"]
+    ):
+        return None
+    if objects_by_ref is None:
+        objects_by_ref = {
+            ref_key: item for item in envelope.extracted_objects for ref_key in item.ref_keys()
+        }
+    sources = [
+        objects_by_ref[ref.ref_key()]
+        for ref in obj.object_refs
+        if ref.ref_key() in objects_by_ref
+        and objects_by_ref[ref.ref_key()].object_type in binding.object_types
+    ]
+    if len(sources) != 1:
+        return None
+    source = sources[0]
+    source_row = envelope.model_copy(update={"extracted_objects": [source]})
+    source_match = next(
+        (
+            m
+            for m in registry.match_bindings(source_row, states=[ValidationBindingState.ACTIVE])
+            if m.object_envelope is source and m.binding.binding_id == binding_id
+        ),
+        None,
+    )
+    if source_match is None:
+        return None
+    outputs = {
+        key: str(mirror_field.metadata["validation_result_field"])
+        for key, mirror_field in mirrored.items()
+        if mirror_field is not None
+    }
+    source_specs = declared_resolvable_fields(registry.domain_pack.metadata, source.object_type)
+    return TypeaheadTarget(
+        match=source_match,
+        provider=provider,
+        value_path=path,
+        spec=spec,
+        outputs=outputs,
+        resolvable_specs=source_specs,
+    )
 
 
 def typeahead_targets(
     registry: DomainPackValidationRegistry,
     envelope: DomainEnvelope,
     obj: CuratableObjectEnvelope,
+    *,
+    objects_by_ref: Mapping[tuple[str, str], CuratableObjectEnvelope] | None = None,
 ) -> Iterator[TypeaheadTarget]:
     """Yield unique concrete typeahead picker targets for one envelope object."""
     specs = declared_resolvable_fields(registry.domain_pack.metadata, obj.object_type)
@@ -301,39 +556,111 @@ def typeahead_targets(
     fields = {field.field_path: field for field in registry.object_definitions_by_type[obj.object_type].fields}
     row = envelope.model_copy(update={"extracted_objects": [obj]})
     seen: set[tuple[str, str]] = set()
+    covered_paths: set[str] = set()
     adapters = load_curation_adapter_registry()
     for match in registry.match_bindings(row, states=[ValidationBindingState.ACTIVE]):
-        if match.object_envelope is not obj or not match.field_path:
+        if match.object_envelope is not obj:
             continue
+        if match.field_path:
+            target = _resolvable_target(match.field_path, specs)
+            if target is None:
+                continue
+            path, spec, _ = target
+        elif "" in specs:
+            path, spec = "", specs[""]
+        else:
+            continue
+        dedup_key = (match.binding.binding_id, path)
+        if dedup_key in seen:
+            continue
+        if not (
+            match.binding.allow_protected_picker
+            or curator_override_allowed(fields, path, spec)["overridable"]
+        ):
+            continue
+
+        if match.binding.routes is not None:
+            route_targets: list[TypeaheadRouteTarget] = []
+            for route_key, route in match.binding.routes.items():
+                provider = adapters.get_typeahead_provider(
+                    route.validator_agent.package_id,
+                    route.validator_agent.agent_id,
+                )
+                if provider is None:
+                    continue
+                route_match = replace(match, binding=match.binding.for_route(route_key))
+                mapped = _outputs_for_binding(route_match, path, spec)
+                if mapped is None:
+                    continue
+                req_outputs, opt_outputs = mapped
+                route_targets.append(
+                    TypeaheadRouteTarget(
+                        route_value=route_key,
+                        label=_route_display_label(
+                            registry,
+                            fields,
+                            match.binding.route_by_path,
+                            route_key,
+                        ),
+                        match=route_match,
+                        provider=provider,
+                        outputs=req_outputs,
+                        optional_outputs=opt_outputs,
+                    )
+                )
+            if not route_targets:
+                continue
+            seen.add(dedup_key)
+            covered_paths.add(path)
+            route_by_path = (
+                match.resolve_input_path(match.binding.route_by_path)
+                if match.binding.route_by_path
+                else None
+            )
+            yield TypeaheadTarget(
+                match=match,
+                provider=None,
+                value_path=path,
+                spec=spec,
+                outputs={},
+                resolvable_specs=specs,
+                optional_outputs={},
+                routes=tuple(route_targets),
+                route_by_path=route_by_path,
+            )
+            continue
+
         agent = match.binding.validator_agent
         if agent is None:
             continue
         provider = adapters.get_typeahead_provider(agent.package_id, agent.agent_id)
         if provider is None:
             continue
-        target = _resolvable_target(match.field_path, specs)
-        if target is None:
+        mapped = _outputs_for_binding(match, path, spec)
+        if mapped is None:
             continue
-        path, spec, _ = target
-        if not path:
-            continue
-        dedup_key = (match.binding.binding_id, path)
-        if dedup_key in seen:
-            continue
+        req_outputs, opt_outputs = mapped
         seen.add(dedup_key)
-        if not (
-            match.binding.allow_protected_picker
-            or curator_override_allowed(fields, path, spec)["overridable"]
-        ):
+        covered_paths.add(path)
+        yield TypeaheadTarget(
+            match=match,
+            provider=provider,
+            value_path=path,
+            spec=spec,
+            outputs=req_outputs,
+            resolvable_specs=specs,
+            optional_outputs=opt_outputs,
+        )
+
+    for path, spec in specs.items():
+        if path in covered_paths:
             continue
-        outputs = {
-            dest.rpartition(".")[2]: name
-            for name, dest in match.binding.expected_result_fields.items()
-            if isinstance(dest, str) and match.resolve_input_path(dest).rpartition(".")[0] == path
-        }
-        if set(outputs) != set(spec.identity_keys):
-            continue
-        yield TypeaheadTarget(match, provider, path, spec, outputs, specs)
+        mirrored_target = _mirrored_typeahead_target(
+            registry, envelope, obj, fields, path, spec, adapters, objects_by_ref=objects_by_ref
+        )
+        if mirrored_target is not None:
+            covered_paths.add(path)
+            yield mirrored_target
 
 
 def require_typeahead_picker(
@@ -342,11 +669,17 @@ def require_typeahead_picker(
     obj: CuratableObjectEnvelope,
     field_path: str,
 ) -> TypeaheadTarget:
+    def _matches_path(target: TypeaheadTarget) -> bool:
+        if target.value_path == "":
+            return field_path in set(target.spec.identity_keys)
+        return field_path == target.value_path or field_path in {
+            f"{target.value_path}.{key}" for key in target.spec.identity_keys
+        }
+
     matches = [
         target
         for target in typeahead_targets(registry, envelope, obj)
-        if field_path == target.value_path
-        or field_path in {f"{target.value_path}.{key}" for key in target.spec.identity_keys}
+        if _matches_path(target)
     ]
     if len(matches) != 1:
         raise HTTPException(422, "Field does not have a unique typeahead picker in this row")
@@ -397,7 +730,7 @@ def _load_target_for_request(
 
 
 def _current_identity_snapshot(target: TypeaheadTarget, obj: CuratableObjectEnvelope) -> dict[str, Any]:
-    current, _ = _value_at_path(obj.payload, target.value_path)
+    current = obj.payload if target.value_path == "" else _value_at_path(obj.payload, target.value_path)[0]
     if not isinstance(current, Mapping):
         return {}
     return {
@@ -491,7 +824,12 @@ async def search_typeahead(
             request.field_path,
             release_read_tx=True,
         )
-        scope = target.resolve_scope(scope_choice=request.scope_choice)
+        active_route, provider, context = target.build_context(
+            scope_choice=request.scope_choice,
+            route_choice=request.route_choice,
+        )
+        scope = provider.scope(context)
+        available_routes = target.available_route_options()
 
         if not scope.supported:
             return CurationTypeaheadResponse(
@@ -500,16 +838,24 @@ async def search_typeahead(
                 min_query_chars=min_chars,
                 debounce_ms=debounce_ms,
                 scope_label=scope.scope_label,
+                scope_toggle_label=scope.scope_toggle_label,
+                scope_toggle_active=scope.scope_toggle_active,
+                scope_toggle_choice=scope.scope_toggle_choice,
+                available_routes=available_routes,
+                active_route=active_route,
                 unsupported_reason=scope.unsupported_reason or "Live lookup is not supported for this field scope.",
                 options=[],
             )
 
         current_check: TypeaheadCurrentCheck | None = None
-        if request.include_current_status:
+        should_check_current = request.include_current_status and (
+            not target.routes or active_route == target.match.binding.route_value
+        )
+        if should_check_current:
             current_identity = _current_identity_snapshot(target, obj)
             if current_identity:
                 try:
-                    current_check = await run_in_threadpool(target.provider.check_current, scope, current_identity)
+                    current_check = await run_in_threadpool(provider.check_current, scope, current_identity)
                 except Exception as exc:
                     # Report unexpected provider failures to Sentry without blocking modal open.
                     _report_sanitized_provider_failure(exc, operation="check_current")
@@ -524,6 +870,11 @@ async def search_typeahead(
                 min_query_chars=min_chars,
                 debounce_ms=debounce_ms,
                 scope_label=scope.scope_label,
+                scope_toggle_label=scope.scope_toggle_label,
+                scope_toggle_active=scope.scope_toggle_active,
+                scope_toggle_choice=scope.scope_toggle_choice,
+                available_routes=available_routes,
+                active_route=active_route,
                 current_status=current_check.status if current_check else None,  # type: ignore[arg-type]
                 current_warning=current_check.warning if current_check else None,
                 options=[],
@@ -531,7 +882,7 @@ async def search_typeahead(
 
         max_results = get_workspace_typeahead_max_results()
         try:
-            hits = await run_in_threadpool(target.provider.search, scope, trimmed_query, max_results)
+            hits = await run_in_threadpool(provider.search, scope, trimmed_query, max_results)
         except Exception as exc:
             raise _map_provider_exception(exc, operation="search") from None
     finally:
@@ -541,7 +892,7 @@ async def search_typeahead(
     expires_at = int(time.time()) + ttl_seconds
     options: list[CurationTypeaheadOption] = []
     for hit in hits[:max_results]:
-        token_payload = {
+        token_payload: dict[str, Any] = {
             "v": _TOKEN_VERSION,
             "sid": str(session_id),
             "eid": envelope_id,
@@ -555,6 +906,10 @@ async def search_typeahead(
             "sc": request.scope_choice,
             "exp": expires_at,
         }
+        if active_route is not None:
+            token_payload["rc"] = active_route
+        if hit.secondary_locator:
+            token_payload["sloc"] = hit.secondary_locator
         options.append(
             CurationTypeaheadOption(
                 candidate_key=_sign_token(token_payload),
@@ -572,6 +927,11 @@ async def search_typeahead(
         min_query_chars=min_chars,
         debounce_ms=debounce_ms,
         scope_label=scope.scope_label,
+        scope_toggle_label=scope.scope_toggle_label,
+        scope_toggle_active=scope.scope_toggle_active,
+        scope_toggle_choice=scope.scope_toggle_choice,
+        available_routes=available_routes,
+        active_route=active_route,
         current_status=current_check.status if current_check else None,  # type: ignore[arg-type]
         current_warning=current_check.warning if current_check else None,
         options=options,
@@ -588,12 +948,19 @@ def _validate_token_claims(
     object_id: str,
     envelope: DomainEnvelope,
     target: TypeaheadTarget,
-) -> tuple[TypeaheadScope, str]:
+) -> tuple[str | None, TypeaheadProvider, dict[str, str], dict[str, str], TypeaheadScope, str, str | None]:
     if expected_revision != row_revision or claims.get("rev") != row_revision:
         raise HTTPException(409, "Envelope revision changed. Please re-run your lookup selection.")
 
+    raw_route_choice = claims.get("rc")
+    if raw_route_choice is not None and not isinstance(raw_route_choice, str):
+        raise HTTPException(422, "Invalid typeahead selection route")
+    if target.routes and raw_route_choice is None:
+        raise HTTPException(422, "Typeahead selection is missing required route claim")
+    active_route, _, provider, required_outputs, optional_outputs = target.select_route(raw_route_choice)
+
     scope_choice = claims.get("sc") if isinstance(claims.get("sc"), str) else None
-    scope = target.resolve_scope(scope_choice=scope_choice)
+    scope = target.resolve_scope(scope_choice=scope_choice, route_choice=active_route)
     if not scope.supported:
         raise HTTPException(422, scope.unsupported_reason or "Typeahead lookup is unsupported for this field scope")
 
@@ -612,7 +979,11 @@ def _validate_token_claims(
     locator = claims.get("loc")
     if not isinstance(locator, str) or not locator.strip():
         raise HTTPException(422, "Invalid typeahead selection locator")
-    return scope, locator.strip()
+    raw_secondary = claims.get("sloc")
+    if raw_secondary is not None and not isinstance(raw_secondary, str):
+        raise HTTPException(422, "Invalid typeahead selection secondary locator")
+    secondary_locator = raw_secondary.strip() if isinstance(raw_secondary, str) and raw_secondary.strip() else None
+    return active_route, provider, required_outputs, optional_outputs, scope, locator.strip(), secondary_locator
 
 
 def _build_verified_patch_payload(
@@ -620,27 +991,47 @@ def _build_verified_patch_payload(
     obj: CuratableObjectEnvelope,
     scope: TypeaheadScope,
     resolved_record: Mapping[str, Any] | None,
+    *,
+    active_route: str | None = None,
+    required_outputs: Mapping[str, str] | None = None,
+    optional_outputs: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(resolved_record, Mapping):
         raise HTTPException(422, "Selected term could not be verified or is obsolete/out-of-scope")
 
+    req_map = required_outputs if required_outputs is not None else target.outputs
+    opt_map = optional_outputs if optional_outputs is not None else target.optional_outputs
+
     identity: dict[str, Any] = {}
-    for dest_key, result_field in target.outputs.items():
+    for dest_key, result_field in req_map.items():
         val = resolved_record.get(result_field)
         if val is None or (isinstance(val, str) and not val.strip()):
             raise HTTPException(422, "Verified canonical record is missing required identity fields")
         identity[dest_key] = val
+    for dest_key, result_field in opt_map.items():
+        val = resolved_record.get(result_field)
+        identity[dest_key] = None if (val is None or (isinstance(val, str) and not val.strip())) else val
 
-    current, _ = _value_at_path(obj.payload, target.value_path)
+    current = obj.payload if target.value_path == "" else _value_at_path(obj.payload, target.value_path)[0]
     before = {key: current.get(key) if isinstance(current, Mapping) else None for key in target.spec.identity_keys}
-    durable_key = target.durable_fingerprint(scope.scope_digest, identity)
-    return {
-        "field_path": f"{target.value_path}.{target.spec.identity_keys[0]}",
+    durable_key = target.durable_fingerprint(scope.scope_digest, identity, route_choice=active_route)
+    primary_field_path = (
+        target.spec.identity_keys[0]
+        if target.value_path == ""
+        else f"{target.value_path}.{target.spec.identity_keys[0]}"
+    )
+    payload: dict[str, Any] = {
+        "field_path": primary_field_path,
         "before": before,
         "value": identity,
         "verified_candidate_key": durable_key,
         "verified_binding_id": target.match.binding.binding_id,
     }
+    if target.route_by_path and active_route is not None:
+        # Always include the active route companion on every verified routed selection so
+        # override audits and _atomic_identity_anchors retain complete companion membership.
+        payload["companion_updates"] = {target.route_by_path: active_route}
+    return payload
 
 
 async def resolve_typeahead_selection(
@@ -669,7 +1060,15 @@ async def resolve_typeahead_selection(
             token_revision=claims.get("rev"),
             release_read_tx=True,
         )
-        scope, locator = _validate_token_claims(
+        (
+            active_route,
+            provider,
+            required_outputs,
+            optional_outputs,
+            scope,
+            locator,
+            secondary_locator,
+        ) = _validate_token_claims(
             claims,
             session_id=session_id,
             envelope_id=envelope_id,
@@ -680,10 +1079,23 @@ async def resolve_typeahead_selection(
             target=target,
         )
         try:
-            resolved_record = await run_in_threadpool(target.provider.resolve, scope, locator)
+            resolved_record = await run_in_threadpool(
+                provider.resolve,
+                scope,
+                locator,
+                secondary_locator=secondary_locator,
+            )
         except Exception as exc:
             raise _map_provider_exception(exc, operation="resolve") from None
     finally:
         verify_sem.release()
 
-    return _build_verified_patch_payload(target, obj, scope, resolved_record)
+    return _build_verified_patch_payload(
+        target,
+        obj,
+        scope,
+        resolved_record,
+        active_route=active_route,
+        required_outputs=required_outputs,
+        optional_outputs=optional_outputs,
+    )

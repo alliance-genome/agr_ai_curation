@@ -261,7 +261,7 @@ describe('TypeaheadOptionPickerDialog', () => {
     })
     fireEvent.change(input, { target: { value: '' } })
     await waitFor(() => {
-      expect(screen.queryByText('Searching ontology terms…')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('picker-loading-state')).not.toBeInTheDocument()
     })
     expect(signals[2].aborted).toBe(true)
     expect(resolveThirdSearch).not.toBeNull()
@@ -529,6 +529,315 @@ describe('TypeaheadOptionPickerDialog', () => {
       expect(within(list).getByText('Alzheimer disease')).toBeInTheDocument()
     })
     expect(screen.queryByTestId('picker-load-error')).not.toBeInTheDocument()
+    searchSpy.mockRestore()
+  })
+
+  it('switches target routes, toggles scope mode, renders scientific markup, and saves the active selection', async () => {
+    const searchSpy = vi.spyOn(workspaceService, 'searchCurationTypeahead')
+      // initial open: default route 'kind_a', narrowed scope
+      .mockResolvedValueOnce({
+        status: 'query_too_short',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Default scope Alpha',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: false,
+        scope_toggle_choice: 'all',
+        available_routes: [
+          { value: 'kind_a', label: 'Alpha' },
+          { value: 'kind_b', label: 'Beta' },
+        ],
+        active_route: 'kind_a',
+        options: [],
+      })
+      // search on route 'kind_a'
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Default scope Alpha',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: false,
+        scope_toggle_choice: 'all',
+        available_routes: [
+          { value: 'kind_a', label: 'Alpha' },
+          { value: 'kind_b', label: 'Beta' },
+        ],
+        active_route: 'kind_a',
+        options: [
+          {
+            candidate_key: 'ta1.route1',
+            label: 'alphaA',
+            identifier: 'ENT:1',
+            details: { subtitle: 'Default scope' },
+          },
+        ],
+      })
+      // switch route to 'kind_b' -> re-searches with routeChoice='kind_b'
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Default scope Beta',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: false,
+        scope_toggle_choice: 'all',
+        available_routes: [
+          { value: 'kind_a', label: 'Alpha' },
+          { value: 'kind_b', label: 'Beta' },
+        ],
+        active_route: 'kind_b',
+        options: [
+          {
+            candidate_key: 'ta1.route2',
+            label: 'sym<sup>4</sup>',
+            identifier: 'ENT:2',
+            details: { subtitle: 'Default scope' },
+          },
+        ],
+      })
+      // toggle 'All scopes' ON -> re-searches with routeChoice='kind_b', scopeChoice='all'
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'All scopes Beta',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: true,
+        scope_toggle_choice: 'default',
+        available_routes: [
+          { value: 'kind_a', label: 'Alpha' },
+          { value: 'kind_b', label: 'Beta' },
+        ],
+        active_route: 'kind_b',
+        options: [
+          {
+            candidate_key: 'ta1.scope1',
+            label: 'sym<sup>4</sup>',
+            identifier: 'ENT:3',
+            details: { subtitle: 'Wide scope' },
+          },
+        ],
+      })
+
+    const { onSave } = renderDialog({
+      debounceMs: 5,
+      fieldLabel: 'Subject',
+      fieldPath: 'subject',
+      pickerPaths: ['subject'],
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('typeahead-route-selector')).toBeInTheDocument()
+      expect(screen.getByTestId('typeahead-scope-toggle')).toBeInTheDocument()
+    })
+    expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('Default scope Alpha')
+
+    const input = screen.getByLabelText('Search Subject')
+    fireEvent.change(input, { target: { value: 'sym4' } })
+
+    const list = screen.getByTestId('static-option-picker-list')
+    await waitFor(() => {
+      expect(within(list).getByText('alphaA')).toBeInTheDocument()
+    })
+
+    // Switch route from Alpha -> Beta
+    fireEvent.click(within(screen.getByTestId('typeahead-route-selector')).getByRole('button', { name: 'Beta' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('Default scope Beta')
+      expect(within(list).getByText('ENT:2')).toBeInTheDocument()
+    })
+    expect(searchSpy).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ query: 'sym4', routeChoice: 'kind_b', scopeChoice: null }),
+      expect.anything(),
+    )
+
+    // Toggle All scopes ON
+    fireEvent.click(screen.getByLabelText('All scopes'))
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('All scopes Beta')
+      expect(within(list).getByText('ENT:3')).toBeInTheDocument()
+      expect(within(list).getByText('Wide scope')).toBeInTheDocument()
+    })
+    expect(searchSpy).toHaveBeenNthCalledWith(
+      4,
+      expect.objectContaining({ query: 'sym4', routeChoice: 'kind_b', scopeChoice: 'all' }),
+      expect.anything(),
+    )
+
+    // Scientific markup <sup>4</sup> renders as an actual <sup> element inside the option label.
+    expect(list.querySelector('sup')?.textContent).toBe('4')
+
+    fireEvent.click(within(list).getByText('ENT:3'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith('subject', 'ta1.scope1', 3)
+    })
+    searchSpy.mockRestore()
+  })
+
+  it('prevents delayed same-revision init response from overwriting toggled scope controls while preserving warnings', async () => {
+    let resolveDelayedInit: ((value: CurationTypeaheadResponse) => void) | null = null
+    const searchSpy = vi.spyOn(workspaceService, 'searchCurationTypeahead')
+      // Delayed initial open at rev 3 (narrowed default scope + obsolete warning)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CurationTypeaheadResponse>((resolve) => {
+            resolveDelayedInit = resolve
+          }),
+      )
+      // Fast search response arriving before init settles, exposing scope toggle
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Default scope Alpha',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: false,
+        scope_toggle_choice: 'all',
+        options: [{ candidate_key: 'ta1.narrow', label: 'alphaA', identifier: 'ENT:1' }],
+      })
+      // User toggles All scopes ON -> fast response with wide scope
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'All scopes Alpha',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: true,
+        scope_toggle_choice: 'default',
+        options: [{ candidate_key: 'ta1.wide', label: 'alphaWide', identifier: 'ENT:2' }],
+      })
+
+    renderDialog({ debounceMs: 5, fieldLabel: 'Subject', fieldPath: 'subject', pickerPaths: ['subject'] })
+    const input = screen.getByLabelText('Search Subject')
+    fireEvent.change(input, { target: { value: 'alph' } })
+
+    const list = screen.getByTestId('static-option-picker-list')
+    await waitFor(() => {
+      expect(within(list).getByText('alphaA')).toBeInTheDocument()
+    })
+
+    // Toggle All scopes ON before init resolves: switch reflects checked immediately!
+    const scopeSwitch = screen.getByLabelText('All scopes') as HTMLInputElement
+    fireEvent.click(scopeSwitch)
+    expect(scopeSwitch.checked).toBe(true)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('All scopes Alpha')
+      expect(within(list).getByText('alphaWide')).toBeInTheDocument()
+    })
+
+    // Now the delayed rev-3 init settles with narrowed default scope + obsolete warning:
+    // warning MUST surface, but toggled All scopes & wide scope_label MUST NOT be overwritten!
+    resolveDelayedInit!({
+      status: 'query_too_short',
+      envelope_revision: 3,
+      min_query_chars: 3,
+      scope_label: 'Default scope Alpha',
+      scope_toggle_label: 'All scopes',
+      scope_toggle_active: false,
+      scope_toggle_choice: 'all',
+      current_status: 'obsolete',
+      current_warning: 'Current record ENT:0 is obsolete.',
+      options: [],
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-current-warning')).toHaveTextContent('ENT:0 is obsolete')
+    })
+    expect((screen.getByLabelText('All scopes') as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('All scopes Alpha')
+    searchSpy.mockRestore()
+  })
+
+  it('supports root-level empty picker path by falling back to the active cell fieldPath for search and save', async () => {
+    const searchSpy = vi.spyOn(workspaceService, 'searchCurationTypeahead')
+      .mockResolvedValueOnce({
+        status: 'query_too_short',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Root records',
+        options: [],
+      })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Root records',
+        options: [{ candidate_key: 'ta1.root1', label: 'recA', identifier: 'REC:1' }],
+      })
+
+    const { onSave } = renderDialog({
+      debounceMs: 5,
+      fieldLabel: 'Record ID',
+      fieldPath: 'primary_external_id',
+      pickerPaths: [''],
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent('Root records')
+    })
+    expect(searchSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ fieldPath: 'primary_external_id' }),
+      expect.anything(),
+    )
+
+    fireEvent.change(screen.getByLabelText('Search Record ID'), { target: { value: 'recA' } })
+    const list = screen.getByTestId('static-option-picker-list')
+    await waitFor(() => {
+      expect(within(list).getByText('recA')).toBeInTheDocument()
+    })
+    fireEvent.click(within(list).getByText('recA'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith('primary_external_id', 'ta1.root1', 3)
+    })
+    searchSpy.mockRestore()
+  })
+
+  it('preserves cross-species default/narrow toggle pair across rapid clicks before delayed response settles', async () => {
+    const searchSpy = vi.spyOn(workspaceService, 'searchCurationTypeahead')
+      .mockResolvedValueOnce({
+        status: 'query_too_short',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'All scopes',
+        scope_toggle_label: 'All scopes',
+        scope_toggle_active: true,
+        scope_toggle_choice: 'narrow',
+        options: [],
+      })
+      .mockImplementation(
+        () => new Promise<CurationTypeaheadResponse>(() => {
+          // Keep responses pending to exercise rapid optimistic toggling.
+        }),
+      )
+
+    renderDialog({ debounceMs: 5, fieldLabel: 'Cross-species gene', fieldPath: 'related_genes[0]', pickerPaths: ['related_genes[0]'] })
+    await waitFor(() => {
+      expect((screen.getByLabelText('All scopes') as HTMLInputElement).checked).toBe(true)
+    })
+
+    const toggle = screen.getByLabelText('All scopes') as HTMLInputElement
+    // Click 1: ON -> OFF (sends 'narrow')
+    fireEvent.click(toggle)
+    expect(toggle.checked).toBe(false)
+    // Click 2: OFF -> ON before response (sends 'default')
+    fireEvent.click(toggle)
+    expect(toggle.checked).toBe(true)
+    // Click 3: ON -> OFF before response (MUST send 'narrow', NOT 'all'!)
+    fireEvent.click(toggle)
+    expect(toggle.checked).toBe(false)
+
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scopeChoice: 'narrow' }),
+        expect.anything(),
+      )
+    })
     searchSpy.mockRestore()
   })
 })

@@ -709,17 +709,22 @@ def _field_policy_blockers(
     if registry is not None:
         for target in (*picker_targets(registry, envelope, domain_object), *typeahead_targets(registry, envelope, domain_object)):
             match = target.match
-            assert match.field_definition is not None and match.field_path is not None
-            picker_fields.setdefault(match.field_definition.field_path, []).append(match.field_path)
-            value = _payload_value(domain_object.payload, target.value_path)
+            if (
+                match.object_envelope is domain_object
+                and match.field_definition is not None
+                and match.field_path is not None
+            ):
+                picker_fields.setdefault(match.field_definition.field_path, []).append(match.field_path)
+            value = domain_object.payload if target.value_path == "" else _payload_value(domain_object.payload, target.value_path)
             if not isinstance(value, Mapping) or value.get(LOOKUP_OUTCOME_KEY) != OUTCOME_CURATOR_OVERRIDE:
                 continue
             if not match.binding.curator_override_allowed and not target.verified(value):
+                blocker_path = match.field_path or (target.value_path or target.spec.identity_keys[0])
                 blockers.append(_readiness_blocker(
                     envelope_id=envelope.envelope_id, object_id=object_id,
-                    field_path=match.field_path, severity=ValidationFindingSeverity.BLOCKER.value,
+                    field_path=blocker_path, severity=ValidationFindingSeverity.BLOCKER.value,
                     status_value="open", code="domain_envelope.curator_override_not_allowed",
-                    message=f"Select a verified option for {target.value_path}.",
+                    message=f"Select a verified option for {target.value_path or blocker_path}.",
                     projection_ref=projection_ref,
                 ))
 

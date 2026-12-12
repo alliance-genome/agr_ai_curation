@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from src.lib.curation_workspace import cv_lookup_service as cv
 from src.lib.curation_workspace import session_mutation_service as mutation_module
 from src.lib.curation_workspace import session_validation_service as validation_module
 from src.lib.curation_workspace import typeahead_service as ta
@@ -34,6 +35,11 @@ from src.lib.curation_workspace.models import (
     CurationDraft,
     CurationReviewSession,
     DomainEnvelopeModel,
+)
+from src.lib.domain_envelopes.patches import (
+    EnvelopeFieldPatch,
+    EnvelopeFieldPatchOperation,
+    apply_curator_field_patch,
 )
 from src.lib.domain_envelopes.persistence import (
     DomainEnvelopeCheckpointRequest,
@@ -290,7 +296,13 @@ class _StubTypeaheadProvider:
             ]
         return []
 
-    def resolve(self, scope: TypeaheadScope, locator: str):
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ):
         self.resolve_calls.append(locator)
         if self.resolve_error is not None:
             raise self.resolve_error
@@ -725,3 +737,1030 @@ def test_patch_envelope_field_rejects_unverified_typeahead_candidate_key(
     with pytest.raises(HTTPException) as exc:
         mutation_module.patch_envelope_field(db_session, session.id, patch_req, actor)
     assert exc.value.status_code == 422
+
+
+def _make_routed_and_optional_pack(tmp_path: Path) -> LoadedDomainPack:
+    pack_dir = tmp_path / "demo_routed_pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = pack_dir / "domain_pack.yaml"
+    metadata_path.write_text(
+        """
+pack_id: demo.routed.pack
+display_name: Demo Routed Pack
+version: 1.0.0
+metadata_api_version: 1.0.0
+status: active
+enum_definitions:
+  - enum_id: DemoSubjectKind
+    display_name: Demo Subject Kind
+    values:
+      - value: kind_a
+        label: Kind Alpha
+      - value: kind_b
+        label: Kind Beta
+      - value: unknown
+        label: Unknown
+object_definitions:
+  - object_type: RoutedRecord
+    display_name: Routed Record
+    fields:
+      - field_path: subject
+        field_type: object
+        metadata:
+          display:
+            id: subject_id
+            label: subject_label
+            mention: mention
+      - field_path: subject.subject_id
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: subject.subject_label
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: subject.subject_kind
+        field_type: enum
+        enum_ref: DemoSubjectKind
+        metadata:
+          protected: true
+      - field_path: subject.mention
+        field_type: string
+      - field_path: citation
+        field_type: object
+        metadata:
+          display:
+            id: primary_id
+            mention: mention
+            validated:
+              - alt_id
+      - field_path: citation.primary_id
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: citation.alt_id
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: citation.mention
+        field_type: string
+metadata:
+  validator_bindings:
+    active:
+      - binding_id: routed_subject_lookup
+        display_name: Routed subject lookup
+        applies_to:
+          object_types:
+            - RoutedRecord
+          field_paths:
+            - subject.subject_id
+            - subject.subject_kind
+        route_by:
+          source: payload
+          path: subject.subject_kind
+        routes:
+          kind_a:
+            validator_agent:
+              package_id: demo.pkg
+              agent_id: kind_a_validator
+            input_fields:
+              mention:
+                source: payload
+                path: subject.mention
+            expected_result_fields:
+              code: subject.subject_id
+              name: subject.subject_label
+          kind_b:
+            validator_agent:
+              package_id: demo.pkg
+              agent_id: kind_b_validator
+            input_fields:
+              mention:
+                source: payload
+                path: subject.mention
+            expected_result_fields:
+              beta_id: subject.subject_id
+              beta_label: subject.subject_label
+        curator_override:
+          allowed: true
+      - binding_id: optional_citation_lookup
+        display_name: Citation lookup
+        validator_agent:
+          package_id: demo.pkg
+          agent_id: citation_validator
+        applies_to:
+          object_types:
+            - RoutedRecord
+          field_paths:
+            - citation.primary_id
+        input_fields:
+          mention:
+            source: payload
+            path: citation.mention
+        expected_result_fields:
+          primary_id: citation.primary_id
+        optional_result_fields:
+          alt_id: citation.alt_id
+        curator_override:
+          allowed: false
+""".strip(),
+        encoding="utf-8",
+    )
+    loaded_meta = load_domain_pack_metadata(metadata_path)
+    return LoadedDomainPack(
+        pack_id=loaded_meta.pack_id,
+        display_name=loaded_meta.display_name,
+        version=loaded_meta.version,
+        pack_path=pack_dir,
+        metadata_path=metadata_path,
+        metadata=loaded_meta,
+    )
+
+
+class _RoutedScopeStubProvider:
+    def __init__(self, prefix: str, *, id_key: str, label_key: str) -> None:
+        self.prefix = prefix
+        self.id_key = id_key
+        self.label_key = label_key
+        self.resolved_secondary: list[str | None] = []
+
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope:
+        all_mode = context.scope_choice == "all"
+        digest = f"{self.prefix}:{'all' if all_mode else 'default'}"
+        return TypeaheadScope(
+            supported=True,
+            scope_digest=digest,
+            scope_data={"mode": "all" if all_mode else "default"},
+            scope_label=f"All {self.prefix}" if all_mode else f"Default {self.prefix}",
+            scope_toggle_label="All scopes",
+            scope_toggle_active=all_mode,
+            scope_toggle_choice="default" if all_mode else "all",
+        )
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        return [
+            TypeaheadHit(
+                locator=f"{self.prefix}:100",
+                secondary_locator=f"SEC:{self.prefix}:100",
+                label=f"{self.prefix}<sup>100</sup>",
+                identifier=f"{self.prefix}:100",
+                details={"subtitle": scope.scope_label},
+            )
+        ]
+
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ):
+        self.resolved_secondary.append(secondary_locator)
+        if secondary_locator != f"SEC:{self.prefix}:100":
+            return None
+        return {
+            self.id_key: locator,
+            self.label_key: f"{self.prefix}<sup>100</sup>",
+        }
+
+    def check_current(self, scope: TypeaheadScope, current_identity):
+        return TypeaheadCurrentCheck(status="valid", warning=None)
+
+
+class _OptionalCitationStubProvider:
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope:
+        return TypeaheadScope(supported=True, scope_digest="cit:default", scope_label="Citations")
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        return [
+            TypeaheadHit(locator="CIT:1", label="Paper One", identifier="CIT:1"),
+            TypeaheadHit(locator="CIT:2", label="Paper Two", identifier="CIT:2"),
+        ]
+
+    def resolve(
+        self,
+        scope: TypeaheadScope,
+        locator: str,
+        *,
+        secondary_locator: str | None = None,
+    ):
+        if locator == "CIT:1":
+            return {"primary_id": "CIT:1", "alt_id": "ALT:1"}
+        if locator == "CIT:2":
+            return {"primary_id": "CIT:2", "alt_id": None}
+        return None
+
+    def check_current(self, scope: TypeaheadScope, current_identity):
+        return TypeaheadCurrentCheck(status="valid", warning=None)
+
+
+def test_routed_binding_switches_route_syncs_companion_field_and_verifies_toggled_scope(
+    db_session, tmp_path, monkeypatch  # noqa: F811
+):
+    pack = _make_routed_and_optional_pack(tmp_path)
+    now = datetime.now(timezone.utc)
+    doc = _create_document(db_session)
+    session = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.IN_PROGRESS,
+        adapter_key="demo_routed",
+        document_id=doc.id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session)
+    db_session.flush()
+    envelope = DomainEnvelope(
+        envelope_id="env-routed-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="rec-1",
+                object_type="RoutedRecord",
+                payload={
+                    "subject": {
+                        "subject_id": None,
+                        "subject_label": None,
+                        "subject_kind": "unknown",
+                        "mention": "item100",
+                    },
+                    "citation": {
+                        "primary_id": "CIT:OLD",
+                        "alt_id": "ALT:OLD",
+                        "mention": "old citation",
+                    },
+                },
+                metadata={},
+            )
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="demo",
+            envelope=envelope,
+            expected_revision=0,
+            document_id=doc.id,
+            session_id=session.id,
+            adapter_key="demo_routed",
+        ),
+    )
+    candidate = CurationCandidate(
+        id=uuid4(),
+        session_id=session.id,
+        source=CurationCandidateSource.EXTRACTED,
+        status=CurationCandidateStatus.PENDING,
+        order=0,
+        adapter_key="demo_routed",
+        object_id="rec-1",
+        envelope_id="env-routed-1",
+        envelope_revision=1,
+        display_label="Record 1",
+        normalized_payload={},
+        candidate_metadata={},
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(candidate)
+    db_session.flush()
+    db_session.add(
+        CurationDraft(
+            id=uuid4(),
+            candidate_id=candidate.id,
+            adapter_key="demo_routed",
+            version=1,
+            title="Record 1",
+            fields=[],
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    provider_a = _RoutedScopeStubProvider("ALPHA", id_key="code", label_key="name")
+    provider_b = _RoutedScopeStubProvider("BETA", id_key="beta_id", label_key="beta_label")
+    provider_cit = _OptionalCitationStubProvider()
+    adapters = CurationAdapterRegistry()
+    adapters.register_typeahead_provider("demo.pkg", "kind_a_validator", provider_a)
+    adapters.register_typeahead_provider("demo.pkg", "kind_b_validator", provider_b)
+    adapters.register_typeahead_provider("demo.pkg", "citation_validator", provider_cit)
+    monkeypatch.setattr(ta, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(ta, "resolve_curation_domain_pack_by_id", lambda pid: pack if pid == pack.pack_id else None)
+    monkeypatch.setattr(
+        mutation_module,
+        "resolve_curation_domain_pack_by_id",
+        lambda pid: pack if pid == pack.pack_id else None,
+    )
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "routed-secret")
+
+    # 1) Unrouted row (subject_kind='unknown') still exposes both enum-labeled routes.
+    init_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-routed-1",
+            CurationTypeaheadRequest(
+                object_id="rec-1",
+                field_path="subject",
+                query="",
+                include_current_status=True,
+            ),
+        )
+    )
+    assert [(r.value, r.label) for r in init_resp.available_routes] == [
+        ("kind_a", "Kind Alpha"),
+        ("kind_b", "Kind Beta"),
+    ]
+    assert init_resp.active_route == "kind_a"
+    assert init_resp.scope_toggle_label == "All scopes"
+    assert init_resp.scope_toggle_active is False
+    assert init_resp.scope_toggle_choice == "all"
+
+    # 2) Switch to route 'kind_b' + toggle 'all' scope, search, resolve with secondary_locator, and save.
+    search_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-routed-1",
+            CurationTypeaheadRequest(
+                object_id="rec-1",
+                field_path="subject",
+                query="beta",
+                route_choice="kind_b",
+                scope_choice="all",
+            ),
+        )
+    )
+    assert search_resp.status == "ok"
+    assert search_resp.active_route == "kind_b"
+    assert search_resp.scope_toggle_active is True
+    assert search_resp.scope_toggle_choice == "default"
+    token = search_resp.options[0].candidate_key
+
+    pre_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-routed-1",
+            object_id="rec-1",
+            field_path="subject",
+            expected_revision=1,
+            candidate_key=token,
+        )
+    )
+    assert provider_b.resolved_secondary == ["SEC:BETA:100"]
+    assert pre_resolved["value"] == {"subject_id": "BETA:100", "subject_label": "BETA<sup>100</sup>"}
+    assert pre_resolved["companion_updates"] == {"subject.subject_kind": "kind_b"}
+
+    actor = {"sub": "curator-1", "email": "curator@example.org"}
+    patch_req = CurationEnvelopeFieldPatchRequest(
+        session_id=str(session.id),
+        envelope_id="env-routed-1",
+        object_id="rec-1",
+        expected_revision=1,
+        operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+        field_path="subject.subject_id",
+        candidate_key=token,
+    )
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        patch_req,
+        actor,
+        pre_resolved_picker=pre_resolved,
+    )
+    db_session.commit()
+
+    stored_env = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-routed-1").envelope_json)
+    stored_obj = stored_env.extracted_objects[0]
+    assert stored_obj.payload["subject"]["subject_id"] == "BETA:100"
+    assert stored_obj.payload["subject"]["subject_label"] == "BETA<sup>100</sup>"
+    assert stored_obj.payload["subject"]["subject_kind"] == "kind_b"
+    # Verify ALL-1518 curator_value lineage captures companion route_by_path atomically.
+    lineage_obj = envelope.extracted_objects[0].model_copy(
+        update={"metadata": {"validation_history": {"target_id": "tgt-rec-1", "fields": {}}}}
+    )
+    lineage_env = envelope.model_copy(update={"extracted_objects": [lineage_obj]})
+    lineage_res = apply_curator_field_patch(
+        lineage_env,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-routed-1",
+            expected_revision=1,
+            object_id="rec-1",
+            field_path=pre_resolved["field_path"],
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before=pre_resolved["before"],
+            value=pre_resolved["value"],
+            verified_candidate_key=pre_resolved["verified_candidate_key"],
+            verified_binding_id=pre_resolved["verified_binding_id"],
+            companion_updates=pre_resolved["companion_updates"],
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert lineage_res.accepted
+    change_paths = {c["path"] for c in lineage_res.envelope.history[-1].details["curator_value"]["changes"]}
+    assert "subject.subject_kind" in change_paths
+    assert "subject.subject_id" in change_paths
+    # Durable verification succeeds for the toggled 'all' scope under the newly persisted route.
+    reg = DomainPackValidationRegistry.from_domain_pack(pack)
+    subj_target = ta.require_typeahead_picker(reg, stored_env, stored_obj, "subject")
+    assert subj_target.verified(stored_obj.payload["subject"]) is True
+
+    # 3) Forged companion_updates without verified_candidate_key are rejected by patches.py.
+    forged = apply_curator_field_patch(
+        stored_env,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-routed-1",
+            expected_revision=2,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": "BETA:100", "subject_label": "BETA<sup>100</sup>"},
+            value={"subject_id": "BETA:101", "subject_label": "BETA<sup>101</sup>"},
+            companion_updates={"subject.subject_kind": "kind_a"},
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert not forged.accepted
+    assert any("companion_updates" in err for err in forged.errors)
+
+    # 4) Optional result fields clear stale alt_id when the verified record returns None.
+    cit_resp = asyncio.run(
+        ta.search_typeahead(
+            db_session,
+            session.id,
+            "env-routed-1",
+            CurationTypeaheadRequest(object_id="rec-1", field_path="citation.primary_id", query="Paper"),
+        )
+    )
+    cit2_token = cit_resp.options[1].candidate_key
+    cit_resolved = asyncio.run(
+        ta.resolve_typeahead_selection(
+            db_session,
+            session.id,
+            "env-routed-1",
+            object_id="rec-1",
+            field_path="citation.primary_id",
+            expected_revision=2,
+            candidate_key=cit2_token,
+        )
+    )
+    assert cit_resolved["value"] == {"primary_id": "CIT:2", "alt_id": None}
+    mutation_module.patch_envelope_field(
+        db_session,
+        session.id,
+        CurationEnvelopeFieldPatchRequest(
+            session_id=str(session.id),
+            envelope_id="env-routed-1",
+            object_id="rec-1",
+            expected_revision=2,
+            operation=CurationEnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            field_path="citation.primary_id",
+            candidate_key=cit2_token,
+        ),
+        actor,
+        pre_resolved_picker=cit_resolved,
+    )
+    stored_env_v3 = DomainEnvelope.model_validate(db_session.get(DomainEnvelopeModel, "env-routed-1").envelope_json)
+    assert stored_env_v3.extracted_objects[0].payload["citation"]["primary_id"] == "CIT:2"
+    assert stored_env_v3.extracted_objects[0].payload["citation"]["alt_id"] is None
+
+
+def _make_routed_with_dependent_scope_pack(tmp_path: Path) -> LoadedDomainPack:
+    pack_dir = tmp_path / "demo_dependent_scope_pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = pack_dir / "domain_pack.yaml"
+    metadata_path.write_text(
+        """
+pack_id: demo.dependent.pack
+display_name: Demo Dependent Scope Pack
+version: 1.0.0
+metadata_api_version: 1.0.0
+status: active
+enum_definitions:
+  - enum_id: DemoKind
+    display_name: Demo Kind
+    values:
+      - value: kind_a
+        label: Kind Alpha
+      - value: kind_b
+        label: Kind Beta
+      - value: unknown
+        label: Unknown
+object_definitions:
+  - object_type: DependentRecord
+    display_name: Dependent Record
+    fields:
+      - field_path: subject
+        field_type: object
+        metadata:
+          display:
+            id: subject_id
+            label: subject_label
+            mention: mention
+      - field_path: subject.subject_id
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: subject.subject_label
+        field_type: string
+        metadata:
+          editable: true
+      - field_path: subject.subject_kind
+        field_type: enum
+        enum_ref: DemoKind
+        metadata:
+          protected: true
+      - field_path: subject.mention
+        field_type: string
+      - field_path: relation
+        field_type: object
+        metadata:
+          display:
+            id: id
+            label: name
+            mention: mention
+      - field_path: relation.id
+        field_type: string
+      - field_path: relation.name
+        field_type: string
+        metadata:
+          protected: true
+      - field_path: relation.mention
+        field_type: string
+metadata:
+  validator_bindings:
+    active:
+      - binding_id: routed_subject_lookup
+        display_name: Routed subject lookup
+        applies_to:
+          object_types:
+            - DependentRecord
+          field_paths:
+            - subject.subject_id
+            - subject.subject_kind
+        route_by:
+          source: payload
+          path: subject.subject_kind
+        routes:
+          kind_a:
+            validator_agent:
+              package_id: demo.pkg
+              agent_id: kind_a_validator
+            input_fields:
+              mention:
+                source: payload
+                path: subject.mention
+            expected_result_fields:
+              code: subject.subject_id
+              name: subject.subject_label
+          kind_b:
+            validator_agent:
+              package_id: demo.pkg
+              agent_id: kind_b_validator
+            input_fields:
+              mention:
+                source: payload
+                path: subject.mention
+            expected_result_fields:
+              beta_id: subject.subject_id
+              beta_label: subject.subject_label
+        curator_override:
+          allowed: true
+      - binding_id: dependent_relation_lookup
+        display_name: Dependent relation lookup
+        validator_agent:
+          package_id: demo.pkg
+          agent_id: relation_validator
+        applies_to:
+          object_types:
+            - DependentRecord
+          field_paths:
+            - relation.name
+        input_fields:
+          allowed_names:
+            source: payload_keyed_literal
+            path: subject.subject_kind
+            key_map:
+              kind_a:
+                - rel_only_a
+                - rel_shared
+              kind_b:
+                - rel_only_b
+                - rel_shared
+        expected_result_fields:
+          id: relation.id
+          name: relation.name
+        curator_override:
+          allowed: false
+""".strip(),
+        encoding="utf-8",
+    )
+    loaded_meta = load_domain_pack_metadata(metadata_path)
+    return LoadedDomainPack(
+        pack_id=loaded_meta.pack_id,
+        display_name=loaded_meta.display_name,
+        version=loaded_meta.version,
+        pack_path=pack_dir,
+        metadata_path=metadata_path,
+        metadata=loaded_meta,
+    )
+
+
+def test_routed_selection_settles_selector_unrouted_flags_dependent_scope_and_blocks_bad_companion(
+    tmp_path,
+):
+    from src.schemas.domain_envelope import (
+        FieldRef,
+        ObjectRef,
+        ValidationFinding,
+        ValidationFindingSeverity,
+        ValidationFindingStatus,
+    )
+
+    pack = _make_routed_with_dependent_scope_pack(tmp_path)
+    envelope = DomainEnvelope(
+        envelope_id="env-dep-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="rec-1",
+                object_type="DependentRecord",
+                payload={
+                    "subject": {
+                        "subject_id": None,
+                        "subject_label": None,
+                        "subject_kind": "unknown",
+                        "mention": "item100",
+                        "resolution_state": "unresolved",
+                        "lookup_outcome": "unresolved",
+                    },
+                    "relation": {
+                        "id": "REL:1",
+                        "name": "rel_only_a",
+                        "mention": "rel_only_a",
+                        "resolution_state": "resolved",
+                        "lookup_outcome": "matched",
+                    },
+                },
+            )
+        ],
+        validation_findings=[
+            ValidationFinding(
+                finding_id="f-unrouted",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="rec-1", object_type="DependentRecord"),
+                    field_path="subject.subject_kind",
+                ),
+                severity=ValidationFindingSeverity.BLOCKER,
+                status=ValidationFindingStatus.OPEN,
+                code="selector_unrouted",
+                message="Subject kind 'unknown' did not match a validation route.",
+                details={"validation_metadata": {"validator_binding_id": "routed_subject_lookup"}},
+            )
+        ],
+    )
+
+    # 1) Invalid companion field path or undeclared route value MUST be rejected even with verified_candidate_key.
+    bad_path = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dep-1",
+            expected_revision=1,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": None, "subject_label": None},
+            value={"subject_id": "BETA:1", "subject_label": "Beta 1"},
+            verified_candidate_key="verified-key-1",
+            verified_binding_id="routed_subject_lookup",
+            companion_updates={"relation.name": "rel_only_b"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert not bad_path.accepted
+    assert any("companion field_path" in err for err in bad_path.errors)
+
+    bad_route = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dep-1",
+            expected_revision=1,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": None, "subject_label": None},
+            value={"subject_id": "BETA:1", "subject_label": "Beta 1"},
+            verified_candidate_key="verified-key-1",
+            verified_binding_id="routed_subject_lookup",
+            companion_updates={"subject.subject_kind": "undeclared_kind"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert not bad_route.accepted
+    assert any("companion field_path" in err for err in bad_route.errors)
+
+    # 2) Valid routed selection from 'unknown' -> 'kind_b' settles open selector_unrouted finding on
+    # subject.subject_kind AND preserves historical relation='rel_only_a' while emitting an open
+    # dependent_scope_changed BLOCKER on 'relation'.
+    res = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dep-1",
+            expected_revision=1,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": None, "subject_label": None},
+            value={"subject_id": "BETA:1", "subject_label": "Beta 1"},
+            verified_candidate_key="verified-key-1",
+            verified_binding_id="routed_subject_lookup",
+            companion_updates={"subject.subject_kind": "kind_b"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert res.accepted, res.errors
+    unrouted = next(f for f in res.envelope.validation_findings if f.finding_id == "f-unrouted")
+    assert unrouted.status is ValidationFindingStatus.RESOLVED
+    assert res.envelope.extracted_objects[0].payload["relation"]["name"] == "rel_only_a"
+    dep_findings = [
+        f
+        for f in res.envelope.validation_findings
+        if f.code == "domain_envelope.dependent_scope_changed"
+    ]
+    assert len(dep_findings) == 1
+    assert dep_findings[0].status is ValidationFindingStatus.OPEN
+    assert dep_findings[0].severity is ValidationFindingSeverity.BLOCKER
+    assert dep_findings[0].field_ref is not None
+    assert dep_findings[0].field_ref.field_path == "relation"
+
+    # 3) Switching from kind_a -> kind_b -> kind_a opens a blocker on kind_b and resolves it when kind_a is restored!
+    env_a = envelope.model_copy(
+        update={
+            "validation_findings": [],
+            "extracted_objects": [
+                envelope.extracted_objects[0].model_copy(
+                    update={
+                        "payload": {
+                            **envelope.extracted_objects[0].payload,
+                            "subject": {
+                                **envelope.extracted_objects[0].payload["subject"],
+                                "subject_kind": "kind_a",
+                                "subject_id": "ALPHA:1",
+                                "subject_label": "Alpha 1",
+                            },
+                        }
+                    }
+                )
+            ],
+        }
+    )
+    res_to_b = apply_curator_field_patch(
+        env_a,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dep-1",
+            expected_revision=1,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": "ALPHA:1", "subject_label": "Alpha 1"},
+            value={"subject_id": "BETA:1", "subject_label": "Beta 1"},
+            verified_candidate_key="verified-key-2",
+            verified_binding_id="routed_subject_lookup",
+            companion_updates={"subject.subject_kind": "kind_b"},
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert res_to_b.accepted, res_to_b.errors
+    assert any(
+        f.code == "domain_envelope.dependent_scope_changed" and f.status is ValidationFindingStatus.OPEN
+        for f in res_to_b.envelope.validation_findings
+    )
+    res_back = apply_curator_field_patch(
+        res_to_b.envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-dep-1",
+            expected_revision=2,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": "BETA:1", "subject_label": "Beta 1"},
+            value={"subject_id": "ALPHA:1", "subject_label": "Alpha 1"},
+            verified_candidate_key="verified-key-3",
+            verified_binding_id="routed_subject_lookup",
+            companion_updates={"subject.subject_kind": "kind_a"},
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert res_back.accepted, res_back.errors
+    dep_after = [
+        f
+        for f in res_back.envelope.validation_findings
+        if f.code == "domain_envelope.dependent_scope_changed"
+    ]
+    assert dep_after and all(f.status is ValidationFindingStatus.RESOLVED for f in dep_after)
+
+
+def test_restore_selected_and_withdraw_override_restore_routed_companion_atomically(
+    tmp_path, monkeypatch
+):
+    from src.lib.validation_history import curator_values, projection
+
+    pack = _make_routed_with_dependent_scope_pack(tmp_path)
+    original_env = DomainEnvelope(
+        envelope_id="env-restore-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        metadata={"validation_history": {"artifact_id": "art-1"}},
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="rec-1",
+                object_type="DependentRecord",
+                payload={
+                    "subject": {
+                        "subject_id": "ALPHA:1",
+                        "subject_label": "Alpha 1",
+                        "subject_kind": "kind_a",
+                        "mention": "item1",
+                        "resolution_state": "resolved",
+                        "lookup_outcome": "matched",
+                    },
+                    "relation": {
+                        "id": "REL:1",
+                        "name": "rel_only_a",
+                        "mention": "rel_only_a",
+                    },
+                },
+            )
+        ],
+    )
+    # Current envelope has been overridden to kind_b / BETA:2
+    current_env = DomainEnvelope(
+        envelope_id="env-restore-1",
+        domain_pack_id=pack.pack_id,
+        status=DomainEnvelopeStatus.EXTRACTED,
+        metadata={"validation_history": {"artifact_id": "art-1"}},
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="rec-1",
+                object_type="DependentRecord",
+                payload={
+                    "subject": {
+                        "subject_id": "BETA:2",
+                        "subject_label": "Beta 2",
+                        "subject_kind": "kind_b",
+                        "mention": "item1",
+                        "resolution_state": "resolved",
+                        "lookup_outcome": "curator_override",
+                    },
+                    "relation": {
+                        "id": "REL:1",
+                        "name": "rel_only_a",
+                        "mention": "rel_only_a",
+                    },
+                },
+            )
+        ],
+    )
+
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, reference, current=False: (original_env, {"ready": True}),
+    )
+    monkeypatch.setattr(curator_values.selections, "require_ready", lambda manifest: None)
+
+    companion_restore: dict[str, object] = {}
+    restored = curator_values.resolve_curator_identity(
+        None,
+        envelope=current_env,
+        object_id="rec-1",
+        value_path="subject",
+        identity_keys=("subject_id", "subject_label"),
+        action="restore_selected",
+        reference={"artifact_id": "art-1", "publication_id": "pub-1"},
+        companion_paths=("subject.subject_kind",),
+        companion_updates_out=companion_restore,
+    )
+    assert restored == {"subject_id": "ALPHA:1", "subject_label": "Alpha 1"}
+    assert companion_restore == {"subject.subject_kind": "kind_a"}
+
+    # Applying the restored identity with selected_value_action='restore_selected' + companion_updates succeeds
+    # without needing verified_candidate_key and restores subject.subject_kind atomically.
+    patch_res = apply_curator_field_patch(
+        current_env,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-restore-1",
+            expected_revision=2,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": "BETA:2", "subject_label": "Beta 2"},
+            value=restored,
+            selected_value_action="restore_selected",
+            selection_reference={"artifact_id": "art-1", "publication_id": "pub-1"},
+            companion_updates=companion_restore,
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert patch_res.accepted, patch_res.errors
+    assert patch_res.envelope.extracted_objects[0].payload["subject"]["subject_kind"] == "kind_a"
+    assert patch_res.envelope.extracted_objects[0].payload["subject"]["subject_id"] == "ALPHA:1"
+
+    # When the historical selection had subject_kind ABSENT, restore_selected MUST remove it
+    # atomically via ABSENT_COMPANION instead of leaving the newer route behind.
+    absent_env = original_env.model_copy(
+        update={
+            "extracted_objects": [
+                original_env.extracted_objects[0].model_copy(
+                    update={
+                        "payload": {
+                            "subject": {
+                                "subject_id": "ALPHA:1",
+                                "subject_label": "Alpha 1",
+                                "mention": "item1",
+                            },
+                            "relation": original_env.extracted_objects[0].payload["relation"],
+                        }
+                    }
+                )
+            ]
+        }
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, reference, current=False: (absent_env, {"ready": True}),
+    )
+    absent_companion: dict[str, object] = {}
+    restored_absent = curator_values.resolve_curator_identity(
+        None,
+        envelope=current_env,
+        object_id="rec-1",
+        value_path="subject",
+        identity_keys=("subject_id", "subject_label"),
+        action="restore_selected",
+        reference={"artifact_id": "art-1", "publication_id": "pub-0"},
+        companion_paths=("subject.subject_kind",),
+        companion_updates_out=absent_companion,
+    )
+    absent_patch_res = apply_curator_field_patch(
+        current_env,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id="env-restore-1",
+            expected_revision=2,
+            object_id="rec-1",
+            field_path="subject.subject_id",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"subject_id": "BETA:2", "subject_label": "Beta 2"},
+            value=restored_absent,
+            selected_value_action="restore_selected",
+            selection_reference={"artifact_id": "art-1", "publication_id": "pub-0"},
+            companion_updates=absent_companion,
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert absent_patch_res.accepted, absent_patch_res.errors
+    assert "subject_kind" not in absent_patch_res.envelope.extracted_objects[0].payload["subject"]
