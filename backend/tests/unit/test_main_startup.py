@@ -1264,3 +1264,101 @@ async def test_lifespan_sanitizes_exception_escaping_report_construction(
     assert finding_warnings == [
         "Agent runtime validation error (agent_key=<global> class=runtime_validation_failed visibility=<none>)"
     ]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_skips_workspace_review_worker_when_disabled(monkeypatch):
+    import asyncio
+    from src.lib.curation_workspace import review_operations, review_worker
+    from src.lib.agent_studio import runtime_validation
+
+    monkeypatch.setenv("WORKSPACE_REVIEW_WORKER_ENABLED", "false")
+    monkeypatch.delenv("AGENT_RUNTIME_STRICT_MODE", raising=False)
+
+    claim_calls = 0
+    failure_calls = 0
+
+    def fail_claim():
+        nonlocal claim_calls
+        claim_calls += 1
+        raise AssertionError("workspace_review_operations must not be queried when disabled")
+
+    def fail_report(_error):
+        nonlocal failure_calls
+        failure_calls += 1
+
+    monkeypatch.setattr(review_operations, "claim", fail_claim)
+    monkeypatch.setattr(review_worker, "report_operational_failure", fail_report)
+
+    main = _main_module()
+    connection, _ = make_connection()
+    groups_loader.reset_cache()
+    runtime_validation.reset_startup_agent_validation_report()
+    try:
+        with _startup_validation_subsystems(
+            main,
+            connection,
+            [],
+            expected_system_keys=set(),
+        ):
+            async with main.lifespan(FastAPI()):
+                await asyncio.sleep(0.02)
+                assert review_worker._tasks == []
+    finally:
+        await review_worker.stop()
+        groups_loader.reset_cache()
+        runtime_validation.reset_startup_agent_validation_report()
+
+    assert claim_calls == 0
+    assert failure_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_lifespan_starts_workspace_review_worker_by_default_and_stops_cleanly(monkeypatch):
+    import asyncio
+    from src.lib.curation_workspace import review_operations, review_worker
+    from src.lib.agent_studio import runtime_validation
+
+    monkeypatch.delenv("WORKSPACE_REVIEW_WORKER_ENABLED", raising=False)
+    monkeypatch.delenv("WORKSPACE_REVIEW_CONCURRENCY", raising=False)
+    monkeypatch.delenv("AGENT_RUNTIME_STRICT_MODE", raising=False)
+
+    claimed = False
+    executed = asyncio.Event()
+    claimed_ops: list[tuple[str, str]] = []
+
+    def fake_claim():
+        nonlocal claimed
+        if not claimed:
+            claimed = True
+            return ("op-default", "lease-default")
+        return None
+
+    async def fake_run_claimed(operation):
+        claimed_ops.append(operation)
+        executed.set()
+
+    monkeypatch.setattr(review_operations, "claim", fake_claim)
+    monkeypatch.setattr(review_operations, "run_claimed", fake_run_claimed)
+
+    main = _main_module()
+    connection, _ = make_connection()
+    groups_loader.reset_cache()
+    runtime_validation.reset_startup_agent_validation_report()
+    try:
+        with _startup_validation_subsystems(
+            main,
+            connection,
+            [],
+            expected_system_keys=set(),
+        ):
+            async with main.lifespan(FastAPI()):
+                assert len(review_worker._tasks) == 1
+                await asyncio.wait_for(executed.wait(), timeout=2.0)
+        assert review_worker._tasks == []
+    finally:
+        await review_worker.stop()
+        groups_loader.reset_cache()
+        runtime_validation.reset_startup_agent_validation_report()
+
+    assert claimed_ops == [("op-default", "lease-default")]
