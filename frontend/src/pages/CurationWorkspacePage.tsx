@@ -667,6 +667,21 @@ function CurationWorkspacePageContent({
   const handleSubmitPreview = useCallback(async (
     previewResponse: CurationSubmissionPreviewResponse,
   ): Promise<CurationSubmissionRecord> => {
+    const hasConflictsBeforeFlush = autosave.hasConflictsNow()
+    if (hasConflictsBeforeFlush) {
+      throw new Error('Resolve conflicting edits before submitting.')
+    }
+    if (autosave.hasPendingEdits) {
+      const saved = await autosave.flush()
+      if (!saved) {
+        const hasConflictsAfterFlush = autosave.hasConflictsNow()
+        throw new Error(
+          hasConflictsAfterFlush
+            ? 'Resolve conflicting edits before submitting.'
+            : 'Save your current edits before submitting.',
+        )
+      }
+    }
     const submissionPayload = previewResponse.submission.payload
     if (!submissionPayload) {
       throw new Error(
@@ -694,11 +709,26 @@ function CurationWorkspacePageContent({
         : currentWorkspace
     ))
     return response.submission
-  }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
+  }, [autosave, expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
 
   const handleRetrySubmission = useCallback(async (
     submission: CurationSubmissionRecord,
   ): Promise<CurationSubmissionRecord> => {
+    const hasConflictsBeforeFlush = autosave.hasConflictsNow()
+    if (hasConflictsBeforeFlush) {
+      throw new Error('Resolve conflicting edits before retrying submission.')
+    }
+    if (autosave.hasPendingEdits) {
+      const saved = await autosave.flush()
+      if (!saved) {
+        const hasConflictsAfterFlush = autosave.hasConflictsNow()
+        throw new Error(
+          hasConflictsAfterFlush
+            ? 'Resolve conflicting edits before retrying submission.'
+            : 'Save your current edits before retrying submission.',
+        )
+      }
+    }
     const requestSessionId = workspace.session.session_id
     const response = await retryCurationSubmission(
       requestSessionId,
@@ -716,7 +746,7 @@ function CurationWorkspacePageContent({
         : currentWorkspace
     ))
     return response.submission
-  }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
+  }, [autosave, expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
 
   const handleHeaderRetrySubmission = useCallback(async (
     submission: CurationSubmissionRecord,
@@ -754,13 +784,18 @@ function CurationWorkspacePageContent({
     }
   }, [handleRetrySubmission, workspace.session.session_id])
 
-  const handleOpenDirectSubmit = useCallback(async () => {
+  const handleOpenSubmissionDialog = useCallback(async (mode: SubmissionMode) => {
     setSubmissionError(null)
-    if (autosave.hasPendingEdits) {
+    if (autosave.hasPendingEdits || autosave.hasConflictsNow()) {
       const saved = await autosave.flush()
       if (!saved) {
         if (mountedRef.current) {
-          setSubmissionError('Save your current edits before submitting.')
+          const hasConflictsNow = autosave.hasConflictsNow()
+          setSubmissionError(
+            hasConflictsNow
+              ? 'Resolve conflicting edits before submitting.'
+              : 'Save your current edits before submitting.',
+          )
         }
         return
       }
@@ -768,9 +803,13 @@ function CurationWorkspacePageContent({
     if (!mountedRef.current) {
       return
     }
-    setSubmissionDialogInitialMode('direct_submit')
+    setSubmissionDialogInitialMode(mode)
     setSubmissionDialogOpen(true)
   }, [autosave])
+
+  const handleOpenDirectSubmit = useCallback(async () => {
+    await handleOpenSubmissionDialog('direct_submit')
+  }, [handleOpenSubmissionDialog])
 
   useEffect(() => {
     if (!hydration.isHydrated || !workspaceDocumentId) {
@@ -817,8 +856,14 @@ function CurationWorkspacePageContent({
     if (nextWorkspace.session.session_id !== sessionId) {
       throw new Error('The refreshed workspace belongs to a different session.')
     }
-    // A curator can start another edit after the save guard passed.
-    if (pendingEdits.current) throw new Error('Save your current edits before refreshing the workspace.')
+    // A curator can start another edit or hit a conflict after the save guard passed.
+    if (pendingEdits.current || autosave.hasConflictsNow()) {
+      throw new Error(
+        autosave.hasConflictsNow()
+          ? 'Resolve conflicting edits before refreshing the workspace.'
+          : 'Save your current edits before refreshing the workspace.',
+      )
+    }
 
     // A cached workspace may still be reloading in the background.
     void queryClient.cancelQueries({ queryKey: ['curation-workspace', sessionId], exact: true })
@@ -835,11 +880,14 @@ function CurationWorkspacePageContent({
 
     await refreshCurationWorkspaceEnvelopeReviewRows(queryClient, nextWorkspace)
     return isCurrent() && nextActiveCandidateId === preferredActiveCandidateId
-  }, [queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
+  }, [autosave, queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
 
   const refreshAfterReview = useCallback(async (signal?: AbortSignal) => {
-    const saveMessage = 'Save your current edits before refreshing the completed validation.'
-    if (!await autosave.flush()) throw new Error(saveMessage)
+    const getGuardMessage = () =>
+      autosave.hasConflictsNow()
+        ? 'Resolve conflicting edits before refreshing the completed validation.'
+        : 'Save your current edits before refreshing the completed validation.'
+    if (!await autosave.flush()) throw new Error(getGuardMessage())
     await applyWorkspaceRefresh(activeCandidateId, signal)
   }, [autosave, activeCandidateId, applyWorkspaceRefresh])
 
@@ -1892,8 +1940,7 @@ function CurationWorkspacePageContent({
           onClick={() => {
             setMoreMenuAnchorEl(null)
             if (SUBMISSION_PREVIEW_ENABLED || supportsDirectSubmit) {
-              setSubmissionDialogInitialMode('preview')
-              setSubmissionDialogOpen(true)
+              void handleOpenSubmissionDialog('preview')
               return
             }
             setSubmissionWipDialogOpen(true)
@@ -2326,7 +2373,10 @@ function CurationWorkspacePage() {
 
   return (
     <CurationWorkspaceProvider value={contextValue}>
-      <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId ?? null}>
+      <CurationWorkspaceRuntimeProvider
+        key={workspace.session.session_id}
+        routeCandidateId={candidateId ?? null}
+      >
         <CurationWorkspacePageContent
           key={workspace.session.session_id}
           backHref={backHref}

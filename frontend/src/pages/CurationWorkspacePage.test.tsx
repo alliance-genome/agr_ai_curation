@@ -3958,4 +3958,74 @@ describe('CurationWorkspacePage', () => {
     fireEvent.keyDown(document, { key: 'a' })
     expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
   })
+
+  it('blocks Submit after a 409 conflict without resending the conflicted edit, and resolves cleanly after reopen', async () => {
+    const { workspace } = setupDirectSubmit()
+    const serverUpdatedWorkspace: typeof workspace = {
+      ...workspace,
+      candidates: [
+        {
+          ...workspace.candidates[0],
+          draft: {
+            ...workspace.candidates[0].draft,
+            version: 4,
+            fields: workspace.candidates[0].draft.fields.map((field) => ({
+              ...field,
+              value: 'SERVER_GENE',
+              seed_value: 'SERVER_GENE',
+              dirty: false,
+            })),
+          },
+        },
+      ],
+    }
+
+    serviceMocks.fetchCurationWorkspace
+      .mockReset()
+      .mockResolvedValueOnce(workspace)
+      .mockResolvedValueOnce(serverUpdatedWorkspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...workspace.session, current_candidate_id: workspace.candidates[0].candidate_id },
+      action_log_entry: null,
+    })
+    serviceMocks.autosaveCurationCandidateDraft.mockRejectedValueOnce({ status: 409 })
+
+    renderPage(`/curation/session-1/${workspace.candidates[0].candidate_id}`)
+    const row = await screen.findByRole('row', { name: /Accepted candidate/i })
+    fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+    fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'LOCAL_GENE' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+
+    // Conflict surfaces in open editor; Cancel closes without resending or discarding.
+    expect(await screen.findByTestId('field-editor-conflict-alert')).toHaveTextContent('SERVER_GENE')
+    expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+
+    // Attempting Direct Submit while conflict is unresolved MUST NOT resend the conflicted edit!
+    fireEvent.click(screen.getByRole('button', { name: /Submit/i }))
+    expect(
+      (await screen.findAllByText(/Resolve conflicting edits before submitting/i)).length,
+    ).toBeGreaterThan(0)
+    expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.fetchSubmissionPreview).not.toHaveBeenCalled()
+
+    // Attempting Preview submission from Session actions menu while conflict is unresolved MUST ALSO block!
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Preview submission' }))
+    await waitFor(() => {
+      expect(serviceMocks.fetchSubmissionPreview).not.toHaveBeenCalled()
+    })
+    expect(screen.queryByRole('dialog', { name: /Submission preview/i })).not.toBeInTheDocument()
+    expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+
+    // Reopening the field shows the preserved conflict; Discard reverts to SERVER_GENE with 0 extra PATCHes.
+    fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+    expect(await screen.findByTestId('field-editor-conflict-alert')).toHaveTextContent('SERVER_GENE')
+    fireEvent.click(screen.getByRole('button', { name: 'Discard my edit' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+    expect(within(row).getByRole('button', { name: /^Edit Gene symbol: SERVER_GENE/ })).toBeInTheDocument()
+  })
 })

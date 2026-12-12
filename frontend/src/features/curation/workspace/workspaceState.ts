@@ -230,6 +230,46 @@ export function applyDraftFieldChangesToWorkspace(
   }
 }
 
+export function restoreDraftFieldInWorkspace(
+  workspace: CurationWorkspace,
+  candidateId: string,
+  fieldKey: string,
+  restored: {
+    value: unknown
+    seedValue?: unknown
+    dirty: boolean
+    staleValidation: boolean
+  },
+): CurationWorkspace {
+  return {
+    ...workspace,
+    candidates: workspace.candidates.map((candidate) => {
+      if (candidate.candidate_id !== candidateId) {
+        return candidate
+      }
+
+      return {
+        ...candidate,
+        draft: {
+          ...candidate.draft,
+          fields: candidate.draft.fields.map((field) => {
+            if (field.field_key !== fieldKey) {
+              return field
+            }
+            return {
+              ...field,
+              value: restored.value,
+              ...(restored.seedValue !== undefined ? { seed_value: restored.seedValue } : {}),
+              dirty: restored.dirty,
+              stale_validation: restored.staleValidation,
+            }
+          }),
+        },
+      }
+    }),
+  }
+}
+
 export function mergeSavedDraftIntoWorkspace(
   workspace: CurationWorkspace,
   response: CurationCandidateDraftUpdateResponse,

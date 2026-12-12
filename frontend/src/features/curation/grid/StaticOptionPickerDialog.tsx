@@ -169,6 +169,7 @@ export interface StaticOptionPickerDialogProps {
   autosaveWarning?: string | null
   unresolvedAssessments?: readonly DomainEnvelopeValidationFindingProjection[]
   isSaving: boolean
+  saveLabel?: string
   onClose: () => void
   onRevert?: (confirmUnresolved: boolean) => Promise<boolean>
   onSave: (value: PickerOptionValue, confirmUnresolved: boolean) => Promise<boolean>
@@ -204,6 +205,7 @@ export default function StaticOptionPickerDialog({
   autosaveWarning = null,
   unresolvedAssessments = [],
   isSaving,
+  saveLabel,
   onClose,
   onRevert,
   onSave,
@@ -813,7 +815,7 @@ export default function StaticOptionPickerDialog({
             sx={{ textTransform: 'none' }}
             variant="contained"
           >
-            {hasUnresolvedAssessment ? 'Save and confirm' : 'Save'}
+            {saveLabel ?? (hasUnresolvedAssessment ? 'Save and confirm' : 'Save')}
           </Button>
         </Stack>
       </Stack>
