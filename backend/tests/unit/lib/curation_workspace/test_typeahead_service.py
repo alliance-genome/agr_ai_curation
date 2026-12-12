@@ -124,9 +124,9 @@ metadata:
     )
 
 
-def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
+def _create_ontology_envelope_fixture(db, pack: LoadedDomainPack):
     now = datetime.now(timezone.utc)
-    doc = _create_document(db_session)
+    doc = _create_document(db)
     session = CurationReviewSession(
         id=uuid4(),
         status=CurationSessionStatus.NEW,
@@ -146,8 +146,8 @@ def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
         created_at=now,
         updated_at=now,
     )
-    db_session.add(session)
-    db_session.flush()
+    db.add(session)
+    db.flush()
 
     envelope = DomainEnvelope(
         envelope_id="env-ta-1",
@@ -169,7 +169,7 @@ def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
         ],
     )
     checkpoint = write_domain_envelope_checkpoint(
-        db_session,
+        db,
         DomainEnvelopeCheckpointRequest(
             project_key="agr",
             envelope=envelope,
@@ -180,7 +180,7 @@ def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
         ),
     )
     assert checkpoint.revision == 1
-    env_row = db_session.get(DomainEnvelopeModel, "env-ta-1")
+    env_row = db.get(DomainEnvelopeModel, "env-ta-1")
     candidate = CurationCandidate(
         id=uuid4(),
         session_id=session.id,
@@ -197,8 +197,8 @@ def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
         created_at=now,
         updated_at=now,
     )
-    db_session.add(candidate)
-    db_session.flush()
+    db.add(candidate)
+    db.flush()
     draft = CurationDraft(
         id=uuid4(),
         candidate_id=candidate.id,
@@ -242,8 +242,8 @@ def _create_ontology_envelope_fixture(db_session, pack: LoadedDomainPack):
         created_at=now,
         updated_at=now,
     )
-    db_session.add(draft)
-    db_session.commit()
+    db.add(draft)
+    db.commit()
     return session, env_row, candidate
 
 
