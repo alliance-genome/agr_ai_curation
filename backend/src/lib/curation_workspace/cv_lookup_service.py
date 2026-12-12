@@ -68,6 +68,7 @@ def picker_targets(
     fields = {field.field_path: field for field in registry.object_definitions_by_type[obj.object_type].fields}
     # Only this row supplies inputs. Avoid repeating the entire envelope fan-out per object.
     row = envelope.model_copy(update={"extracted_objects": [obj]})
+    seen: set[tuple[str, str]] = set()
     for match in registry.match_bindings(row, states=[ValidationBindingState.ACTIVE]):
         if match.object_envelope is not obj or not match.field_path:
             continue
@@ -83,6 +84,10 @@ def picker_targets(
         path, spec, _ = target
         if not path:
             continue  # Catalogue fields are embedded identities, not entire records.
+        dedup_key = (match.binding.binding_id, path)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
         if not (
             match.binding.allow_protected_picker
             or curator_override_allowed(fields, path, spec)["overridable"]
@@ -113,12 +118,20 @@ def require_picker(
     return matches[0]
 
 
-def reject_manual_picker_edit(registry: DomainPackValidationRegistry, object_type: str, path: str) -> None:
+def reject_manual_picker_edit(
+    registry: DomainPackValidationRegistry,
+    object_type: str,
+    path: str,
+    *,
+    envelope: DomainEnvelope | None = None,
+    obj: CuratableObjectEnvelope | None = None,
+) -> None:
     """Cover leaf, tuple and parent collection writes, including currently empty arrays."""
     bare = _bare_path(path)
     target = _resolvable_target(path, declared_resolvable_fields(registry.domain_pack.metadata, object_type))
     if target is not None and target[0]:
         bare = _bare_path(target[0])
+    adapters = load_curation_adapter_registry()
     for binding in registry.bindings:
         agent = binding.validator_agent
         if not agent or binding.state != ValidationBindingState.ACTIVE:
@@ -128,8 +141,36 @@ def reject_manual_picker_edit(registry: DomainPackValidationRegistry, object_typ
             continue
         if not any(binding in registry.bindings_for_field(object_type, p) for p in binding.field_paths):
             continue
-        if load_curation_adapter_registry().get_cv_provider(agent.package_id, agent.agent_id):
+        if adapters.get_cv_provider(agent.package_id, agent.agent_id):
             raise HTTPException(422, "Select a candidate_key to replace this vocabulary identity")
+        if adapters.get_typeahead_provider(agent.package_id, agent.agent_id):
+            # Only permit manual edits on unsupported row scopes when the binding
+            # permits free-text curator overrides; bindings requiring verified options
+            # must reject manual edits cleanly rather than trapping submission later.
+            if envelope is not None and obj is not None:
+                from src.lib.curation_workspace.typeahead_service import typeahead_targets
+
+                concrete = [
+                    ta_target
+                    for ta_target in typeahead_targets(registry, envelope, obj)
+                    if ta_target.match.binding.binding_id == binding.binding_id
+                    and (path == ta_target.value_path or path.startswith(ta_target.value_path + "."))
+                ]
+                if concrete:
+                    scopes = [ta_target.resolve_scope() for ta_target in concrete]
+                    if all(not scope.supported for scope in scopes):
+                        if binding.curator_override_allowed and not binding.allow_protected_picker:
+                            continue
+                        reason = next(
+                            (scope.unsupported_reason for scope in scopes if scope.unsupported_reason),
+                            None,
+                        )
+                        raise HTTPException(
+                            422,
+                            reason
+                            or "Live lookup is not supported for this field scope and manual overrides are not allowed",
+                        )
+            raise HTTPException(422, "Select a candidate_key to replace this lookup identity")
 
 
 # Only package literal scopes, never row contents or client keys, enter the cache.

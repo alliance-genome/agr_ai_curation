@@ -23,6 +23,23 @@ from src.lib.openai_agents.config import (
     get_connections_health_snapshot_ttl_seconds,
     get_workspace_cv_cache_ttl_seconds,
     get_workspace_cv_query_timeout_seconds,
+    get_workspace_typeahead_acquire_timeout_ms,
+    get_workspace_typeahead_connect_timeout_ms,
+    get_workspace_typeahead_db_pool_size,
+    get_workspace_typeahead_db_pool_timeout_ms,
+    get_workspace_typeahead_db_statement_timeout_ms,
+    get_workspace_typeahead_debounce_ms,
+    get_workspace_typeahead_max_query_chars,
+    get_workspace_typeahead_max_results,
+    get_workspace_typeahead_max_scope_choice_chars,
+    get_workspace_typeahead_max_synonyms,
+    get_workspace_typeahead_min_query_chars,
+    get_workspace_typeahead_read_timeout_ms,
+    get_workspace_typeahead_search_concurrency,
+    get_workspace_typeahead_signing_secret,
+    get_workspace_typeahead_token_ttl_seconds,
+    get_workspace_typeahead_verify_concurrency,
+    is_workspace_typeahead_enabled,
     get_document_table_header_max_rows,
     get_document_table_header_min_filled_fraction,
     get_feedback_trace_preview_chars,
@@ -158,6 +175,21 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
         ("MAIN_LOOP_LAG_WARN_MS", 100.0, 250.0, get_main_loop_lag_warn_ms, ("backend",)),
         ("WORKSPACE_CV_CACHE_TTL_SECONDS", 300, 60, get_workspace_cv_cache_ttl_seconds, ("backend",)),
         ("WORKSPACE_CV_QUERY_TIMEOUT_SECONDS", 10, 5, get_workspace_cv_query_timeout_seconds, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_MIN_QUERY_CHARS", 3, 2, get_workspace_typeahead_min_query_chars, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_MAX_RESULTS", 15, 10, get_workspace_typeahead_max_results, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8, 4, get_workspace_typeahead_search_concurrency, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_VERIFY_CONCURRENCY", 4, 2, get_workspace_typeahead_verify_concurrency, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_ACQUIRE_TIMEOUT_MS", 150, 75, get_workspace_typeahead_acquire_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500, 250, get_workspace_typeahead_connect_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500, 800, get_workspace_typeahead_read_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_DB_POOL_SIZE", 4, 2, get_workspace_typeahead_db_pool_size, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_DB_POOL_TIMEOUT_MS", 250, 125, get_workspace_typeahead_db_pool_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_DB_STATEMENT_TIMEOUT_MS", 750, 400, get_workspace_typeahead_db_statement_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_TOKEN_TTL_SECONDS", 600, 300, get_workspace_typeahead_token_ttl_seconds, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_DEBOUNCE_MS", 300, 150, get_workspace_typeahead_debounce_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, 3, get_workspace_typeahead_max_synonyms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_MAX_QUERY_CHARS", 256, 120, get_workspace_typeahead_max_query_chars, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_MAX_SCOPE_CHOICE_CHARS", 128, 64, get_workspace_typeahead_max_scope_choice_chars, ("backend",)),
         ("CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS", 45, 8.5,
          get_connections_health_snapshot_ttl_seconds, ("backend",)),
         ("TOOL_PAGE_DEFAULT_LIMIT", 20, 7, get_tool_page_default_limit, ("backend",)),
@@ -1071,6 +1103,39 @@ def test_stable_prompts_layout_u_control_reaches_backend_and_benchmark_worker(mo
     assert get_stable_prompts_layout_u_enabled() is True
     monkeypatch.setenv(key, "false")
     assert get_stable_prompts_layout_u_enabled() is False
+
+
+def test_workspace_typeahead_kill_switch_reaches_backend(monkeypatch):
+    key = "WORKSPACE_TYPEAHEAD_ENABLED"
+    expected = "${WORKSPACE_TYPEAHEAD_ENABLED:-true}"
+    for compose in (_load_dev_compose(), _load_compose()):
+        environment = compose["services"]["backend"]["environment"]
+        if isinstance(environment, list):
+            environment = _list_environment(environment)
+        assert environment[key] == expected
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "true"
+    monkeypatch.delenv(key, raising=False)
+    assert is_workspace_typeahead_enabled() is True
+    monkeypatch.setenv(key, "false")
+    assert is_workspace_typeahead_enabled() is False
+
+    # Optional empty-default typeahead settings also forward cleanly to backend.
+    for opt_key in (
+        "WORKSPACE_TYPEAHEAD_SIGNING_SECRET",
+        "AGR_TYPEAHEAD_API_URL",
+        "AGR_TYPEAHEAD_AUTH_MODE",
+        "AGR_TYPEAHEAD_API_TOKEN",
+    ):
+        for compose in (_load_dev_compose(), _load_compose()):
+            environment = compose["services"]["backend"]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[opt_key] == f"${{{opt_key}:-}}"
+        assert opt_key in _load_env_assignments(ENV_EXAMPLE_PATH)
+    monkeypatch.delenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", raising=False)
+    assert get_workspace_typeahead_signing_secret() == ""
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "  shared-key  ")
+    assert get_workspace_typeahead_signing_secret() == "shared-key"
 
 
 def test_document_intake_vite_limits_reach_standard_frontend_builds():

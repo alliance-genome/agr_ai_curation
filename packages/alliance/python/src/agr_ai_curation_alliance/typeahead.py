@@ -1,0 +1,702 @@
+"""Thin Alliance typeahead adapter backed by agr_curation_api_client (0.18.0+).
+
+Discovery uses A-Team OpenSearch REST endpoints via ``client.api.autocomplete_ontology``.
+Save-time canonicalization and obsolete checks use exact B-tree SQL lookups via
+``client.db.get_ontology_term_exact`` on an isolated read-only PostgreSQL pool
+(``max_overflow=0``) so interactive curator traffic never shares validator pools.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import hashlib
+import json
+import os
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+from src.lib.curation_workspace.adapter_registry import (
+    TypeaheadContext,
+    TypeaheadCurrentCheck,
+    TypeaheadHit,
+    TypeaheadRateLimitError,
+    TypeaheadScope,
+    TypeaheadUnavailableError,
+)
+
+
+# Matches agr_curation_api.db_methods.DatabaseMethods.search_anatomy_terms exactly
+# so live typeahead and validator re-checks never disagree on anatomy ontology class.
+_ANATOMY_BY_PROVIDER: dict[str, tuple[str, str]] = {
+    "WB": ("WBBTTerm", "WormBase Anatomy (WBbt)"),
+    "FB": ("UBERONTerm", "Uberon Anatomy"),
+    "ZFIN": ("ZFATerm", "Zebrafish Anatomy (ZFA)"),
+    "MGI": ("EMAPATerm", "Mouse Embryonic Anatomy (EMAPA)"),
+    "XB": ("XBATerm", "Xenopus Anatomy (XAO)"),
+    "RGD": ("UBERONTerm", "Uberon Anatomy"),
+    "SGD": ("UBERONTerm", "Uberon Anatomy"),
+}
+
+_LIFE_STAGE_BY_PROVIDER: dict[str, tuple[str, str]] = {
+    "WB": ("WBLSTerm", "WormBase Life Stage (WBls)"),
+    "FB": ("FBDVTerm", "FlyBase Development (FBdv)"),
+    "ZFIN": ("ZFSTerm", "Zebrafish Developmental Stages (ZFS)"),
+    "MGI": ("MMUSDVTerm", "Mouse Developmental Stages (MmusDv)"),
+    "XB": ("XBSTerm", "Xenopus Developmental Stages"),
+}
+
+_GO_ASPECT_LABELS: dict[str, str] = {
+    "biological_process": "Biological Process",
+    "molecular_function": "Molecular Function",
+    "cellular_component": "Cellular Component",
+}
+
+_DEFAULT_TERM_TYPE_LABELS: dict[str, str] = {
+    "DOTerm": "Disease Ontology (DOID)",
+    "ECOTerm": "Evidence & Conclusion Ontology (Alliance ECO subset)",
+    "GOTerm": "Gene Ontology (GO)",
+    "MMOTerm": "Measurement Method Ontology (MMO)",
+    "MPTerm": "Mammalian Phenotype Ontology (MP)",
+    "WBPhenotypeTerm": "WormBase Phenotype Ontology (WBPhenotype)",
+    "ZECOTerm": "Experimental Conditions Ontology (ZECO condition subset)",
+    "XCOTerm": "Experimental Condition Ontology (XCO)",
+    "CHEBITerm": "ChEBI Chemical Entities",
+    "UBERONTerm": "Uberon Anatomy",
+    "NCBITaxonTerm": "NCBI Taxonomy",
+    "HPTerm": "Human Phenotype Ontology (HP)",
+}
+
+# Alliance policy subsets enforced identically during both live discovery and exact save verification.
+_MANDATORY_SUBSET_BY_TERM_TYPE: dict[str, str] = {
+    "ECOTerm": "agr_eco_terms",
+    "ZECOTerm": "ZECO_0000267",
+}
+
+_ZFIN_UNSUPPORTED_PHENOTYPE_REASON = (
+    "ZFIN post-composed Entity-Quality phenotypes are not supported for live ontology lookup yet."
+)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, parsed)
+
+
+def _scope_digest(payload: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _normalize_go_aspect(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower().replace(" ", "_")
+    aliases = {
+        "bp": "biological_process",
+        "mf": "molecular_function",
+        "cc": "cellular_component",
+        "p": "biological_process",
+        "f": "molecular_function",
+        "c": "cellular_component",
+    }
+    normalized = aliases.get(cleaned, cleaned)
+    return normalized if normalized in _GO_ASPECT_LABELS else None
+
+
+def _normalize_provider(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().upper()
+    return cleaned or None
+
+
+def _find_matched_synonym(query: str, label: str, identifier: str | None, synonyms: list[str]) -> str | None:
+    q = query.strip().casefold()
+    if not q:
+        return None
+    if q in label.casefold() or (identifier and q in identifier.casefold()):
+        return None
+    for syn in synonyms:
+        if q in syn.casefold():
+            return syn
+    return None
+
+
+def _build_default_api_client() -> Any:
+    """Build a dedicated REST client for A-Team OpenSearch autocomplete.
+
+    Fails closed when no explicit token is configured so we never invoke
+    implicit Cognito admin-token acquisition during interactive traffic.
+    """
+    from agr_curation_api import AGRCurationAPIClient, APIConfig
+
+    base_url = (
+        os.getenv("AGR_TYPEAHEAD_API_URL", "").strip()
+        or os.getenv("ATEAM_API_URL", "").strip()
+        or "https://curation.alliancegenome.org/api"
+    )
+    api_token = os.getenv("AGR_TYPEAHEAD_API_TOKEN", "").strip() or None
+    raw_auth_mode = os.getenv("AGR_TYPEAHEAD_AUTH_MODE", "").strip().lower()
+    if not raw_auth_mode:
+        auth_mode = "api_token"
+    elif raw_auth_mode in ("api_token", "bearer"):
+        auth_mode = raw_auth_mode
+    else:
+        raise TypeaheadUnavailableError(
+            f"Unsupported AGR_TYPEAHEAD_AUTH_MODE '{raw_auth_mode}'."
+        )
+
+    if not api_token:
+        raise TypeaheadUnavailableError(
+            "AGR_TYPEAHEAD_API_TOKEN is required for live ontology typeahead discovery."
+        )
+
+    search_concurrency = _env_int("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8, minimum=1)
+    connect_ms = _env_int("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500, minimum=50)
+    read_ms = _env_int("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500, minimum=100)
+
+    api_config = APIConfig(
+        base_url=base_url,
+        auth_token=api_token,
+        auth_mode=auth_mode,  # type: ignore[arg-type]
+        connect_timeout=timedelta(milliseconds=connect_ms),
+        timeout=timedelta(milliseconds=read_ms),
+        pool_connections=search_concurrency,
+        pool_maxsize=search_concurrency,
+    )
+    return AGRCurationAPIClient(config=api_config)
+
+
+def _build_default_db_client() -> Any:
+    """Build an isolated read-only PostgreSQL DatabaseMethods client.
+
+    Fails closed when no explicit curation-DB URL is configured so we never
+    fall back to ``DatabaseConfig()`` (writable defaults / unrelated env vars).
+    """
+    from agr_ai_curation_runtime import get_curation_resolver
+    from agr_curation_api import DatabaseConfig, DatabaseMethods
+
+    db_url = get_curation_resolver().get_connection_url()
+    if not db_url:
+        raise TypeaheadUnavailableError(
+            "Curation database connection URL is not configured for ontology verification."
+        )
+    db_config = DatabaseConfig(
+        connection_url=db_url,
+        pool_size=_env_int("WORKSPACE_TYPEAHEAD_DB_POOL_SIZE", 4, minimum=1),
+        max_overflow=0,
+        pool_timeout=_env_int("WORKSPACE_TYPEAHEAD_DB_POOL_TIMEOUT_MS", 250, minimum=50) / 1000.0,
+        statement_timeout_ms=_env_int("WORKSPACE_TYPEAHEAD_DB_STATEMENT_TIMEOUT_MS", 750, minimum=100),
+        read_only=True,
+    )
+    return DatabaseMethods(db_config)
+
+
+def _slim_match_rank(query_cf: str, *, curie: str, name: str, synonyms: list[str]) -> tuple[int, str, str] | None:
+    """Return a deterministic sort key if a slim term matches ``query_cf``, else ``None``."""
+    curie_cf = curie.casefold()
+    name_cf = name.casefold()
+    if curie_cf == query_cf or name_cf == query_cf:
+        return (0, name_cf, curie_cf)
+    if curie_cf.startswith(query_cf) or name_cf.startswith(query_cf):
+        return (1, name_cf, curie_cf)
+    if query_cf in curie_cf or query_cf in name_cf:
+        return (2, name_cf, curie_cf)
+    for syn in synonyms:
+        syn_cf = syn.casefold()
+        if syn_cf == query_cf:
+            return (3, name_cf, curie_cf)
+        if syn_cf.startswith(query_cf):
+            return (4, name_cf, curie_cf)
+        if query_cf in syn_cf:
+            return (5, name_cf, curie_cf)
+    return None
+
+
+class AllianceOntologyTypeaheadProvider:
+    """Alliance ontology discovery (A-Team OpenSearch) + exact verification (curation-db)."""
+
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[[], Any] | None = None,
+        verify_db_factory: Callable[[], Any] | None = None,
+        search_db_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self._client_factory = client_factory
+        self._verify_db_factory = verify_db_factory
+        self._search_db_factory = search_db_factory
+        self._lock = threading.Lock()
+        self._injected_client: Any | None = None
+        self._api_client: Any | None = None
+        # Dedicated read-only DB pools: save-time exact verification never shares pool
+        # connections with interactive check_current or slim allowlist discovery queries.
+        self._verify_db_client: Any | None = None
+        self._search_db_client: Any | None = None
+        # In-process TTL cache + per-scope single-flight locks for small explicit allowlists.
+        self._slim_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._slim_fill_locks: dict[str, threading.Lock] = {}
+
+    def _get_injected_client(self) -> Any:
+        assert self._client_factory is not None
+        with self._lock:
+            if self._injected_client is None:
+                self._injected_client = self._client_factory()
+            return self._injected_client
+
+    def _get_api(self) -> Any:
+        if self._client_factory is not None:
+            return self._get_injected_client().api
+        with self._lock:
+            if self._api_client is None:
+                self._api_client = _build_default_api_client()
+            return self._api_client.api
+
+    def _get_verify_db(self) -> Any:
+        if self._verify_db_factory is not None:
+            with self._lock:
+                if self._verify_db_client is None:
+                    self._verify_db_client = self._verify_db_factory()
+                return self._verify_db_client
+        if self._client_factory is not None:
+            return self._get_injected_client().db
+        with self._lock:
+            if self._verify_db_client is None:
+                self._verify_db_client = _build_default_db_client()
+            return self._verify_db_client
+
+    def _get_search_db(self) -> Any:
+        if self._search_db_factory is not None:
+            with self._lock:
+                if self._search_db_client is None:
+                    self._search_db_client = self._search_db_factory()
+                return self._search_db_client
+        if self._client_factory is not None:
+            return self._get_injected_client().db
+        with self._lock:
+            if self._search_db_client is None:
+                self._search_db_client = _build_default_db_client()
+            return self._search_db_client
+
+    def close(self) -> None:
+        with self._lock:
+            clients = [
+                self._injected_client,
+                self._api_client,
+                self._verify_db_client,
+                self._search_db_client,
+            ]
+            self._injected_client = None
+            self._api_client = None
+            self._verify_db_client = None
+            self._search_db_client = None
+            self._slim_cache.clear()
+            self._slim_fill_locks.clear()
+        for client in clients:
+            if client is not None and callable(getattr(client, "close", None)):
+                client.close()
+
+    def scope(self, context: TypeaheadContext) -> TypeaheadScope:
+        literals = context.literal_inputs
+        row_inputs = context.row_inputs
+
+        family = str(literals.get("ontology_family") or "").strip().lower()
+        lookup_method = str(literals.get("lookup_method") or "").strip()
+        term_type = str(literals.get("ontology_term_type") or "").strip() or None
+        raw_allowlist = literals.get("allowed_term_curies")
+        allowed_curies = sorted(
+            {str(c).strip() for c in raw_allowlist if isinstance(c, str) and c.strip()}
+        ) if isinstance(raw_allowlist, (list, tuple, set)) else []
+
+        namespace: str | None = None
+        scope_label: str | None = None
+
+        if family == "go" or lookup_method == "search_go_terms" or term_type == "GOTerm":
+            term_type = "GOTerm"
+            namespace = _normalize_go_aspect(literals.get("go_aspect")) or _normalize_go_aspect(row_inputs.get("go_aspect"))
+            scope_label = (
+                f"Gene Ontology ({_GO_ASPECT_LABELS[namespace]})"
+                if namespace is not None
+                else _DEFAULT_TERM_TYPE_LABELS["GOTerm"]
+            )
+        elif family == "anatomy" or lookup_method == "search_anatomy_terms":
+            provider = _normalize_provider(row_inputs.get("data_provider"))
+            mapped = _ANATOMY_BY_PROVIDER.get(provider or "")
+            if mapped is None:
+                reason = (
+                    f"Anatomy lookup is not supported for data provider '{provider}'."
+                    if provider
+                    else "Select a supported Data Provider on this row before searching anatomy terms."
+                )
+                return TypeaheadScope(
+                    supported=False,
+                    scope_digest=_scope_digest({"supported": False, "family": "anatomy", "provider": provider}),
+                    unsupported_reason=reason,
+                )
+            term_type, scope_label = mapped
+        elif family == "life_stage" or lookup_method == "search_life_stage_terms":
+            provider = _normalize_provider(row_inputs.get("data_provider"))
+            mapped = _LIFE_STAGE_BY_PROVIDER.get(provider or "")
+            if mapped is None:
+                reason = (
+                    f"Life-stage lookup is not supported for data provider '{provider}'."
+                    if provider
+                    else "Select a supported Data Provider on this row before searching life-stage terms."
+                )
+                return TypeaheadScope(
+                    supported=False,
+                    scope_digest=_scope_digest({"supported": False, "family": "life_stage", "provider": provider}),
+                    unsupported_reason=reason,
+                )
+            term_type, scope_label = mapped
+        elif family == "phenotype" and not term_type:
+            provider = _normalize_provider(row_inputs.get("data_provider"))
+            taxon_id = str(row_inputs.get("taxon_id") or "").strip() or None
+            if provider == "ZFIN" or taxon_id == "NCBITaxon:7955":
+                return TypeaheadScope(
+                    supported=False,
+                    scope_digest=_scope_digest({"supported": False, "family": "phenotype", "provider": "ZFIN"}),
+                    scope_label="ZFIN Phenotype (Entity-Quality)",
+                    unsupported_reason=_ZFIN_UNSUPPORTED_PHENOTYPE_REASON,
+                )
+            mappings = literals.get("provider_taxon_ontology_mappings")
+            if isinstance(mappings, list) and provider and taxon_id:
+                for entry in mappings:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    entry_provider = _normalize_provider(entry.get("data_provider"))
+                    entry_taxon = str(entry.get("taxon_id") or "").strip() or None
+                    if (
+                        entry_provider is not None
+                        and entry_taxon is not None
+                        and entry_provider == provider
+                        and entry_taxon == taxon_id
+                    ):
+                        candidate_type = str(entry.get("ontology_term_type") or "").strip()
+                        if candidate_type:
+                            term_type = candidate_type
+                            break
+            if not term_type:
+                return TypeaheadScope(
+                    supported=False,
+                    scope_digest=_scope_digest(
+                        {"supported": False, "family": "phenotype", "provider": provider, "taxon_id": taxon_id}
+                    ),
+                    unsupported_reason=(
+                        "Live phenotype ontology lookup requires a matching supported Data Provider and Taxon pair "
+                        "(for example MGI + NCBITaxon:10090 or WB + NCBITaxon:6239)."
+                    ),
+                )
+
+        if not term_type:
+            return TypeaheadScope(
+                supported=False,
+                scope_digest=_scope_digest({"supported": False, "binding_id": context.binding_id}),
+                unsupported_reason="Live ontology lookup is not configured for this field.",
+            )
+
+        subset = _MANDATORY_SUBSET_BY_TERM_TYPE.get(term_type)
+        endpoint = term_type.lower()
+        if scope_label is None:
+            if allowed_curies and term_type == "UBERONTerm":
+                scope_label = f"Uberon anatomy slim ({len(allowed_curies)} allowed terms)"
+            else:
+                scope_label = _DEFAULT_TERM_TYPE_LABELS.get(term_type, term_type)
+
+        scope_data: dict[str, Any] = {
+            "ontology_term_type": term_type,
+            "endpoint": endpoint,
+            "namespace": namespace,
+            "subset": subset,
+            "allowed_term_curies": allowed_curies,
+        }
+        return TypeaheadScope(
+            supported=True,
+            scope_digest=_scope_digest(scope_data),
+            scope_data=scope_data,
+            scope_label=scope_label,
+        )
+
+    def _translate_exception(self, exc: Exception) -> Exception:
+        if isinstance(exc, (TypeaheadRateLimitError, TypeaheadUnavailableError)):
+            return exc
+        name = type(exc).__name__
+        if name == "AGRRateLimitError":
+            return TypeaheadRateLimitError("Upstream ontology search rate-limited")
+        if name in (
+            "AGRAPIError",
+            "AGRTimeoutError",
+            "AGRConnectionError",
+            "AGRAuthenticationError",
+            "AGRServiceUnavailableError",
+            "AGRValidationError",
+        ) or isinstance(exc, (TimeoutError, ConnectionError, RuntimeError, OSError)):
+            return TypeaheadUnavailableError(f"Alliance ontology lookup unavailable ({name})")
+        return exc
+
+    def _fetch_allowed_slim_terms(self, scope: TypeaheadScope) -> list[dict[str, Any]]:
+        allowed_curies = list(scope.scope_data.get("allowed_term_curies") or ())
+        term_type = scope.scope_data.get("ontology_term_type")
+        namespace = scope.scope_data.get("namespace")
+        subset = scope.scope_data.get("subset")
+
+        try:
+            db = self._get_search_db()
+            resolved_terms: list[dict[str, Any]] = []
+            get_with_synonyms = getattr(db, "get_ontology_term", None)
+            for curie in allowed_curies:
+                record = db.get_ontology_term_exact(
+                    curie,
+                    ontology_type=term_type,
+                    namespace=namespace,
+                    subset=subset,
+                    include_obsolete=False,
+                    include_internal=False,
+                )
+                if record is None:
+                    continue
+                canonical_curie = str(record.curie).strip()
+                raw_synonyms: list[Any] = []
+                if callable(get_with_synonyms):
+                    term_with_synonyms = get_with_synonyms(canonical_curie)
+                    if term_with_synonyms is not None:
+                        raw_synonyms = list(getattr(term_with_synonyms, "synonyms", None) or [])
+                synonyms = [str(s).strip() for s in raw_synonyms if isinstance(s, str) and s.strip()]
+                resolved_terms.append(
+                    {
+                        "curie": canonical_curie,
+                        "name": str(record.name or "").strip(),
+                        "namespace": getattr(record, "namespace", None),
+                        "subsets": list(getattr(record, "subsets", None) or []),
+                        "synonyms": synonyms,
+                    }
+                )
+            return resolved_terms
+        except Exception as exc:
+            raise self._translate_exception(exc) from None
+
+    def _load_allowed_slim_terms(self, scope: TypeaheadScope) -> list[dict[str, Any]]:
+        """Resolve an explicit allowlist (e.g. 26-term UBERON slim) directly via exact DB lookups.
+
+        Avoids OpenSearch overfetch truncation on broad queries like ``"system"`` or ``"organ"``,
+        coalesces concurrent cold cache fills per scope, and respects
+        ``WORKSPACE_CV_CACHE_TTL_SECONDS=0`` to disable caching.
+        """
+        ttl_seconds = _env_int("WORKSPACE_CV_CACHE_TTL_SECONDS", 300, minimum=0)
+        if ttl_seconds == 0:
+            return self._fetch_allowed_slim_terms(scope)
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._slim_cache.get(scope.scope_digest)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+            fill_lock = self._slim_fill_locks.get(scope.scope_digest)
+            if fill_lock is None:
+                fill_lock = threading.Lock()
+                self._slim_fill_locks[scope.scope_digest] = fill_lock
+
+        with fill_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._slim_cache.get(scope.scope_digest)
+                if cached is not None and cached[0] > now:
+                    return cached[1]
+
+            resolved_terms = self._fetch_allowed_slim_terms(scope)
+            with self._lock:
+                self._slim_cache[scope.scope_digest] = (time.monotonic() + ttl_seconds, resolved_terms)
+            return resolved_terms
+
+    def _search_allowed_slim(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        max_synonyms = _env_int("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, minimum=0)
+        slim_terms = self._load_allowed_slim_terms(scope)
+        query_cf = query.strip().casefold()
+        ranked: list[tuple[tuple[int, str, str], dict[str, Any]]] = []
+        for entry in slim_terms:
+            curie = entry["curie"]
+            name = entry["name"]
+            synonyms = entry["synonyms"]
+            if not query_cf:
+                rank = (0, name.casefold(), curie.casefold())
+            else:
+                rank = _slim_match_rank(query_cf, curie=curie, name=name, synonyms=synonyms)
+                if rank is None:
+                    continue
+            ranked.append((rank, entry))
+        ranked.sort(key=lambda item: item[0])
+
+        results: list[TypeaheadHit] = []
+        for _, entry in ranked[:limit]:
+            curie = entry["curie"]
+            name = entry["name"]
+            synonyms = entry["synonyms"]
+            matched_syn = _find_matched_synonym(query, name, curie, synonyms)
+            results.append(
+                TypeaheadHit(
+                    locator=curie,
+                    label=name or curie,
+                    identifier=curie,
+                    synonyms=tuple(synonyms[:max_synonyms]) if max_synonyms > 0 else (),
+                    matched_synonym=matched_syn,
+                    details={
+                        "curie": curie,
+                        "namespace": entry["namespace"],
+                        "subsets": list(entry["subsets"]),
+                        "abbreviation": None,
+                    },
+                )
+            )
+        return results
+
+    def search(self, scope: TypeaheadScope, query: str, limit: int) -> list[TypeaheadHit]:
+        if not scope.supported:
+            return []
+        allowed_curies = tuple(scope.scope_data.get("allowed_term_curies") or ())
+        if allowed_curies:
+            return self._search_allowed_slim(scope, query, limit)
+
+        endpoint = str(scope.scope_data["endpoint"])
+        namespace = scope.scope_data.get("namespace")
+        subset = scope.scope_data.get("subset")
+        max_synonyms = _env_int("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, minimum=0)
+
+        try:
+            api = self._get_api()
+            raw_hits = api.autocomplete_ontology(
+                endpoint,
+                query,
+                namespace=namespace,
+                subset=subset,
+                include_obsolete=False,
+                include_internal=False,
+                limit=limit,
+            )
+        except Exception as exc:
+            raise self._translate_exception(exc) from None
+
+        results: list[TypeaheadHit] = []
+        for item in raw_hits:
+            curie = str(item.locator).strip()
+            if not curie:
+                continue
+            synonyms = [str(s).strip() for s in (item.synonyms or []) if isinstance(s, str) and s.strip()]
+            matched_syn = _find_matched_synonym(query, item.label, curie, synonyms)
+            results.append(
+                TypeaheadHit(
+                    locator=curie,
+                    label=item.label,
+                    identifier=item.identifier or curie,
+                    synonyms=tuple(synonyms[:max_synonyms]) if max_synonyms > 0 else (),
+                    matched_synonym=matched_syn,
+                    details={
+                        "curie": curie,
+                        "namespace": item.namespace,
+                        "subsets": list(item.subsets or []),
+                        "abbreviation": (item.details or {}).get("abbreviation"),
+                    },
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    def resolve(self, scope: TypeaheadScope, locator: str) -> Mapping[str, Any] | None:
+        if not scope.supported:
+            return None
+        curie = locator.strip()
+        if not curie:
+            return None
+        allowed_curies = set(scope.scope_data.get("allowed_term_curies") or ())
+        if allowed_curies and curie not in allowed_curies:
+            return None
+
+        try:
+            db = self._get_verify_db()
+            record = db.get_ontology_term_exact(
+                curie,
+                ontology_type=scope.scope_data.get("ontology_term_type"),
+                namespace=scope.scope_data.get("namespace"),
+                subset=scope.scope_data.get("subset"),
+                include_obsolete=False,
+                include_internal=False,
+            )
+        except Exception as exc:
+            raise self._translate_exception(exc) from None
+
+        if record is None:
+            return None
+        if allowed_curies and record.curie not in allowed_curies:
+            return None
+
+        return {
+            "curie": record.curie,
+            "name": record.name,
+            "label": record.name,
+            "namespace": record.namespace,
+            "subsets": list(record.subsets or []),
+        }
+
+    def check_current(
+        self, scope: TypeaheadScope, current_identity: Mapping[str, Any]
+    ) -> TypeaheadCurrentCheck | None:
+        if not scope.supported:
+            return None
+        curie = str(current_identity.get("curie") or "").strip()
+        if not curie:
+            return None
+
+        try:
+            db = self._get_search_db()
+            record = db.get_ontology_term_exact(
+                curie,
+                ontology_type=scope.scope_data.get("ontology_term_type"),
+                include_obsolete=True,
+                include_internal=True,
+            )
+        except Exception as exc:
+            raise self._translate_exception(exc) from None
+
+        if record is None:
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current term {curie} was not found in the active ontology scope.",
+            )
+        if getattr(record, "obsolete", False):
+            return TypeaheadCurrentCheck(
+                status="obsolete",
+                warning=f"Current term {record.curie} ({record.name}) is obsolete. Select a replacement.",
+            )
+        if getattr(record, "internal", False):
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current term {record.curie} ({record.name}) is an internal term and cannot be submitted.",
+            )
+        allowed_curies = set(scope.scope_data.get("allowed_term_curies") or ())
+        if allowed_curies and record.curie not in allowed_curies:
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current term {record.curie} is outside the allowed slim terms for this field.",
+            )
+        required_subset = scope.scope_data.get("subset")
+        if required_subset and required_subset not in (record.subsets or []):
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current term {record.curie} is outside the required subset ({required_subset}).",
+            )
+        required_namespace = scope.scope_data.get("namespace")
+        if required_namespace and (record.namespace or "").strip().lower() != str(required_namespace).strip().lower():
+            return TypeaheadCurrentCheck(
+                status="unverified",
+                warning=f"Current term {record.curie} is outside the required namespace ({required_namespace}).",
+            )
+        return TypeaheadCurrentCheck(status="valid", warning=None)
+
+
+ALLIANCE_ONTOLOGY_TYPEAHEAD_PROVIDER = AllianceOntologyTypeaheadProvider()

@@ -123,6 +123,9 @@ export interface HorizontalGridFieldCell {
   // Server-declared controlled-vocabulary picker value paths belonging to this cell
   // (from review_row.metadata.cv_picker_paths, ALL-1917).
   cvPickerPaths?: string[]
+  // Server-declared live typeahead picker value paths belonging to this cell
+  // (from review_row.metadata.typeahead_picker_paths, ALL-1919).
+  typeaheadPickerPaths?: string[]
   required: boolean | null
   readOnly: boolean | null
   staleValidation: boolean | null
@@ -1129,6 +1132,7 @@ function projectRow(
   ))
 
   const rowCvPickerPaths = readCvPickerPaths(row.reviewRow?.metadata?.cv_picker_paths)
+  const rowTypeaheadPickerPaths = readCvPickerPaths(row.reviewRow?.metadata?.typeahead_picker_paths)
   const identityPathsByValuePath = indexIdentityFieldPathsByValuePath(row.resolutions)
 
   const cells = fieldColumns.map((column): HorizontalGridFieldCell => {
@@ -1170,9 +1174,19 @@ function projectRow(
       )
       : []
     const cvPathSet = new Set(cvPaths)
+    const typeaheadPaths = field
+      ? cvPickerPathsForCell(
+        fieldPath,
+        field,
+        rowTypeaheadPickerPaths,
+        identityPathsByValuePath,
+        isLeafMetadataField,
+      ).filter((path) => !cvPathSet.has(path))
+      : []
+    const pickerPathSet = new Set([...cvPaths, ...typeaheadPaths])
     const targets = field
       ? overrideTargets(fieldPath, resolution, isLeafMetadataField, fieldReadOnly).filter(
-        (value) => !cvPathSet.has(value.value_path),
+        (value) => !pickerPathSet.has(value.value_path),
       )
       : []
     const reviewField = field ? row.reviewFieldsByPath.get(fieldPath) ?? null : null
@@ -1184,11 +1198,11 @@ function projectRow(
       && field.value.length === 0
       && isHideWhenEmptyField(field),
     )
-    // Server-declared CV picker paths and independently overridable composite
+    // Server-declared CV / typeahead picker paths and independently overridable composite
     // descendants remain editable even when the wrapper field is read-only.
     // Emptied hide_when_empty collection fields omitted by the review projection
     // stay read-only until a supported target exists.
-    const cellReadOnly = cvPaths.length > 0 || targets.length > 0
+    const cellReadOnly = cvPaths.length > 0 || typeaheadPaths.length > 0 || targets.length > 0
       ? false
       : baseReadOnly || emptiedOmittedCollection || Boolean(resolution?.values.length)
     const overrideDisagreements = overridden.flatMap((value) => value.override_disagreements)
@@ -1258,6 +1272,7 @@ function projectRow(
       overrideDisagreements,
       overrideTargets: targets,
       cvPickerPaths: cvPaths,
+      typeaheadPickerPaths: typeaheadPaths,
       required: field?.required ?? null,
       readOnly: field ? cellReadOnly : null,
       staleValidation: field?.stale_validation ?? null,

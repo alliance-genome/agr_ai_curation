@@ -567,10 +567,11 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
     # edits, since another overlay can change the scope of a picker selection.
     if registry is not None and identities and result.validation_findings:
         from src.lib.curation_workspace.cv_lookup_service import picker_targets
+        from src.lib.curation_workspace.typeahead_service import typeahead_targets
 
         for target_id, paths in identities.items():
             obj = objects[target_id]
-            for picker in picker_targets(registry, result, obj):
+            for picker in (*picker_targets(registry, result, obj), *typeahead_targets(registry, result, obj)):
                 if picker.value_path not in paths:
                     continue
                 value = _payload_value(obj.payload, picker.value_path)
