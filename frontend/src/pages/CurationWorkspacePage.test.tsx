@@ -95,7 +95,7 @@ vi.mock('@/features/curation/services/curationWorkspaceService', async (importOr
   }
 })
 
-const reviewCompletion = vi.hoisted(() => vi.fn((_sessionId: string, _refresh: () => Promise<void>) => null))
+const reviewCompletion = vi.hoisted(() => vi.fn((_sessionId: string, _refresh: (signal: AbortSignal) => Promise<void>) => null))
 vi.mock('@/features/curation/workspace/useWorkspaceReviewCompletion', () => ({
   useWorkspaceReviewCompletion: reviewCompletion,
 }))
@@ -807,6 +807,30 @@ describe('CurationWorkspacePage', () => {
     }
   })
 
+  it('keeps edits made while a completed review is refreshing the workspace', async () => {
+    const workspace = buildWorkspace()
+    workspace.session.current_candidate_id = 'candidate-pending'
+    workspace.active_candidate_id = 'candidate-pending'
+    const read = createDeferredPromise<CurationWorkspace>()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(workspace).mockReturnValueOnce(read.promise)
+    serviceMocks.autosaveCurationCandidateDraft.mockRejectedValue(new Error('offline'))
+    const { queryClient } = renderPage('/curation/session-1/candidate-pending')
+    const row = await screen.findByRole('row', { name: /Pending candidate/i })
+    const { signal } = new AbortController()
+    const refresh = reviewCompletion.mock.lastCall![1](signal)
+    await waitFor(() => expect(serviceMocks.fetchCurationWorkspace).toHaveBeenLastCalledWith('session-1', { signal }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+    fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+    await screen.findAllByText(/Your draft changes remain local/)
+    read.resolve(workspace)
+    await expect(refresh).rejects.toThrow('Save your current edits')
+    await expect(reviewCompletion.mock.lastCall![1](signal)).rejects.toThrow('Save your current edits')
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
+    const cached = queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
+    expect(cached?.candidates[1].draft.fields[0].value).toBe('APOE2')
+  })
+
   it('reopens a stale cached workspace with a single GET including its rows', async () => {
     const workspace = buildEnvelopeWorkspace()
     const client = createQueryClient()
@@ -852,7 +876,7 @@ describe('CurationWorkspacePage', () => {
       const button = await screen.findByRole('button', { name: 'Reject record' })
       let refreshed: Promise<void>
       await act(async () => {
-        refreshed = reviewCompletion.mock.lastCall![1]()
+        refreshed = reviewCompletion.mock.lastCall![1](new AbortController().signal)
       })
       expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
       fireEvent.click(button)

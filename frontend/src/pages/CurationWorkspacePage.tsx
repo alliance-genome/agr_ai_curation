@@ -794,8 +794,7 @@ function CurationWorkspacePageContent({
     viewerOwnerToken,
   ])
 
-  const refreshWorkspace = useCallback(async (preferredActiveCandidateId: string | null) => {
-    const nextWorkspace = await readWorkspace(workspace.session.session_id)
+  const applyWorkspaceRefresh = useCallback(async (nextWorkspace: CurationWorkspace, preferredActiveCandidateId: string | null) => {
     const nextActiveCandidateId = resolveHydratedCandidateId(
       nextWorkspace,
       preferredActiveCandidateId,
@@ -808,12 +807,20 @@ function CurationWorkspacePageContent({
     }
 
     await refreshCurationWorkspaceEnvelopeReviewRows(queryClient, nextWorkspace)
-  }, [queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
+  }, [queryClient, setActiveCandidate, setWorkspace])
 
-  const refreshAfterReview = useCallback(async () => {
-    if (!await autosave.flush()) throw new Error('Save your current edits before refreshing the completed validation.')
-    await refreshWorkspace(activeCandidateId)
-  }, [autosave, activeCandidateId, refreshWorkspace])
+  const pendingEdits = useRef(autosave.hasPendingEdits)
+  pendingEdits.current = autosave.hasPendingEdits
+  const refreshAfterReview = useCallback(async (signal?: AbortSignal) => {
+    const saveMessage = 'Save your current edits before refreshing the completed validation.'
+    if (!await autosave.flush()) throw new Error(saveMessage)
+    if (signal?.aborted) return
+    const nextWorkspace = await readWorkspace(workspace.session.session_id, { signal })
+    if (signal?.aborted) return
+    // A curator can start another edit after the save guard passed.
+    if (pendingEdits.current) throw new Error(saveMessage)
+    await applyWorkspaceRefresh(nextWorkspace, activeCandidateId)
+  }, [autosave, activeCandidateId, applyWorkspaceRefresh, workspace.session.session_id])
 
   const [referenceChangeCount, setReferenceChangeCount] = useState(0)
   const referenceSyncSeqRef = useRef(0)
@@ -1203,7 +1210,7 @@ function CurationWorkspacePageContent({
         draft,
         evidence_anchors: [],
       })
-      await refreshWorkspace(response.candidate.candidate_id)
+      await applyWorkspaceRefresh(await readWorkspace(workspace.session.session_id), response.candidate.candidate_id)
       setActiveCandidate(response.candidate.candidate_id)
       return response.candidate.candidate_id
     } catch (error) {
@@ -1211,7 +1218,7 @@ function CurationWorkspacePageContent({
       setTableError(message)
       throw error
     }
-  }, [activeCandidateId, candidates, refreshWorkspace, setActiveCandidate, workspace.session.session_id])
+  }, [activeCandidateId, candidates, applyWorkspaceRefresh, setActiveCandidate, workspace.session.session_id])
 
   const handleCreateManualObject = useCallback(async (draft: ManualObjectDraft) => {
     setManualObjectCreating(true)
@@ -1940,7 +1947,6 @@ function CurationWorkspacePageContent({
                 throw new Error('Save your current edits before requesting validation.')
               }
             }}
-            onChanged={refreshAfterReview}
           />
         </DialogContent>
         <DialogActions>

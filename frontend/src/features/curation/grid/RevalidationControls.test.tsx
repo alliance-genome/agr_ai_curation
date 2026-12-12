@@ -5,7 +5,8 @@ import RevalidationControls from './RevalidationControls'
 import { CurationWorkspaceRequestError } from '../services/curationWorkspaceService'
 import * as service from '../services/validationHistoryService'
 
-vi.mock('../services/validationHistoryService', () => ({
+vi.mock('../services/validationHistoryService', async (importOriginal) => ({
+  ...await importOriginal<typeof service>(),
   fetchCandidateReviewOperation: vi.fn(), fetchReviewOperation: vi.fn(), requestReview: vi.fn(), controlReview: vi.fn(),
 }))
 const saved = { operation_id: 'existing', session_id: 'session', state: 'running', artifact_count: 1, outcome: null }
@@ -27,7 +28,7 @@ describe('Record revalidation', () => {
   afterEach(() => { vi.restoreAllMocks() })
   it('reopens an existing round without requesting another validation', async () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue(saved)
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await screen.findByText('Revalidation: running')
     expect(screen.getByRole('button', { name: 'Revalidate record' })).toBeDisabled()
     expect(service.requestReview).not.toHaveBeenCalled()
@@ -42,7 +43,7 @@ describe('Record revalidation', () => {
       .mockResolvedValueOnce(Response.json({ detail: message }, { status: 422 }))
       .mockResolvedValueOnce(Response.json(saved, { status: 202 }))
     const user = userEvent.setup()
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     const submit = screen.getByRole('button', { name: 'Revalidate record' })
     await waitFor(() => expect(submit).toBeEnabled())
     const instructions = screen.getByRole('textbox', { name: 'Instructions (optional)' })
@@ -72,7 +73,7 @@ describe('Record revalidation', () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue(null)
     vi.mocked(service.requestReview).mockRejectedValueOnce(failure).mockResolvedValueOnce(saved)
     const user = userEvent.setup()
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Revalidate record' })).toBeEnabled())
     await user.click(screen.getByRole('button', { name: 'Revalidate record' }))
     await screen.findByText(failure.message)
@@ -88,7 +89,7 @@ describe('Record revalidation', () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue(null)
     vi.mocked(service.requestReview).mockRejectedValueOnce(new Error('Lost reply')).mockResolvedValueOnce(saved)
     const user = userEvent.setup()
-    const firstPanel = render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    const firstPanel = render(<RevalidationControls candidateId="B" sessionId="session" />)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Revalidate record' })).toBeEnabled())
     const guidance = 'Review the saved value'
     await user.type(screen.getByRole('textbox', { name: 'Instructions (optional)' }), guidance)
@@ -96,7 +97,7 @@ describe('Record revalidation', () => {
     await screen.findByText('Lost reply')
     const firstRequest = vi.mocked(service.requestReview).mock.calls[0]
     firstPanel.unmount()
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Retry this request' })).toBeEnabled())
     const restored = screen.getByRole('textbox', { name: 'Instructions (optional)' })
     expect(restored).toHaveValue(guidance)
@@ -119,7 +120,7 @@ describe('Record revalidation', () => {
       .mockRejectedValueOnce(new Error('Lost reply'))
       .mockResolvedValueOnce(saved)
     const user = userEvent.setup()
-    const panel = <RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />
+    const panel = <RevalidationControls candidateId="B" sessionId="session" />
     const first = render(panel)
     const revalidate = () => screen.getByRole('button', { name: 'Revalidate record' })
     const retry = () => screen.getByRole('button', { name: 'Retry this request' })
@@ -154,7 +155,7 @@ describe('Record revalidation', () => {
       results: [{ reason: 'source_projection_invalid', review: { state: 'needs_review', ready: false } },
         { review: { state: 'needs_curator_review', ready: false } }],
     } })
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await screen.findByText(`Stopped: ${words}`)
     expect(screen.getByText(`Review: ${words}`)).toBeInTheDocument()
     expect(screen.getByText('Review: needs curator review')).toBeInTheDocument()
@@ -163,7 +164,7 @@ describe('Record revalidation', () => {
   it('names the stop for a different answer on an edited validated reference in plain words', async () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue({ ...saved, state: 'needs_review',
       outcome: { reason: 'curator_revalidation_required' } })
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await screen.findByText('Stopped: a different validator answer would replace your edit on a validated reference; '
       + 'use Revalidate on that record if the new answer should replace your edit')
     expect(screen.queryByText(/curator.revalidation.required/)).toBeNull()
@@ -174,21 +175,21 @@ describe('Record revalidation', () => {
   it('offers no continue after a system-error stop, which would only stop again', async () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue({ ...saved, state: 'needs_review',
       outcome: { reason: 'source_projection_invalid' } })
-    const view = render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    const view = render(<RevalidationControls candidateId="B" sessionId="session" />)
     await screen.findByText('Revalidation: needs review')
     expect(screen.queryByRole('button', { name: 'Continue existing round' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Revalidate record' })).toBeEnabled()
     view.unmount()
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue({ ...saved, state: 'needs_review',
       outcome: { reason: 'reviewer_left_pending' } })
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     expect(await screen.findByRole('button', { name: 'Continue existing round' })).toBeEnabled()
   })
   it('requires a fresh Revalidate when the only reviewer result stops for curator revalidation', async () => {
     vi.mocked(service.fetchCandidateReviewOperation).mockResolvedValue({
       ...saved, state: 'needs_review', outcome: { results: [stoppedRecord] },
     })
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     await screen.findByText('Revalidation: needs review')
     expect(screen.queryByRole('button', { name: 'Continue existing round' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Revalidate record' })).toBeEnabled()
@@ -198,7 +199,7 @@ describe('Record revalidation', () => {
       ...saved, state: 'needs_review', artifact_count: 2,
       outcome: { results: [stoppedRecord, { reason: 'reviewer_left_pending', review: { state: 'pending', ready: false } }] },
     })
-    render(<RevalidationControls candidateId="B" sessionId="session" onChanged={vi.fn()} />)
+    render(<RevalidationControls candidateId="B" sessionId="session" />)
     expect(await screen.findByRole('button', { name: 'Continue existing round' })).toBeEnabled()
   })
 })
