@@ -20,6 +20,17 @@ from src.schemas.curation_workspace import (
 
 flows = importlib.import_module("src.api.flows")
 
+DELIMITED_FORMATS = [
+    (evidence_export.FlowEvidenceExportFormat.CSV, "text/csv", ","),
+    (evidence_export.FlowEvidenceExportFormat.TSV, "text/tab-separated-values", "\t"),
+]
+EMPTY_PROVENANCE = {
+    "file_id": "",
+    "file_name": "",
+    "source_span_ids": "",
+    "source_fragments": "",
+}
+
 
 def _evidence_record(
     *,
@@ -98,7 +109,8 @@ def _extraction_result(
     )
 
 
-def test_build_flow_evidence_export_artifact_dedupes_and_formats_csv():
+@pytest.mark.parametrize(("fmt", "content_type", "delimiter"), DELIMITED_FORMATS)
+def test_delimited_export_preserves_step_rows_and_unique_count(fmt, content_type, delimiter):
     shared_record = _evidence_record(
         evidence_record_id="evidence-shared",
         entity="act-5c",
@@ -138,14 +150,14 @@ def test_build_flow_evidence_export_artifact_dedupes_and_formats_csv():
                 step=2,
             ),
         ],
-        export_format=evidence_export.FlowEvidenceExportFormat.CSV,
+        export_format=fmt,
     )
 
-    assert artifact.content_type == "text/csv"
-    assert artifact.filename == "flow-flow-run-123-evidence.csv"
+    assert artifact.content_type == content_type
+    assert artifact.filename == f"flow-flow-run-123-evidence.{fmt.value}"
     assert artifact.record_count == 2
 
-    rows = list(csv.DictReader(io.StringIO(artifact.payload_text)))
+    rows = list(csv.DictReader(io.StringIO(artifact.payload_text), delimiter=delimiter))
     assert rows == [
         {
             "entity": "act-5c",
@@ -158,6 +170,7 @@ def test_build_flow_evidence_export_artifact_dedupes_and_formats_csv():
             "agent_id": "pdf_extraction",
             "step_number": "1",
             "evidence_record_id": "evidence-shared",
+            **EMPTY_PROVENANCE,
         },
         {
             "entity": "act-5c",
@@ -170,6 +183,7 @@ def test_build_flow_evidence_export_artifact_dedupes_and_formats_csv():
             "agent_id": "gene_specialist",
             "step_number": "2",
             "evidence_record_id": "evidence-shared",
+            **EMPTY_PROVENANCE,
         },
         {
             "entity": "unc-54",
@@ -182,22 +196,67 @@ def test_build_flow_evidence_export_artifact_dedupes_and_formats_csv():
             "agent_id": "gene_specialist",
             "step_number": "2",
             "evidence_record_id": "evidence-unique",
+            **EMPTY_PROVENANCE,
         },
     ]
 
 
-@pytest.mark.parametrize(
-    ("export_format", "expected_content_type", "expected_delimiter"),
-    [
-        (evidence_export.FlowEvidenceExportFormat.TSV, "text/tab-separated-values", "\t"),
-        (evidence_export.FlowEvidenceExportFormat.JSON, "application/json", None),
-    ],
-)
-def test_build_flow_evidence_export_artifact_supports_tsv_and_json(
-    export_format,
-    expected_content_type,
-    expected_delimiter,
-):
+def test_serialize_tabular_value_preserves_explicit_empty_array():
+    assert evidence_export._serialize_tabular_value([]) == "[]"
+
+
+@pytest.mark.parametrize(("fmt", "content_type", "delimiter"), DELIMITED_FORMATS)
+def test_delimited_export_matches_json_file_and_fragment_provenance(fmt, content_type, delimiter):
+    main = {"file_id": "main", "file_name": "Paper.pdf"}
+    supplement = {"file_id": "supp", "file_name": 'Supplement, "α"\tpart\n1.pdf'}
+    quote = 'Data, "β"\tand\nmore.'
+    records = [
+        {
+            **_evidence_record(
+                evidence_record_id="e-main", entity="sample", quote=quote,
+                page=1, section="Results", chunk_id="c-main",
+            ),
+            **main,
+            "source_span_ids": ["s2", "s1"],
+            "source_fragments": [
+                {**main, "span_id": "s2", "page": 1, "text": quote},
+                {**supplement, "span_id": "s1", "page": 1, "text": "Δ"},
+            ],
+        },
+        {
+            **_evidence_record(
+                evidence_record_id="e-supp", entity="sample", quote=quote,
+                page=1, section="Results", chunk_id="c-supp",
+            ),
+            **supplement,
+            "source_span_ids": ["s1"],
+            "source_fragments": [{**supplement, "span_id": "s1", "page": 1, "text": "Δ"}],
+        },
+    ]
+    extraction = _extraction_result(extraction_result_id="result-1", evidence_records=records)
+    reference = evidence_export.build_flow_evidence_export_artifact(
+        flow_run_id="flow-run-123", extraction_results=[extraction],
+        export_format=evidence_export.FlowEvidenceExportFormat.JSON,
+    )
+    expected = json.loads(reference.payload_text)["steps"][0]["evidence_records"]
+    assert expected == records
+
+    artifact = evidence_export.build_flow_evidence_export_artifact(
+        flow_run_id="flow-run-123", extraction_results=[extraction], export_format=fmt,
+    )
+    assert artifact.content_type == content_type
+    rows = list(csv.DictReader(io.StringIO(artifact.payload_text, newline=""), delimiter=delimiter))
+    assert artifact.record_count == len(rows) == 2
+    for row, record in zip(rows, expected, strict=True):
+        assert row["page"] == "1"
+        assert row["verified_quote"] == quote
+        for key in ("evidence_record_id", "file_id", "file_name"):
+            assert row[key] == record[key]
+        for key in ("source_span_ids", "source_fragments"):
+            assert json.loads(row[key]) == record[key]
+
+
+def test_build_flow_evidence_export_artifact_supports_json():
     record = _evidence_record(
         evidence_record_id="evidence-a",
         entity="pax-6",
@@ -210,16 +269,11 @@ def test_build_flow_evidence_export_artifact_supports_tsv_and_json(
     artifact = evidence_export.build_flow_evidence_export_artifact(
         flow_run_id="flow-run-123",
         extraction_results=[_extraction_result(extraction_result_id="result-1", evidence_records=[record])],
-        export_format=export_format,
+        export_format=evidence_export.FlowEvidenceExportFormat.JSON,
     )
 
-    assert artifact.content_type == expected_content_type
+    assert artifact.content_type == "application/json"
     assert artifact.record_count == 1
-
-    if expected_delimiter is not None:
-        assert expected_delimiter in artifact.payload_text.splitlines()[0]
-        assert "pax-6" in artifact.payload_text
-        return
 
     payload = json.loads(artifact.payload_text)
     assert payload == {
@@ -325,6 +379,7 @@ def test_build_flow_evidence_export_artifact_ignores_non_step_results_from_mixed
             "agent_id": "gene_specialist",
             "step_number": "1",
             "evidence_record_id": "evidence-step-1",
+            **EMPTY_PROVENANCE,
         },
         {
             "entity": "unc-54",
@@ -337,6 +392,7 @@ def test_build_flow_evidence_export_artifact_ignores_non_step_results_from_mixed
             "agent_id": "gene_specialist",
             "step_number": "2",
             "evidence_record_id": "evidence-step-2",
+            **EMPTY_PROVENANCE,
         },
     ]
 
@@ -409,7 +465,8 @@ def test_resolve_authorized_flow_run_extraction_results_rejects_missing_and_unau
 
 
 @pytest.mark.asyncio
-async def test_export_flow_evidence_route_returns_attachment_response(monkeypatch):
+@pytest.mark.parametrize(("fmt", "content_type", "delimiter"), DELIMITED_FORMATS)
+async def test_export_flow_evidence_route_returns_attachment_response(monkeypatch, fmt, content_type, delimiter):
     record = _extraction_result(extraction_result_id="result-1")
 
     monkeypatch.setattr(
@@ -421,17 +478,21 @@ async def test_export_flow_evidence_route_returns_attachment_response(monkeypatc
     monkeypatch.setattr(flows, "owned_historical_text_papers", lambda *_: set())
     response = await flows.export_flow_evidence(
         flow_run_id="flow-run-123",
-        export_format=evidence_export.FlowEvidenceExportFormat.CSV,
+        export_format=fmt,
         user={"sub": "user-123"},
         db=object(),
     )
 
     assert response.status_code == 200
-    assert response.media_type == "text/csv"
+    assert response.media_type == content_type
     assert response.headers["content-disposition"] == (
-        'attachment; filename="flow-flow-run-123-evidence.csv"'
+        f'attachment; filename="flow-flow-run-123-evidence.{fmt.value}"'
     )
-    assert b"entity,verified_quote,page,section,subsection,chunk_id,figure_reference,agent_id,step_number,evidence_record_id" in response.body
+    assert list(csv.reader(io.StringIO(response.body.decode()), delimiter=delimiter)) == [[
+        "entity", "verified_quote", "page", "section", "subsection", "chunk_id",
+        "figure_reference", "agent_id", "step_number", "evidence_record_id",
+        "file_id", "file_name", "source_span_ids", "source_fragments",
+    ]]
 
 
 @pytest.mark.parametrize(
@@ -496,6 +557,11 @@ def test_export_projects_only_the_old_text_paper_page(fmt):
             evidence_record_id=f"e{index}", entity="sample", quote="Quoted text.",
             page=page, section="Results", chunk_id=f"c{index}",
         )
+        if index == 0:
+            evidence["source_fragments"] = [{"text": "Quoted text.", "page": 1}]
+        if index == 1:
+            # Neither array has a value that survives evidence normalization.
+            evidence.update(source_span_ids=[" "], source_fragments=[{}])
         if index == 2:
             evidence["file_id"] = str(uuid4())
         records.append(_extraction_result(extraction_result_id=str(index), evidence_records=[evidence], step=index + 1))
@@ -511,9 +577,14 @@ def test_export_projects_only_the_old_text_paper_page(fmt):
     if fmt is evidence_export.FlowEvidenceExportFormat.JSON:
         steps = json.loads(result.payload_text)["steps"]
         assert [step["evidence_records"][0]["page"] for step in steps] == [None, 1, 1, 4]
+        assert steps[0]["evidence_records"][0]["source_fragments"] == [{"text": "Quoted text."}]
+        assert EMPTY_PROVENANCE.keys().isdisjoint(steps[1]["evidence_records"][0])
     else:
-        rows = csv.DictReader(io.StringIO(result.payload_text), delimiter=fmt.delimiter)
+        rows = list(csv.DictReader(io.StringIO(result.payload_text), delimiter=fmt.delimiter))
         assert [row["page"] for row in rows] == ["", "1", "1", "4"]
+        assert rows[0]["file_id"] == rows[0]["file_name"] == rows[0]["source_span_ids"] == ""
+        assert json.loads(rows[0]["source_fragments"]) == [{"text": "Quoted text."}]
+        assert {key: rows[1][key] for key in EMPTY_PROVENANCE} == EMPTY_PROVENANCE
     assert records[0].payload_json["evidence_records"][0]["page"] == 1
 
 
