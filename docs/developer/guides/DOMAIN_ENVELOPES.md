@@ -321,6 +321,17 @@ session mechanics can assign, accept, reject, and navigate rows. For domain-pack
 runs those rows point back to `domain_envelope.objects`, and draft fields record
 their source field paths.
 
+When a workspace response includes `review_rows` for every distinct envelope ID
+and revision requested by its candidates, the UI replaces the cached rows for
+that session and request set. A refresh can change labels even at the same
+revision. If coverage is incomplete, the UI requests rows for each distinct
+pair and displays any query error in the workspace.
+
+Starting an edit cancels a pending background reload for that session so the
+older response cannot replace the local draft or its review rows. Adding an
+object first flushes pending edits. Once creation succeeds, a failed refresh
+closes the dialog and reports that the object was created.
+
 Curator field edits use field-path patches against the envelope object payload.
 The envelope revision and history remain the durable record; the UI row updates
 after projection refresh.

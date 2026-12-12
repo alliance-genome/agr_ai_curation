@@ -27,18 +27,33 @@ export function curationWorkspaceEnvelopeReviewRowsQueryOptions(
   }
 }
 
+/** Seed a complete snapshot or return the query needed to fill missing coverage. */
+export function seedWorkspaceReviewRows(
+  queryClient: QueryClient,
+  workspace: CurationWorkspace,
+) {
+  const { requests, queryKey, queryFn, initialData } = curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace)
+  if (!requests.length) return
+
+  if (!initialData) return { queryKey, queryFn }
+
+  // A late fetch for this same revision must not overwrite the snapshot.
+  void queryClient.cancelQueries({ queryKey, exact: true })
+  queryClient.setQueryData(queryKey, initialData)
+}
+
 export async function refreshCurationWorkspaceEnvelopeReviewRows(
   queryClient: QueryClient,
   workspace: CurationWorkspace,
 ): Promise<void> {
-  const { requests, ...queryOptions } = curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace)
-  if (requests.length === 0) {
-    return
-  }
+  const missingRowsQuery = seedWorkspaceReviewRows(queryClient, workspace)
+  if (!missingRowsQuery) return
 
+  // An explicit refresh must not join a read from before the workspace GET.
+  void queryClient.cancelQueries({ queryKey: missingRowsQuery.queryKey, exact: true })
   try {
     await queryClient.fetchQuery({
-      ...queryOptions,
+      ...missingRowsQuery,
       staleTime: 0,
     })
   } catch {

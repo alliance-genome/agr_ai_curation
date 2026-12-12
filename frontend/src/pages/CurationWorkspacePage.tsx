@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link as RouterLink, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import FileDownloadOutlinedIcon from '@mui/icons-material/FileDownloadOutlined'
@@ -124,6 +124,7 @@ import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceS
 import {
   curationWorkspaceEnvelopeReviewRowsQueryOptions,
   refreshCurationWorkspaceEnvelopeReviewRows,
+  seedWorkspaceReviewRows,
 } from '@/features/curation/workspace/envelopeReviewRowsQuery'
 import {
   buildWorkspaceEnvelopeObjectReviewRows,
@@ -384,6 +385,7 @@ function CurationWorkspacePageContent({
   const [revalidationDialogOpen, setRevalidationDialogOpen] = useState(false)
   const [manualObjectDialogOpen, setManualObjectDialogOpen] = useState(false)
   const [manualObjectCreating, setManualObjectCreating] = useState(false)
+  const [manualObjectError, setManualObjectError] = useState<string | null>(null)
   const [submissionDialogOpen, setSubmissionDialogOpen] = useState(false)
   const [submissionDialogInitialMode, setSubmissionDialogInitialMode] = useState<SubmissionMode>('preview')
   const [submissionWipDialogOpen, setSubmissionWipDialogOpen] = useState(false)
@@ -794,7 +796,32 @@ function CurationWorkspacePageContent({
     viewerOwnerToken,
   ])
 
-  const applyWorkspaceRefresh = useCallback(async (nextWorkspace: CurationWorkspace, preferredActiveCandidateId: string | null) => {
+  const pendingEdits = useRef(autosave.hasPendingEdits)
+  pendingEdits.current = autosave.hasPendingEdits
+  useLayoutEffect(() => {
+    // A reopen started before the edit must not seed rows or replace the local draft.
+    if (loadingWorkspace && autosave.hasPendingEdits) {
+      void queryClient.cancelQueries({ queryKey: ['curation-workspace', workspace.session.session_id], exact: true })
+    }
+  }, [autosave.hasPendingEdits, loadingWorkspace, queryClient, workspace.session.session_id])
+
+  const refreshSequence = useRef(0)
+  const applyWorkspaceRefresh = useCallback(async (preferredActiveCandidateId: string | null, signal?: AbortSignal) => {
+    if (signal?.aborted || !mountedRef.current) return false
+    const sessionId = workspace.session.session_id
+    const sequence = ++refreshSequence.current
+    const isCurrent = () => mountedRef.current && activeSessionIdRef.current === sessionId
+      && sequence === refreshSequence.current && !signal?.aborted
+    const nextWorkspace = await readWorkspace(sessionId, { signal })
+    if (!isCurrent()) return false
+    if (nextWorkspace.session.session_id !== sessionId) {
+      throw new Error('The refreshed workspace belongs to a different session.')
+    }
+    // A curator can start another edit after the save guard passed.
+    if (pendingEdits.current) throw new Error('Save your current edits before refreshing the workspace.')
+
+    // A cached workspace may still be reloading in the background.
+    void queryClient.cancelQueries({ queryKey: ['curation-workspace', sessionId], exact: true })
     const nextActiveCandidateId = resolveHydratedCandidateId(
       nextWorkspace,
       preferredActiveCandidateId,
@@ -807,20 +834,14 @@ function CurationWorkspacePageContent({
     }
 
     await refreshCurationWorkspaceEnvelopeReviewRows(queryClient, nextWorkspace)
-  }, [queryClient, setActiveCandidate, setWorkspace])
+    return isCurrent() && nextActiveCandidateId === preferredActiveCandidateId
+  }, [queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
 
-  const pendingEdits = useRef(autosave.hasPendingEdits)
-  pendingEdits.current = autosave.hasPendingEdits
   const refreshAfterReview = useCallback(async (signal?: AbortSignal) => {
     const saveMessage = 'Save your current edits before refreshing the completed validation.'
     if (!await autosave.flush()) throw new Error(saveMessage)
-    if (signal?.aborted) return
-    const nextWorkspace = await readWorkspace(workspace.session.session_id, { signal })
-    if (signal?.aborted) return
-    // A curator can start another edit after the save guard passed.
-    if (pendingEdits.current) throw new Error(saveMessage)
-    await applyWorkspaceRefresh(nextWorkspace, activeCandidateId)
-  }, [autosave, activeCandidateId, applyWorkspaceRefresh, workspace.session.session_id])
+    await applyWorkspaceRefresh(activeCandidateId, signal)
+  }, [autosave, activeCandidateId, applyWorkspaceRefresh])
 
   const [referenceChangeCount, setReferenceChangeCount] = useState(0)
   const referenceSyncSeqRef = useRef(0)
@@ -1176,30 +1197,22 @@ function CurationWorkspacePageContent({
     }
   }
 
-  const handleCreateManualTag = useCallback(async (tag: ManualObjectDraft) => {
+  const handleCreateManualObject = useCallback(async (tag: ManualObjectDraft) => {
+    setManualObjectCreating(true)
+    setManualObjectError(null)
     setTableError(null)
 
-    const templateCandidate = selectEntityTemplateCandidate(candidates, activeCandidateId)
-    if (!templateCandidate) {
-      const missingTemplateError = new Error(
-        'Unable to add an entity because this workspace has no candidate template to clone.',
-      )
-      setTableError(missingTemplateError.message)
-      throw missingTemplateError
-    }
-
+    let created = false
     try {
-      const timestamp = new Date().toISOString()
-      const draft = buildManualCandidateDraft(
-        templateCandidate,
-        {
-          entity_name: tag.entity_name,
-          entity_type: tag.entity_type,
-          species: tag.species,
-          topic: tag.topic,
-        },
-        timestamp,
-      )
+      if (!await autosave.flush()) {
+        throw new Error('Save your current edits before adding an object.')
+      }
+      if (!mountedRef.current) return
+      const templateCandidate = selectEntityTemplateCandidate(candidates, activeCandidateId)
+      if (!templateCandidate) {
+        throw new Error('Unable to add an entity because this workspace has no candidate template to clone.')
+      }
+      const draft = buildManualCandidateDraft(templateCandidate, tag, new Date().toISOString())
 
       const response = await createManualCurationCandidate({
         session_id: workspace.session.session_id,
@@ -1210,26 +1223,22 @@ function CurationWorkspacePageContent({
         draft,
         evidence_anchors: [],
       })
-      await applyWorkspaceRefresh(await readWorkspace(workspace.session.session_id), response.candidate.candidate_id)
-      setActiveCandidate(response.candidate.candidate_id)
-      return response.candidate.candidate_id
+      created = true
+      if (await applyWorkspaceRefresh(response.candidate.candidate_id)) {
+        setActiveCandidate(response.candidate.candidate_id)
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to create this manual entity.'
-      setTableError(message)
-      throw error
-    }
-  }, [activeCandidateId, candidates, applyWorkspaceRefresh, setActiveCandidate, workspace.session.session_id])
-
-  const handleCreateManualObject = useCallback(async (draft: ManualObjectDraft) => {
-    setManualObjectCreating(true)
-
-    try {
-      await handleCreateManualTag(draft)
-      setManualObjectDialogOpen(false)
+      if (created) {
+        const detail = error instanceof Error ? ` (${error.message})` : ''
+        setTableError(`The object was created, but the workspace could not refresh${detail}. Reload to see it.`)
+      } else {
+        setManualObjectError(error instanceof Error ? error.message : 'Unable to add this object.')
+      }
     } finally {
+      if (created) setManualObjectDialogOpen(false)
       setManualObjectCreating(false)
     }
-  }, [handleCreateManualTag])
+  }, [activeCandidateId, autosave, candidates, applyWorkspaceRefresh, setActiveCandidate, workspace.session.session_id])
 
   const canAcceptCandidateById = useCallback((candidateId: string) => {
     const candidate = candidatesById.get(candidateId)
@@ -2091,8 +2100,12 @@ function CurationWorkspacePageContent({
       </Dialog>
 
       <AddManualObjectDialog
+        error={manualObjectError}
         isCreating={manualObjectCreating}
-        onCancel={() => setManualObjectDialogOpen(false)}
+        onCancel={() => {
+          setManualObjectError(null)
+          setManualObjectDialogOpen(false)
+        }}
         onCreate={(draft) => {
           void handleCreateManualObject(draft)
         }}
@@ -2151,14 +2164,14 @@ function CurationWorkspacePage() {
 
   const workspaceQuery = useQuery({
     queryKey: ['curation-workspace', workspaceSessionId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!workspaceSessionId) {
         throw new Error('Missing curation session identifier.')
       }
 
-      const loaded = await readWorkspace(workspaceSessionId)
-      const { queryKey, initialData } = curationWorkspaceEnvelopeReviewRowsQueryOptions(loaded)
-      if (initialData) queryClient.setQueryData(queryKey, initialData)
+      const loaded = await readWorkspace(workspaceSessionId, { signal })
+      signal.throwIfAborted()
+      seedWorkspaceReviewRows(queryClient, loaded)
       return loaded
     },
     enabled: workspaceSessionId !== null,
