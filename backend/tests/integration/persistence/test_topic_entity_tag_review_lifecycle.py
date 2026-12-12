@@ -373,7 +373,8 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
             session_id,
             CurationSubmissionExecuteRequest(
                 session_id=str(session_id),
-                idempotency_key=str(uuid4()),
+                idempotency_key=direct_preview.submission.submission_id,
+                preview_proof=direct_preview.preview_proof,
                 target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
                 candidate_ids=[decision.candidate.candidate_id],
             ),

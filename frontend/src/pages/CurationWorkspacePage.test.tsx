@@ -3222,8 +3222,7 @@ describe('CurationWorkspacePage', () => {
     expect(screen.queryByTestId('workspace-submission-receipt')).not.toBeInTheDocument()
   })
 
-  it('surfaces Submit for direct-submit-capable sessions, opens direct-submit dialog, and renders durable accepted receipt', async () => {
-    const user = userEvent.setup()
+  function setupDirectSubmit(reference = 'AGRKB:101000000055784') {
     const workspace = buildWorkspace()
     workspace.session.adapter = {
       adapter_key: 'topic_entity_tag',
@@ -3233,7 +3232,7 @@ describe('CurationWorkspacePage', () => {
     }
     workspace.session.document = {
       ...workspace.session.document,
-      reference_curie: 'AGRKB:101000000055784',
+      reference_curie: reference,
     }
     workspace.session.workspace_download_formats = {
       review_export_bundle: 'JSON',
@@ -3253,7 +3252,7 @@ describe('CurationWorkspacePage', () => {
       adapter_key: 'topic_entity_tag',
       target_key: 'abc_topic_entity_tag_validate',
       session_id: 'session-1',
-      reference_curie: 'AGRKB:101000000055784',
+      reference_curie: reference,
       tags: [
         {
           topic: 'ATP:0000005',
@@ -3265,7 +3264,8 @@ describe('CurationWorkspacePage', () => {
     }
 
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
-    serviceMocks.fetchSubmissionPreview.mockResolvedValue({
+    const preview = {
+      preview_proof: 'proof-1',
       confirmation_summary: {
         groups: [
           { fields: [{ label: 'Reference CURIE', value: previewPayload.reference_curie, appearance: 'identifier' }] },
@@ -3314,7 +3314,7 @@ describe('CurationWorkspacePage', () => {
         submission_state: {
           preflight_ready: true,
           submission_enabled: true,
-          reference_curie: 'AGRKB:101000000055784',
+          reference_curie: reference,
           topic: 'ATP:0000005',
           mod_abbreviation: 'ORG1',
           in_corpus: true,
@@ -3322,8 +3322,74 @@ describe('CurationWorkspacePage', () => {
         target_result_history: [],
       },
       session_validation: null,
-    })
+    }
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(preview)
+    return { workspace, preview }
+  }
 
+  it('invalidates direct confirmation immediately on a second tab relink and reopens with a fresh preview', async () => {
+    const user = userEvent.setup()
+    const channel = new EventTarget()
+    vi.stubGlobal('BroadcastChannel', class {
+      addEventListener = channel.addEventListener.bind(channel)
+      removeEventListener = channel.removeEventListener.bind(channel)
+      close() {}
+    })
+    try {
+      const { workspace } = setupDirectSubmit()
+      renderPage('/curation/session-1')
+      await user.click(await screen.findByRole('button', { name: 'Submit' }))
+      const dialog = within(screen.getByRole('dialog'))
+      expect(await dialog.findByTestId('direct-submit-summary-card')).toHaveTextContent('AGRKB:101000000055784')
+      const refresh = createDeferredPromise<CurationWorkspace>()
+      serviceMocks.fetchCurationWorkspace.mockReturnValueOnce(refresh.promise)
+      act(() => {
+        channel.dispatchEvent(new MessageEvent('message', { data: {
+          type: 'document-reference-changed',
+          documentId: workspace.session.document.document_id,
+          senderId: 'other-tab',
+        } }))
+      })
+      expect(dialog.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+      expect(dialog.getByRole('button', { name: 'Submit' })).toBeDisabled()
+      const changed = structuredClone(workspace)
+      changed.session.document.reference_curie = 'AGRKB:101000000055785'
+      changed.session.session_version += 1
+      await act(async () => refresh.resolve(changed))
+      expect(dialog.getByTestId('submission-dialog-error-alert')).toHaveTextContent(/re-check/i)
+      await user.click(dialog.getByRole('button', { name: 'Close' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      const next = createDeferredPromise<unknown>()
+      serviceMocks.fetchSubmissionPreview.mockReturnValueOnce(next.promise)
+      await user.click(screen.getByRole('button', { name: 'Submit' }))
+      expect(screen.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+      expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(2)
+      const { preview } = setupDirectSubmit(changed.session.document.reference_curie)
+      preview.preview_proof = 'proof-2'
+      preview.submission.submission_id = 'sub-preview-tet-2'
+      await act(async () => next.resolve(preview))
+      const reopened = within(screen.getByRole('dialog'))
+      expect(reopened.getByTestId('direct-submit-summary-card')).toHaveTextContent('AGRKB:101000000055785')
+      expect(serviceMocks.executeCurationSubmission).not.toHaveBeenCalled()
+
+      serviceMocks.executeCurationSubmission.mockRejectedValueOnce(Object.assign(new Error('Conflict'), {
+        status: 409, code: 'submission_preview_conflict',
+      }))
+      await user.click(reopened.getByRole('button', { name: 'Submit' }))
+      expect(await reopened.findByTestId('submission-dialog-error-alert')).toHaveTextContent(/re-check/i)
+      expect(reopened.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+      expect(reopened.getByRole('button', { name: 'Submit' })).toBeDisabled()
+      expect(serviceMocks.executeCurationSubmission).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        idempotency_key: 'sub-preview-tet-2', preview_proof: 'proof-2',
+      }))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('surfaces Submit for direct-submit-capable sessions, opens direct-submit dialog, and renders durable accepted receipt', async () => {
+    const user = userEvent.setup()
+    const { workspace } = setupDirectSubmit()
     const acceptedSubmission = {
       submission_id: 'sub-exec-tet-1',
       session_id: 'session-1',
@@ -3392,6 +3458,7 @@ describe('CurationWorkspacePage', () => {
       expect.objectContaining({
         session_id: 'session-1',
         idempotency_key: 'sub-preview-tet-1',
+        preview_proof: 'proof-1',
         target_key: 'abc_topic_entity_tag_validate',
         mode: 'direct_submit',
       }),

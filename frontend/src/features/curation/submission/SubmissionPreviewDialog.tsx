@@ -49,6 +49,7 @@ import type {
 } from '@/features/curation/types'
 
 const EMPTY_EXPECTED_ENVELOPE_REVISIONS: Record<string, number> = {}
+const INPUTS_CHANGED_MESSAGE = 'The submission details changed. Re-check the preview before sending.'
 
 const MODE_COPY: Record<
   SubmissionMode,
@@ -87,6 +88,7 @@ interface SubmissionPreviewDialogProps {
     submission: CurationSubmissionRecord,
   ) => Promise<CurationSubmissionRecord | void> | CurationSubmissionRecord | void
   expectedEnvelopeRevisions?: Record<string, number>
+  referenceChangeCount?: number
   initialMode?: SubmissionMode
   destinationLabel?: string | null
 }
@@ -558,6 +560,7 @@ export default function SubmissionPreviewDialog({
   session,
   candidates,
   expectedEnvelopeRevisions = EMPTY_EXPECTED_ENVELOPE_REVISIONS,
+  referenceChangeCount = 0,
   initialMode = 'preview',
   destinationLabel = null,
   onClose,
@@ -584,7 +587,9 @@ export default function SubmissionPreviewDialog({
   const [showRawPayload, setShowRawPayload] = useState(false)
   const mountedRef = useRef(true)
   const activeSessionIdRef = useRef(session.session_id)
-  const submitInFlightRef = useRef(false)
+  const previewInputsRef = useRef<string | null>(null)
+  const [requiresRecheck, setRequiresRecheck] = useState(false)
+  const submitInFlightRef = useRef<{ inputsChanged: boolean } | null>(null)
   const retryInFlightRef = useRef(false)
 
   useEffect(() => {
@@ -601,20 +606,22 @@ export default function SubmissionPreviewDialog({
   const isFocusedDirectSubmit = initialMode === 'direct_submit' && mode === 'direct_submit'
   const isBusy = loading || submitting || retrying
 
-  useEffect(() => {
-    if (!open) {
-      setModeOverride(null)
-      setResponse(null)
-      setError(null)
-      setErrorValidationItems([])
-      setRefreshNonce(0)
-      setSubmitting(false)
-      setRetrying(false)
-      setSubmissionResult(null)
-      setShowRawPayload(false)
-      return
-    }
+  // Draft edits can advance independently of the session version.
+  const directInputs = open && mode === 'direct_submit' ? JSON.stringify([
+    session.adapter.adapter_key,
+    session.document.document_id,
+    session.document.reference_curie,
+    referenceChangeCount,
+    expectedEnvelopeRevisions,
+    candidates.map(({ candidate_id, status, draft }) => [
+      candidate_id, status, draft.draft_id, draft.version,
+      draft.fields.map(({ field_key, value }) => [field_key, value]),
+    ]),
+  ]) : null
 
+  useEffect(() => {
+    previewInputsRef.current = null
+    setRequiresRecheck(false)
     setModeOverride(null)
     setResponse(null)
     setError(null)
@@ -627,9 +634,25 @@ export default function SubmissionPreviewDialog({
   }, [initialMode, open, session.session_id])
 
   useEffect(() => {
-    if (!open) {
+    if (!open || requiresRecheck || submissionResult) {
       return
     }
+    const inputsChanged = directInputs !== null && previewInputsRef.current !== null
+      && directInputs !== previewInputsRef.current
+    if (submitInFlightRef.current) {
+      // A returned receipt or retry belongs to the submitted snapshot, even after a relink.
+      submitInFlightRef.current.inputsChanged ||= inputsChanged
+      return
+    }
+    if (inputsChanged) {
+      setLoading(false)
+      setResponse(null)
+      setRequiresRecheck(true)
+      setError(INPUTS_CHANGED_MESSAGE)
+      setErrorValidationItems([])
+      return
+    }
+    previewInputsRef.current = directInputs
 
     let cancelled = false
 
@@ -675,6 +698,9 @@ export default function SubmissionPreviewDialog({
       cancelled = true
     }
   }, [
+    directInputs,
+    requiresRecheck,
+    submissionResult,
     expectedEnvelopeRevisions,
     mode,
     open,
@@ -746,6 +772,7 @@ export default function SubmissionPreviewDialog({
       && !submitting
       && !retrying
       && !submissionResult
+      && !requiresRecheck
       && hasPreviewResolvedSubmitTarget
       && onSubmit
       && response
@@ -769,6 +796,7 @@ export default function SubmissionPreviewDialog({
     setResponse(null)
     setError(null)
     setErrorValidationItems([])
+    setRequiresRecheck(false)
     setModeOverride({ key: dialogContextKey, mode: nextMode })
   }
 
@@ -795,7 +823,8 @@ export default function SubmissionPreviewDialog({
     }
 
     const requestSessionId = session.session_id
-    submitInFlightRef.current = true
+    const attempt = { inputsChanged: false }
+    submitInFlightRef.current = attempt
     setSubmitting(true)
     setError(null)
     setErrorValidationItems([])
@@ -806,16 +835,31 @@ export default function SubmissionPreviewDialog({
       }
       if (nextSubmission) {
         setSubmissionResult(nextSubmission)
+      } else if (attempt.inputsChanged) {
+        setResponse(null)
+        setRequiresRecheck(true)
+        setError(INPUTS_CHANGED_MESSAGE)
       }
     } catch (submitError) {
       if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
         return
       }
+      const conflict = isPlainRecord(submitError) && submitError.status === 409
+      if (conflict || attempt.inputsChanged) {
+        setResponse(null)
+        setRequiresRecheck(true)
+      }
+      if (conflict && submitError.code === 'submission_preview_conflict') {
+        setError('The preview is no longer current. Re-check the details and confirm again.')
+        return
+      }
       const parsed = parseSubmitError(submitError)
       setError(parsed.message)
-      setErrorValidationItems(parsed.validationErrors)
+      setErrorValidationItems(attempt.inputsChanged
+        ? [...parsed.validationErrors, INPUTS_CHANGED_MESSAGE]
+        : parsed.validationErrors)
     } finally {
-      submitInFlightRef.current = false
+      submitInFlightRef.current = null
       if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
         setSubmitting(false)
       }
@@ -856,6 +900,8 @@ export default function SubmissionPreviewDialog({
   }
 
   function handleRecheck() {
+    previewInputsRef.current = null
+    setRequiresRecheck(false)
     setSubmissionResult(null)
     setResponse(null)
     setError(null)
@@ -944,7 +990,7 @@ export default function SubmissionPreviewDialog({
 
           {error ? (
             <Alert data-testid="submission-dialog-error-alert" severity="error">
-              <ErrorMessageList items={errorValidationItems} message={error} />
+              <ErrorMessageList items={[error, ...errorValidationItems]} />
             </Alert>
           ) : null}
 

@@ -4628,7 +4628,6 @@ def test_execute_submission_stages_submission_updates_session_and_logs_action(
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
     db_session.add(session_row)
     db_session.commit()
-    commit_calls = 0
     captured_context: dict[str, object] = {}
     validate = submission_module.validate_session
 
@@ -4642,11 +4641,8 @@ def test_execute_submission_stages_submission_updates_session_and_logs_action(
         _validate_with_actor_context,
     )
 
-    def _commit_spy():
-        nonlocal commit_calls
-        commit_calls += 1
-
-    monkeypatch.setattr(db_session, "commit", _commit_spy)
+    commit_spy = Mock(wraps=db_session.commit)
+    monkeypatch.setattr(db_session, "commit", commit_spy)
 
     response = module.execute_submission(
         db_session,
@@ -4686,12 +4682,17 @@ def test_execute_submission_stages_submission_updates_session_and_logs_action(
         "user_id": "user-1",
         "active_groups": ["RGD"],
     }
-    assert commit_calls == 2
+    assert commit_spy.call_count == 2
 
     persisted_submission = db_session.scalars(
         select(SubmissionModel).where(SubmissionModel.session_id == UUID(seeded["session_id"]))
     ).one()
     assert persisted_submission.status == CurationSubmissionStatus.ACCEPTED
+    assert [event["state"] for event in persisted_submission.attempt_state_history] == [
+        "pending",
+        "sending",
+        "succeeded",
+    ]
     assert persisted_submission.external_reference == f"noop:{DEFAULT_JSON_BUNDLE_TARGET_KEY}:1"
     assert persisted_submission.payload is not None
     assert persisted_submission.payload["candidate_ids"] == [seeded["first_candidate_id"]]
@@ -5604,7 +5605,7 @@ def test_execute_submission_records_untyped_transport_errors_as_unknown(
     assert persisted_submission.response_message == response.submission.response_message
 
 
-def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
+def test_retry_submission_reuses_submission_row_and_logs_retry_action(
     db_session,
     monkeypatch,
 ):
@@ -5654,7 +5655,6 @@ def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
     )
     db_session.add(original_submission)
     db_session.commit()
-    commit_calls = 0
     captured_context: dict[str, object] = {}
     validate = submission_module.validate_session
 
@@ -5668,11 +5668,8 @@ def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
         _validate_with_actor_context,
     )
 
-    def _commit_spy():
-        nonlocal commit_calls
-        commit_calls += 1
-
-    monkeypatch.setattr(db_session, "commit", _commit_spy)
+    commit_spy = Mock(wraps=db_session.commit)
+    monkeypatch.setattr(db_session, "commit", commit_spy)
 
     response = module.retry_submission(
         db_session,
@@ -5706,7 +5703,7 @@ def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
         "user_id": "user-1",
         "active_groups": ["RGD"],
     }
-    assert commit_calls == 1
+    commit_spy.assert_called_once_with()
 
     persisted_submissions = db_session.scalars(
         select(SubmissionModel)
@@ -5716,6 +5713,10 @@ def test_retry_submission_stages_new_submission_row_and_logs_retry_action(
     assert len(persisted_submissions) == 1
     assert persisted_submissions[0].id == original_submission.id
     assert persisted_submissions[0].status == CurationSubmissionStatus.ACCEPTED
+    assert [event["state"] for event in persisted_submissions[0].attempt_state_history] == [
+        "sending",
+        "succeeded",
+    ]
     assert persisted_submissions[0].adapter_key == REFERENCE_ADAPTER_KEY
 
     action_log_rows = db_session.scalars(

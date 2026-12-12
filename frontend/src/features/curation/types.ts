@@ -1094,12 +1094,14 @@ export interface SubmissionConfirmationSummary {
 export interface CurationSubmissionPreviewResponse {
   submission: CurationSubmissionRecord
   confirmation_summary?: SubmissionConfirmationSummary | null
+  preview_proof?: string | null
   session_validation?: CurationValidationSnapshot | null
 }
 
 export interface CurationSubmissionExecuteRequest {
   session_id: string
   idempotency_key: string
+  preview_proof: string | null
   target_key: SubmissionTargetKey
   candidate_ids?: string[]
   mode?: SubmissionMode

@@ -2908,6 +2908,9 @@ class CurationSubmissionPreviewResponse(CurationWorkspaceBaseModel):
         description="Preview or export submission record",
     )
     confirmation_summary: SubmissionConfirmationSummary | None = None
+    preview_proof: str | None = Field(
+        default=None, description="Opaque receipt for a ready direct confirmation preview",
+    )
     session_validation: Optional[CurationValidationSnapshot] = Field(
         default=None,
         description="Validation snapshot evaluated before preview generation",
@@ -2921,6 +2924,13 @@ class CurationSubmissionExecuteRequest(CurationWorkspaceBaseModel):
     idempotency_key: str = Field(
         min_length=1,
         description="Stable unique identity that must be reused when this request is retried",
+    )
+    preview_proof: str | None = Field(
+        default=None,
+        description=(
+            "Required for a first send with adapter confirmation. Return the preview "
+            "proof with its submission_id as idempotency_key."
+        ),
     )
     target_key: SubmissionTargetKey = Field(
         description="Adapter-owned key naming the downstream submission target"

@@ -2322,6 +2322,54 @@ def _reject_direct_submit_with_domain_blockers(
     )
 
 
+def _preview_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "error": "submission_preview_conflict",
+            "message": "Refresh the submission preview and confirm the current details before sending.",
+        },
+    )
+
+
+def _reviewed_payload_digest(payload: SubmissionPayloadContract) -> str:
+    # The adapter owns the canonical body. Exclude transient readiness and warnings.
+    return canonical_extraction_payload_hash(
+        payload.model_dump(
+            mode="json",
+            include={"adapter_key", "mode", "target_key", "candidate_ids", "payload_json", "payload_text"},
+        )
+    )
+
+
+def _load_preview_digest(
+    db: Session,
+    session_row: ReviewSessionModel,
+    request: CurationSubmissionExecuteRequest,
+    actor_claims: dict[str, Any],
+) -> str | None:
+    if request.preview_proof is None:
+        return None
+    try:
+        proof_id = UUID(request.preview_proof)
+    except ValueError as exc:
+        raise _preview_conflict() from exc
+    preview = db.get(SessionActionLogModel, proof_id)
+    if (
+        str(proof_id) != request.preview_proof
+        or preview is None
+        or preview.action_type != CurationActionType.SUBMISSION_PREVIEWED
+        or preview.session_id != session_row.id
+        or preview.actor is None
+        or preview.actor["actor_id"] != actor_user_id(actor_claims)
+        or preview.action_metadata["idempotency_key"] != request.idempotency_key
+        or preview.action_metadata["target_key"] != request.target_key
+        or (request.candidate_ids and preview.action_metadata["candidate_ids"] != request.candidate_ids)
+    ):
+        raise _preview_conflict()
+    return preview.action_metadata["payload_digest"]
+
+
 def _execute_direct_submission_attempt(
     *,
     db: Session,
@@ -2336,6 +2384,7 @@ def _execute_direct_submission_attempt(
     action_type: CurationActionType,
     idempotency_key: str,
     intent_fingerprint: str | None,
+    preview_digest: str | None = None,
     retry_confirmed_failure: bool = False,
     action_metadata: Mapping[str, Any] | None = None,
     auth_context: SubmissionAuthContext | None = None,
@@ -2375,6 +2424,26 @@ def _execute_direct_submission_attempt(
                         "validation_errors": list(readiness_result.validation_errors),
                     },
                 )
+        if preview_digest is not None or isinstance(
+            _resolve_export_adapter(adapter_key), SubmissionConfirmationProvider
+        ):
+            if preview_digest != _reviewed_payload_digest(payload):
+                raise _preview_conflict()
+            # The audit trail outlives terminal attempts removed by retention cleanup.
+            # A concurrent insert still goes through the unique-key replay path below.
+            attempt_exists = select(SubmissionModel.id).where(
+                SubmissionModel.idempotency_key == idempotency_key
+            ).exists()
+            purged_attempt = select(SessionActionLogModel.id).where(
+                SessionActionLogModel.session_id == session_row.id,
+                SessionActionLogModel.action_type.in_([
+                    CurationActionType.SUBMISSION_EXECUTED, CurationActionType.SUBMISSION_RETRIED,
+                ]),
+                SessionActionLogModel.action_metadata["idempotency_key"].as_string() == idempotency_key,
+                ~attempt_exists,
+            ).exists()
+            if db.scalar(select(purged_attempt)):
+                raise _preview_conflict()
         submission_row = SubmissionModel(
             session_id=session_row.id,
             adapter_key=adapter_key,
@@ -2418,6 +2487,7 @@ def _execute_direct_submission_attempt(
     submission_row = db.scalar(
         select(SubmissionModel)
         .where(SubmissionModel.idempotency_key == idempotency_key)
+        .execution_options(populate_existing=True)
         .with_for_update()
     )
     if submission_row is None:
@@ -2529,6 +2599,7 @@ def _execute_direct_submission_attempt(
         locked_submission_row = db.scalar(
             select(SubmissionModel)
             .where(SubmissionModel.idempotency_key == idempotency_key)
+            .execution_options(populate_existing=True)
             .with_for_update()
         )
         if locked_submission_row is None:
@@ -2897,10 +2968,37 @@ def submission_preview(
     else:
         preview_status = CurationSubmissionStatus.PREVIEW_READY
 
+    preview_id = uuid4()
+    preview_proof = None
+    if (
+        confirmation_summary is not None
+        and payload is not None
+        and preview_status == CurationSubmissionStatus.PREVIEW_READY
+        and payload.candidate_ids
+    ):
+        proof_id = uuid4()
+        db.add(SessionActionLogModel(
+            id=proof_id,
+            session_id=session_row.id,
+            action_type=CurationActionType.SUBMISSION_PREVIEWED,
+            actor_type=CurationActorType.USER,
+            actor=_actor_claims_payload(actor_claims),
+            occurred_at=datetime.now(timezone.utc),
+            action_metadata={
+                "idempotency_key": str(preview_id),
+                "target_key": target_key,
+                "candidate_ids": payload.candidate_ids,
+                "payload_digest": _reviewed_payload_digest(payload),
+            },
+        ))
+        db.flush()
+        preview_proof = str(proof_id)
+
     return CurationSubmissionPreviewResponse(
         confirmation_summary=confirmation_summary,
+        preview_proof=preview_proof,
         submission=CurationSubmissionRecord(
-            submission_id=str(uuid4()),
+            submission_id=str(preview_id),
             session_id=str(session_row.id),
             adapter_key=session_row.adapter_key,
             mode=request.mode,
@@ -2957,6 +3055,7 @@ def execute_submission(
     precheck_session = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
+    preview_digest = _load_preview_digest(db, precheck_session, request, actor_claims)
     _, resolved_target_candidate_ids = _resolve_submission_target_candidate_ids(
         precheck_session, request.candidate_ids
     )
@@ -3052,6 +3151,7 @@ def execute_submission(
         action_type=CurationActionType.SUBMISSION_EXECUTED,
         idempotency_key=request.idempotency_key,
         intent_fingerprint=intent_fingerprint,
+        preview_digest=preview_digest,
         auth_context=effective_auth_context,
     )
     db.expire_all()

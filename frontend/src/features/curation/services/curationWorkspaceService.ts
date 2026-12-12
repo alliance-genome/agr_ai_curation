@@ -411,7 +411,7 @@ export async function fetchSubmissionPreview(
   request: CurationSubmissionPreviewRequest,
   options: CurationWorkspaceRequestOptions = {},
 ): Promise<CurationSubmissionPreviewResponse> {
-  return fetchCurationWorkspaceJson<CurationSubmissionPreviewResponse>(
+  const preview = await fetchCurationWorkspaceJson<CurationSubmissionPreviewResponse>(
     `/api/curation-workspace/sessions/${encodeURIComponent(request.session_id)}/submission-preview`,
     {
       method: 'POST',
@@ -419,6 +419,16 @@ export async function fetchSubmissionPreview(
       keepalive: options.keepalive,
     },
   )
+  if (
+    request.mode === 'direct_submit'
+    && preview.confirmation_summary
+    && preview.submission.status === 'preview_ready'
+    && preview.submission.payload?.candidate_ids.length
+    && !preview.preview_proof
+  ) {
+    throw new Error('This confirmation is incomplete. Re-check the preview before sending.')
+  }
+  return preview
 }
 
 export async function executeCurationSubmission(
