@@ -396,6 +396,7 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     Path("backend/tests/contract/alliance/domain_packs/test_allele_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_alliance_gene_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_cv_picker.py"),
+    Path("backend/tests/contract/alliance/domain_packs/test_typeahead_picker.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_disease_builder_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_disease_domain_pack.py"),
     Path("backend/tests/contract/alliance/domain_packs/test_export_submission_adapters.py"),

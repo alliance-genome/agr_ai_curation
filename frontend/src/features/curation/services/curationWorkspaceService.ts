@@ -13,6 +13,8 @@ import type {
   CurationCandidateDraftUpdateRequest,
   CurationCandidateDraftUpdateResponse,
   CurationCVOptionsResponse,
+  CurationTypeaheadRequest,
+  CurationTypeaheadResponse,
   DomainEnvelopeReviewRowsResponse,
   FlowRunSetAsideRecordsResponse,
   CurationEnvelopeFieldPatchRequest,
@@ -278,6 +280,39 @@ export async function fetchCurationCVOptions(
     }/cv-options?${params.toString()}`,
     {
       method: 'GET',
+      signal: options.signal,
+    },
+  )
+}
+
+export interface CurationTypeaheadSearchRequest {
+  sessionId: string
+  envelopeId: string
+  objectId: string
+  fieldPath: string
+  query: string
+  scopeChoice?: string | null
+  includeCurrentStatus?: boolean
+}
+
+export async function searchCurationTypeahead(
+  request: CurationTypeaheadSearchRequest,
+  options: CurationWorkspaceRequestOptions = {},
+): Promise<CurationTypeaheadResponse> {
+  const payload: CurationTypeaheadRequest = {
+    object_id: request.objectId,
+    field_path: request.fieldPath,
+    query: request.query,
+    scope_choice: request.scopeChoice ?? null,
+    include_current_status: Boolean(request.includeCurrentStatus),
+  }
+  return fetchCurationWorkspaceJson<CurationTypeaheadResponse>(
+    `/api/curation-workspace/sessions/${encodeURIComponent(request.sessionId)}/envelopes/${
+      encodeURIComponent(request.envelopeId)
+    }/typeahead`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
       signal: options.signal,
     },
   )
