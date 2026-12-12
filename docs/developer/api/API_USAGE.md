@@ -1204,6 +1204,25 @@ the source by selecting available agents. Execution continues to use the caller'
 identity for documents, sessions, evidence and outputs. Flow sharing grants no
 access to source execution history, evidence exports or batches.
 
+### Flow evidence downloads
+
+The run owner can download evidence with
+`GET /api/flows/runs/{flow_run_id}/evidence/export`. Set the `format` query
+parameter to `csv`, `tsv` or `json`. CSV and TSV include one row
+per evidence record in each step. A record used in two steps appears twice
+but counts once toward the JSON total.
+
+After `evidence_record_id`, both tabular formats append `file_id`, `file_name`,
+`source_span_ids` and `source_fragments`, in that order. Use the file ID and
+name to distinguish the same page number in different files. Parse the CSV
+or TSV first, then decode each nonblank span or fragment cell as a JSON array.
+Array order and each fragment's own file details match the JSON download,
+even when fragments come from multiple files.
+
+Cells stay blank for null or missing values, including empty arrays omitted
+during normalization. Downloads never infer a file or page. Historical text
+imports keep the same page-one suppression as JSON.
+
 ## Authenticated user provisioning
 
 `last_login` is sampled most-recent authenticated activity, not a record of every

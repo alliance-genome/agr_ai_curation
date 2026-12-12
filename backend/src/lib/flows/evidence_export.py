@@ -32,6 +32,10 @@ EVIDENCE_EXPORT_FIELD_ORDER: tuple[str, ...] = (
     "agent_id",
     "step_number",
     "evidence_record_id",
+    "file_id",
+    "file_name",
+    "source_span_ids",
+    "source_fragments",
 )
 _SAFE_FILENAME_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -297,6 +301,8 @@ def _build_delimited_export_payload(
 def _serialize_tabular_value(value: Any) -> str | int:
     if value is None:
         return ""
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
