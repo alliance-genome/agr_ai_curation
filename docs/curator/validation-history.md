@@ -10,6 +10,8 @@ If the server rejects your instructions, the panel shows the reason and keeps th
 
 **Revalidate all records** explicitly selects the workspace's records. Operations are saved before execution, and reopening displays their saved progress. Stop cancels remaining work. Interrupted submissions with an unknown outcome are retained for inspection and are not automatically replayed.
 
+If a status check temporarily fails, the workspace keeps checking the same round. You can close **Details** while it runs. When the round finishes, the workspace refreshes once your edits are saved. If saving or refreshing fails, the workspace shows the error and retries the refresh without requesting another round.
+
 Accepting or rejecting a saved validator answer records your reason and updates the selected value through the shared history. Rejecting a replacement preserves an earlier accepted selection. These scientific decisions are separate from accepting or rejecting an annotation row for submission. Finishing one record's review does not claim that every record is ready to submit.
 
 ## Retired extraction records

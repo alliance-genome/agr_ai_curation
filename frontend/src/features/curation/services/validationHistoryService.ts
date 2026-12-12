@@ -1,4 +1,4 @@
-import { readCurationApiError, readCurationApiErrorCode } from './api'
+import { readCurationApiError, readCurationApiErrorCode, readCurationApiErrorWithCode } from './api'
 import { CurationWorkspaceRequestError } from './curationWorkspaceService'
 
 export interface HistoryReference { id: string; sha256: string }
@@ -40,7 +40,10 @@ export interface HistoryDetail {
 }
 async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, { credentials: 'include', signal })
-  if (!response.ok) throw new Error(await readCurationApiError(response))
+  if (!response.ok) {
+    const { message, code } = await readCurationApiErrorWithCode(response)
+    throw new CurationWorkspaceRequestError(response.status, message, code)
+  }
   return response.json() as Promise<T>
 }
 export function fetchValidationHistory(candidateId: string, after = 0, signal?: AbortSignal) {
@@ -53,6 +56,30 @@ export function fetchValidationHistoryDetail(candidateId: string, ref: HistoryRe
 
 
 export interface ReviewOperation { operation_id: string; session_id: string; state: string; artifact_count: number; outcome: { excluded_records?: { candidate_id: string; reason: string }[]; message?: string; reason?: string; results?: { reason?: string; review: { state: string; ready: boolean } }[] } | null }
+
+export function isReviewActive(operation: ReviewOperation) {
+  return ['queued', 'preparing', 'running'].includes(operation.state)
+}
+
+export function checkReviewScope(operation: ReviewOperation, sessionId: string, operationId?: string) {
+  if (operation.session_id !== sessionId || (operationId !== undefined && operation.operation_id !== operationId)) {
+    throw new Error('Revalidation status does not match the requested round or workspace.')
+  }
+}
+
+type ReviewObservation = { operation: ReviewOperation; source: 'lookup' | 'status' | 'resuming' | 'control' }
+const reviewEvent = 'workspace-review-observed'
+
+export function observeReviewOperation(operation: ReviewOperation, source: ReviewObservation['source'] = 'status') {
+  window.dispatchEvent(new CustomEvent<ReviewObservation>(reviewEvent, { detail: { operation, source } }))
+}
+
+export function subscribeToReviewOperations(listener: (observation: ReviewObservation) => void) {
+  const observed = (event: Event) => listener((event as CustomEvent<ReviewObservation>).detail)
+  window.addEventListener(reviewEvent, observed)
+  return () => window.removeEventListener(reviewEvent, observed)
+}
+
 async function command<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`/api/curation-workspace/${path}`, {
     method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -67,7 +94,8 @@ export async function requestReview(sessionId: string, candidateIds: string[], g
   const operation = await command<ReviewOperation>(`sessions/${encodeURIComponent(sessionId)}/review-operations`, {
     request_id: requestId, candidate_ids: candidateIds, guidance,
   })
-  window.dispatchEvent(new CustomEvent('workspace-review-started', { detail: operation }))
+  checkReviewScope(operation, sessionId)
+  observeReviewOperation(operation)
   return operation
 }
 export function fetchSessionReviewOperation(sessionId: string, signal?: AbortSignal) {
@@ -79,8 +107,11 @@ export function fetchCandidateReviewOperation(candidateId: string, signal?: Abor
 export function fetchReviewOperation(id: string, signal?: AbortSignal) {
   return read<ReviewOperation>(`/api/curation-workspace/review-operations/${encodeURIComponent(id)}`, signal)
 }
-export function controlReview(id: string, action: 'cancel' | 'resume') {
-  return command<ReviewOperation>(`review-operations/${encodeURIComponent(id)}/${action}`, {})
+export async function controlReview(operation: ReviewOperation, action: 'cancel' | 'resume') {
+  if (action === 'resume') observeReviewOperation(operation, 'resuming')
+  const next = await command<ReviewOperation>(`review-operations/${encodeURIComponent(operation.operation_id)}/${action}`, {})
+  checkReviewScope(next, operation.session_id, operation.operation_id)
+  observeReviewOperation(next, 'control')
 }
 export function decideValidation(candidateId: string, episodeId: string, choices: HistoryChoice[], action: 'accept' | 'reject', reason: string, requestId: string) {
   return command<unknown>(`candidates/${encodeURIComponent(candidateId)}/validation-decisions`, {

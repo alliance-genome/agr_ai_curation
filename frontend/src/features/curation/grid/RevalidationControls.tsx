@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Stack, TextField, Typography } from '@mui/material'
 import { CurationWorkspaceRequestError } from '../services/curationWorkspaceService'
-import { controlReview, fetchCandidateReviewOperation, fetchSessionReviewOperation, fetchReviewOperation, requestReview, type ReviewOperation } from '../services/validationHistoryService'
+import {
+  checkReviewScope, controlReview, fetchCandidateReviewOperation, fetchSessionReviewOperation,
+  fetchReviewOperation, isReviewActive, observeReviewOperation, requestReview, subscribeToReviewOperations,
+  type ReviewOperation,
+} from '../services/validationHistoryService'
 
 // Plain words for stop reasons whose code name would read as internals. Every other
 // reason reads as its own words.
@@ -13,65 +17,101 @@ const reasonText = (reason: string) => STOP_WORDING[reason] ?? reason.replaceAll
 
 type PendingRequest = { id: string; guidance: string | null }
 
-export default function RevalidationControls({ sessionId, candidateId, onChanged, beforeChange }: {
-  sessionId: string; candidateId?: string; onChanged: () => void | Promise<void>; beforeChange?: () => Promise<void>
-}) {
+interface RevalidationProps {
+  sessionId: string
+  candidateId?: string
+  beforeChange?: () => Promise<void>
+  onHistoryChanged?: () => void
+}
+
+export default function RevalidationControls(props: RevalidationProps) {
+  const storageKey = `workspace-review-request:${props.sessionId}:${props.candidateId ?? 'all'}`
+  return <ReviewRound key={storageKey} storageKey={storageKey} {...props} />
+}
+
+function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, beforeChange }: RevalidationProps & { storageKey: string }) {
   const [guidance, setGuidance] = useState('')
-  const [operation, setOperation] = useState<ReviewOperation | null>(null)
+  const [operation, setOperation] = useState<ReviewOperation | null>()
   const [busy, setBusy] = useState(false)
-  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const request = useRef<PendingRequest | null>(null)
-  const changed = useRef(onChanged)
-  changed.current = onChanged
-  const storageKey = `workspace-review-request:${sessionId}:${candidateId ?? 'all'}`
-  const active = operation && ['queued', 'preparing', 'running'].includes(operation.state)
+  const loaded = operation !== undefined
+  const operationId = operation?.operation_id
+  const active = operation && isReviewActive(operation)
+  const activeId = active ? operation.operation_id : null
   const results = operation?.outcome?.results
   const singleRecordRequiresRevalidation = results?.length === 1 && results[0].reason === 'curator_revalidation_required'
   const canContinue = operation?.state === 'needs_review'
     && !['record_or_access_changed', 'no_eligible_records', 'preparation_abandoned', 'source_projection_invalid', 'curator_revalidation_required'].includes(operation.outcome?.reason ?? '')
     && !singleRecordRequiresRevalidation
-  useEffect(() => {
-    const controller = new AbortController()
-    setLoaded(false)
-    setOperation(null)
+  const applyCommand = useCallback((saved: ReviewOperation) => {
     setError(null)
-    try {
-      const stored = sessionStorage.getItem(storageKey)
-      const pending = stored === null ? null : JSON.parse(stored)
-      if (pending !== null && (typeof pending.id !== 'string' || (pending.guidance !== null && typeof pending.guidance !== 'string'))) throw new Error('Saved request identity is invalid')
-      request.current = pending
-      if (pending !== null) setGuidance(pending.guidance ?? '')
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Unable to restore saved request')
-      return () => controller.abort()
-    }
-    const lookup = candidateId ? fetchCandidateReviewOperation(candidateId, controller.signal) : fetchSessionReviewOperation(sessionId, controller.signal)
-    lookup.then(saved => {
-      if (!controller.signal.aborted) { setOperation(saved); setLoaded(true) }
-    }).catch(failure => {
-      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Unable to read saved revalidation status')
-    })
-    return () => controller.abort()
-  }, [candidateId, sessionId, storageKey])
+    setOperation(saved)
+    if (!isReviewActive(saved)) onHistoryChanged?.()
+  }, [onHistoryChanged])
+
   useEffect(() => {
-    if (!active || !operation) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
+    if (!loaded) {
       try {
-        const next = await fetchReviewOperation(operation.operation_id, controller.signal)
-        if (controller.signal.aborted) return
-        setOperation(next)
-        if (['queued', 'preparing', 'running'].includes(next.state)) timer = setTimeout(() => void poll(), 1000)
-        else await changed.current()
+        const stored = sessionStorage.getItem(storageKey)
+        const pending = stored === null ? null : JSON.parse(stored)
+        if (pending !== null && (typeof pending.id !== 'string' || (pending.guidance !== null && typeof pending.guidance !== 'string'))) throw new Error('Saved request identity is invalid')
+        request.current = pending
+        if (pending !== null) setGuidance(pending.guidance ?? '')
       } catch (failure) {
-        if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Unable to read operation status')
+        setError(failure instanceof Error ? failure.message : 'Unable to restore saved request')
+        return
       }
     }
-    timer = setTimeout(() => void poll(), 1000)
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [active, operation?.operation_id])
+    let controller: AbortController | undefined
+    let timer: ReturnType<typeof setTimeout>
+    const stop = () => { controller?.abort(); clearTimeout(timer) }
+    const schedule = () => { timer = setTimeout(() => void poll(true), 1000) }
+    const poll = async (recheck: boolean) => {
+      controller = new AbortController()
+      const { signal } = controller
+      try {
+        const next = activeId
+          ? await fetchReviewOperation(activeId, signal)
+          : candidateId
+            ? await fetchCandidateReviewOperation(candidateId, signal)
+            : await fetchSessionReviewOperation(sessionId, signal)
+        if (signal.aborted) return
+        if (activeId && !next) throw new Error('Missing status for the requested revalidation round.')
+        if (next) checkReviewScope(next, sessionId, activeId ?? undefined)
+        setError(null)
+        setOperation(next)
+        if (!next) return
+        if (!activeId) observeReviewOperation(next, 'lookup')
+        else if (isReviewActive(next)) schedule()
+        else observeReviewOperation(next)
+        // History loads independently and may predate a retried saved lookup.
+        if (recheck && !isReviewActive(next)) onHistoryChanged?.()
+      } catch (failure) {
+        if (signal.aborted) return
+        setError(failure instanceof Error ? failure.message : 'Unable to read revalidation status')
+        if (!(failure instanceof CurationWorkspaceRequestError) || failure.status >= 500
+          || failure.status === 408 || failure.status === 429) schedule()
+      }
+    }
+    // A resume or stop can return after the initiating panel has closed.
+    const unsubscribe = subscribeToReviewOperations(({ operation: next, source }) => {
+      if (source !== 'control' || next.session_id !== sessionId) return
+      if (!loaded) {
+        // Until the scoped lookup resolves we don't know which round belongs here.
+        stop()
+        void poll(true)
+      } else if (next.operation_id === operationId) {
+        stop()
+        applyCommand(next)
+        if (activeId && !busy && isReviewActive(next)) schedule()
+      }
+    })
+    if (!loaded) void poll(false)
+    else if (activeId && !busy) schedule()
+    return () => { unsubscribe(); stop() }
+  }, [activeId, applyCommand, busy, candidateId, loaded, onHistoryChanged, operationId, sessionId, storageKey])
+
   function clearPendingRequest(submitted: PendingRequest) {
     if (sessionStorage.getItem(storageKey) === JSON.stringify(submitted)) {
       sessionStorage.removeItem(storageKey)
@@ -90,7 +130,7 @@ export default function RevalidationControls({ sessionId, candidateId, onChanged
       sessionStorage.setItem(storageKey, JSON.stringify(submitted))
       const saved = await requestReview(sessionId, candidateId ? [candidateId] : [], submitted.guidance, submitted.id)
       clearPendingRequest(submitted)
-      setOperation(saved)
+      applyCommand(saved)
     } catch (failure) {
       if (submitted && failure instanceof CurationWorkspaceRequestError && failure.status === 422) {
         clearPendingRequest(submitted)
@@ -102,7 +142,7 @@ export default function RevalidationControls({ sessionId, candidateId, onChanged
   async function control(action: 'cancel' | 'resume') {
     if (!operation) return
     setBusy(true); setError(null)
-    try { setOperation(await controlReview(operation.operation_id, action)); await changed.current() }
+    try { await controlReview(operation, action) }
     catch (failure) { setError(failure instanceof Error ? failure.message : 'Unable to update revalidation') }
     finally { setBusy(false) }
   }

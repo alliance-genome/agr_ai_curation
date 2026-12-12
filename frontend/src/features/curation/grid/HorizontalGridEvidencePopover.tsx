@@ -990,7 +990,6 @@ export default function HorizontalGridEvidencePopover({
                   beforeChange={beforeReviewChange}
                   candidateId={target.candidateId}
                   key={`${target.sessionId}:${target.candidateId}`}
-                  onChanged={onReviewChanged ?? (() => {})}
                   sessionId={target.sessionId}
                 />
               </Box>

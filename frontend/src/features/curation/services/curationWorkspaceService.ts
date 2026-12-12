@@ -169,9 +169,13 @@ export async function fetchFlowRunSetAsideRecords(
   )
 }
 
-export async function fetchCurationWorkspace(sessionId: string): Promise<CurationWorkspace> {
+export async function fetchCurationWorkspace(
+  sessionId: string,
+  options: CurationWorkspaceRequestOptions = {},
+): Promise<CurationWorkspace> {
   const payload = await fetchCurationWorkspaceJson<CurationWorkspaceResponse>(
     `/api/curation-workspace/sessions/${encodeURIComponent(sessionId)}?include_workspace=true`,
+    { signal: options.signal },
   )
 
   return payload.workspace

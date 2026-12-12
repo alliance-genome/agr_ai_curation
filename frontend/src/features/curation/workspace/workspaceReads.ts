@@ -21,8 +21,8 @@ export async function withConfirmedWorkspaceUpdates(
   }
 }
 
-export function readWorkspace(sessionId: string) {
-  return withConfirmedWorkspaceUpdates(sessionId, () => fetchCurationWorkspace(sessionId))
+export function readWorkspace(...args: Parameters<typeof fetchCurationWorkspace>) {
+  return withConfirmedWorkspaceUpdates(args[0], () => fetchCurationWorkspace(...args))
 }
 
 export function recordConfirmedWorkspaceUpdate(sessionId: string, apply: WorkspaceUpdate) {

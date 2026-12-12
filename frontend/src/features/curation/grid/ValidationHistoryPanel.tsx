@@ -96,7 +96,8 @@ function HistoryItem({ candidateId, entry, episodeId, onChanged, beforeChange }:
 }
 export default function ValidationHistoryPanel({ candidateId, sessionId, onChanged, beforeChange }: { candidateId: string; sessionId?: string; onChanged?: () => void | Promise<void>; beforeChange?: () => Promise<void> }) {
   const [revision, setRevision] = useState(0)
-  const refresh = useCallback(async () => { setRevision(value => value + 1); await onChanged?.() }, [onChanged])
+  const refreshHistory = useCallback(() => setRevision(value => value + 1), [])
+  const refresh = useCallback(async () => { refreshHistory(); await onChanged?.() }, [refreshHistory, onChanged])
   const [page, setPage] = useState<HistoryPage | null>(null)
   const [entries, setEntries] = useState<HistoryEntry[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -108,6 +109,7 @@ export default function ValidationHistoryPanel({ candidateId, sessionId, onChang
     setEntries([])
     setError(null)
     fetchValidationHistory(candidateId, 0, controller.signal).then(result => {
+      if (controller.signal.aborted) return
       setPage(result); setEntries(result.entries)
     }).catch(failure => {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Unable to load history')
@@ -137,7 +139,7 @@ export default function ValidationHistoryPanel({ candidateId, sessionId, onChang
         Selected source: {selection.selected === 'curator' ? 'curator' : selection.selected === 'baseline' ? 'original extraction' : selection.selected ? 'validator answer' : 'none'} · version {selection.version}{selection.reason ? ` · ${selection.reason.replaceAll('_', ' ')}` : ''}{selection.scientific_status ? ` · ${selection.scientific_status.replaceAll('_', ' ')}` : ''}
       </Typography>)}
     </Stack>}
-    {sessionId && <RevalidationControls sessionId={sessionId} candidateId={candidateId} onChanged={refresh} beforeChange={beforeChange} />}
+    {sessionId && <RevalidationControls sessionId={sessionId} candidateId={candidateId} onHistoryChanged={refreshHistory} beforeChange={beforeChange} />}
     {entries.map(entry => <HistoryItem key={entry.id} candidateId={candidateId} entry={entry} episodeId={page?.episode_id ?? null} onChanged={refresh} beforeChange={beforeChange} />)}
     {busy && <CircularProgress size={20} aria-label="Loading history" />}
     {page?.next_after != null && <Button disabled={busy} onClick={() => void more()}>Load more saved events</Button>}
