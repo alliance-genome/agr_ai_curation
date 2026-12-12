@@ -19,7 +19,14 @@ function fixture(initial: ReviewOperation | null = null) {
   const refresh = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
   const commands: string[] = []
   const status = vi.fn(async (_signal: AbortSignal) => Response.json(saved))
-  const latest = vi.fn(async () => Response.json(saved))
+  const latest = vi.fn(async (_signal: AbortSignal) => Response.json(saved))
+  const history = vi.fn(async () => Response.json({
+    baseline: { id: 'baseline', sha256: 'hash' }, entries: [], episode_id: null, next_after: null,
+    record: {
+      original: null, curator_overrides: [], selections: [],
+      current: { fields: [{ field: 'value', value: 'History ' + saved?.state }], truncated: false },
+    },
+  }))
   const active = vi.fn(async () => Response.json(saved?.state === 'running' ? [saved] : []))
   const submit = vi.fn(async () => running)
   const resume = vi.fn(async () => running)
@@ -35,15 +42,9 @@ function fixture(initial: ReviewOperation | null = null) {
     }
     if (path === 'sessions/workspace/review-operations') return active()
     if (path === 'sessions/other/review-operations') return Response.json([])
-    if (path === 'candidates/record/review-operation') return latest()
+    if (path === 'candidates/record/review-operation') return latest(init!.signal!)
     if (path === 'review-operations/round') return status(init!.signal!)
-    if (path === 'candidates/record/validation-history?after=0') return Response.json({
-      baseline: { id: 'baseline', sha256: 'hash' }, entries: [], episode_id: null, next_after: null,
-      record: {
-        original: null, curator_overrides: [], selections: [],
-        current: { fields: [{ field: 'value', value: 'History ' + saved?.state }], truncated: false },
-      },
-    })
+    if (path === 'candidates/record/validation-history?after=0') return history()
     throw new Error(path)
   })
 
@@ -58,7 +59,7 @@ function fixture(initial: ReviewOperation | null = null) {
   const details = (open: boolean, session = 'workspace') =>
     view.rerender(<Workspace session={session} open={open} />)
   return {
-    refresh, commands, status, latest, active, submit, resume, details,
+    refresh, commands, status, latest, history, active, submit, resume, details,
     save: (next: ReviewOperation | null) => { saved = next },
   }
 }
@@ -103,6 +104,31 @@ it('recovers a 503 after closing and reopening Details without a second command'
   expect(revalidate()).toBeEnabled()
   expect(app.commands).toEqual(['sessions/workspace/review-operations'])
   expect(app.refresh).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { initial: running, refreshes: 1 },
+  { initial: complete, refreshes: 0 },
+])('reconciles history when a failed saved lookup recovers after opening on $initial.state', async ({ initial, refreshes }) => {
+  const app = fixture(initial)
+  await tick(0)
+  app.details(false)
+  app.history.mockClear()
+  app.latest.mockClear().mockResolvedValueOnce(Response.json({ detail: 'Lookup failed' }, { status: 503 }))
+  app.details(true)
+  await tick(0)
+  expect(screen.getByText('Lookup failed')).toBeVisible()
+  expect(screen.getByText('History ' + initial.state)).toBeVisible()
+  app.save(complete)
+  await tick(3000)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.getByText('Revalidation: complete')).toBeVisible()
+  expect(revalidate()).toBeEnabled()
+  expect(screen.getByText('History complete')).toBeVisible()
+  expect(app.latest).toHaveBeenCalledTimes(2)
+  expect(app.history).toHaveBeenCalledTimes(2)
+  expect(app.refresh).toHaveBeenCalledTimes(refreshes)
+  expect(app.commands).toEqual([])
 })
 
 it.each([true, false])('handles immediate completion with Details open = %s', async open => {
@@ -160,6 +186,59 @@ it('observes a fast resume after Details closes before the command returns', asy
   app.save(complete)
   await tick(3000)
   expect(app.refresh).toHaveBeenCalledTimes(1)
+  expect(app.commands).toEqual(['review-operations/round/resume'])
+})
+
+it.each([true, false])('follows a delayed resume after reopening Details with lookup pending = %s', async pending => {
+  const app = fixture(stopped)
+  let release!: (value: ReviewOperation) => void
+  app.resume.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  await tick(0)
+  await click('Continue existing round')
+  app.details(false)
+  let finishLookup!: (value: Response) => void
+  if (pending) app.latest.mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve }))
+  app.details(true)
+  await tick(0)
+  expect(screen.getByText('History needs_review')).toBeVisible()
+  if (!pending) expect(screen.getByText('Revalidation: needs review')).toBeVisible()
+  await act(async () => release({ ...running, state: 'queued' }))
+  if (pending) {
+    expect(app.latest.mock.calls[1][0].aborted).toBe(true)
+    await act(async () => finishLookup(Response.json(stopped)))
+  }
+  expect(screen.getByText('Revalidation: queued')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Continue existing round' })).toBeNull()
+  app.save(complete)
+  await tick(4000)
+  expect(screen.getByText('Revalidation: complete')).toBeVisible()
+  expect(screen.getByText('History complete')).toBeVisible()
+  expect(revalidate()).toBeEnabled()
+  expect(app.status).toHaveBeenCalledTimes(1)
+  expect(app.refresh).toHaveBeenCalledTimes(1)
+  expect(app.commands).toEqual(['review-operations/round/resume'])
+})
+
+it.each([
+  { ...complete, operation_id: 'another' },
+  { ...complete, session_id: 'other' },
+])('ignores a delayed resume in Details for $session_id/$operation_id', async current => {
+  const app = fixture(stopped)
+  let release!: (value: ReviewOperation) => void
+  app.resume.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  await tick(0)
+  await click('Continue existing round')
+  app.details(false)
+  app.save(current)
+  app.details(true, current.session_id)
+  await tick(0)
+  await act(async () => release(running))
+  app.save(complete)
+  await tick(3000)
+  expect(screen.getByText('Revalidation: complete')).toBeVisible()
+  expect(screen.getByText('History complete')).toBeVisible()
+  expect(app.status).not.toHaveBeenCalled()
+  expect(app.refresh).toHaveBeenCalledTimes(current.session_id === 'workspace' ? 1 : 0)
   expect(app.commands).toEqual(['review-operations/round/resume'])
 })
 

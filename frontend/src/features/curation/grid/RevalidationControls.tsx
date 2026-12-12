@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Stack, TextField, Typography } from '@mui/material'
 import { CurationWorkspaceRequestError } from '../services/curationWorkspaceService'
 import {
   checkReviewScope, controlReview, fetchCandidateReviewOperation, fetchSessionReviewOperation,
-  fetchReviewOperation, isReviewActive, observeReviewOperation, requestReview, type ReviewOperation,
+  fetchReviewOperation, isReviewActive, observeReviewOperation, requestReview, subscribeToReviewOperations,
+  type ReviewOperation,
 } from '../services/validationHistoryService'
 
 // Plain words for stop reasons whose code name would read as internals. Every other
@@ -35,6 +36,7 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
   const [error, setError] = useState<string | null>(null)
   const request = useRef<PendingRequest | null>(null)
   const loaded = operation !== undefined
+  const operationId = operation?.operation_id
   const active = operation && isReviewActive(operation)
   const activeId = active ? operation.operation_id : null
   const results = operation?.outcome?.results
@@ -42,8 +44,13 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
   const canContinue = operation?.state === 'needs_review'
     && !['record_or_access_changed', 'no_eligible_records', 'preparation_abandoned', 'source_projection_invalid', 'curator_revalidation_required'].includes(operation.outcome?.reason ?? '')
     && !singleRecordRequiresRevalidation
+  const applyCommand = useCallback((saved: ReviewOperation) => {
+    setError(null)
+    setOperation(saved)
+    if (!isReviewActive(saved)) onHistoryChanged?.()
+  }, [onHistoryChanged])
+
   useEffect(() => {
-    if (busy || (loaded && !activeId)) return
     if (!loaded) {
       try {
         const stored = sessionStorage.getItem(storageKey)
@@ -56,11 +63,13 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
         return
       }
     }
-    const controller = new AbortController()
-    const { signal } = controller
+    let controller: AbortController | undefined
     let timer: ReturnType<typeof setTimeout>
-    const schedule = () => { timer = setTimeout(() => void poll(), 1000) }
-    const poll = async () => {
+    const stop = () => { controller?.abort(); clearTimeout(timer) }
+    const schedule = () => { timer = setTimeout(() => void poll(true), 1000) }
+    const poll = async (recheck: boolean) => {
+      controller = new AbortController()
+      const { signal } = controller
       try {
         const next = activeId
           ? await fetchReviewOperation(activeId, signal)
@@ -75,10 +84,9 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
         if (!next) return
         if (!activeId) observeReviewOperation(next, 'lookup')
         else if (isReviewActive(next)) schedule()
-        else {
-          observeReviewOperation(next)
-          onHistoryChanged?.()
-        }
+        else observeReviewOperation(next)
+        // History loads independently and may predate a retried saved lookup.
+        if (recheck && !isReviewActive(next)) onHistoryChanged?.()
       } catch (failure) {
         if (signal.aborted) return
         setError(failure instanceof Error ? failure.message : 'Unable to read revalidation status')
@@ -86,15 +94,24 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
           || failure.status === 408 || failure.status === 429) schedule()
       }
     }
-    if (activeId) schedule()
-    else void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [activeId, busy, candidateId, loaded, onHistoryChanged, sessionId, storageKey])
+    // A resume or stop can return after the initiating panel has closed.
+    const unsubscribe = subscribeToReviewOperations(({ operation: next, source }) => {
+      if (source !== 'control' || next.session_id !== sessionId) return
+      if (!loaded) {
+        // Until the scoped lookup resolves we don't know which round belongs here.
+        stop()
+        void poll(true)
+      } else if (next.operation_id === operationId) {
+        stop()
+        applyCommand(next)
+        if (activeId && !busy && isReviewActive(next)) schedule()
+      }
+    })
+    if (!loaded) void poll(false)
+    else if (activeId && !busy) schedule()
+    return () => { unsubscribe(); stop() }
+  }, [activeId, applyCommand, busy, candidateId, loaded, onHistoryChanged, operationId, sessionId, storageKey])
 
-  function applyCommand(saved: ReviewOperation) {
-    setOperation(saved)
-    if (!isReviewActive(saved)) onHistoryChanged?.()
-  }
   function clearPendingRequest(submitted: PendingRequest) {
     if (sessionStorage.getItem(storageKey) === JSON.stringify(submitted)) {
       sessionStorage.removeItem(storageKey)
@@ -125,7 +142,7 @@ function ReviewRound({ sessionId, candidateId, storageKey, onHistoryChanged, bef
   async function control(action: 'cancel' | 'resume') {
     if (!operation) return
     setBusy(true); setError(null)
-    try { applyCommand(await controlReview(operation, action)) }
+    try { await controlReview(operation, action) }
     catch (failure) { setError(failure instanceof Error ? failure.message : 'Unable to update revalidation') }
     finally { setBusy(false) }
   }

@@ -67,7 +67,7 @@ export function checkReviewScope(operation: ReviewOperation, sessionId: string, 
   }
 }
 
-type ReviewObservation = { operation: ReviewOperation; source: 'lookup' | 'status' | 'resuming' }
+type ReviewObservation = { operation: ReviewOperation; source: 'lookup' | 'status' | 'resuming' | 'control' }
 const reviewEvent = 'workspace-review-observed'
 
 export function observeReviewOperation(operation: ReviewOperation, source: ReviewObservation['source'] = 'status') {
@@ -111,8 +111,7 @@ export async function controlReview(operation: ReviewOperation, action: 'cancel'
   if (action === 'resume') observeReviewOperation(operation, 'resuming')
   const next = await command<ReviewOperation>(`review-operations/${encodeURIComponent(operation.operation_id)}/${action}`, {})
   checkReviewScope(next, operation.session_id, operation.operation_id)
-  observeReviewOperation(next)
-  return next
+  observeReviewOperation(next, 'control')
 }
 export function decideValidation(candidateId: string, episodeId: string, choices: HistoryChoice[], action: 'accept' | 'reject', reason: string, requestId: string) {
   return command<unknown>(`candidates/${encodeURIComponent(candidateId)}/validation-decisions`, {
