@@ -124,6 +124,7 @@ import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceS
 import {
   curationWorkspaceEnvelopeReviewRowsQueryOptions,
   refreshCurationWorkspaceEnvelopeReviewRows,
+  seedWorkspaceReviewRows,
 } from '@/features/curation/workspace/envelopeReviewRowsQuery'
 import {
   buildWorkspaceEnvelopeObjectReviewRows,
@@ -794,7 +795,25 @@ function CurationWorkspacePageContent({
     viewerOwnerToken,
   ])
 
-  const applyWorkspaceRefresh = useCallback(async (nextWorkspace: CurationWorkspace, preferredActiveCandidateId: string | null) => {
+  const pendingEdits = useRef(autosave.hasPendingEdits)
+  pendingEdits.current = autosave.hasPendingEdits
+  const refreshSequence = useRef(0)
+  const applyWorkspaceRefresh = useCallback(async (preferredActiveCandidateId: string | null, signal?: AbortSignal) => {
+    if (signal?.aborted || !mountedRef.current) return false
+    const sessionId = workspace.session.session_id
+    const sequence = ++refreshSequence.current
+    const isCurrent = () => mountedRef.current && activeSessionIdRef.current === sessionId
+      && sequence === refreshSequence.current && !signal?.aborted
+    const nextWorkspace = await readWorkspace(sessionId, { signal })
+    if (!isCurrent()) return false
+    if (nextWorkspace.session.session_id !== sessionId) {
+      throw new Error('The refreshed workspace belongs to a different session.')
+    }
+    // A curator can start another edit after the save guard passed.
+    if (pendingEdits.current) throw new Error('Save your current edits before refreshing the workspace.')
+
+    // A cached workspace may still be reloading in the background.
+    void queryClient.cancelQueries({ queryKey: ['curation-workspace', sessionId], exact: true })
     const nextActiveCandidateId = resolveHydratedCandidateId(
       nextWorkspace,
       preferredActiveCandidateId,
@@ -807,20 +826,14 @@ function CurationWorkspacePageContent({
     }
 
     await refreshCurationWorkspaceEnvelopeReviewRows(queryClient, nextWorkspace)
-  }, [queryClient, setActiveCandidate, setWorkspace])
+    return isCurrent() && nextActiveCandidateId === preferredActiveCandidateId
+  }, [queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
 
-  const pendingEdits = useRef(autosave.hasPendingEdits)
-  pendingEdits.current = autosave.hasPendingEdits
   const refreshAfterReview = useCallback(async (signal?: AbortSignal) => {
     const saveMessage = 'Save your current edits before refreshing the completed validation.'
     if (!await autosave.flush()) throw new Error(saveMessage)
-    if (signal?.aborted) return
-    const nextWorkspace = await readWorkspace(workspace.session.session_id, { signal })
-    if (signal?.aborted) return
-    // A curator can start another edit after the save guard passed.
-    if (pendingEdits.current) throw new Error(saveMessage)
-    await applyWorkspaceRefresh(nextWorkspace, activeCandidateId)
-  }, [autosave, activeCandidateId, applyWorkspaceRefresh, workspace.session.session_id])
+    await applyWorkspaceRefresh(activeCandidateId, signal)
+  }, [autosave, activeCandidateId, applyWorkspaceRefresh])
 
   const [referenceChangeCount, setReferenceChangeCount] = useState(0)
   const referenceSyncSeqRef = useRef(0)
@@ -1210,8 +1223,9 @@ function CurationWorkspacePageContent({
         draft,
         evidence_anchors: [],
       })
-      await applyWorkspaceRefresh(await readWorkspace(workspace.session.session_id), response.candidate.candidate_id)
-      setActiveCandidate(response.candidate.candidate_id)
+      if (await applyWorkspaceRefresh(response.candidate.candidate_id)) {
+        setActiveCandidate(response.candidate.candidate_id)
+      }
       return response.candidate.candidate_id
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unable to create this manual entity.'
@@ -2151,14 +2165,14 @@ function CurationWorkspacePage() {
 
   const workspaceQuery = useQuery({
     queryKey: ['curation-workspace', workspaceSessionId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!workspaceSessionId) {
         throw new Error('Missing curation session identifier.')
       }
 
-      const loaded = await readWorkspace(workspaceSessionId)
-      const { queryKey, initialData } = curationWorkspaceEnvelopeReviewRowsQueryOptions(loaded)
-      if (initialData) queryClient.setQueryData(queryKey, initialData)
+      const loaded = await readWorkspace(workspaceSessionId, { signal })
+      signal.throwIfAborted()
+      seedWorkspaceReviewRows(queryClient, loaded)
       return loaded
     },
     enabled: workspaceSessionId !== null,
