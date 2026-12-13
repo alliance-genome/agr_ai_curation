@@ -524,3 +524,61 @@ def test_v0140_studio_readiness_updates_cover_supplements_batch_handoff_models_a
     assert "## Release 0.14.0 updates" in audit_doc
     assert "send_to_curation" in audit_doc
     assert "curation_handoff" in audit_doc
+
+
+def test_v0150_release_guidance_covers_review_pickers_conflicts_evidence_and_abc_relink():
+    review_history = _alliance_guide("review_history")
+    for phrase in (
+        "Show ID badges",
+        "excluded from keyboard accept and reject",
+        "Clear filters",
+        "Clear column filters",
+        "Clear all",
+        "Accept all validated acts across all non-hidden validated pending records in the session",
+        "not table-filtered rows",
+        "server-canonicalized save",
+        "live typeahead pickers",
+        "closing Details does not stop a running round",
+        "Manual record creation can succeed even when the follow-up workspace refresh fails",
+        "unresolved conflicts block submission and trigger a page-leave warning",
+        "Keep my value",
+        "Discard my edit",
+        "Retry refresh",
+        "shared_evidence",
+        "replace_existing=false",
+    ):
+        assert phrase in review_history
+
+    # Neutral core guide stays project-agnostic (no Alliance/MOD-specific leakage).
+    core_template = (ROOT / "packages/core/config/agent_studio_system_prompt.md").read_text(encoding="utf-8")
+    core_always_sent, _ = prepare_studio_prompt_template(core_template)
+    core_review_history = read_studio_guide(
+        template=core_template,
+        render_diagnostic_tools=str,
+        topic="review_history",
+    )
+    assert core_review_history["success"] and core_review_history["complete"]
+    assert core_review_history["content"] not in core_always_sent
+    assert "Alliance" not in core_review_history["content"]
+    assert "AGMs" not in core_review_history["content"]
+
+    flow_design = _alliance_guide("flow_design")
+    for phrase in ("file_id", "file_name", "source_span_ids", "source_fragments"):
+        assert phrase in flow_design
+
+    domain_workflows = _alliance_guide("domain_workflows")
+    for phrase in (
+        "optional per-MOD tag sources configured in ABC_TOPIC_TAG_SOURCE_IDS_JSON",
+        "unconfigured MODs use ABC's default source and an invalid configuration blocks submission",
+        "click Re-check to load a fresh preview and confirm again",
+        "preserve conflict/validation details",
+        "Alliance controlled-vocabulary searchable pickers",
+        "ontology terms, genes, alleles, AGMs, and references",
+    ):
+        assert phrase in domain_workflows
+
+    audit_doc = (ROOT / "docs/developer/agent-studio/CHAT_CAPABILITY_AUDIT.md").read_text(encoding="utf-8")
+    assert "## Release 0.15.0 updates" in audit_doc
+    assert "ALL-1923" in audit_doc
+    assert "ALL-1932" in audit_doc
+    assert "required on guided file exports" in audit_doc
