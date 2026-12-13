@@ -435,11 +435,20 @@ function createAutosave(overrides: Partial<UseAutosaveReturn> = {}): UseAutosave
     dirtyFieldKeys: [],
     isDirty: false,
     hasPendingEdits: false,
+    hasConflicts: false,
+    fieldConflicts: [],
     isSaving: false,
     warning: null,
     queueFieldChange: vi.fn(),
     queueFieldChanges: vi.fn(),
     flush: vi.fn().mockResolvedValue(true),
+    refreshFieldConflict: vi.fn().mockResolvedValue(false),
+    confirmFieldConflict: vi.fn().mockResolvedValue(true),
+    discardFieldConflict: vi.fn().mockResolvedValue(true),
+    getFieldConflict: vi.fn().mockReturnValue(null),
+    hasConflictsNow: vi.fn().mockReturnValue(false),
+    isFieldPendingOrConflicted: vi.fn().mockReturnValue(false),
+    wasFieldRejected: vi.fn().mockReturnValue(false),
     submitEnvelopeEdit: vi.fn().mockResolvedValue(undefined),
     clearWarning: vi.fn(),
     ...overrides,
@@ -2380,5 +2389,154 @@ describe('InteractiveHorizontalCurationGrid', () => {
       />,
     )
     expect(screen.getByRole('combobox', { name: 'Value to override' })).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('preserves conflicted edits on Cancel and keeps the dialog open on a repeated Keep conflict', async () => {
+    const user = userEvent.setup()
+    const conflict = {
+      candidateId: 'candidate-1',
+      fieldKey: 'authors',
+      fieldPath: 'citation.authors',
+      persistenceKind: 'envelope' as const,
+      localValue: ['Ada Lovelace', 'Grace Hopper'],
+      serverValue: ['Ada Lovelace', 'Margaret Hamilton'],
+      needsRefresh: false,
+    }
+    const confirmFieldConflict = vi.fn().mockResolvedValueOnce(false)
+    const discardFieldConflict = vi.fn().mockResolvedValue(true)
+    const autosave = createAutosave({
+      hasConflicts: true,
+      hasPendingEdits: true,
+      fieldConflicts: [conflict],
+      getFieldConflict: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors' ? conflict : null,
+      ),
+      confirmFieldConflict,
+      discardFieldConflict,
+      flush: vi.fn().mockResolvedValue(false),
+      isFieldPendingOrConflicted: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors',
+      ),
+    })
+
+    renderGrid({ autosave })
+
+    // Open conflicted field: shows server value alert, Keep my value, Discard my edit, and Cancel.
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    expect(screen.getByTestId('field-editor-conflict-alert')).toHaveTextContent('Margaret Hamilton')
+
+    // Cancel closes without confirming, discarding, or flushing.
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(confirmFieldConflict).not.toHaveBeenCalled()
+    expect(discardFieldConflict).not.toHaveBeenCalled()
+    expect(autosave.flush).not.toHaveBeenCalled()
+
+    // Reopen: conflict is STILL present; Keep returning false (repeated conflict) keeps dialog open.
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    expect(screen.getByTestId('field-editor-conflict-alert')).toHaveTextContent('Margaret Hamilton')
+    await user.click(screen.getByRole('button', { name: 'Keep my value' }))
+    expect(confirmFieldConflict).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('closes the conflicted field editor after Discard my edit or a confirmed Keep my value', async () => {
+    const user = userEvent.setup()
+    const conflict = {
+      candidateId: 'candidate-1',
+      fieldKey: 'authors',
+      fieldPath: 'citation.authors',
+      persistenceKind: 'envelope' as const,
+      localValue: ['Ada Lovelace', 'Grace Hopper'],
+      serverValue: ['Ada Lovelace', 'Margaret Hamilton'],
+      needsRefresh: false,
+    }
+    const confirmFieldConflict = vi.fn().mockResolvedValue(true)
+    const discardFieldConflict = vi.fn().mockResolvedValue(true)
+    const autosave = createAutosave({
+      hasConflicts: true,
+      hasPendingEdits: true,
+      fieldConflicts: [conflict],
+      getFieldConflict: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors' ? conflict : null,
+      ),
+      confirmFieldConflict,
+      discardFieldConflict,
+      flush: vi.fn().mockResolvedValue(false),
+      isFieldPendingOrConflicted: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors',
+      ),
+    })
+
+    renderGrid({ autosave })
+
+    // Discard my edit calls discardFieldConflict and closes dialog.
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    await user.click(screen.getByRole('button', { name: 'Discard my edit' }))
+    expect(discardFieldConflict).toHaveBeenCalledWith('candidate-1', 'authors')
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    // Keep my value calls confirmFieldConflict and closes dialog on success.
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    await user.click(screen.getByRole('button', { name: 'Keep my value' }))
+    expect(confirmFieldConflict).toHaveBeenCalledWith('candidate-1', 'authors', {
+      field_key: 'authors',
+      value: ['Ada Lovelace', 'Grace Hopper'],
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
+  it('routes Retry refresh to refreshFieldConflict while showing rejection warnings alongside conflict alerts', async () => {
+    const user = userEvent.setup()
+    const refreshFieldConflict = vi.fn().mockResolvedValue(false)
+    const confirmFieldConflict = vi.fn().mockResolvedValue(false)
+    const needsRefreshConflict = {
+      candidateId: 'candidate-1',
+      fieldKey: 'authors',
+      fieldPath: 'citation.authors',
+      persistenceKind: 'envelope' as const,
+      localValue: ['Ada Lovelace'],
+      serverValue: null,
+      needsRefresh: true,
+    }
+    const conflictAutosave = createAutosave({
+      hasConflicts: true,
+      hasPendingEdits: true,
+      fieldConflicts: [needsRefreshConflict],
+      warning: 'This change was not saved: value is not allowed',
+      getFieldConflict: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors' ? needsRefreshConflict : null,
+      ),
+      refreshFieldConflict,
+      confirmFieldConflict,
+      flush: vi.fn().mockResolvedValue(false),
+      isFieldPendingOrConflicted: vi.fn().mockReturnValue(false),
+    })
+
+    renderGrid({ autosave: conflictAutosave })
+
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    expect(screen.getByTestId('field-editor-conflict-alert')).toHaveTextContent(/Retry refresh/i)
+    expect(screen.getByText('This change was not saved: value is not allowed')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Retry refresh' }))
+    expect(refreshFieldConflict).toHaveBeenCalledTimes(1)
+    expect(confirmFieldConflict).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('keeps the field editor open on a rejected 422 edit even when isFieldPendingOrConflicted is false', async () => {
+    const user = userEvent.setup()
+    const rejectedAutosave = createAutosave({
+      warning: 'This change was not saved: value is not allowed',
+      flush: vi.fn().mockResolvedValue(false),
+      isFieldPendingOrConflicted: vi.fn().mockReturnValue(false),
+      wasFieldRejected: vi.fn((cid, fkey) => cid === 'candidate-1' && fkey === 'authors'),
+    })
+    renderGrid({ autosave: rejectedAutosave })
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    await user.click(screen.getByRole('button', { name: 'Save value' }))
+    expect(rejectedAutosave.flush).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByText('This change was not saved: value is not allowed')).toBeInTheDocument()
   })
 })

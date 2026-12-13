@@ -1272,43 +1272,101 @@ export default function InteractiveHorizontalCurationGrid({
       />
       <HorizontalGridFieldEditorDialog
         autosaveWarning={autosave.warning}
+        fieldConflict={
+          selectedEditor
+            ? autosave.getFieldConflict(selectedEditor.candidate.candidate_id, selectedEditor.field.field_key)
+            : null
+        }
         editorPack={selectedEditor?.editorPack ?? null}
         field={selectedEditor?.field ?? null}
         recordLabel={selectedEditor?.recordLabel ?? null}
         unresolvedAssessments={selectedEditor?.unresolvedAssessments ?? []}
         isSaving={autosave.isSaving}
+        onRefreshConflict={async (value, confirmUnresolved, revertToSeed) => {
+          if (!selectedEditor || selectedEditor.field.read_only) {
+            throw new Error('Horizontal grid editor change requires an editable field')
+          }
+          const { candidate, field } = selectedEditor
+          const refreshed = await autosave.refreshFieldConflict(candidate.candidate_id, field.field_key, {
+            field_key: field.field_key,
+            ...(revertToSeed ? { revert_to_seed: true } : { value }),
+            ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
+          })
+          if (refreshed) {
+            setEditingTarget(null)
+          }
+          return refreshed
+        }}
+        onConfirmConflict={async (value, confirmUnresolved, revertToSeed) => {
+          if (!selectedEditor || selectedEditor.field.read_only) {
+            throw new Error('Horizontal grid editor change requires an editable field')
+          }
+          const { candidate, field } = selectedEditor
+          const saved = await autosave.confirmFieldConflict(candidate.candidate_id, field.field_key, {
+            field_key: field.field_key,
+            ...(revertToSeed ? { revert_to_seed: true } : { value }),
+            ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
+          })
+          if (saved) {
+            setEditingTarget(null)
+          }
+          return saved
+        }}
+        onDiscardConflict={async () => {
+          if (!selectedEditor) {
+            return true
+          }
+          const { candidate, field } = selectedEditor
+          const discarded = await autosave.discardFieldConflict(candidate.candidate_id, field.field_key)
+          if (discarded) {
+            setEditingTarget(null)
+          }
+          return discarded
+        }}
         onSave={async (value, confirmUnresolved) => {
           if (!selectedEditor || selectedEditor.field.read_only) {
             throw new Error('Horizontal grid editor change requires an editable field')
           }
-          const { field } = selectedEditor
+          const { candidate, field } = selectedEditor
           autosave.queueFieldChange({
             field_key: field.field_key,
             value,
             ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
           })
-          const saved = await autosave.flush()
-          if (saved) {
+          const flushSucceeded = await autosave.flush()
+          const fieldSaved =
+            flushSucceeded
+            || (
+              !autosave.isFieldPendingOrConflicted(candidate.candidate_id, field.field_key)
+              && !autosave.wasFieldRejected(candidate.candidate_id, field.field_key)
+            )
+          if (fieldSaved) {
             setEditingTarget(null)
           }
-          return saved
+          return fieldSaved
         }}
         onClose={() => setEditingTarget(null)}
         onRevert={async (confirmUnresolved) => {
           if (!selectedEditor || selectedEditor.field.read_only) {
             throw new Error('Horizontal grid editor revert requires an editable field')
           }
-          const { field } = selectedEditor
+          const { candidate, field } = selectedEditor
           autosave.queueFieldChange({
             field_key: field.field_key,
             revert_to_seed: true,
             ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
           })
-          const saved = await autosave.flush()
-          if (saved) {
+          const flushSucceeded = await autosave.flush()
+          const fieldSaved =
+            flushSucceeded
+            || (
+              !autosave.isFieldPendingOrConflicted(candidate.candidate_id, field.field_key)
+              && !autosave.wasFieldRejected(candidate.candidate_id, field.field_key)
+            )
+          if (fieldSaved) {
             setEditingTarget(null)
           }
-          return saved
+          return fieldSaved
         }}
         open={editingTarget !== null}
       />
