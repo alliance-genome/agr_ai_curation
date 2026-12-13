@@ -1,4 +1,5 @@
 import { type ReactNode, useCallback, useMemo, useState } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -190,12 +191,18 @@ function createWrapper(initialWorkspace: CurationWorkspace) {
       ],
     )
 
+    const [queryClient] = useState(
+      () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    )
+
     return (
-      <CurationWorkspaceProvider value={contextValue}>
-        <CurationWorkspaceRuntimeProvider routeCandidateId={initialWorkspace.active_candidate_id}>
-          {children}
-        </CurationWorkspaceRuntimeProvider>
-      </CurationWorkspaceProvider>
+      <QueryClientProvider client={queryClient}>
+        <CurationWorkspaceProvider value={contextValue}>
+          <CurationWorkspaceRuntimeProvider routeCandidateId={initialWorkspace.active_candidate_id}>
+            {children}
+          </CurationWorkspaceRuntimeProvider>
+        </CurationWorkspaceProvider>
+      </QueryClientProvider>
     )
   }
 }

@@ -1,5 +1,5 @@
-import { type ReactNode, useCallback, useMemo, useState } from 'react'
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { type ReactNode, useCallback, useContext, useMemo, useState } from 'react'
+import { QueryClient, QueryClientContext, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -291,8 +291,12 @@ function createDeferred<T>() {
 
 const AUTOSAVE_SETTLE_MS = 50
 
-function createWrapper(initialWorkspace: CurationWorkspace) {
+function createWrapper(initialWorkspace: CurationWorkspace, sharedQueryClient?: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
+    const existingQueryClient = useContext(QueryClientContext)
+    const [fallbackQueryClient] = useState(
+      () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    )
     const [workspace, setWorkspaceState] = useState(initialWorkspace)
     const [activeCandidateId, setActiveCandidateId] = useState<string | null>(
       initialWorkspace.active_candidate_id ?? initialWorkspace.session.current_candidate_id ?? null,
@@ -340,11 +344,18 @@ function createWrapper(initialWorkspace: CurationWorkspace) {
       ],
     )
 
-    return (
+    const content = (
       <CurationWorkspaceProvider value={contextValue}>
         {children}
       </CurationWorkspaceProvider>
     )
+    if (sharedQueryClient) {
+      return <QueryClientProvider client={sharedQueryClient}>{content}</QueryClientProvider>
+    }
+    if (existingQueryClient) {
+      return content
+    }
+    return <QueryClientProvider client={fallbackQueryClient}>{content}</QueryClientProvider>
   }
 }
 
@@ -2773,12 +2784,13 @@ describe('useAutosave', () => {
     serviceMocks.autosaveCurationCandidateDraft.mockRejectedValueOnce({ status: 409 })
     serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(v2)
 
+    const sharedQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const { result, unmount } = renderHook(
       () => ({
         autosave: useAutosave({ debounceMs: 60_000 }),
         context: useCurationWorkspaceContext(),
       }),
-      { wrapper: createWrapper(v1) },
+      { wrapper: createWrapper(v1, sharedQueryClient) },
     )
 
     // No conflict yet -> beforeunload is NOT prevented.
@@ -2798,7 +2810,7 @@ describe('useAutosave', () => {
     window.dispatchEvent(dirtyUnload)
     expect(dirtyUnload.defaultPrevented).toBe(true)
 
-    // Capture the cached workspace object before unmount and remount with it.
+    // Capture the cached workspace object before unmount and remount with the shared QueryClient.
     const cachedWorkspace = result.current.context.workspace
     unmount()
 
@@ -2807,7 +2819,7 @@ describe('useAutosave', () => {
         autosave: useAutosave({ debounceMs: 60_000 }),
         context: useCurationWorkspaceContext(),
       }),
-      { wrapper: createWrapper(cachedWorkspace) },
+      { wrapper: createWrapper(cachedWorkspace, sharedQueryClient) },
     )
     expect(remounted.result.current.autosave.hasConflicts).toBe(true)
     expect(remounted.result.current.autosave.hasPendingEdits).toBe(true)
@@ -3250,7 +3262,14 @@ describe('useAutosave', () => {
           }),
           [activeCandidateId, setActiveCandidate, setWorkspace, workspace],
         )
-        return <CurationWorkspaceProvider value={value}>{children}</CurationWorkspaceProvider>
+        const [queryClient] = useState(
+          () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+        )
+        return (
+          <QueryClientProvider client={queryClient}>
+            <CurationWorkspaceProvider value={value}>{children}</CurationWorkspaceProvider>
+          </QueryClientProvider>
+        )
       }
     }
 
@@ -4971,14 +4990,15 @@ describe('useAutosave', () => {
       })
     serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(v2)
 
-    // Without QueryClientProvider (workspace-keyed persistence), remount on cached v1 after v2 refresh
-    // keeps A's conflict at v2 while B is still shown at v1 ('Initial note').
+    // Remount on cached v1 after v2 refresh via shared QueryClient hub keeps A's conflict
+    // at v2 while B is still shown at v1 ('Initial note').
+    const sharedQueryClientB = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const first = renderHook(
       () => ({
         autosave: useAutosave({ debounceMs: 60_000 }),
         context: useCurationWorkspaceContext(),
       }),
-      { wrapper: createWrapper(v1) },
+      { wrapper: createWrapper(v1, sharedQueryClientB) },
     )
     act(() => {
       first.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'LOCAL_A' })
@@ -4989,7 +5009,7 @@ describe('useAutosave', () => {
     })
     // Simulate stale B queued at v1 (e.g., cached workspace still at v1) failing offline, then Keep A at v2 -> v3.
     const staleHook = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
-      wrapper: createWrapper(cachedRef),
+      wrapper: createWrapper(cachedRef, sharedQueryClientB),
     })
     first.unmount()
 
@@ -12652,8 +12672,9 @@ describe('useAutosave', () => {
           serviceMocks.autosaveCurationCandidateDraft.mockImplementation(async (req) => {
             if (req.candidate_id === 'candidate-1') throw { status: 409 }
             return delayedSaveB.promise as Promise<{
+              candidate: CurationWorkspace['candidates'][number]
               draft: CurationWorkspace['candidates'][number]['draft']
-              validation_snapshot: null
+              action_log_entry: null
             }>
           })
         } else {
@@ -12720,7 +12741,11 @@ describe('useAutosave', () => {
             const savedCandB = structuredClone(wsInitial.candidates[1])
             savedCandB.draft.version = 2
             savedCandB.draft.fields.find((f) => f.field_key === 'gene_symbol')!.value = 'SAVED_B'
-            delayedSaveB.resolve({ draft: savedCandB.draft, validation_snapshot: null })
+            delayedSaveB.resolve({
+              candidate: savedCandB,
+              draft: savedCandB.draft,
+              action_log_entry: null,
+            })
           } else {
             delayedSaveB.resolve(
               buildEnvelopePatchResponse({
@@ -12759,12 +12784,17 @@ describe('useAutosave', () => {
         })
         expect(mC.result.current.autosave.warning).toBe(expectedRefreshWarning)
         expect(mC.result.current.autosave.warning).not.toBe(CONFLICT_DECISION_REQUIRED_WARNING)
+        const savedCandidateB = qc
+          .getQueryData<CurationWorkspace>(wsKey)
+          ?.candidates.find((c) => c.candidate_id === 'candidate-2')
         expect(
-          qc
-            .getQueryData<CurationWorkspace>(wsKey)
-            ?.candidates.find((c) => c.candidate_id === 'candidate-2')
-            ?.draft.fields.find((f) => f.field_key === 'gene_symbol')?.value,
+          savedCandidateB?.draft.fields.find((f) => f.field_key === 'gene_symbol')?.value,
         ).toBe('SAVED_B')
+        if (mode === 'draft') {
+          expect(savedCandidateB?.draft.version).toBe(2)
+        } else {
+          expect(savedCandidateB?.projection_ref?.envelope_revision).toBe(8)
+        }
         mC.unmount()
       }
     })

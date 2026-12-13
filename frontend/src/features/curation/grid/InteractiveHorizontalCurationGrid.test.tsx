@@ -2391,7 +2391,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(screen.getByRole('combobox', { name: 'Value to override' })).toHaveAttribute('aria-disabled', 'true')
   })
 
-  it('preserves conflicted edits on Cancel, supports Keep my value / Discard my edit, and lets unrelated fields save cleanly', async () => {
+  it('preserves conflicted edits on Cancel and keeps the dialog open on a repeated Keep conflict', async () => {
     const user = userEvent.setup()
     const conflict = {
       candidateId: 'candidate-1',
@@ -2402,7 +2402,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
       serverValue: ['Ada Lovelace', 'Margaret Hamilton'],
       needsRefresh: false,
     }
-    const confirmFieldConflict = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const confirmFieldConflict = vi.fn().mockResolvedValueOnce(false)
     const discardFieldConflict = vi.fn().mockResolvedValue(true)
     const autosave = createAutosave({
       hasConflicts: true,
@@ -2432,22 +2432,57 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(discardFieldConflict).not.toHaveBeenCalled()
     expect(autosave.flush).not.toHaveBeenCalled()
 
-    // Reopen: conflict is STILL present; first Keep my value returns false (repeated conflict -> stays open).
+    // Reopen: conflict is STILL present; Keep returning false (repeated conflict) keeps dialog open.
     await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
     expect(screen.getByTestId('field-editor-conflict-alert')).toHaveTextContent('Margaret Hamilton')
     await user.click(screen.getByRole('button', { name: 'Keep my value' }))
     expect(confirmFieldConflict).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('closes the conflicted field editor after Discard my edit or a confirmed Keep my value', async () => {
+    const user = userEvent.setup()
+    const conflict = {
+      candidateId: 'candidate-1',
+      fieldKey: 'authors',
+      fieldPath: 'citation.authors',
+      persistenceKind: 'envelope' as const,
+      localValue: ['Ada Lovelace', 'Grace Hopper'],
+      serverValue: ['Ada Lovelace', 'Margaret Hamilton'],
+      needsRefresh: false,
+    }
+    const confirmFieldConflict = vi.fn().mockResolvedValue(true)
+    const discardFieldConflict = vi.fn().mockResolvedValue(true)
+    const autosave = createAutosave({
+      hasConflicts: true,
+      hasPendingEdits: true,
+      fieldConflicts: [conflict],
+      getFieldConflict: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors' ? conflict : null,
+      ),
+      confirmFieldConflict,
+      discardFieldConflict,
+      flush: vi.fn().mockResolvedValue(false),
+      isFieldPendingOrConflicted: vi.fn((cid, fkey) =>
+        cid === 'candidate-1' && fkey === 'authors',
+      ),
+    })
+
+    renderGrid({ autosave })
 
     // Discard my edit calls discardFieldConflict and closes dialog.
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
     await user.click(screen.getByRole('button', { name: 'Discard my edit' }))
     expect(discardFieldConflict).toHaveBeenCalledWith('candidate-1', 'authors')
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
 
-    // Reopen and confirm succeeds on second attempt.
+    // Keep my value calls confirmFieldConflict and closes dialog on success.
     await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
     await user.click(screen.getByRole('button', { name: 'Keep my value' }))
-    expect(confirmFieldConflict).toHaveBeenCalledTimes(2)
+    expect(confirmFieldConflict).toHaveBeenCalledWith('candidate-1', 'authors', {
+      field_key: 'authors',
+      value: ['Ada Lovelace', 'Grace Hopper'],
+    })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
