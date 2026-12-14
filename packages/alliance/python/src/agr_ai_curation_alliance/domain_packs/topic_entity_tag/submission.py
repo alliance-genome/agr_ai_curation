@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 _OutageReason = Literal[
     "timeout", "transport_error", "upstream_http_error", "invalid_json", "invalid_body",
-    "missing_tag_id", "unexpected_success_status",
+    "missing_tag_id", "invalid_tag_id", "unexpected_success_status",
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
@@ -624,14 +624,22 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             tag_id = body.get("topic_entity_tag_id")
             if tag_id is None:
                 tag_id = tag_data.get("topic_entity_tag_id")
-            if tag_id is None or isinstance(tag_id, bool) or not str(tag_id).strip():
+            # Objects, arrays and floats stringify to nonblank text without proving a receipt.
+            if not (
+                (isinstance(tag_id, int) and not isinstance(tag_id, bool))
+                or (isinstance(tag_id, str) and tag_id.strip())
+            ):
                 return _pending_uncertain_result(
                     payload=payload,
                     transport_key=self.transport_key,
                     idempotency_key=idempotency_key,
                     canonical=canonical,
-                    message="ABC response did not include topic_entity_tag_id.",
-                    reason="missing_tag_id",
+                    message=(
+                        "ABC response did not include topic_entity_tag_id."
+                        if tag_id is None
+                        else "ABC returned an invalid topic_entity_tag_id."
+                    ),
+                    reason="missing_tag_id" if tag_id is None else "invalid_tag_id",
                     http_status=status_code,
                 )
 
