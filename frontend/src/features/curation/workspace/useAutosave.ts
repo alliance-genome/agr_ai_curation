@@ -6578,7 +6578,11 @@ export function useAutosave(
         }
       }
 
-      return allSucceeded && !hasAnyConflicts()
+      return (
+        !isResetMount(queryClient, mountIdRef.current)
+        && allSucceeded
+        && !hasAnyConflicts()
+      )
     },
     [clearTimer, flushPendingChanges, hasAnyConflicts, hasAnyRejectedFields, queryClient],
   )

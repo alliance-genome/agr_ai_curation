@@ -13370,6 +13370,7 @@ describe('useAutosave', () => {
       const directPatchDeferred = createDeferred<ReturnType<typeof buildEnvelopePatchResponse>>()
       serviceMocks.patchCurationEnvelopeField.mockImplementationOnce(() => directPatchDeferred.promise)
       let directSubmit: Promise<void>
+      let concurrentFlush: Promise<boolean>
       act(() => {
         directSubmit = userB.result.current.autosave.submitEnvelopeEdit('candidate-1', {
           fieldPath: 'gene.symbol',
@@ -13380,6 +13381,9 @@ describe('useAutosave', () => {
       })
       await waitFor(() => {
         expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledTimes(3)
+      })
+      act(() => {
+        concurrentFlush = userB.result.current.autosave.flush()
       })
       userB.unmount()
       notifyQueryClientReset(qc)
@@ -13397,6 +13401,8 @@ describe('useAutosave', () => {
           }),
         )
         await directSubmit!
+        // A caller awaiting flush() before identity reset must receive false so it never triggers post-reset follow-ups.
+        expect(await concurrentFlush!).toBe(false)
       })
       expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(fetchesBeforeResolve)
       expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
