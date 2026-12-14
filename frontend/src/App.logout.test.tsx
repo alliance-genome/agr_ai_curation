@@ -3,9 +3,10 @@ import { ThemeProvider, createTheme } from '@mui/material/styles';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ProtectedRoutes } from './App';
+import { ProtectedRoutes, queryClient } from './App';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { getChatLocalStorageKeys } from './lib/chatCacheKeys';
+import { registerQueryClientResetHandler } from './lib/queryClientReset';
 
 const legacyChatStorageKeys = {
   messages: 'chat-messages',
@@ -142,27 +143,35 @@ describe('ProtectedRoutes logout integration', () => {
       throw new Error(`Unexpected fetch call: ${url}`);
     });
 
-    render(
-      <ThemeProvider theme={theme}>
-        <MemoryRouter initialEntries={['/agent-studio?tab=queued']}>
-          <AuthProvider>
-            <LogoutHarness />
-            <ProtectedRoutes>
-              <div>Protected content</div>
-            </ProtectedRoutes>
-          </AuthProvider>
-        </MemoryRouter>
-      </ThemeProvider>
-    );
+    const resetSpy = vi.fn();
+    const unregisterReset = registerQueryClientResetHandler(resetSpy);
+    try {
+      render(
+        <ThemeProvider theme={theme}>
+          <MemoryRouter initialEntries={['/agent-studio?tab=queued']}>
+            <AuthProvider>
+              <LogoutHarness />
+              <ProtectedRoutes>
+                <div>Protected content</div>
+              </ProtectedRoutes>
+            </AuthProvider>
+          </MemoryRouter>
+        </ThemeProvider>
+      );
 
-    expect(await screen.findByText('Protected content')).toBeInTheDocument();
+      expect(await screen.findByText('Protected content')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
 
-    await waitFor(() => {
-      expect(screen.getByTestId('auth-status')).toHaveTextContent('anonymous');
-      expect(screen.queryByText('Protected content')).not.toBeInTheDocument();
-    });
+      await waitFor(() => {
+        expect(screen.getByTestId('auth-status')).toHaveTextContent('anonymous');
+        expect(screen.queryByText('Protected content')).not.toBeInTheDocument();
+      });
+
+      expect(resetSpy).toHaveBeenCalledWith(queryClient);
+    } finally {
+      unregisterReset();
+    }
 
     expect(sessionStorage.getItem('justLoggedOut')).toBeNull();
     expect(sessionStorage.getItem('intendedPath')).toBeNull();

@@ -17,6 +17,7 @@ import {
 } from '@/features/curation/services/curationWorkspaceService'
 import { readWorkspace, recordConfirmedWorkspaceUpdate } from './workspaceReads'
 import { getEnvInt } from '@/utils/env'
+import { registerQueryClientResetHandler } from '@/lib/queryClientReset'
 import { useCurationWorkspaceContext } from './CurationWorkspaceContext'
 import {
   applyDraftFieldChangesToWorkspace,
@@ -347,6 +348,7 @@ interface OptimisticFieldSnapshot {
 interface SessionAutosaveHub {
   activeOwnerId: number
   activeListener: SessionConflictListener | null
+  workspaceCacheRemoved: boolean
   persisted: PersistedSessionConflicts | null
   resolvedFieldSeqs: Map<string, number>
   rejectedPendingFieldSeqs: Map<string, number>
@@ -362,26 +364,136 @@ interface SessionAutosaveHub {
   inFlightOperations: Set<HubInFlightOperation>
 }
 
+interface ClientAutosaveHubRegistry {
+  bySession: Map<string, SessionAutosaveHub>
+  unsubscribeQueryCache: (() => void) | null
+}
+
 // Preserves unresolved conflict ownership and session-level operation handoff
 // across SPA unmounts/remounts, scoped by (queryClient, sessionId) so a
 // remounted hook supersedes an unmounted hook's in-flight retries and receives
 // late 409 conflicts or authoritative refreshes live without resurrecting discards.
-const sessionHubsByQueryClient = new WeakMap<QueryClient, Map<string, SessionAutosaveHub>>()
+const sessionHubRegistriesByQueryClient = new WeakMap<QueryClient, ClientAutosaveHubRegistry>()
+const minValidMountIdByQueryClient = new WeakMap<QueryClient, number>()
+
+function isResetMount(queryClient: QueryClient, mountId: number): boolean {
+  return mountId < (minValidMountIdByQueryClient.get(queryClient) ?? 0)
+}
+
+function isSessionHubSettled(hub: SessionAutosaveHub): boolean {
+  return (
+    hub.activeListener === null
+    && hub.inFlightOperations.size === 0
+    && hub.pendingDiscardSeqs.size === 0
+    && hub.persisted === null
+    && hub.pendingResolutions.length === 0
+    && hub.pendingEnvelopeRejections.length === 0
+    && hub.pendingAuthoritativeWorkspace === null
+    && hub.pendingCommittedFields.length === 0
+  )
+}
+
+function deleteSessionHub(queryClient: QueryClient, sessionId: string): void {
+  const registry = sessionHubRegistriesByQueryClient.get(queryClient)
+  if (!registry) {
+    return
+  }
+  registry.bySession.delete(sessionId)
+  if (registry.bySession.size === 0) {
+    registry.unsubscribeQueryCache?.()
+    registry.unsubscribeQueryCache = null
+    sessionHubRegistriesByQueryClient.delete(queryClient)
+  }
+}
+
+function evictSessionHubIfSettled(queryClient: QueryClient, sessionId: string): void {
+  const hub = getSessionHub(queryClient, sessionId)
+  if (!hub) {
+    return
+  }
+  if (
+    hub.workspaceCacheRemoved
+    && hub.activeListener === null
+    && hub.inFlightOperations.size === 0
+    && hub.pendingDiscardSeqs.size === 0
+    && hub.persisted === null
+  ) {
+    hub.pendingResolutions.length = 0
+    hub.pendingEnvelopeRejections.length = 0
+    hub.pendingAuthoritativeWorkspace = null
+    hub.pendingAuthoritativeCandidateIds = null
+    hub.pendingCommittedFields.length = 0
+  }
+  if (!isSessionHubSettled(hub)) {
+    return
+  }
+  deleteSessionHub(queryClient, sessionId)
+}
+
+/**
+ * Clears all retained autosave session hubs for a QueryClient (for example on
+ * user logout or identity switch) and invalidates any still-in-flight mounts
+ * created before the reset so late responses cannot repopulate state.
+ */
+export function clearAutosaveSessionHubs(queryClient: QueryClient): void {
+  minValidMountIdByQueryClient.set(queryClient, nextMountIdValue)
+  const registry = sessionHubRegistriesByQueryClient.get(queryClient)
+  if (!registry) {
+    return
+  }
+  registry.unsubscribeQueryCache?.()
+  registry.unsubscribeQueryCache = null
+  registry.bySession.clear()
+  sessionHubRegistriesByQueryClient.delete(queryClient)
+}
+
+registerQueryClientResetHandler(clearAutosaveSessionHubs)
+
+export function getRetainedAutosaveSessionIds(queryClient: QueryClient): string[] {
+  const registry = sessionHubRegistriesByQueryClient.get(queryClient)
+  return registry ? Array.from(registry.bySession.keys()) : []
+}
 
 function getOrCreateSessionHub(
   queryClient: QueryClient,
   sessionId: string,
 ): SessionAutosaveHub {
-  let bySession = sessionHubsByQueryClient.get(queryClient)
-  if (!bySession) {
-    bySession = new Map<string, SessionAutosaveHub>()
-    sessionHubsByQueryClient.set(queryClient, bySession)
+  let registry = sessionHubRegistriesByQueryClient.get(queryClient)
+  if (!registry) {
+    const bySession = new Map<string, SessionAutosaveHub>()
+    const unsubscribeQueryCache = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'removed' && event.type !== 'added' && event.type !== 'updated') {
+        return
+      }
+      const queryKey = event.query.queryKey
+      if (
+        !Array.isArray(queryKey)
+        || queryKey[0] !== 'curation-workspace'
+        || typeof queryKey[1] !== 'string'
+      ) {
+        return
+      }
+      const targetSessionId = queryKey[1]
+      const hub = getSessionHub(queryClient, targetSessionId)
+      if (!hub) {
+        return
+      }
+      if (event.type === 'added' || event.type === 'updated') {
+        hub.workspaceCacheRemoved = false
+        return
+      }
+      hub.workspaceCacheRemoved = true
+      evictSessionHubIfSettled(queryClient, targetSessionId)
+    })
+    registry = { bySession, unsubscribeQueryCache }
+    sessionHubRegistriesByQueryClient.set(queryClient, registry)
   }
-  let hub = bySession.get(sessionId)
+  let hub = registry.bySession.get(sessionId)
   if (!hub) {
     hub = {
       activeOwnerId: 0,
       activeListener: null,
+      workspaceCacheRemoved: false,
       persisted: null,
       resolvedFieldSeqs: new Map<string, number>(),
       rejectedPendingFieldSeqs: new Map<string, number>(),
@@ -396,7 +508,7 @@ function getOrCreateSessionHub(
       optimisticFields: new Map<string, OptimisticFieldSnapshot>(),
       inFlightOperations: new Set<HubInFlightOperation>(),
     }
-    bySession.set(sessionId, hub)
+    registry.bySession.set(sessionId, hub)
   }
   return hub
 }
@@ -662,7 +774,7 @@ function getSessionHub(
   queryClient: QueryClient,
   sessionId: string,
 ): SessionAutosaveHub | null {
-  return sessionHubsByQueryClient.get(queryClient)?.get(sessionId) ?? null
+  return sessionHubRegistriesByQueryClient.get(queryClient)?.bySession.get(sessionId) ?? null
 }
 
 function isSupersededSessionOwner(
@@ -765,6 +877,7 @@ function removePendingDiscardSeq(
   seqs.delete(editSeq)
   if (seqs.size === 0) {
     hub.pendingDiscardSeqs.delete(key)
+    evictSessionHubIfSettled(queryClient, sessionId)
   }
 }
 
@@ -954,11 +1067,14 @@ function bufferEnvelopeRejectionInHub(
 }
 
 function isFieldOptimisticOverlay(
-  optimisticFields: Map<string, OptimisticFieldSnapshot>,
+  optimisticFields: Map<string, OptimisticFieldSnapshot> | undefined,
   candidate: CurationCandidate,
   fieldKey: string,
   field: ReturnType<typeof findCandidateField>,
 ): boolean {
+  if (!optimisticFields) {
+    return false
+  }
   const key = resolvedFieldKey(candidate.candidate_id, fieldKey)
   const recorded = optimisticFields.get(key)
   if (!recorded || !field) {
@@ -1298,7 +1414,39 @@ function deliverOrBufferAuthoritativeWorkspace(
   senderMountId: number,
   options?: AuthoritativeWorkspaceDeliveryOptions,
 ): void {
+  if (isResetMount(queryClient, senderMountId)) {
+    return
+  }
   const hub = getOrCreateSessionHub(queryClient, authoritativeWorkspace.session.session_id)
+  if (
+    options?.fromCompletedSave
+    && options.committedFields
+    && options.committedFields.length > 0
+    && isSupersededSessionOwner(queryClient, authoritativeWorkspace.session.session_id, senderMountId)
+    && options.committedFields.every((cf) => {
+      const existing = hub.committedFieldTransitions.get(resolvedFieldKey(cf.candidateId, cf.fieldKey))
+      if (!existing) {
+        return false
+      }
+      if (cf.envelopeId === null && existing.envelopeId === null) {
+        return (
+          existing.nextVersion !== null
+          && cf.nextVersion !== null
+          && existing.nextVersion > cf.nextVersion
+        )
+      }
+      if (cf.envelopeId !== null && existing.envelopeId === cf.envelopeId) {
+        return (
+          existing.nextRevision !== null
+          && cf.nextRevision !== null
+          && existing.nextRevision > cf.nextRevision
+        )
+      }
+      return false
+    })
+  ) {
+    return
+  }
   if (options?.committedFields && options.committedFields.length > 0) {
     recordCommittedFieldTransitions(
       queryClient,
@@ -1371,7 +1519,19 @@ function writePersistedConflicts(
   snapshot: PersistedSessionConflicts | null,
   mountId?: number,
 ): void {
-  if (mountId !== undefined && isSupersededSessionOwner(queryClient, sessionId, mountId)) {
+  if (
+    mountId !== undefined
+    && (isResetMount(queryClient, mountId) || isSupersededSessionOwner(queryClient, sessionId, mountId))
+  ) {
+    return
+  }
+  if (snapshot === null) {
+    const hub = getSessionHub(queryClient, sessionId)
+    if (!hub) {
+      return
+    }
+    hub.persisted = null
+    evictSessionHubIfSettled(queryClient, sessionId)
     return
   }
   const hub = getOrCreateSessionHub(queryClient, sessionId)
@@ -2233,8 +2393,6 @@ export function useAutosave(
   const mountIdRef = useRef<number>(allocateMountId())
 
   const initialPersisted = useMemo(() => {
-    const hub = getOrCreateSessionHub(queryClient, session.session_id)
-    hub.activeOwnerId = mountIdRef.current
     return readPersistedConflicts(queryClient, session.session_id)
     // Read only on initial mount; session switches are handled explicitly below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2444,15 +2602,24 @@ export function useAutosave(
 
   const persistConflictsForWorkspace = useCallback(
     (targetWorkspace: CurationWorkspace) => {
-      if (targetWorkspace.session.session_id !== activeSessionIdRef.current) {
+      if (
+        isResetMount(queryClient, mountIdRef.current)
+        || targetWorkspace.session.session_id !== activeSessionIdRef.current
+      ) {
         return
       }
       if (!mountedRef.current) {
         if (isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)) {
           return
         }
-        const hub = getOrCreateSessionHub(queryClient, activeSessionIdRef.current)
         const persistPending = hasAnyPending()
+        const hasLocalStateToPersist = hasAnyConflicts() || persistPending
+        const hub = hasLocalStateToPersist
+          ? getOrCreateSessionHub(queryClient, activeSessionIdRef.current)
+          : getSessionHub(queryClient, activeSessionIdRef.current)
+        if (!hub) {
+          return
+        }
         // While unmounted, hub.activeListener is null so a superseded predecessor
         // may also have merged conflicts or pending edits into hub.persisted.
         // Merge our state into hub.persisted instead of clobbering it wholesale.
@@ -2614,6 +2781,9 @@ export function useAutosave(
         | CurationWorkspace
         | ((currentWorkspace: CurationWorkspace) => CurationWorkspace),
     ) => {
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return
+      }
       let committedResolved: CurationWorkspace | null = null
       setWorkspace((currentWorkspace) => {
         const resolved =
@@ -2727,24 +2897,32 @@ export function useAutosave(
     const localOp = { promise: pending, fields }
     localInFlightOpsRef.current.add(localOp)
     const sessionId = activeSessionIdRef.current
+    const mountId = mountIdRef.current
+    if (isResetMount(queryClient, mountId)) {
+      return
+    }
     const hub = getOrCreateSessionHub(queryClient, sessionId)
-    const op: HubInFlightOperation = { mountId: mountIdRef.current, promise: pending, fields }
+    const op: HubInFlightOperation = { mountId, promise: pending, fields }
     const tracked = pending.then((succeeded) => {
       localInFlightOpsRef.current.delete(localOp)
+      if (isResetMount(queryClient, mountId)) {
+        return succeeded
+      }
       hub.inFlightOperations.delete(op)
-      if (hub.activeListener && hub.activeListener.mountId !== mountIdRef.current) {
+      if (hub.activeListener && hub.activeListener.mountId !== mountId) {
         hub.activeListener.onHubInFlightChanged()
       }
       if (saveSequenceRef.current === pending) {
         saveSequenceRef.current = null
         syncQueueAndConflictState()
       }
+      evictSessionHubIfSettled(queryClient, sessionId)
       return succeeded
     })
     localOp.promise = tracked
     op.promise = tracked
     hub.inFlightOperations.add(op)
-    if (hub.activeListener && hub.activeListener.mountId !== mountIdRef.current) {
+    if (hub.activeListener && hub.activeListener.mountId !== mountId) {
       hub.activeListener.onHubInFlightChanged()
     }
   }, [queryClient, syncQueueAndConflictState])
@@ -2829,7 +3007,10 @@ export function useAutosave(
       promotedToDecision: boolean
       recoveredCandidateIds: string[]
     } => {
-      if (authoritativeWorkspace.session.session_id !== activeSessionIdRef.current) {
+      if (
+        isResetMount(queryClient, mountIdRef.current)
+        || authoritativeWorkspace.session.session_id !== activeSessionIdRef.current
+      ) {
         return {
           conflictsMutated: false,
           pendingMutated: false,
@@ -2837,11 +3018,11 @@ export function useAutosave(
           recoveredCandidateIds: [],
         }
       }
-      const optimisticFields = getOrCreateSessionHub(
+      const optimisticFields = getSessionHub(
         queryClient,
         authoritativeWorkspace.session.session_id,
-      ).optimisticFields
-      if (options.fromAuthoritativeFetch) {
+      )?.optimisticFields
+      if (options.fromAuthoritativeFetch && optimisticFields) {
         for (const candidate of authoritativeWorkspace.candidates) {
           if (!options.candidateIds || options.candidateIds.has(candidate.candidate_id)) {
             for (const field of candidate.draft.fields) {
@@ -3696,6 +3877,7 @@ export function useAutosave(
   useEffect(() => {
     const incomingSessionId = workspace.session.session_id
     if (incomingSessionId !== activeSessionIdRef.current) {
+      const previousSessionId = activeSessionIdRef.current
       persistConflictsForWorkspace(latestWorkspaceRef.current)
       clearTimer()
       pendingDraftsRef.current = new Map()
@@ -3705,6 +3887,11 @@ export function useAutosave(
       rejectedFieldsRef.current = new Map()
       localResolvedFieldSeqsRef.current = new Map()
       activeSessionIdRef.current = incomingSessionId
+      const previousHub = getSessionHub(queryClient, previousSessionId)
+      if (previousHub?.activeListener?.mountId === mountIdRef.current) {
+        previousHub.activeListener = null
+      }
+      evictSessionHubIfSettled(queryClient, previousSessionId)
       latestWorkspaceRef.current = workspace
       lastSelfWrittenWorkspaceRef.current = null
       const incomingHub = getOrCreateSessionHub(queryClient, incomingSessionId)
@@ -4311,6 +4498,9 @@ export function useAutosave(
         return false
       }
 
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return false
+      }
       const supersededBeforeFetch = isSupersededSessionOwner(
         queryClient,
         conflictedDraft.sessionId,
@@ -4353,6 +4543,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(conflictedDraft.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedDraft.sessionId, mountIdRef.current)) {
           deliverOrBufferAuthoritativeWorkspace(
             queryClient,
@@ -4409,6 +4602,9 @@ export function useAutosave(
         }
         return !candidateHasConflict
       } catch {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedDraft.sessionId, mountIdRef.current)) {
           const hub = getSessionHub(queryClient, conflictedDraft.sessionId)
           if (hub?.activeListener) {
@@ -4557,6 +4753,9 @@ export function useAutosave(
         return false
       }
 
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return false
+      }
       const supersededBeforeFetch = isSupersededSessionOwner(
         queryClient,
         conflictedEnvelope.sessionId,
@@ -4601,6 +4800,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(conflictedEnvelope.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedEnvelope.sessionId, mountIdRef.current)) {
           deliverOrBufferAuthoritativeWorkspace(
             queryClient,
@@ -4658,6 +4860,9 @@ export function useAutosave(
         }
         return !candidateHasConflict
       } catch {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedEnvelope.sessionId, mountIdRef.current)) {
           const hub = getSessionHub(queryClient, conflictedEnvelope.sessionId)
           if (hub?.activeListener) {
@@ -4699,6 +4904,9 @@ export function useAutosave(
         }
       },
     ): Promise<void> => {
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return
+      }
       // Immediately preserve or hand off any trailing unsent sibling patches BEFORE the GET
       // so a failed refresh or remount never drops unrelated pending edits.
       if (remainingEnvelope.fieldPatches.size > 0) {
@@ -4873,6 +5081,9 @@ export function useAutosave(
         const sessionId = remainingEnvelope.sessionId
         const warningMessage =
           options?.warningMessage ?? warningRef.current ?? UNAVAILABLE_RECORD_WARNING
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         const hub = getOrCreateSessionHub(queryClient, sessionId)
         if (hub.activeListener && hub.activeListener.mountId !== mountIdRef.current) {
           hub.activeListener.onPredecessorEnvelopeFieldRejected(
@@ -4899,6 +5110,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(remainingEnvelope.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         if (isSupersededSessionOwner(queryClient, remainingEnvelope.sessionId, mountIdRef.current)) {
           notifyOrBufferRejectionAfterUnmount(authoritativeWorkspace)
           deliverOrBufferAuthoritativeWorkspace(
@@ -4947,6 +5161,9 @@ export function useAutosave(
           )
         }
       } catch {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         // The authoritative refresh failed after a 422/404 rejection: revert the rejected
         // field back to its known pre-edit snapshot so rejected data is never left displayed
         // as if it were saved.
@@ -4978,6 +5195,9 @@ export function useAutosave(
       candidateId: string,
       options?: FlushOptions & { conflictRetriesRemaining?: number },
     ): Promise<boolean> => {
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return false
+      }
       const pendingDraft = pendingDraftsRef.current.get(candidateId)
       if (!pendingDraft || pendingDraft.fieldChanges.size === 0) {
         return true
@@ -5096,6 +5316,9 @@ export function useAutosave(
         let lastTransportError: unknown = null
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return false
+          }
           if (attempt > 1) {
             if (isSupersededSessionOwner(queryClient, pendingDraft.sessionId, mountIdRef.current)) {
               throw lastTransportError ?? new Error('Draft autosave owner superseded before retry.')
@@ -5114,6 +5337,9 @@ export function useAutosave(
             break
           } catch (error) {
             lastTransportError = error
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (
               isVersionConflict(error)
               || attempt === maxAttempts
@@ -5130,6 +5356,9 @@ export function useAutosave(
 
         if (!response) {
           throw new Error('Draft autosave completed without a response.')
+        }
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
         }
 
         const saved = response
@@ -5332,6 +5561,9 @@ export function useAutosave(
 
         return true
       } catch (error) {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isVersionConflict(error)) {
           const allNonOverlapping = await isolateDraftConflict(
             candidateId,
@@ -5539,6 +5771,9 @@ export function useAutosave(
       candidateId: string,
       options?: FlushOptions & { conflictRetriesRemaining?: number },
     ): Promise<boolean> => {
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return false
+      }
       const pendingEnvelope = pendingEnvelopesRef.current.get(candidateId)
       if (!pendingEnvelope || pendingEnvelope.fieldPatches.size === 0) {
         return true
@@ -5613,6 +5848,9 @@ export function useAutosave(
 
       try {
         for (let index = 0; index < fieldPatches.length; index += 1) {
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return false
+          }
           if (
             index > 0
             && isSupersededSessionOwner(queryClient, pendingEnvelope.sessionId, mountIdRef.current)
@@ -5628,6 +5866,9 @@ export function useAutosave(
                     anyPatchSucceeded ? { ...patch, expectedRevision: latestRevision } : patch,
                   ]),
                 ),
+              }
+              if (isResetMount(queryClient, mountIdRef.current)) {
+                return false
               }
               const hub = getSessionHub(queryClient, pendingEnvelope.sessionId)
               if (hub?.activeListener && hub.activeListener.mountId !== mountIdRef.current) {
@@ -5679,6 +5920,9 @@ export function useAutosave(
           const response = await patchCurationEnvelopeField(request, {
             keepalive: options?.keepalive,
           })
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return false
+          }
           anyPatchSucceeded = true
           clearFieldRejected(candidateId, fieldPatch.fieldKey)
           if (fieldPatch.editSeq !== undefined) {
@@ -5869,6 +6113,9 @@ export function useAutosave(
 
         return true
       } catch (error) {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         const nextPendingEnvelope = pendingEnvelopesRef.current.get(candidateId)
         const baseEnvelopeToRequeue: PendingEnvelopeAutosave = {
           ...pendingEnvelope,
@@ -5948,6 +6195,9 @@ export function useAutosave(
               fieldKey: rejectedPatch.fieldKey,
               maxEditSeq: rejectedPatch.editSeq,
               snapshot: rejectedSnapshot,
+            }
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
             }
             if (rejectedPatch.editSeq !== undefined) {
               recordRejectedPendingFieldSeq(
@@ -6121,7 +6371,13 @@ export function useAutosave(
       const runOptions: FlushOptions | undefined =
         trackedFields.length > 0 ? { ...options, trackedFields } : options
       const nextSave = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         const draftSaved = await flushPendingCandidate(targetCandidateId, runOptions)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         const envelopeSaved = await flushPendingEnvelopeCandidate(targetCandidateId, runOptions)
         const targetHasConflicts =
           (conflictedDraftsRef.current.get(targetCandidateId)?.fields.size ?? 0) > 0
@@ -6131,7 +6387,7 @@ export function useAutosave(
       trackSave(nextSave, trackedFields.length > 0 ? trackedFields : undefined)
       return nextSave
     },
-    [activeCandidateId, flushPendingCandidate, flushPendingEnvelopeCandidate, trackSave],
+    [activeCandidateId, flushPendingCandidate, flushPendingEnvelopeCandidate, queryClient, trackSave],
   )
 
   const flushAllPendingChanges = useCallback(
@@ -6192,6 +6448,11 @@ export function useAutosave(
         }
       }
       if (
+        isResetMount(queryClient, mountIdRef.current)
+      ) {
+        return false
+      }
+      if (
         queryClient
         && !isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
       ) {
@@ -6242,11 +6503,17 @@ export function useAutosave(
 
         let nextCandidateIds = collectUnflushedCandidateIds()
         while (nextCandidateIds.length > 0) {
-          if (isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)) {
+          if (
+            isResetMount(queryClient, mountIdRef.current)
+            || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+          ) {
             break
           }
           for (const candidateId of nextCandidateIds) {
-            if (isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)) {
+            if (
+              isResetMount(queryClient, mountIdRef.current)
+              || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+            ) {
               break
             }
             flushedCandidateIds.add(candidateId)
@@ -6261,7 +6528,8 @@ export function useAutosave(
           break
         }
         if (
-          isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+          isResetMount(queryClient, mountIdRef.current)
+          || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
         ) {
           keepFlushing = false
           break
@@ -6310,7 +6578,11 @@ export function useAutosave(
         }
       }
 
-      return allSucceeded && !hasAnyConflicts()
+      return (
+        !isResetMount(queryClient, mountIdRef.current)
+        && allSucceeded
+        && !hasAnyConflicts()
+      )
     },
     [clearTimer, flushPendingChanges, hasAnyConflicts, hasAnyRejectedFields, queryClient],
   )
@@ -6328,6 +6600,9 @@ export function useAutosave(
       const reviewedEnvelopeEditSeq = snapshotEnvelopeEntry?.editSeq
 
       const runRefresh = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         const draftConflict = conflictedDraftsRef.current.get(candidateId)
         const draftEntry = draftConflict?.fields.get(fieldKey)
         if (draftConflict && draftEntry) {
@@ -6360,6 +6635,9 @@ export function useAutosave(
           }
           try {
             const authoritativeWorkspace = await readWorkspace(draftConflict.sessionId)
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isSupersededSessionOwner(queryClient, draftConflict.sessionId, mountIdRef.current)) {
               deliverOrBufferAuthoritativeWorkspace(
                 queryClient,
@@ -6416,6 +6694,9 @@ export function useAutosave(
               }
             }
           } catch {
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isSupersededSessionOwner(queryClient, draftConflict.sessionId, mountIdRef.current)) {
               const hub = getSessionHub(queryClient, draftConflict.sessionId)
               if (hub?.activeListener) {
@@ -6508,6 +6789,9 @@ export function useAutosave(
           }
           try {
             const authoritativeWorkspace = await readWorkspace(envelopeConflict.sessionId)
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isSupersededSessionOwner(queryClient, envelopeConflict.sessionId, mountIdRef.current)) {
               deliverOrBufferAuthoritativeWorkspace(
                 queryClient,
@@ -6564,6 +6848,9 @@ export function useAutosave(
               }
             }
           } catch {
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isSupersededSessionOwner(queryClient, envelopeConflict.sessionId, mountIdRef.current)) {
               const hub = getSessionHub(queryClient, envelopeConflict.sessionId)
               if (hub?.activeListener) {
@@ -6668,6 +6955,9 @@ export function useAutosave(
       }
 
       const runConfirm = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         const draftConflict = conflictedDraftsRef.current.get(candidateId)
         const draftEntry = draftConflict?.fields.get(fieldKey)
         if (draftConflict && draftEntry) {
@@ -6721,7 +7011,10 @@ export function useAutosave(
               autosave: true,
             })
 
-            if (draftConflict.sessionId !== activeSessionIdRef.current) {
+            if (
+              draftConflict.sessionId !== activeSessionIdRef.current
+              || isResetMount(queryClient, mountIdRef.current)
+            ) {
               return false
             }
             recordResolvedFieldSeq(
@@ -6960,6 +7253,9 @@ export function useAutosave(
             }
             return true
           } catch (error) {
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isVersionConflict(error)) {
               // Repeated conflict: preserve requiresConfirmation=true and require a fresh decision,
               // while NEVER overwriting a newer local edit typed while Keep was in flight.
@@ -7091,7 +7387,10 @@ export function useAutosave(
               ...(nextPatch.confirmUnresolved ? { confirm_unresolved: true } : {}),
             })
 
-            if (envelopeConflict.sessionId !== activeSessionIdRef.current) {
+            if (
+              envelopeConflict.sessionId !== activeSessionIdRef.current
+              || isResetMount(queryClient, mountIdRef.current)
+            ) {
               return false
             }
             recordResolvedFieldSeq(
@@ -7305,6 +7604,9 @@ export function useAutosave(
             }
             return true
           } catch (error) {
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (isVersionConflict(error)) {
               const latestEnvelopeConflict = conflictedEnvelopesRef.current.get(candidateId)
               const latestEntry = latestEnvelopeConflict?.fields.get(fieldKey) ?? envelopeEntry
@@ -7499,6 +7801,9 @@ export function useAutosave(
       }
 
       const runDiscard = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         try {
         const draftConflict = conflictedDraftsRef.current.get(candidateId)
         const draftEntry = draftConflict?.fields.get(fieldKey)
@@ -7521,7 +7826,10 @@ export function useAutosave(
             let recoveredCandidateIds: string[] = []
             try {
               const authoritativeWorkspace = await readWorkspace(draftConflict.sessionId)
-              if (authoritativeWorkspace.session.session_id !== activeSessionIdRef.current) {
+              if (
+                authoritativeWorkspace.session.session_id !== activeSessionIdRef.current
+                || isResetMount(queryClient, mountIdRef.current)
+              ) {
                 return false
               }
               recordResolvedFieldSeq(
@@ -7827,7 +8135,10 @@ export function useAutosave(
             let recoveredCandidateIds: string[] = []
             try {
               const authoritativeWorkspace = await readWorkspace(envelopeConflict.sessionId)
-              if (authoritativeWorkspace.session.session_id !== activeSessionIdRef.current) {
+              if (
+                authoritativeWorkspace.session.session_id !== activeSessionIdRef.current
+                || isResetMount(queryClient, mountIdRef.current)
+              ) {
                 return false
               }
               recordResolvedFieldSeq(
@@ -8370,6 +8681,9 @@ export function useAutosave(
   )
 
   const ensureSessionInProgress = useCallback(async (): Promise<boolean> => {
+    if (isResetMount(queryClient, mountIdRef.current)) {
+      return false
+    }
     if (session.status !== 'new') {
       return true
     }
@@ -8383,6 +8697,9 @@ export function useAutosave(
       status: 'in_progress',
     })
       .then((response) => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         sessionStatusRef.current = response.session.status
         if (mountedRef.current) {
           commitWorkspace((currentWorkspace) =>
@@ -8415,10 +8732,13 @@ export function useAutosave(
       })
 
     return inProgressRequestRef.current
-  }, [commitWorkspace, session.session_id, session.status, setWarningTracked])
+  }, [commitWorkspace, queryClient, session.session_id, session.status, setWarningTracked])
 
   const pauseSession = useCallback(
     async (options?: FlushOptions): Promise<boolean> => {
+      if (isResetMount(queryClient, mountIdRef.current)) {
+        return true
+      }
       if (pauseInFlightRef.current) {
         return true
       }
@@ -8428,7 +8748,7 @@ export function useAutosave(
       try {
         if (sessionStatusRef.current !== 'in_progress' && inProgressRequestRef.current) {
           const advancedToInProgress = await inProgressRequestRef.current
-          if (!advancedToInProgress) {
+          if (!advancedToInProgress || isResetMount(queryClient, mountIdRef.current)) {
             return true
           }
         }
@@ -8444,6 +8764,9 @@ export function useAutosave(
           },
           { keepalive: options?.keepalive },
         )
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return true
+        }
 
         if (options?.updateState !== false && mountedRef.current) {
           commitWorkspace((currentWorkspace) =>
@@ -8475,7 +8798,7 @@ export function useAutosave(
         pauseInFlightRef.current = false
       }
     },
-    [commitWorkspace, setWarningTracked, workspace.session.session_id],
+    [commitWorkspace, queryClient, setWarningTracked, workspace.session.session_id],
   )
 
   const scheduleAutosaveInternal = useCallback(
@@ -8780,7 +9103,13 @@ export function useAutosave(
   }, [flushAllPendingChanges])
 
   const refreshWorkspace = useCallback(async (sessionId: string): Promise<CurationWorkspace> => {
+    if (isResetMount(queryClient, mountIdRef.current)) {
+      return latestWorkspaceRef.current
+    }
     const authoritativeWorkspace = await readWorkspace(sessionId)
+    if (isResetMount(queryClient, mountIdRef.current)) {
+      return latestWorkspaceRef.current
+    }
     if (
       wouldRegressWorkspace(
         authoritativeWorkspace,
@@ -8825,6 +9154,9 @@ export function useAutosave(
       }
 
       const submission = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         if (mountedRef.current) {
           setIsSaving(true)
         }
@@ -8844,6 +9176,9 @@ export function useAutosave(
               ? { candidate_key: edit.candidateKey }
               : { before: edit.before ?? null, value: edit.value ?? null }),
           })
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return
+          }
           envelopeRevisionsRef.current.set(response.envelope_id, response.envelope_revision)
           if (mountedRef.current) {
             applySavedEnvelopePatch(response)
@@ -8856,13 +9191,16 @@ export function useAutosave(
           try {
             await refreshWorkspace(session.session_id)
           } catch {
-            if (mountedRef.current) {
+            if (mountedRef.current && !isResetMount(queryClient, mountIdRef.current)) {
               setWarningTracked(
                 'Your change was saved, but the latest review could not be loaded. Reload the page to see it.',
               )
             }
           }
         } catch (error) {
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return
+          }
           if (isRejectedEdit(error) || isVersionConflict(error)) {
             // A rejected edit also moves the envelope to a new revision. The
             // rejection is what the curator needs to see, even if this fails.
@@ -8886,6 +9224,7 @@ export function useAutosave(
       applySavedEnvelopePatch,
       flushAllPendingChanges,
       hasAnyConflicts,
+      queryClient,
       refreshWorkspace,
       session.session_id,
       setWarningTracked,
@@ -8926,6 +9265,7 @@ export function useAutosave(
     const hub = getOrCreateSessionHub(queryClient, session.session_id)
     const currentMountId = mountIdRef.current
     hub.activeOwnerId = currentMountId
+    hub.workspaceCacheRemoved = false
 
     const getActiveDraftFieldSeq = (candidateId: string, fieldKey: string): number =>
       Math.max(
@@ -10184,88 +10524,9 @@ export function useAutosave(
       setWarningTracked(warningMessage)
     }
 
-    // Replay any envelope rejections that settled while no editor was mounted so
-    // rejected values never appear saved and warning/wasFieldRejected stay intact.
-    if (hub.pendingEnvelopeRejections.length > 0) {
-      const rejections = hub.pendingEnvelopeRejections.splice(0, hub.pendingEnvelopeRejections.length)
-      for (const rejection of rejections) {
-        applyPredecessorEnvelopeFieldRejected(
-          rejection.sessionId,
-          rejection.candidateId,
-          rejection.fieldKey,
-          rejection.maxEditSeq,
-          rejection.warningMessage,
-          rejection.restoreSnapshot,
-          rejection.authoritativeCandidate,
-        )
-      }
-    }
-
-    // Replay any Keep/Discard resolutions or authoritative refreshes that completed
-    // while no editor was mounted so cached workspaces never display discarded/stale values.
-    if (hub.pendingResolutions.length > 0) {
-      const resolutions = hub.pendingResolutions.splice(0, hub.pendingResolutions.length)
-      for (const resolution of resolutions) {
-        applyPredecessorFieldResolution(resolution)
-      }
-    }
-    if (hub.pendingAuthoritativeWorkspace) {
-      const bufferedWorkspace = hub.pendingAuthoritativeWorkspace
-      const bufferedCandidateIds = hub.pendingAuthoritativeCandidateIds
-      const bufferedCommittedFields = hub.pendingCommittedFields.splice(
-        0,
-        hub.pendingCommittedFields.length,
-      )
-      hub.pendingAuthoritativeWorkspace = null
-      hub.pendingAuthoritativeCandidateIds = null
-      if (
-        bufferedWorkspace.session.session_id === session.session_id
-        && !wouldRegressScopedCandidates(
-          bufferedWorkspace,
-          latestWorkspaceRef.current,
-          bufferedCandidateIds,
-          draftVersionsRef.current,
-          envelopeRevisionsRef.current,
-          queryClient,
-        )
-      ) {
-        const preRecovered = advancePendingBaselinesForCommittedFields(bufferedCommittedFields)
-        const { conflictsMutated, promotedToDecision, recoveredCandidateIds } =
-          reconcileAuthoritativeWorkspace(bufferedWorkspace, {
-            fromAuthoritativeFetch: true,
-            ...(bufferedCandidateIds ? { candidateIds: bufferedCandidateIds } : {}),
-          })
-        syncQueueAndConflictState()
-        commitWorkspace((current) =>
-          reapplyUnsavedChangesToWorkspace(
-            mergeAuthoritativeCandidatesIntoWorkspace(
-              current,
-              bufferedWorkspace,
-              bufferedCandidateIds,
-            ),
-          ),
-        )
-        if (promotedToDecision) {
-          setWarningTracked(CONFLICT_DECISION_REQUIRED_WARNING)
-        } else if (hasAnyConflicts()) {
-          if (!warningRef.current) {
-            setWarningTracked(CONFLICT_DECISION_REQUIRED_WARNING)
-          }
-        } else if (
-          (conflictsMutated || preRecovered.conflictsRecovered || !hasAnyPending())
-          && !hasAnyRejectedFields()
-        ) {
-          setWarningTracked(null)
-        }
-        const allRecovered = Array.from(
-          new Set([...preRecovered.recoveredCandidateIds, ...recoveredCandidateIds]),
-        )
-        if (allRecovered.length > 0) {
-          requestAutosaveSchedule(allRecovered[0])
-        }
-      }
-    }
-
+    // Establish live listener ownership BEFORE draining buffered handoff state so
+    // syncQueueAndConflictState() -> writePersistedConflicts(..., null) during replay
+    // never mistakes this newly mounted owner's hub for an inactive settled hub.
     hub.activeListener = {
       mountId: currentMountId,
       onPredecessorDraftConflict: (candidateId, incoming) => {
@@ -10458,6 +10719,89 @@ export function useAutosave(
         }
       },
     }
+
+    // Replay any envelope rejections that settled while no editor was mounted so
+    // rejected values never appear saved and warning/wasFieldRejected stay intact.
+    if (hub.pendingEnvelopeRejections.length > 0) {
+      const rejections = hub.pendingEnvelopeRejections.splice(0, hub.pendingEnvelopeRejections.length)
+      for (const rejection of rejections) {
+        applyPredecessorEnvelopeFieldRejected(
+          rejection.sessionId,
+          rejection.candidateId,
+          rejection.fieldKey,
+          rejection.maxEditSeq,
+          rejection.warningMessage,
+          rejection.restoreSnapshot,
+          rejection.authoritativeCandidate,
+        )
+      }
+    }
+
+    // Replay any Keep/Discard resolutions or authoritative refreshes that completed
+    // while no editor was mounted so cached workspaces never display discarded/stale values.
+    if (hub.pendingResolutions.length > 0) {
+      const resolutions = hub.pendingResolutions.splice(0, hub.pendingResolutions.length)
+      for (const resolution of resolutions) {
+        applyPredecessorFieldResolution(resolution)
+      }
+    }
+    if (hub.pendingAuthoritativeWorkspace) {
+      const bufferedWorkspace = hub.pendingAuthoritativeWorkspace
+      const bufferedCandidateIds = hub.pendingAuthoritativeCandidateIds
+      const bufferedCommittedFields = hub.pendingCommittedFields.splice(
+        0,
+        hub.pendingCommittedFields.length,
+      )
+      hub.pendingAuthoritativeWorkspace = null
+      hub.pendingAuthoritativeCandidateIds = null
+      if (
+        bufferedWorkspace.session.session_id === session.session_id
+        && !wouldRegressScopedCandidates(
+          bufferedWorkspace,
+          latestWorkspaceRef.current,
+          bufferedCandidateIds,
+          draftVersionsRef.current,
+          envelopeRevisionsRef.current,
+          queryClient,
+        )
+      ) {
+        const preRecovered = advancePendingBaselinesForCommittedFields(bufferedCommittedFields)
+        const { conflictsMutated, promotedToDecision, recoveredCandidateIds } =
+          reconcileAuthoritativeWorkspace(bufferedWorkspace, {
+            fromAuthoritativeFetch: true,
+            ...(bufferedCandidateIds ? { candidateIds: bufferedCandidateIds } : {}),
+          })
+        syncQueueAndConflictState()
+        commitWorkspace((current) =>
+          reapplyUnsavedChangesToWorkspace(
+            mergeAuthoritativeCandidatesIntoWorkspace(
+              current,
+              bufferedWorkspace,
+              bufferedCandidateIds,
+            ),
+          ),
+        )
+        if (promotedToDecision) {
+          setWarningTracked(CONFLICT_DECISION_REQUIRED_WARNING)
+        } else if (hasAnyConflicts()) {
+          if (!warningRef.current) {
+            setWarningTracked(CONFLICT_DECISION_REQUIRED_WARNING)
+          }
+        } else if (
+          (conflictsMutated || preRecovered.conflictsRecovered || !hasAnyPending())
+          && !hasAnyRejectedFields()
+        ) {
+          setWarningTracked(null)
+        }
+        const allRecovered = Array.from(
+          new Set([...preRecovered.recoveredCandidateIds, ...recoveredCandidateIds]),
+        )
+        if (allRecovered.length > 0) {
+          requestAutosaveSchedule(allRecovered[0])
+        }
+      }
+    }
+
     setHasHubInFlight(hasPredecessorHubInFlight(queryClient, session.session_id, currentMountId))
 
     return () => {
@@ -10523,14 +10867,20 @@ export function useAutosave(
 
   useEffect(() => {
     mountedRef.current = true
+    const currentMountId = mountIdRef.current
 
     return () => {
       mountedRef.current = false
+      const closingSessionId = activeSessionIdRef.current
+      if (isResetMount(queryClient, currentMountId)) {
+        return
+      }
       persistConflictsForWorkspace(latestWorkspaceRef.current)
       void flushAllPendingChangesRef.current?.({ keepalive: true, updateState: false })
       void pauseSessionRef.current?.({ keepalive: true, updateState: false })
+      evictSessionHubIfSettled(queryClient, closingSessionId)
     }
-  }, [persistConflictsForWorkspace])
+  }, [persistConflictsForWorkspace, queryClient])
 
   const hasConflicts = fieldConflicts.length > 0
 

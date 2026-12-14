@@ -15,8 +15,11 @@ import {
   CONFLICT_DECISION_REQUIRED_WARNING,
   DRAFT_CONFLICT_REFRESH_FAILED_WARNING,
   ENVELOPE_CONFLICT_REFRESH_FAILED_WARNING,
+  clearAutosaveSessionHubs,
+  getRetainedAutosaveSessionIds,
   useAutosave,
 } from './useAutosave'
+import { notifyQueryClientReset } from '@/lib/queryClientReset'
 import { useSessionHydration } from './useSessionHydration'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
@@ -12797,6 +12800,612 @@ describe('useAutosave', () => {
         }
         mC.unmount()
       }
+    })
+  })
+
+  describe('settled session hub eviction (ALL-1939)', () => {
+    it('evicts a settled session hub on clean unmount after completed edits and baselines', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const base = buildWorkspace()
+      const savedCandidate = structuredClone(base.candidates[0])
+      savedCandidate.draft.version = 2
+      savedCandidate.draft.fields[0].value = 'TP53'
+
+      serviceMocks.autosaveCurationCandidateDraft.mockResolvedValueOnce({
+        candidate: savedCandidate,
+        draft: savedCandidate.draft,
+        action_log_entry: null,
+      })
+
+      const hook = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(base, qc) },
+      )
+
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual(['session-1'])
+
+      act(() => {
+        hook.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'TP53' })
+      })
+      await act(async () => {
+        expect(await hook.result.current.autosave.flush()).toBe(true)
+      })
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual(['session-1'])
+
+      hook.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('evicts the previous settled session hub when switching sessions while mounted', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const ws1 = buildWorkspace()
+      const ws2: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: {
+          ...buildWorkspace().session,
+          session_id: 'session-2',
+        },
+      }
+      const savedCandidate = structuredClone(ws1.candidates[0])
+      savedCandidate.draft.version = 2
+      savedCandidate.draft.fields[0].value = 'TP53'
+      serviceMocks.autosaveCurationCandidateDraft.mockResolvedValueOnce({
+        candidate: savedCandidate,
+        draft: savedCandidate.draft,
+        action_log_entry: null,
+      })
+
+      const hook = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(ws1, qc) },
+      )
+
+      act(() => {
+        hook.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'TP53' })
+      })
+      await act(async () => {
+        expect(await hook.result.current.autosave.flush()).toBe(true)
+      })
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual(['session-1'])
+
+      act(() => {
+        hook.result.current.context.setWorkspace(ws2)
+      })
+      await waitFor(() => {
+        expect(getRetainedAutosaveSessionIds(qc)).toEqual(['session-2'])
+      })
+
+      hook.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('retains unresolved conflict state across remount and evicts once resolved and unmounted', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const v1 = buildWorkspace()
+      const v2 = structuredClone(v1)
+      v2.candidates[0].draft.version = 2
+      v2.candidates[0].draft.fields[0].value = 'REMOTE_VAL'
+
+      serviceMocks.autosaveCurationCandidateDraft.mockRejectedValueOnce({ status: 409 })
+      serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(v2)
+
+      const m1 = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(v1, qc) },
+      )
+      act(() => {
+        m1.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'LOCAL_VAL' })
+      })
+      await act(async () => {
+        expect(await m1.result.current.autosave.flush()).toBe(false)
+      })
+      expect(m1.result.current.autosave.hasConflicts).toBe(true)
+
+      const cachedWorkspace = m1.result.current.context.workspace
+      m1.unmount()
+      // Must NOT evict while unresolved conflict is persisted.
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual(['session-1'])
+
+      const m2 = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(cachedWorkspace, qc) },
+      )
+      expect(m2.result.current.autosave.hasConflicts).toBe(true)
+
+      await act(async () => {
+        expect(await m2.result.current.autosave.discardFieldConflict('candidate-1', 'gene_symbol')).toBe(true)
+      })
+      expect(m2.result.current.autosave.hasConflicts).toBe(false)
+
+      m2.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('retains hubs during late unmounted saves and evicts once settled and cached remount window closes', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-late-settle'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: {
+          ...buildWorkspace().session,
+          session_id: sid,
+        },
+      }
+      const savedCandidate = structuredClone(v1.candidates[0])
+      savedCandidate.draft.version = 2
+      savedCandidate.draft.fields[0].value = 'LATE_SAVED'
+
+      qc.setQueryData(['curation-workspace', sid], structuredClone(v1))
+      const deferredSave = createDeferred<{
+        candidate: typeof savedCandidate
+        draft: typeof savedCandidate.draft
+        action_log_entry: null
+      }>()
+      serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => deferredSave.promise)
+
+      const m1 = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(structuredClone(v1), qc) },
+      )
+      act(() => {
+        m1.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'LATE_SAVED' })
+      })
+      let pendingFlush: Promise<boolean>
+      act(() => {
+        pendingFlush = m1.result.current.autosave.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+
+      m1.unmount()
+      // Still in flight -> must stay retained.
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      await act(async () => {
+        deferredSave.resolve({
+          candidate: savedCandidate,
+          draft: savedCandidate.draft,
+          action_log_entry: null,
+        })
+        expect(await pendingFlush!).toBe(true)
+      })
+      // Buffered authoritative update stays available while React Query still caches the workspace.
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      // Removing the workspace cache entry (as React Query gcTime does) releases the settled hub.
+      qc.removeQueries({ queryKey: ['curation-workspace', sid], exact: true })
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('evicts immediately when a superseded late operation settles after the active owner unmounts cleanly', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-late-superseded'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: {
+          ...buildWorkspace().session,
+          session_id: sid,
+        },
+      }
+      const v2 = structuredClone(v1)
+      v2.candidates[0].draft.version = 2
+      v2.candidates[0].draft.fields[0].value = 'V2_SAVED'
+      const v3 = structuredClone(v1)
+      v3.candidates[0].draft.version = 3
+      v3.candidates[0].draft.fields[0].value = 'V3_SAVED'
+
+      const delayedM1Save = createDeferred<{
+        candidate: CurationWorkspace['candidates'][number]
+        draft: CurationWorkspace['candidates'][number]['draft']
+        action_log_entry: null
+      }>()
+      serviceMocks.autosaveCurationCandidateDraft
+        .mockImplementationOnce(() => delayedM1Save.promise)
+        .mockResolvedValueOnce({
+          candidate: v3.candidates[0],
+          draft: v3.candidates[0].draft,
+          action_log_entry: null,
+        })
+
+      const m1 = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v1), qc),
+      })
+      act(() => {
+        m1.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'V2_SAVED' })
+      })
+      let m1Flush: Promise<boolean>
+      act(() => {
+        m1Flush = m1.result.current.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+      m1.unmount()
+
+      // Remount with newer v2 workspace, save v3 cleanly, and unmount while M1's older v2 response is still in flight.
+      const m2 = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v2), qc),
+      })
+      act(() => {
+        m2.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'V3_SAVED' })
+      })
+      await act(async () => {
+        expect(await m2.result.current.flush()).toBe(true)
+      })
+      m2.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      // Once M1's stale operation finishes (ignored as stale), hub has no remaining work and evicts immediately.
+      await act(async () => {
+        delayedM1Save.resolve({
+          candidate: v2.candidates[0],
+          draft: v2.candidates[0].draft,
+          action_log_entry: null,
+        })
+        await m1Flush!
+      })
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('clears retained conflicts and ignores late pre-reset responses on identity reset', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-identity-reset'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: {
+          ...buildWorkspace().session,
+          session_id: sid,
+        },
+      }
+      const savedCandidate = structuredClone(v1.candidates[0])
+      savedCandidate.draft.version = 2
+      savedCandidate.draft.fields[0].value = 'USER_A_SECRET'
+
+      const delayedSave = createDeferred<{
+        candidate: typeof savedCandidate
+        draft: typeof savedCandidate.draft
+        action_log_entry: null
+      }>()
+      serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => delayedSave.promise)
+
+      const m1 = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v1), qc),
+      })
+      act(() => {
+        m1.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'USER_A_SECRET' })
+      })
+      let userAFlush: Promise<boolean>
+      act(() => {
+        userAFlush = m1.result.current.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+      m1.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      // Simulate App.tsx identity reset on logout / user switch.
+      notifyQueryClientReset(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      // Even if User B opens the same session ID before User A's pre-reset request fails,
+      // User A's late failure must NOT leak edits, warnings, or conflicts into User B's hub.
+      const userB = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(structuredClone(v1), qc) },
+      )
+      await act(async () => {
+        delayedSave.reject(new Error('Network error after logout'))
+        await userAFlush!
+      })
+      // Must NOT retry draft autosave mutations after identity reset (1 initial call only).
+      expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      expect(userB.result.current.autosave.hasPendingEdits).toBe(false)
+      expect(userB.result.current.autosave.hasConflicts).toBe(false)
+      expect(userB.result.current.autosave.warning).toBeNull()
+      expect(userB.result.current.context.workspace.candidates[0].draft.fields[0].value).toBe('BRCA1')
+
+      userB.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      // Direct clearAutosaveSessionHubs call is also safe when already empty.
+      clearAutosaveSessionHubs(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('stops draft transport retries immediately after identity reset even when no new owner has mounted', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-no-retry-after-reset'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: { ...buildWorkspace().session, session_id: sid },
+      }
+      const delayedSave = createDeferred<never>()
+      serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => delayedSave.promise)
+
+      const userA = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v1), qc),
+      })
+      act(() => {
+        userA.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'USER_A_RETRY_SECRET' })
+      })
+      let userAFlush: Promise<boolean>
+      act(() => {
+        userAFlush = userA.result.current.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+      userA.unmount()
+
+      // Clear identity with NO subsequent mount for the session.
+      notifyQueryClientReset(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      await act(async () => {
+        delayedSave.reject(new Error('Transient network failure'))
+        expect(await userAFlush!).toBe(false)
+      })
+      expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('evicts settled hubs and unsubscribes QueryCache when workspace cache is removed before late settlement (draft & envelope)', async () => {
+      for (const isEnvelope of [false, true]) {
+        vi.resetAllMocks()
+        const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        const sid = isEnvelope ? 'session-cache-first-env' : 'session-cache-first-draft'
+        const base = isEnvelope ? buildEnvelopeWorkspace({}) : buildWorkspace()
+        const v1: CurationWorkspace = {
+          ...base,
+          session: { ...base.session, session_id: sid },
+        }
+        const savedCandidate = structuredClone(v1.candidates[0])
+        savedCandidate.draft.version = 2
+        savedCandidate.draft.fields[0].value = 'LATE_AFTER_GC'
+
+        qc.setQueryData(['curation-workspace', sid], structuredClone(v1))
+        const deferredSave = createDeferred<unknown>()
+        if (isEnvelope) {
+          serviceMocks.patchCurationEnvelopeField.mockImplementationOnce(() => deferredSave.promise)
+        } else {
+          serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => deferredSave.promise)
+        }
+
+        const m1 = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+          wrapper: createWrapper(structuredClone(v1), qc),
+        })
+        act(() => {
+          m1.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'LATE_AFTER_GC' })
+        })
+        let flushPromise: Promise<boolean>
+        act(() => {
+          flushPromise = m1.result.current.flush()
+        })
+        await waitFor(() => {
+          if (isEnvelope) {
+            expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledTimes(1)
+          } else {
+            expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+          }
+        })
+        m1.unmount()
+
+        // Remove workspace from React Query cache WHILE the unmounted save is still in flight.
+        qc.removeQueries({ queryKey: ['curation-workspace', sid], exact: true })
+        expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+        // Once the late save settles, the hub and QueryCache listener must be evicted immediately.
+        await act(async () => {
+          if (isEnvelope) {
+            deferredSave.resolve(
+              buildEnvelopePatchResponse({
+                workspace: v1,
+                value: 'LATE_AFTER_GC',
+                before: 'BRCA1',
+                previousRevision: 7,
+                envelopeRevision: 8,
+              }),
+            )
+          } else {
+            deferredSave.resolve({
+              candidate: savedCandidate,
+              draft: savedCandidate.draft,
+              action_log_entry: null,
+            })
+          }
+          expect(await flushPromise!).toBe(true)
+        })
+        expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+      }
+    })
+
+    it('keeps the newly mounted owner hub retained during buffered handoff replay', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-replay-retains-owner'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: { ...buildWorkspace().session, session_id: sid },
+      }
+      const savedCandidate = structuredClone(v1.candidates[0])
+      savedCandidate.draft.version = 2
+      savedCandidate.draft.fields[0].value = 'REPLAYED_VALUE'
+
+      const deferredSave = createDeferred<{
+        candidate: typeof savedCandidate
+        draft: typeof savedCandidate.draft
+        action_log_entry: null
+      }>()
+      serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => deferredSave.promise)
+
+      const m1 = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v1), qc),
+      })
+      act(() => {
+        m1.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'REPLAYED_VALUE' })
+      })
+      let m1Flush: Promise<boolean>
+      act(() => {
+        m1Flush = m1.result.current.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+      m1.unmount()
+
+      await act(async () => {
+        deferredSave.resolve({
+          candidate: savedCandidate,
+          draft: savedCandidate.draft,
+          action_log_entry: null,
+        })
+        expect(await m1Flush!).toBe(true)
+      })
+
+      // Remounting replays the buffered save AND keeps the active owner's hub registered until unmount.
+      const m2 = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(structuredClone(v1), qc) },
+      )
+      expect(m2.result.current.context.workspace.candidates[0].draft.fields[0].value).toBe('REPLAYED_VALUE')
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      m2.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('blocks queued discards, failed conflict refreshes, and direct envelope edits from leaking across identity reset', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-cross-user-isolation'
+      const v1: CurationWorkspace = {
+        ...buildEnvelopeWorkspace({}),
+        session: { ...buildEnvelopeWorkspace({}).session, session_id: sid },
+      }
+      const v2Remote = structuredClone(v1)
+      v2Remote.candidates[0].projection_ref!.envelope_revision = 8
+      v2Remote.candidates[0].draft.fields[0].value = 'USER_A_SERVER_VALUE'
+
+      // 1) Establish an actual unresolved conflict on User A, queue a confirm + discard, then reset identity.
+      serviceMocks.patchCurationEnvelopeField.mockRejectedValueOnce({ status: 409 })
+      serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(v2Remote)
+
+      const userA = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(structuredClone(v1), qc) },
+      )
+      act(() => {
+        userA.result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'USER_A_LOCAL' })
+      })
+      await act(async () => {
+        expect(await userA.result.current.autosave.flush()).toBe(false)
+      })
+      expect(userA.result.current.autosave.hasConflicts).toBe(true)
+
+      const confirmDeferred = createDeferred<never>()
+      serviceMocks.patchCurationEnvelopeField.mockImplementationOnce(() => confirmDeferred.promise)
+      let confirmPromise: Promise<boolean>
+      let discardPromise: Promise<boolean>
+      act(() => {
+        confirmPromise = userA.result.current.autosave.confirmFieldConflict('candidate-1', 'gene_symbol')
+      })
+      await waitFor(() => {
+        expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledTimes(2)
+      })
+      act(() => {
+        discardPromise = userA.result.current.autosave.discardFieldConflict('candidate-1', 'gene_symbol')
+      })
+
+      userA.unmount()
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([sid])
+
+      notifyQueryClientReset(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      // User B mounts the same session ID and also gets a legitimate conflict decision warning.
+      const userB = renderHook(
+        () => ({
+          autosave: useAutosave({ debounceMs: 60_000 }),
+          context: useCurationWorkspaceContext(),
+        }),
+        { wrapper: createWrapper(structuredClone(v1), qc) },
+      )
+
+      // User A's confirm fails (409) and queued discard runs -> must NOT inject User A's value or warning into User B.
+      serviceMocks.fetchCurationWorkspace.mockRejectedValueOnce(new Error('401 after logout'))
+      await act(async () => {
+        confirmDeferred.reject({ status: 409 })
+        await confirmPromise!
+        await discardPromise!
+      })
+      expect(userB.result.current.context.workspace.candidates[0].draft.fields[0].value).toBe('BRCA1')
+      expect(userB.result.current.autosave.hasConflicts).toBe(false)
+      expect(userB.result.current.autosave.warning).toBeNull()
+
+      // 2) Direct submitEnvelopeEdit settling after identity reset must not trigger workspace fetch or recreate hub.
+      const directPatchDeferred = createDeferred<ReturnType<typeof buildEnvelopePatchResponse>>()
+      serviceMocks.patchCurationEnvelopeField.mockImplementationOnce(() => directPatchDeferred.promise)
+      let directSubmit: Promise<void>
+      let concurrentFlush: Promise<boolean>
+      act(() => {
+        directSubmit = userB.result.current.autosave.submitEnvelopeEdit('candidate-1', {
+          fieldPath: 'gene.symbol',
+          operation: 'replace',
+          before: 'BRCA1',
+          value: 'DIRECT_EDIT',
+        })
+      })
+      await waitFor(() => {
+        expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledTimes(3)
+      })
+      act(() => {
+        concurrentFlush = userB.result.current.autosave.flush()
+      })
+      userB.unmount()
+      notifyQueryClientReset(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      const fetchesBeforeResolve = serviceMocks.fetchCurationWorkspace.mock.calls.length
+      await act(async () => {
+        directPatchDeferred.resolve(
+          buildEnvelopePatchResponse({
+            workspace: v1,
+            value: 'DIRECT_EDIT',
+            before: 'BRCA1',
+            previousRevision: 7,
+            envelopeRevision: 8,
+          }),
+        )
+        await directSubmit!
+        // A caller awaiting flush() before identity reset must receive false so it never triggers post-reset follow-ups.
+        expect(await concurrentFlush!).toBe(false)
+      })
+      expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(fetchesBeforeResolve)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
     })
   })
 })

@@ -41,6 +41,7 @@ import {
   resetPausedSupplementAutoResumeState,
   subscribePausedSupplementResumeEvents,
 } from './features/documents/pausedSupplementAutoResume'
+import { notifyQueryClientReset } from './lib/queryClientReset'
 import {
   CHAT_RUN_TERMINAL_EVENT,
   type ChatRunTerminalEventDetail,
@@ -239,8 +240,49 @@ function renderLazyRoute(element: React.ReactNode) {
  * ProtectedRoutes: Wrapper component that checks authentication before rendering routes
  * If not authenticated, redirects to login
  */
+const IdentityResetOwnerContext = React.createContext(false);
+
+function useResetClientStateOnIdentityChange(skip = false): {
+  currentUserId: string | null;
+  isSwitchingUser: boolean;
+} {
+  const { isAuthenticated, user } = useAuth();
+  const currentUserId = isAuthenticated ? user?.uid ?? null : null;
+  const lastAuthenticatedUserIdRef = React.useRef<string | null>(currentUserId);
+  const [committedUserId, setCommittedUserId] = useState<string | null>(currentUserId);
+
+  const isSwitchingUser =
+    !skip
+    && committedUserId !== null
+    && currentUserId !== null
+    && committedUserId !== currentUserId;
+
+  // Run in useLayoutEffect so identity invalidation fires BEFORE unmounting children's
+  // passive useEffect cleanups (preventing previous-user keepalive flush/pause mutations).
+  React.useLayoutEffect(() => {
+    if (skip) {
+      lastAuthenticatedUserIdRef.current = currentUserId;
+      setCommittedUserId(currentUserId);
+      return;
+    }
+
+    const previousUserId = lastAuthenticatedUserIdRef.current;
+    if (previousUserId !== null && previousUserId !== currentUserId) {
+      queryClient.clear();
+      notifyQueryClientReset(queryClient);
+      resetPausedSupplementAutoResumeState();
+    }
+
+    lastAuthenticatedUserIdRef.current = currentUserId;
+    setCommittedUserId(currentUserId);
+  }, [currentUserId, skip]);
+
+  return { currentUserId, isSwitchingUser };
+}
+
 export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, isLoading, authUnavailable, retryAuth, login } = useAuth();
+  const { currentUserId, isSwitchingUser } = useResetClientStateOnIdentityChange(false);
   const location = useLocation();
   const pendingLogoutSuppressionRef = React.useRef(false);
 
@@ -299,9 +341,19 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
     );
   }
 
-  // If authenticated, render children
+  // If authenticated, render children (briefly unmount during a direct user switch so
+  // previous-user cleanup and identity reset complete before the next user mounts).
   if (isAuthenticated) {
-    return <>{children}</>;
+    if (isSwitchingUser) {
+      return null;
+    }
+    return (
+      <IdentityResetOwnerContext.Provider value={true}>
+        <React.Fragment key={currentUserId ?? 'anonymous'}>
+          {children}
+        </React.Fragment>
+      </IdentityResetOwnerContext.Provider>
+    );
   }
 
   if (authUnavailable) {
@@ -338,7 +390,8 @@ export function AppContent() {
   const benchmarkPortalUrl = getBenchmarkPortalUrl();
   const normalizedPathname = location.pathname.replace(/\/+$/, '');
   const suppressChangelogDialog = normalizedPathname === '/weaviate/add-literature';
-  const lastAuthenticatedUserIdRef = React.useRef<string | null>(isAuthenticated ? user?.uid ?? null : null);
+  const hasAncestorIdentityReset = React.useContext(IdentityResetOwnerContext);
+  useResetClientStateOnIdentityChange(hasAncestorIdentityReset);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [changelogDialogOpen, setChangelogDialogOpen] = useState(false);
   const [globalSnackbar, setGlobalSnackbar] = useState<{
@@ -528,17 +581,6 @@ export function AppContent() {
       window.removeEventListener(CHAT_RUN_TERMINAL_EVENT, onChatRunTerminal as EventListener);
     };
   }, [normalizedPathname]);
-
-  useEffect(() => {
-    const currentUserId = isAuthenticated ? user?.uid ?? null : null
-
-    if (lastAuthenticatedUserIdRef.current !== currentUserId) {
-      queryClient.clear()
-      resetPausedSupplementAutoResumeState()
-    }
-
-    lastAuthenticatedUserIdRef.current = currentUserId
-  }, [isAuthenticated, user?.uid])
 
   useEffect(() => {
     if (!isAuthenticated || !user?.uid) {
