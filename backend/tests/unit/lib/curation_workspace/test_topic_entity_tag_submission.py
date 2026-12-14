@@ -880,10 +880,7 @@ def test_abc_outage_reports_one_sanitized_event(monkeypatch, sentry_events, phas
     _assert_one_sanitized_event(sentry_events, phase, reason)
 
 
-@pytest.mark.parametrize("status_code", [202, 204])
-def test_unexpected_write_acknowledgment_reports_one_sanitized_event(
-    monkeypatch, sentry_events, status_code
-):
+def _submit_with_acknowledgment(monkeypatch, status_code, body):
     _enable_abc_env(monkeypatch)
 
     def handler(request):
@@ -891,11 +888,72 @@ def test_unexpected_write_acknowledgment_reports_one_sanitized_event(
             return httpx.Response(
                 200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]}
             )
-        return httpx.Response(status_code)
+        return httpx.Response(status_code, json=body)
 
-    result = _mock_adapter(handler).submit(
+    return _mock_adapter(handler).submit(
         payload=_canonical_payload(), auth_context=_wb_auth_context(), idempotency_key="private-key"
     )
+
+
+@pytest.mark.parametrize("status_code", [200, 201])
+@pytest.mark.parametrize(
+    ("body", "expected_id"),
+    [
+        ({"topic_entity_tag_id": 0, "tag": {"topic_entity_tag_id": 42}}, 0),
+        ({"topic_entity_tag_id": " tag-42 "}, " tag-42 "),
+        ({"tag": {"topic_entity_tag_id": 42}}, 42),
+        ({"topic_entity_tag_id": None, "tag": {"topic_entity_tag_id": "tag-42"}}, "tag-42"),
+    ],
+)
+def test_submit_accepts_scalar_tag_id(monkeypatch, runtime_capture, status_code, body, expected_id):
+    result = _submit_with_acknowledgment(monkeypatch, status_code, body)
+
+    assert result.status is CurationSubmissionStatus.ACCEPTED
+    assert result.external_reference == str(expected_id).strip()
+    assert result.submission_state is not None
+    assert result.submission_state["topic_entity_tag_id"] == expected_id
+    runtime_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", [200, 201])
+@pytest.mark.parametrize("nested", [False, True], ids=["top", "nested"])
+@pytest.mark.parametrize(
+    ("receipt", "reason"),
+    [
+        ({}, "missing_tag_id"),
+        ({"topic_entity_tag_id": None}, "missing_tag_id"),
+        ({"topic_entity_tag_id": {}}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": []}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": 1.5}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": True}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": False}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": ""}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": "  "}, "invalid_tag_id"),
+        ({"topic_entity_tag_id": {"id": "private tag ID"}}, "invalid_tag_id"),
+    ],
+)
+def test_submit_rejects_malformed_tag_id(
+    monkeypatch, sentry_events, status_code, nested, receipt, reason
+):
+    body = {"tag": receipt} if nested else dict(receipt)
+    body["detail"] = "private response data"
+    result = _submit_with_acknowledgment(monkeypatch, status_code, body)
+
+    assert result.status is CurationSubmissionStatus.PENDING
+    assert result.external_reference is None
+    assert result.submission_state is not None
+    assert result.submission_state["reconcile_reason"] == reason
+    assert result.submission_state["http_status"] == status_code
+    assert "topic_entity_tag_id" not in result.submission_state
+    assert "topic_entity_tag_id" not in result.target_result_history[0]
+    _assert_one_sanitized_event(sentry_events, "write", reason)
+
+
+@pytest.mark.parametrize("status_code", [202, 204])
+def test_unexpected_write_acknowledgment_reports_one_sanitized_event(
+    monkeypatch, sentry_events, status_code
+):
+    result = _submit_with_acknowledgment(monkeypatch, status_code, None)
     assert result.status is CurationSubmissionStatus.PENDING
     assert result.submission_state is not None
     assert result.submission_state["http_status"] == status_code
@@ -915,7 +973,7 @@ def _assert_one_sanitized_event(events, phase, reason):
         REFERENCE_CURIE, SECRET_TOKEN, ABC_BASE_URL, "private-key", "candidate-1", "session-1",
         "private note", "Confirmed expression in body wall muscle.", "ATP:0000041",
         "private transport details", "private upstream message", "private non-JSON body",
-        "private response data",
+        "private response data", "private tag ID",
     ):
         assert private_value not in serialized
 
@@ -1240,9 +1298,18 @@ def test_execute_submission_blocks_before_persisting_when_preflight_fails(
     assert db_session.scalars(select(SubmissionModel)).all() == []
 
 
-@pytest.mark.parametrize("write_status", [None, 202, 204], ids=["timeout", "202", "204"])
+@pytest.mark.parametrize(
+    ("write_status", "write_body"),
+    [
+        (None, None),
+        (202, None),
+        (204, None),
+        (200, {"topic_entity_tag_id": {}, "tag": {"topic_entity_tag_id": 42}}),
+        (201, {"tag": {"topic_entity_tag_id": []}}),
+    ],
+)
 def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
-    db_session, monkeypatch, caplog, runtime_capture, write_status
+    db_session, monkeypatch, caplog, runtime_capture, write_status, write_body
 ):
     _enable_abc_env(monkeypatch)
     runtime_capture.side_effect = RuntimeError("capture unavailable")
@@ -1263,7 +1330,7 @@ def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
             if write_count == 1:
                 if write_status is None:
                     raise httpx.ReadTimeout("ABC timed out after writing", request=request)
-                return httpx.Response(write_status)
+                return httpx.Response(write_status, json=write_body)
             return httpx.Response(
                 200,
                 json=_abc_validate_response_body(
@@ -1298,8 +1365,17 @@ def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
     assert abc_tag["negated"] is False
     assert first.submission.status is CurationSubmissionStatus.PENDING
     assert first.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
+    assert first.submission.external_reference is None
     assert first.submission.completed_at is None
     assert first.session.status is not CurationSessionStatus.SUBMITTED
+    db_session.commit()
+    db_session.expire_all()
+    stored = db_session.get(SubmissionModel, UUID(first.submission.submission_id))
+    assert stored is not None
+    assert stored.status is CurationSubmissionStatus.PENDING
+    assert stored.attempt_state is CurationSubmissionAttemptState.UNKNOWN
+    assert stored.external_reference is None
+    assert stored.completed_at is None
 
     # A second curator changes the tag in ABC after the original write landed.
     abc_tag.update(note="Revised by another curator", negated=True)
