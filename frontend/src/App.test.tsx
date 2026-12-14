@@ -12,6 +12,7 @@ import App, {
 import { ThemeModeProvider, THEME_MODE_STORAGE_KEY } from './contexts/ThemeModeContext';
 import { isAppBarRouteActive } from './components/common/buttonStyles';
 import { GLOBAL_TOAST_EVENT } from './lib/globalNotifications';
+import { registerQueryClientResetHandler } from './lib/queryClientReset';
 import { CHAT_RUN_TERMINAL_EVENT } from './hooks/useChatStream';
 import { POPUP_CHANGELOG_ENTRY } from './content/changelog';
 
@@ -771,6 +772,8 @@ describe('AppContent global notifications', () => {
     expect(screen.getByText('Private previous-user notification')).toBeInTheDocument();
     queryClient.setQueryData(['documents'], { id: 'doc-1' });
     expect(queryClient.getQueryData(['documents'])).toEqual({ id: 'doc-1' });
+    const resetSpy = vi.fn();
+    const unregisterReset = registerQueryClientResetHandler(resetSpy);
 
     mockUseAuth.mockReturnValue({
       user: { uid: 'user-2', name: 'Another User' },
@@ -778,19 +781,24 @@ describe('AppContent global notifications', () => {
       isAuthenticated: true,
     });
 
-    await act(async () => {
-      view.rerender(
-        <ThemeModeProvider>
-          <MemoryRouter initialEntries={['/']}>
-            <AppContent />
-          </MemoryRouter>
-        </ThemeModeProvider>
-      );
-      await Promise.resolve();
-    });
+    try {
+      await act(async () => {
+        view.rerender(
+          <ThemeModeProvider>
+            <MemoryRouter initialEntries={['/']}>
+              <AppContent />
+            </MemoryRouter>
+          </ThemeModeProvider>
+        );
+        await Promise.resolve();
+      });
 
-    expect(queryClient.getQueryData(['documents'])).toBeUndefined();
-    expect(screen.queryByText('Private previous-user notification')).not.toBeInTheDocument();
+      expect(queryClient.getQueryData(['documents'])).toBeUndefined();
+      expect(resetSpy).toHaveBeenCalledWith(queryClient);
+      expect(screen.queryByText('Private previous-user notification')).not.toBeInTheDocument();
+    } finally {
+      unregisterReset();
+    }
   });
 });
 

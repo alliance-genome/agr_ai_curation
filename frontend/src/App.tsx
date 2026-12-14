@@ -41,6 +41,7 @@ import {
   resetPausedSupplementAutoResumeState,
   subscribePausedSupplementResumeEvents,
 } from './features/documents/pausedSupplementAutoResume'
+import { notifyQueryClientReset } from './lib/queryClientReset'
 import {
   CHAT_RUN_TERMINAL_EVENT,
   type ChatRunTerminalEventDetail,
@@ -534,6 +535,7 @@ export function AppContent() {
 
     if (lastAuthenticatedUserIdRef.current !== currentUserId) {
       queryClient.clear()
+      notifyQueryClientReset(queryClient)
       resetPausedSupplementAutoResumeState()
     }
 
