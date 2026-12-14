@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.schemas.execution_provenance import ExtractionExecutionContext
@@ -22,6 +23,7 @@ from src.lib.curation_workspace.models import DomainEnvelopeModel
 from src.lib.domain_envelopes.persistence import (
     DomainEnvelopeCheckpointRequest,
     DomainEnvelopePersistenceError,
+    StaleDomainEnvelopeRevisionError,
     domain_envelope_payload_hash,
     write_domain_envelope_checkpoint,
 )
@@ -52,6 +54,11 @@ from src.schemas.domain_envelope import (
 _DETERMINISTIC_PREP_MODEL_NAME = "deterministic_programmatic_mapper_v1"
 
 
+# Keep each source's reference or skip warning with its extraction, even when
+# multiple handoff groups share an adapter.
+CommittedPrepSources = dict[str, CurationPrepEnvelopeRef | str]
+
+
 @dataclass(frozen=True)
 class CurationPrepPersistenceContext:
     """Optional persistence metadata overrides for prep execution."""
@@ -64,6 +71,7 @@ class CurationPrepPersistenceContext:
     user_id: str | None = None
     conversation_summary: str | None = None
     workflow: str | None = None
+    committed_sources: CommittedPrepSources | None = None
     on_persisted: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
@@ -235,9 +243,8 @@ async def _run_curation_prep_impl(
     materialization_result = _materialize_extraction_results_to_envelope_refs(
         scoped_results,
         scope_notes=scope_notes,
-        # Sources must commit before bootstrap dispatches validators through
-        # independent history sessions. The caller still owns prep/session writes.
         persist=True,
+        committed_sources=persistence_context.committed_sources,
     )
     if not materialization_result.envelope_refs:
         raise ValueError(
@@ -342,51 +349,58 @@ def summarize_curation_prep_scope(
         warnings=_dedupe_strings(warnings),
     )
 
+
+def materialize_curation_sources(
+    extraction_results: Sequence[CurationExtractionResultRecord],
+) -> CommittedPrepSources:
+    """Commit sources before the caller starts its publication transaction."""
+    return {
+        record.extraction_result_id: _materialize_source(record, persist=True)
+        for record in extraction_results
+    }
+
+
+def _materialize_source(
+    record: CurationExtractionResultRecord, *, persist: bool,
+) -> CurationPrepEnvelopeRef | str:
+    try:
+        ref = ensure_domain_envelope_materialization(record, persist=persist)
+    except (ValueError, DomainEnvelopeMaterializationError, EnvelopeIntegrityError) as exc:
+        # A single unmappable result must not discard its productive siblings.
+        return (
+            f"Skipped extraction result {record.extraction_result_id} because it could not be "
+            f"materialized as a domain envelope review source: {exc}"
+        )
+    if ref.review_row_count <= 0 and ref.retired_record_count == 0:
+        return (
+            f"Skipped extraction result {record.extraction_result_id} because its persisted envelope "
+            "did not materialize any review rows."
+        )
+    return ref
+
+
 def _materialize_extraction_results_to_envelope_refs(
     extraction_results: Sequence[CurationExtractionResultRecord],
     *,
     scope_notes: Sequence[str] = (),
     persist: bool,
-    db: Session | None = None,
+    committed_sources: CommittedPrepSources | None = None,
 ) -> _EnvelopeMaterializationResult:
     envelope_refs: list[CurationPrepEnvelopeRef] = []
     warnings: list[str] = list(scope_notes)
     skipped_unmappable = 0
 
     for extraction_result in extraction_results:
-        try:
-            envelope_ref = ensure_domain_envelope_materialization(
-                extraction_result,
-                persist=persist,
-                db=db,
-            )
-        except (
-            ValueError,
-            DomainEnvelopeMaterializationError,
-            EnvelopeIntegrityError,
-        ) as exc:
-            # EnvelopeIntegrityError is a deliberate sibling of
-            # ProfileConformanceError rather than a ValueError subclass
-            # (KANBAN-1773), so it must be named here. Without it, one
-            # contaminated extraction result would fail the whole prep request
-            # instead of being skipped with a warning like every other
-            # unmappable result.
+        source = (
+            committed_sources[extraction_result.extraction_result_id]
+            if committed_sources is not None
+            else _materialize_source(extraction_result, persist=persist)
+        )
+        if isinstance(source, str):
             skipped_unmappable += max(int(extraction_result.candidate_count), 1)
-            warnings.append(
-                "Skipped extraction result "
-                f"{extraction_result.extraction_result_id} because it could not be "
-                f"materialized as a domain envelope review source: {exc}"
-            )
-            continue
-        if envelope_ref.review_row_count <= 0 and envelope_ref.retired_record_count == 0:
-            skipped_unmappable += max(int(extraction_result.candidate_count), 1)
-            warnings.append(
-                "Skipped extraction result "
-                f"{extraction_result.extraction_result_id} because its persisted envelope "
-                "did not materialize any review rows."
-            )
-            continue
-        envelope_refs.append(envelope_ref)
+            warnings.append(source)
+        else:
+            envelope_refs.append(source)
 
     review_row_count = sum(ref.review_row_count for ref in envelope_refs)
     processing_notes = [
@@ -413,6 +427,7 @@ def _materialize_extraction_results_to_envelope_refs(
         warnings=_dedupe_strings(warnings),
         selected_extraction_results=list(extraction_results),
     )
+
 
 def ensure_domain_envelope_materialization(
     extraction_result: CurationExtractionResultRecord,
@@ -451,50 +466,9 @@ def ensure_domain_envelope_materialization(
     owns_session = db is None
     session = db or SessionLocal()
     try:
-        project_key = _checkpoint_project_key(extraction_result, envelope)
-        adapter_key = resolve_extraction_adapter_key(extraction_result)
-        if adapter_key is None:
-            raise DomainEnvelopePersistenceError(
-                "Domain-envelope materialization requires an adapter_key"
-            )
-        source_payload_hash = domain_envelope_payload_hash(envelope)
-        envelope_row = session.get(DomainEnvelopeModel, envelope.envelope_id)
-        if envelope_row is None:
-            checkpoint = write_domain_envelope_checkpoint(
-                session,
-                DomainEnvelopeCheckpointRequest(
-                    project_key=project_key,
-                    envelope=envelope,
-                    expected_revision=0,
-                    execution_receipt=extraction_result.execution_receipt,
-                    document_id=extraction_result.document_id,
-                    flow_run_id=extraction_result.flow_run_id,
-                    adapter_key=adapter_key,
-                    source_extraction_result_id=extraction_result.extraction_result_id,
-                    source_payload_hash=source_payload_hash,
-                    execution_context=(
-                        ExtractionExecutionContext.model_validate(
-                            extraction_result.metadata["execution_context"]
-                        )
-                        if extraction_result.metadata.get("execution_context") is not None
-                        else None
-                    ),
-                ),
-            )
-            envelope_revision = checkpoint.revision
-            persisted_envelope = envelope
-        else:
-            _validate_existing_materialization_scope(
-                envelope_row,
-                extraction_result=extraction_result,
-                envelope=envelope,
-                project_key=project_key,
-                adapter_key=adapter_key,
-                source_payload_hash=source_payload_hash,
-            )
-            envelope_revision = envelope_row.revision
-            persisted_envelope = DomainEnvelope.model_validate(envelope_row.envelope_json)
-
+        persisted_envelope, envelope_revision = _load_or_create_source(
+            session, extraction_result, envelope, owns_session=owns_session,
+        )
         review_rows = materializer.materialize(
             persisted_envelope,
             envelope_revision=envelope_revision,
@@ -517,6 +491,75 @@ def ensure_domain_envelope_materialization(
     finally:
         if owns_session:
             session.close()
+
+
+def _is_source_insert_conflict(exc: IntegrityError) -> bool:
+    constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+    return constraint in {"domain_envelopes_pkey", "uq_domain_envelopes_source_scope"}
+
+
+def _load_or_create_source(
+    session: Session,
+    extraction_result: CurationExtractionResultRecord,
+    envelope: DomainEnvelope,
+    *,
+    owns_session: bool,
+) -> tuple[DomainEnvelope, int]:
+    """Create revision one or validate the checkpoint that already owns this source."""
+    project_key = _checkpoint_project_key(extraction_result, envelope)
+    adapter_key = resolve_extraction_adapter_key(extraction_result)
+    if adapter_key is None:
+        raise DomainEnvelopePersistenceError(
+            "Domain-envelope materialization requires an adapter_key"
+        )
+    source_payload_hash = domain_envelope_payload_hash(envelope)
+    envelope_row = session.get(DomainEnvelopeModel, envelope.envelope_id)
+    if envelope_row is None:
+        try:
+            checkpoint = write_domain_envelope_checkpoint(
+                session,
+                DomainEnvelopeCheckpointRequest(
+                    project_key=project_key,
+                    envelope=envelope,
+                    expected_revision=0,
+                    execution_receipt=extraction_result.execution_receipt,
+                    document_id=extraction_result.document_id,
+                    flow_run_id=extraction_result.flow_run_id,
+                    adapter_key=adapter_key,
+                    source_extraction_result_id=extraction_result.extraction_result_id,
+                    source_payload_hash=source_payload_hash,
+                    execution_context=(
+                        ExtractionExecutionContext.model_validate(
+                            extraction_result.metadata["execution_context"]
+                        )
+                        if extraction_result.metadata.get("execution_context") is not None
+                        else None
+                    ),
+                ),
+            )
+        except (StaleDomainEnvelopeRevisionError, IntegrityError) as exc:
+            # Another creator can win between the initial read, checkpoint
+            # lock and INSERT. Only restart an independently owned transaction.
+            if not owns_session:
+                raise
+            if isinstance(exc, IntegrityError) and not _is_source_insert_conflict(exc):
+                raise
+            session.rollback()
+            envelope_row = session.get(DomainEnvelopeModel, envelope.envelope_id)
+            if envelope_row is None:
+                raise
+        else:
+            return envelope, checkpoint.revision
+
+    _validate_existing_materialization_scope(
+        envelope_row,
+        extraction_result=extraction_result,
+        envelope=envelope,
+        project_key=project_key,
+        adapter_key=adapter_key,
+        source_payload_hash=source_payload_hash,
+    )
+    return DomainEnvelope.model_validate(envelope_row.envelope_json), envelope_row.revision
 
 
 def _validate_existing_materialization_scope(
@@ -849,6 +892,8 @@ def _dedupe_strings(values: Iterable[str]) -> list[str]:
 
 __all__ = [
     "build_flow_scope_confirmation",
+    "CommittedPrepSources",
+    "materialize_curation_sources",
     "CurationPrepPersistenceContext",
     "CurationPrepScopeSummary",
     "ensure_domain_envelope_materialization",
