@@ -472,10 +472,24 @@ def test_paused_wait_releases_paper_and_removes_only_owned_spool(owner, monkeypa
     assert job_service.create_job(document_id=stage.document_id, user_id=owner_id, filename=stage.filename)
 
 
-def test_sweep_retries_spool_cleanup_after_cancel_has_committed(owner, monkeypatch, tmp_path):
+@pytest.mark.parametrize("action", ["cancel", "resume"])
+@pytest.mark.parametrize("reporter_fails", [False, True])
+def test_sweep_retries_spool_cleanup_after_terminal_commit(
+    owner, monkeypatch, tmp_path, caplog, action, reporter_fails,
+):
+    from datetime import timedelta
+    from unittest.mock import AsyncMock, Mock
     from uuid import UUID
 
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.api import pdf_jobs
+    from src.lib.document_sources.access import DocumentSourceRequestContext
+    from src.lib.document_sources.models import ProviderBearerKind
+
     monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS", "3600")
     owner_id, _ = owner
     stage = _stage_with_entries(owner_id)
     job_id = UUID(stage.job_id)
@@ -485,16 +499,51 @@ def test_sweep_retries_spool_cleanup_after_cancel_has_committed(owner, monkeypat
     path.parent.mkdir()
     path.write_bytes(b"made-up PDF")
 
-    def interrupted_unlink(_job_id):
-        raise OSError("storage temporarily unavailable")
+    app = FastAPI()
+    app.include_router(pdf_jobs.router)
+    app.dependency_overrides[pdf_jobs.get_auth_dependency().dependency] = lambda: {"sub": "private-curator"}
+    monkeypatch.setattr(pdf_jobs, "_resolve_db_user_id", AsyncMock(return_value=owner_id))
+    if action == "resume":
+        with SessionLocal.begin() as db:
+            db.get(PdfProcessingJob, job_id).created_at -= timedelta(hours=2)
+        monkeypatch.setattr("src.lib.pdf_jobs.upload_intake_service.external_document_source_import_enabled", lambda: True)
+        context = DocumentSourceRequestContext((), (), ProviderBearerKind.CURATOR, "private-token")
+        monkeypatch.setattr("src.lib.document_sources.access.build_document_source_request_context",
+                            AsyncMock(return_value=context))
 
-    with monkeypatch.context() as once:
-        once.setattr(job_service, "unlink_wait_spool", interrupted_unlink)
-        with pytest.raises(OSError, match="storage temporarily unavailable"):
-            job_service.request_cancel(job_id=job_id, user_id=owner_id)
+    report = Mock(side_effect=RuntimeError("private-reporter-error") if reporter_fails else None)
+    monkeypatch.setattr(job_service, "report_runtime_exception", report)
+    unlink = Mock(side_effect=OSError(f"private-storage-error {path} private-name.pdf"))
+    with monkeypatch.context() as once, TestClient(app) as client:
+        once.setattr(job_service, "unlink_wait_spool", unlink)
+        response = client.post(f"/weaviate/pdf-jobs/{job_id}/{action}")
+    unlink.assert_called_once_with(job_id)
+    if action == "cancel":
+        assert response.status_code == 200
+        assert response.json()["success"]
+        assert response.json()["job"]["status"] == "cancelled"
+        assert "spool_cleanup_pending" not in response.json()["job"]["metadata"]
+    else:
+        assert response.status_code == 409
+        assert response.json()["detail"] == "The supplement wait has expired."
+
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert str(error) == "PDF wait spool cleanup failed"
+    assert error.__context__ is error.__cause__ is None
+    assert report.call_args.kwargs == {
+        "component": "pdf_jobs",
+        "operation": "terminal_wait_spool_cleanup_failed",
+        "fingerprint": ["terminal_wait_spool_cleanup_failed"],
+        "level": "warning",
+        "include_request": False,
+    }
+    for sensitive in ("private-", str(path), path.name):
+        assert sensitive not in repr(report.call_args) + caplog.text + response.text
     with SessionLocal() as db:
         row = db.get(PdfProcessingJob, job_id)
-        assert row.status == "cancelled" and row.metadata_json["spool_cleanup_pending"]
+        assert row.status == ("cancelled" if action == "cancel" else "completed")
+        assert row.metadata_json["spool_cleanup_pending"] is True
     assert path.exists()
     _sweep(monkeypatch)
     assert not path.exists()
