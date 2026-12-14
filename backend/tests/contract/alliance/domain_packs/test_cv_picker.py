@@ -241,3 +241,20 @@ def test_alliance_provider_uses_a_dedicated_read_only_connection(monkeypatch):
     resolver.get_db_client.assert_not_called()
     connection.set_session.assert_called_once_with(readonly=True)
     connection.close.assert_called_once_with()
+
+
+def test_alliance_cv_providers_declare_explicit_option_presentations():
+    vocab_target = cv.require_picker(*_disease("gene"), "disease_relation")
+    assert vocab_target.option_presentation is not None
+    assert vocab_target.option_presentation.primary_label_field is None
+    assert vocab_target.option_presentation.subtitle_field == "vocabulary"
+    assert vocab_target.option_presentation.subtitle_prefix == "Allowed values"
+    assert vocab_target.option_presentation.search_fields == ["term_name"]
+
+    provider_target = cv.require_picker(*_context("disease", "DiseaseAnnotation", {}), "data_provider.abbreviation")
+    assert provider_target.option_presentation is not None
+    assert provider_target.option_presentation.primary_label_field == "display_name"
+    assert provider_target.option_presentation.identifier_field == "abbreviation"
+    assert provider_target.option_presentation.description_field == "description"
+    assert provider_target.option_presentation.description_list_field == "species"
+    assert provider_target.option_presentation.search_fields == ["display_name", "abbreviation", "species"]

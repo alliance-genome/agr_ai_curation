@@ -1,4 +1,7 @@
-import type { CurationCVOption } from '@/features/curation/types'
+import type {
+  CurationCVOption,
+  CurationCVOptionPresentation,
+} from '@/features/curation/types'
 import type { PickerOptionItem } from '@/features/curation/grid/StaticOptionPickerDialog'
 
 export interface CvOptionPresenter {
@@ -6,52 +9,87 @@ export interface CvOptionPresenter {
   deriveVocabularySubtitle?: (options: readonly CurationCVOption[]) => string | null
 }
 
+const FORBIDDEN_CV_PRESENTATION_DETAIL_KEYS = new Set(['candidate_key', 'internal_id'])
+
 function trimmedString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+function allowedDetailKey(key?: string | null): string | null {
+  const normalized = trimmedString(key)
+  if (!normalized || FORBIDDEN_CV_PRESENTATION_DETAIL_KEYS.has(normalized)) {
+    return null
+  }
+  return normalized
+}
+
+function readOwnDetail(details: Record<string, unknown>, key?: string | null): unknown {
+  const safeKey = allowedDetailKey(key)
+  if (!safeKey || !Object.prototype.hasOwnProperty.call(details, safeKey)) {
+    return undefined
+  }
+  return details[safeKey]
 }
 
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) {
     return []
   }
-  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  return value
+    .map((item) => trimmedString(item))
+    .filter((item): item is string => Boolean(item))
 }
 
 /**
- * Format controlled-vocabulary and data-provider options returned by the
- * bundled domain catalogue providers (vocabulary_terms / data_providers).
+ * Format controlled-vocabulary options using a generic presentation descriptor
+ * declared by the registered backend CV provider.
  * Never surfaces or indexes opaque `candidate_key` or `internal_id` values.
  */
-export function presentCatalogueCvOption(option: CurationCVOption): PickerOptionItem {
+export function presentCvOptionWithDescriptor(
+  option: CurationCVOption,
+  presentation: CurationCVOptionPresentation,
+): PickerOptionItem {
   const details = option.details ?? {}
-  const displayName = trimmedString(details.display_name)
-  const abbreviation = trimmedString(details.abbreviation)
-  const termName = trimmedString(details.term_name)
-  const species = stringList(details.species)
-  const explicitDescription = trimmedString(details.description)
+  const primaryLabel = trimmedString(readOwnDetail(details, presentation.primary_label_field))
+  const identifierValue = trimmedString(readOwnDetail(details, presentation.identifier_field))
+  const explicitDescription = trimmedString(readOwnDetail(details, presentation.description_field))
+  const descriptionList = stringList(readOwnDetail(details, presentation.description_list_field))
 
-  const useDisplayNameAsPrimary = Boolean(displayName && displayName !== option.label)
-  const label = useDisplayNameAsPrimary ? displayName! : option.label
-  const identifierText = useDisplayNameAsPrimary
+  const usePrimaryField = Boolean(primaryLabel && primaryLabel !== option.label)
+  const label = usePrimaryField ? primaryLabel! : option.label
+  const identifierText = usePrimaryField
     ? option.label
-    : abbreviation && abbreviation !== label
-      ? abbreviation
+    : identifierValue && identifierValue !== label
+      ? identifierValue
       : null
 
   let description: string | null = explicitDescription
-  if (!description && species.length > 0) {
-    description = species.length <= 2
-      ? species.join(', ')
-      : `${species.slice(0, 2).join(', ')} +${species.length - 2}`
+  if (!description && descriptionList.length > 0) {
+    description = descriptionList.length <= 2
+      ? descriptionList.join(', ')
+      : `${descriptionList.slice(0, 2).join(', ')} +${descriptionList.length - 2}`
   }
 
-  const searchParts = [
-    option.label,
-    displayName,
-    abbreviation,
-    termName,
-    ...species,
-  ].filter((part): part is string => Boolean(part))
+  const searchParts: string[] = []
+  const seenParts = new Set<string>()
+  const appendSearchPart = (part: string | null) => {
+    if (part && !seenParts.has(part)) {
+      seenParts.add(part)
+      searchParts.push(part)
+    }
+  }
+
+  appendSearchPart(trimmedString(option.label) ?? option.label)
+  for (const fieldKey of presentation.search_fields ?? []) {
+    const rawValue = readOwnDetail(details, fieldKey)
+    if (typeof rawValue === 'string') {
+      appendSearchPart(trimmedString(rawValue))
+    } else if (Array.isArray(rawValue)) {
+      for (const item of stringList(rawValue)) {
+        appendSearchPart(item)
+      }
+    }
+  }
 
   return {
     value: option.candidate_key,
@@ -62,24 +100,37 @@ export function presentCatalogueCvOption(option: CurationCVOption): PickerOption
   }
 }
 
-export function deriveCatalogueVocabularySubtitle(
+export function deriveCvOptionSubtitle(
   options: readonly CurationCVOption[],
+  presentation: CurationCVOptionPresentation,
 ): string | null {
-  const vocabularies = new Set<string>()
-  for (const option of options) {
-    const vocab = trimmedString(option.details?.vocabulary)
-    if (vocab) {
-      vocabularies.add(vocab)
-    }
-  }
-  if (vocabularies.size !== 1) {
+  const subtitleKey = allowedDetailKey(presentation.subtitle_field)
+  if (!subtitleKey) {
     return null
   }
-  const [vocabulary] = [...vocabularies]
-  return `Allowed values · ${vocabulary}`
+  const values = new Set<string>()
+  for (const option of options) {
+    const value = trimmedString(readOwnDetail(option.details ?? {}, subtitleKey))
+    if (value) {
+      values.add(value)
+    }
+  }
+  if (values.size !== 1) {
+    return null
+  }
+  const [subtitleValue] = [...values]
+  const prefix = trimmedString(presentation.subtitle_prefix)
+  return prefix ? `${prefix} · ${subtitleValue}` : subtitleValue
 }
 
-export const CATALOGUE_CV_OPTION_PRESENTER: CvOptionPresenter = {
-  presentOption: presentCatalogueCvOption,
-  deriveVocabularySubtitle: deriveCatalogueVocabularySubtitle,
+export function createCvOptionPresenter(
+  presentation?: CurationCVOptionPresentation | null,
+): CvOptionPresenter | null {
+  if (!presentation) {
+    return null
+  }
+  return {
+    presentOption: (option) => presentCvOptionWithDescriptor(option, presentation),
+    deriveVocabularySubtitle: (options) => deriveCvOptionSubtitle(options, presentation),
+  }
 }

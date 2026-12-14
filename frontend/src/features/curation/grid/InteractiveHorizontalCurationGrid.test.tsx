@@ -2141,6 +2141,148 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }
   })
 
+  it('does not infer Alliance CV presentation from adapter_key="gene" when the response omits option_presentation', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const baseCandidate = buildCandidate()
+    const geneCandidate: CurationCandidate = {
+      ...baseCandidate,
+      adapter_key: 'gene',
+      projection_ref: {
+        envelope_id: 'env-third-party-gene',
+        envelope_revision: 2,
+        object_id: 'obj-gene-1',
+      },
+      draft: {
+        ...baseCandidate.draft,
+        fields: [
+          {
+            ...baseCandidate.draft.fields[0]!,
+            field_key: 'gene_category.name',
+            label: 'Category',
+            value: null,
+            metadata: { source_field_path: 'gene_category.name' },
+          },
+        ],
+      },
+    }
+    const resolved: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'gene_category',
+      mention: 'supplier',
+      display_text: 'UNRESOLVED',
+      primary_label: null,
+      identifier_text: null,
+      resolution_state: 'unresolved',
+      lookup_outcome: 'not_found',
+      lookup_result: 'Not found',
+      identity_field_paths: ['gene_category.name'],
+      id_key: 'id',
+      label_key: 'name',
+      validated_keys: ['id'],
+      stored_identity: { name: null, id: null },
+      overridable: false,
+    }
+    const model: HorizontalGridModel = {
+      columns: [
+        { key: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY, fieldPath: null, label: 'Record', kind: 'context', order: 0, required: false, readOnly: true, groupKey: null, groupLabel: null },
+        { key: 'field:gene_category.name', fieldPath: 'gene_category.name', label: 'Category', kind: 'field', order: 1, required: true, readOnly: false, groupKey: 'gene', groupLabel: 'Gene' },
+      ],
+      rows: [
+        {
+          candidateId: geneCandidate.candidate_id,
+          contextCell: {
+            columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+            value: {
+              candidateId: geneCandidate.candidate_id,
+              objectId: 'obj-gene-1',
+              envelopeId: 'env-third-party-gene',
+              envelopeRevision: 2,
+              objectType: 'GeneAssertion',
+              objectRole: 'curatable_unit',
+              identityLabel: 'abc-1',
+              secondaryLabel: null,
+              candidateStatus: 'pending',
+              candidateSource: 'extracted',
+              candidateMetadata: {},
+              summaryFields: null,
+              reviewRowMetadata: null,
+              rationale: null,
+            },
+            evidence: [],
+            validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          },
+          cells: [
+            {
+              columnKey: 'field:gene_category.name',
+              fieldKey: 'gene_category.name',
+              fieldPath: 'gene_category.name',
+              hasField: true,
+              value: null,
+              displayText: 'UNRESOLVED',
+              displayPairs: [],
+              resolution: { display_text: 'UNRESOLVED', values: [resolved] },
+              resolutionDetails: [resolved],
+              resolutionLinesId: null,
+              resolutionDescribedBy: [],
+              curatorOverride: false,
+              overrideDisagreements: [],
+              overrideTargets: [],
+              cvPickerPaths: ['gene_category'],
+              required: true,
+              readOnly: false,
+              staleValidation: false,
+              state: 'needs-review',
+              fieldValidation: null,
+              evidence: [],
+              validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+              extractorComparison: null,
+            },
+          ],
+          evidence: [],
+          validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          unmappedEvidence: [],
+          unmappedValidation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          envelope_revision: 2,
+          option_presentation: null,
+          options: [
+            {
+              candidate_key: 'third-party-key-1',
+              label: 'Supplier Canonical Label',
+              details: {
+                display_name: 'Internal Alliance-Shaped Display Name',
+                vocabulary: 'Should Not Render As Subtitle',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      renderGrid({ autosave, model, workspace: buildWorkspace(geneCandidate) })
+
+      await user.click(screen.getByRole('button', { name: /^Edit Category: UNRESOLVED/ }))
+      const picker = await screen.findByTestId('cv-option-picker-dialog')
+      await waitFor(() => {
+        expect(within(picker).getByRole('radio', { name: /Supplier Canonical Label/i })).toBeInTheDocument()
+      })
+      expect(within(picker).queryByText('Internal Alliance-Shaped Display Name')).not.toBeInTheDocument()
+      expect(within(picker).getByTestId('picker-scope-subtitle')).toHaveTextContent(/^Allowed values$/)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('hands off mixed composite CV targets from HorizontalGridOverrideEditorDialog into CVOptionPickerDialog', async () => {
     const user = userEvent.setup()
     const autosave = createAutosave()

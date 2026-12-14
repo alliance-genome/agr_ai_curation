@@ -3,13 +3,14 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  deriveCatalogueVocabularySubtitle,
-  getCurationCvOptionPresenter,
-  presentCatalogueCvOption,
+  createCvOptionPresenter,
+  deriveCvOptionSubtitle,
+  presentCvOptionWithDescriptor,
   resolveCurationCvPickerScope,
 } from '@/features/curation/adapters'
 import type {
   CurationCandidate,
+  CurationCVOptionPresentation,
   CurationCVOptionsResponse,
   DomainEnvelopeReviewResolvedValue,
 } from '@/features/curation/types'
@@ -53,9 +54,25 @@ function resolvedValue(overrides: Partial<DomainEnvelopeReviewResolvedValue> = {
   }
 }
 
+const VOCABULARY_PRESENTATION: CurationCVOptionPresentation = {
+  description_field: 'description',
+  search_fields: ['term_name'],
+  subtitle_field: 'vocabulary',
+  subtitle_prefix: 'Allowed values',
+}
+
+const DATA_PROVIDER_PRESENTATION: CurationCVOptionPresentation = {
+  primary_label_field: 'display_name',
+  identifier_field: 'abbreviation',
+  description_field: 'description',
+  description_list_field: 'species',
+  search_fields: ['display_name', 'abbreviation', 'species'],
+}
+
 const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
   envelope_revision: 4,
   current_candidate_key: 'sha256-gene-implicated',
+  option_presentation: VOCABULARY_PRESENTATION,
   options: [
     {
       candidate_key: 'sha256-gene-implicated',
@@ -107,7 +124,7 @@ describe('CVOptionPickerDialog', () => {
     serviceMocks.fetchCurationCVOptions.mockReset()
   })
 
-  it('keeps core option mapping project-agnostic while adapter presenters format catalogue details and scopes', () => {
+  it('formats options from generic server presentation descriptors and preserves raw labels when none is declared', () => {
     const rawProviderOption = {
       candidate_key: 'opaque-key-1',
       label: 'ORG_A',
@@ -115,7 +132,7 @@ describe('CVOptionPickerDialog', () => {
         abbreviation: 'ORG_A',
         display_name: 'Model Organism Database A',
         species: ['Species alpha (NCBITaxon:1)', 'Species beta (NCBITaxon:2)', 'Species gamma (NCBITaxon:3)'],
-        custom_internal: 999,
+        internal_id: 999,
       },
     }
 
@@ -128,18 +145,35 @@ describe('CVOptionPickerDialog', () => {
       searchText: 'ORG_A',
     })
 
-    const presenter = getCurationCvOptionPresenter('disease')
-    expect(presenter).not.toBeNull()
-    expect(getCurationCvOptionPresenter('unknown-third-party-adapter')).toBeNull()
+    expect(createCvOptionPresenter(null)).toBeNull()
+    expect(createCvOptionPresenter(undefined)).toBeNull()
 
-    const providerItem = presentCatalogueCvOption(rawProviderOption)
+    const providerItem = presentCvOptionWithDescriptor(rawProviderOption, DATA_PROVIDER_PRESENTATION)
     expect(providerItem).toEqual({
       value: 'opaque-key-1',
       label: 'Model Organism Database A',
       identifierText: 'ORG_A',
       description: 'Species alpha (NCBITaxon:1), Species beta (NCBITaxon:2) +1',
-      searchText: 'ORG_A Model Organism Database A ORG_A Species alpha (NCBITaxon:1) Species beta (NCBITaxon:2) Species gamma (NCBITaxon:3)',
+      searchText: 'ORG_A Model Organism Database A Species alpha (NCBITaxon:1) Species beta (NCBITaxon:2) Species gamma (NCBITaxon:3)',
     })
+
+    // Defense-in-depth: forbidden opaque keys and prototype keys are ignored even if passed in a descriptor
+    const unsafePresentation: CurationCVOptionPresentation = {
+      primary_label_field: 'internal_id',
+      identifier_field: 'candidate_key',
+      description_field: 'toString',
+      search_fields: ['internal_id', 'candidate_key', 'toString'],
+      subtitle_field: 'internal_id',
+      subtitle_prefix: 'Ignored',
+    }
+    expect(presentCvOptionWithDescriptor(rawProviderOption, unsafePresentation)).toEqual({
+      value: 'opaque-key-1',
+      label: 'ORG_A',
+      identifierText: null,
+      description: null,
+      searchText: 'ORG_A',
+    })
+    expect(deriveCvOptionSubtitle([rawProviderOption], unsafePresentation)).toBeNull()
 
     expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('gene'), 'disease_relation')).toEqual({
       key: 'disease_relation:gene',
@@ -153,7 +187,7 @@ describe('CVOptionPickerDialog', () => {
       key: 'disease_relation:agm',
       label: 'Allowed relations for AGM rows',
     })
-    expect(deriveCatalogueVocabularySubtitle(GENE_RELATIONS_RESPONSE.options)).toBe(
+    expect(deriveCvOptionSubtitle(GENE_RELATIONS_RESPONSE.options, VOCABULARY_PRESENTATION)).toBe(
       'Allowed values · Disease Relation',
     )
   })
@@ -162,6 +196,7 @@ describe('CVOptionPickerDialog', () => {
     serviceMocks.fetchCurationCVOptions.mockResolvedValue({
       envelope_revision: 4,
       current_candidate_key: null,
+      option_presentation: VOCABULARY_PRESENTATION,
       options: GENE_RELATIONS_RESPONSE.options,
     })
 
@@ -176,7 +211,6 @@ describe('CVOptionPickerDialog', () => {
         onClose={vi.fn()}
         onSave={vi.fn().mockResolvedValue(true)}
         open
-        optionPresenter={getCurationCvOptionPresenter('disease')}
         pickerPaths={['disease_relation']}
         resolutionValues={[resolvedValue()]}
         saveError={null}
@@ -534,5 +568,79 @@ describe('CVOptionPickerDialog', () => {
       expect(screen.getByRole('radio', { name: /is_implicated_in/i })).toBeChecked()
     })
     expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('preserves supplier label when a provider omits option_presentation and resets presentation across picker paths', async () => {
+    const user = userEvent.setup()
+    serviceMocks.fetchCurationCVOptions
+      .mockResolvedValueOnce({
+        envelope_revision: 4,
+        current_candidate_key: null,
+        option_presentation: DATA_PROVIDER_PRESENTATION,
+        options: [
+          {
+            candidate_key: 'sha256-provider-1',
+            label: 'ORG_A',
+            details: {
+              abbreviation: 'ORG_A',
+              display_name: 'Model Organism Database A',
+              species: ['Species alpha (NCBITaxon:1)'],
+              vocabulary: 'Ignored Vocabulary',
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        envelope_revision: 4,
+        current_candidate_key: null,
+        option_presentation: null,
+        options: [
+          {
+            candidate_key: 'sha256-third-party-1',
+            label: 'Third-Party Label',
+            details: {
+              display_name: 'Must Not Override Third-Party Label',
+              vocabulary: 'Must Not Invent Subtitle',
+            },
+          },
+        ],
+      })
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Provider or tag"
+        fieldPath="items"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onSave={vi.fn().mockResolvedValue(true)}
+        open
+        pickerPaths={['items[0]', 'items[1]']}
+        resolutionValues={[
+          resolvedValue({ value_path: 'items[0]', display_text: 'ORG_A', primary_label: 'ORG_A' }),
+          resolvedValue({ value_path: 'items[1]', display_text: 'Third-Party Label', primary_label: 'Third-Party Label' }),
+        ]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Model Organism Database A')).toBeInTheDocument()
+    })
+    expect(screen.getByText('ORG_A')).toBeInTheDocument()
+    expect(screen.getByText('Species alpha (NCBITaxon:1)')).toBeInTheDocument()
+
+    // Switch to the second picker path whose backend provider returns option_presentation: null
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Item to edit' }))
+    await user.click(screen.getByRole('option', { name: /Third-Party Label/i }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /Third-Party Label/i })).toBeInTheDocument()
+    })
+    expect(screen.queryByText('Must Not Override Third-Party Label')).not.toBeInTheDocument()
+    expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent(/^Allowed values$/)
   })
 })

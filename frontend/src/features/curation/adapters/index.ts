@@ -2,10 +2,6 @@ import type { CurationCandidate } from '@/features/curation/types'
 import type { CurationAdapterEditorPack } from './types'
 
 import {
-  CATALOGUE_CV_OPTION_PRESENTER,
-  type CvOptionPresenter,
-} from './cvOptionPresentation'
-import {
   DISEASE_ADAPTER_KEY,
   resolveDiseaseCvPickerScope,
   type CvPickerScopeDescriptor,
@@ -21,15 +17,10 @@ const CV_PICKER_SCOPE_RESOLVERS = new Map<string, CvPickerScopeResolver>([
   [DISEASE_ADAPTER_KEY, resolveDiseaseCvPickerScope],
 ])
 
-const CV_OPTION_PRESENTERS = new Map<string, CvOptionPresenter>([
-  ['allele', CATALOGUE_CV_OPTION_PRESENTER],
-  [DISEASE_ADAPTER_KEY, CATALOGUE_CV_OPTION_PRESENTER],
-  ['gene', CATALOGUE_CV_OPTION_PRESENTER],
-  ['gene_expression', CATALOGUE_CV_OPTION_PRESENTER],
-  ['go', CATALOGUE_CV_OPTION_PRESENTER],
-  ['phenotype', CATALOGUE_CV_OPTION_PRESENTER],
-  ['topic_entity_tag', CATALOGUE_CV_OPTION_PRESENTER],
-])
+// CV option presentation is intentionally not dispatched by adapter_key here:
+// each registered backend CV provider declares its own optional generic
+// `option_presentation` descriptor on `CurationCVOptionsResponse`, rendered via
+// `createCvOptionPresenter` so packages sharing an adapter name stay isolated.
 
 export function getCurationAdapterEditorPack(
   adapterKey?: string | null,
@@ -52,21 +43,12 @@ export function resolveCurationCvPickerScope(
   return resolver ? resolver(candidate, pickerPath) : null
 }
 
-export function getCurationCvOptionPresenter(
-  adapterKey?: string | null,
-): CvOptionPresenter | null {
-  if (!adapterKey) {
-    return null
-  }
-  return CV_OPTION_PRESENTERS.get(adapterKey) ?? null
-}
-
 export { DISEASE_ADAPTER_KEY } from './disease/cvPickerScope'
 export { REFERENCE_ADAPTER_KEY } from './reference'
 export {
-  CATALOGUE_CV_OPTION_PRESENTER,
-  deriveCatalogueVocabularySubtitle,
-  presentCatalogueCvOption,
+  createCvOptionPresenter,
+  deriveCvOptionSubtitle,
+  presentCvOptionWithDescriptor,
 } from './cvOptionPresentation'
 export type { CvOptionPresenter } from './cvOptionPresentation'
 export type {
@@ -77,4 +59,3 @@ export type {
   CvPickerScopeDescriptor,
   CvPickerScopeResolver,
 } from './disease/cvPickerScope'
-

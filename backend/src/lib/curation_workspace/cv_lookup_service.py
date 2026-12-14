@@ -27,7 +27,11 @@ from src.lib.domain_packs.validation_registry import (
     DomainPackValidationRegistry, ValidationBindingState, ValidatorBindingMatch,
 )
 from src.lib.openai_agents.config import get_workspace_cv_cache_ttl_seconds, get_workspace_cv_query_timeout_seconds
-from src.schemas.curation_workspace import CurationCVOption, CurationCVOptionsResponse
+from src.schemas.curation_workspace import (
+    CurationCVOption,
+    CurationCVOptionPresentation,
+    CurationCVOptionsResponse,
+)
 from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
 
@@ -38,6 +42,7 @@ class PickerTarget:
     value_path: str
     spec: ResolvableSpec
     outputs: dict[str, str]
+    option_presentation: CurationCVOptionPresentation | None = None
 
     def candidate_key(self, scope: Mapping[str, Any], identity: Mapping[str, Any]) -> str:
         # Include the derived scope even when two subsets share a term.
@@ -72,9 +77,11 @@ def picker_targets(
         agent = match.binding.validator_agent
         if agent is None:
             continue
-        provider = load_curation_adapter_registry().get_cv_provider(agent.package_id, agent.agent_id)
+        adapters = load_curation_adapter_registry()
+        provider = adapters.get_cv_provider(agent.package_id, agent.agent_id)
         if provider is None:
             continue
+        option_presentation = adapters.get_cv_provider_option_presentation(agent.package_id, agent.agent_id)
         target = _resolvable_target(match.field_path, specs)
         if target is None:
             continue
@@ -97,7 +104,7 @@ def picker_targets(
         }
         if set(outputs) != set(spec.identity_keys):
             raise ValueError(f"Incomplete picker binding {match.binding.binding_id}")
-        yield PickerTarget(match, provider, path, spec, outputs)
+        yield PickerTarget(match, provider, path, spec, outputs, option_presentation)
 
 
 def require_picker(
@@ -385,5 +392,6 @@ def get_cv_options(
     return CurationCVOptionsResponse(
         envelope_revision=row_revision,
         current_candidate_key=_matching_candidate_key(target, obj, resolved_options),
+        option_presentation=target.option_presentation,
         options=[option for option, _ in resolved_options],
     )

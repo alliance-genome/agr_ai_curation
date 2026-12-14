@@ -2412,6 +2412,55 @@ class CurationCandidateDraftUpdateResponse(CurationWorkspaceBaseModel):
     )
 
 
+_FORBIDDEN_CV_PRESENTATION_DETAIL_KEYS = frozenset({"candidate_key", "internal_id"})
+
+
+class CurationCVOptionPresentation(CurationWorkspaceBaseModel):
+    """Generic provider-declared display hints for controlled-vocabulary options."""
+
+    primary_label_field: str | None = None
+    identifier_field: str | None = None
+    description_field: str | None = None
+    description_list_field: str | None = None
+    search_fields: list[str] = Field(default_factory=list)
+    subtitle_field: str | None = None
+    subtitle_prefix: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_detail_field_keys(self) -> "CurationCVOptionPresentation":
+        def _clean_key(value: str | None, *, field_name: str) -> str | None:
+            if value is None:
+                return None
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError(f"CurationCVOptionPresentation.{field_name} must not be blank")
+            if stripped in _FORBIDDEN_CV_PRESENTATION_DETAIL_KEYS:
+                raise ValueError(
+                    f"CurationCVOptionPresentation.{field_name} must not expose opaque key '{stripped}'"
+                )
+            return stripped
+
+        self.primary_label_field = _clean_key(self.primary_label_field, field_name="primary_label_field")
+        self.identifier_field = _clean_key(self.identifier_field, field_name="identifier_field")
+        self.description_field = _clean_key(self.description_field, field_name="description_field")
+        self.description_list_field = _clean_key(self.description_list_field, field_name="description_list_field")
+        self.subtitle_field = _clean_key(self.subtitle_field, field_name="subtitle_field")
+        if self.subtitle_prefix is not None:
+            stripped_prefix = self.subtitle_prefix.strip()
+            self.subtitle_prefix = stripped_prefix or None
+
+        cleaned_search: list[str] = []
+        seen_search: set[str] = set()
+        for raw_key in self.search_fields:
+            cleaned = _clean_key(raw_key, field_name="search_fields")
+            assert cleaned is not None
+            if cleaned not in seen_search:
+                seen_search.add(cleaned)
+                cleaned_search.append(cleaned)
+        self.search_fields = cleaned_search
+        return self
+
+
 class CurationCVOption(CurationWorkspaceBaseModel):
     candidate_key: str
     label: str
@@ -2421,6 +2470,7 @@ class CurationCVOption(CurationWorkspaceBaseModel):
 class CurationCVOptionsResponse(CurationWorkspaceBaseModel):
     envelope_revision: int
     current_candidate_key: str | None = None
+    option_presentation: CurationCVOptionPresentation | None = None
     options: list[CurationCVOption]
 
 
@@ -3245,6 +3295,7 @@ __all__ = [
     "CurationEntityTagSource",
     "CurationEntityTypeCode",
     "CurationCVOption",
+    "CurationCVOptionPresentation",
     "CurationCVOptionsResponse",
     "CurationEnvelopeFieldPatchOperation",
     "CurationEnvelopeFieldPatchRequest",
