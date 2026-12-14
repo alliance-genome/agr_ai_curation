@@ -6,10 +6,8 @@ import {
   createCvOptionPresenter,
   deriveCvOptionSubtitle,
   presentCvOptionWithDescriptor,
-  resolveCurationCvPickerScope,
 } from '@/features/curation/adapters'
 import type {
-  CurationCandidate,
   CurationCVOptionPresentation,
   CurationCVOptionsResponse,
   DomainEnvelopeReviewResolvedValue,
@@ -72,6 +70,7 @@ const DATA_PROVIDER_PRESENTATION: CurationCVOptionPresentation = {
 const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
   envelope_revision: 4,
   current_candidate_key: 'sha256-gene-implicated',
+  scope_label: 'Allowed relations for gene rows',
   option_presentation: VOCABULARY_PRESENTATION,
   options: [
     {
@@ -90,6 +89,8 @@ const GENE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
 const ALLELE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
   envelope_revision: 5,
   current_candidate_key: 'sha256-allele-model',
+  scope_label: 'Allowed relations for allele rows',
+  option_presentation: VOCABULARY_PRESENTATION,
   options: [
     {
       candidate_key: 'sha256-allele-model',
@@ -102,21 +103,6 @@ const ALLELE_RELATIONS_RESPONSE: CurationCVOptionsResponse = {
       details: { term_name: 'ameliorates', vocabulary: 'Disease Relation', internal_id: 202 },
     },
   ],
-}
-
-function diseaseCandidateWithSubjectType(subjectType: string): CurationCandidate {
-  return {
-    adapter_key: 'disease',
-    draft: {
-      fields: [
-        {
-          field_key: 'disease_annotation_subject.subject_type',
-          value: subjectType,
-          metadata: { source_field_path: 'disease_annotation_subject.subject_type' },
-        },
-      ],
-    },
-  } as unknown as CurationCandidate
 }
 
 describe('CVOptionPickerDialog', () => {
@@ -154,39 +140,103 @@ describe('CVOptionPickerDialog', () => {
       label: 'Model Organism Database A',
       identifierText: 'ORG_A',
       description: 'Species alpha (NCBITaxon:1), Species beta (NCBITaxon:2) +1',
-      searchText: 'ORG_A Model Organism Database A Species alpha (NCBITaxon:1) Species beta (NCBITaxon:2) Species gamma (NCBITaxon:3)',
+      searchText: 'ORG_A Model Organism Database A ORG_A Species alpha (NCBITaxon:1) Species beta (NCBITaxon:2) Species gamma (NCBITaxon:3)',
     })
 
-    // Defense-in-depth: forbidden opaque keys and prototype keys are ignored even if passed in a descriptor
+    // Preserves multi-word "<abbr> <species>" search queries across ordered search parts
+    const mgiItem = presentCvOptionWithDescriptor(
+      {
+        candidate_key: 'opaque-mgi',
+        label: 'MGI',
+        details: {
+          abbreviation: 'MGI',
+          display_name: 'Mouse Genome Informatics',
+          species: ['Mus musculus (NCBITaxon:10090)', 42, null, '   '],
+        },
+      },
+      DATA_PROVIDER_PRESENTATION,
+    )
+    expect(mgiItem.description).toBe('Mus musculus (NCBITaxon:10090)')
+    expect((mgiItem.searchText ?? '').toLowerCase()).toContain('mgi mus')
+
+    // Honors distinct identifier_field when primary_label_field overrides option.label
+    expect(
+      presentCvOptionWithDescriptor(
+        {
+          candidate_key: 'opaque-distinct',
+          label: 'legacy_slug',
+          details: { full_name: 'Human Name', code: 'CAT-001' },
+        },
+        { primary_label_field: 'full_name', identifier_field: 'code' },
+      ),
+    ).toEqual({
+      value: 'opaque-distinct',
+      label: 'Human Name',
+      identifierText: 'CAT-001',
+      description: null,
+      searchText: 'legacy_slug',
+    })
+
+    // Whitespace-padded or whitespace-only option.label never creates duplicate or blank identifierText
+    expect(
+      presentCvOptionWithDescriptor(
+        {
+          candidate_key: 'opaque-padded',
+          label: ' WormBase ',
+          details: { display_name: 'WormBase' },
+        },
+        { primary_label_field: 'display_name' },
+      ),
+    ).toEqual({
+      value: 'opaque-padded',
+      label: ' WormBase ',
+      identifierText: null,
+      description: null,
+      searchText: 'WormBase',
+    })
+    expect(
+      presentCvOptionWithDescriptor(
+        {
+          candidate_key: 'opaque-blank',
+          label: '   ',
+          details: { display_name: 'WormBase' },
+        },
+        { primary_label_field: 'display_name' },
+      ),
+    ).toEqual({
+      value: 'opaque-blank',
+      label: 'WormBase',
+      identifierText: null,
+      description: null,
+      searchText: '   ',
+    })
+
+    // Defense-in-depth: forbidden opaque keys and inherited prototype string properties are ignored
+    const detailsWithInherited = Object.assign(
+      Object.create({ inherited_label: 'Leaked Prototype Value' }) as Record<string, unknown>,
+      rawProviderOption.details,
+    )
     const unsafePresentation: CurationCVOptionPresentation = {
       primary_label_field: 'internal_id',
       identifier_field: 'candidate_key',
-      description_field: 'toString',
-      search_fields: ['internal_id', 'candidate_key', 'toString'],
-      subtitle_field: 'internal_id',
+      description_field: 'inherited_label',
+      search_fields: ['internal_id', 'candidate_key', 'inherited_label', 'toString'],
+      subtitle_field: 'inherited_label',
       subtitle_prefix: 'Ignored',
     }
-    expect(presentCvOptionWithDescriptor(rawProviderOption, unsafePresentation)).toEqual({
+    expect(
+      presentCvOptionWithDescriptor({ ...rawProviderOption, details: detailsWithInherited }, unsafePresentation),
+    ).toEqual({
       value: 'opaque-key-1',
       label: 'ORG_A',
       identifierText: null,
       description: null,
       searchText: 'ORG_A',
     })
-    expect(deriveCvOptionSubtitle([rawProviderOption], unsafePresentation)).toBeNull()
+    expect(
+      deriveCvOptionSubtitle([{ ...rawProviderOption, details: detailsWithInherited }], unsafePresentation),
+    ).toBeNull()
 
-    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('gene'), 'disease_relation')).toEqual({
-      key: 'disease_relation:gene',
-      label: 'Allowed relations for gene rows',
-    })
-    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('allele'), 'disease_relation')).toEqual({
-      key: 'disease_relation:allele',
-      label: 'Allowed relations for allele rows',
-    })
-    expect(resolveCurationCvPickerScope(diseaseCandidateWithSubjectType('agm'), 'disease_relation')).toEqual({
-      key: 'disease_relation:agm',
-      label: 'Allowed relations for AGM rows',
-    })
     expect(deriveCvOptionSubtitle(GENE_RELATIONS_RESPONSE.options, VOCABULARY_PRESENTATION)).toBe(
       'Allowed values · Disease Relation',
     )
@@ -249,8 +299,6 @@ describe('CVOptionPickerDialog', () => {
         recordLabel="<i>pax2a</i><sup>tm1</sup>"
         resolutionValues={[resolvedValue()]}
         saveError={null}
-        scopeKey="disease_relation:gene"
-        scopeLabel="Allowed relations for gene rows"
         sessionId="session-1"
       />,
     )
@@ -284,7 +332,7 @@ describe('CVOptionPickerDialog', () => {
     expect(onSave).toHaveBeenCalledWith('disease_relation', 'sha256-gene-orthology', 4)
   })
 
-  it('refreshes options when scopeKey changes, blocks Save on revision mismatch, and reloads on rejected 422 save', async () => {
+  it('refreshes options when revision changes, blocks Save on revision mismatch, and reloads on rejected 422 save', async () => {
     const user = userEvent.setup()
     const onRevisionMismatch = vi.fn()
     const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
@@ -320,8 +368,6 @@ describe('CVOptionPickerDialog', () => {
         pickerPaths={['disease_relation']}
         resolutionValues={[resolvedValue()]}
         saveError={null}
-        scopeKey="disease_relation:gene"
-        scopeLabel="Allowed relations for gene rows"
         sessionId="session-1"
       />,
     )
@@ -350,14 +396,15 @@ describe('CVOptionPickerDialog', () => {
         pickerPaths={['disease_relation']}
         resolutionValues={[resolvedValue({ stored_identity: { name: 'is_model_of', vocabulary: 'Disease Relation', id: 201 } })]}
         saveError={null}
-        scopeKey="disease_relation:allele"
-        scopeLabel="Allowed relations for allele rows"
         sessionId="session-1"
       />,
     )
 
     await waitFor(() => {
       expect(screen.getByRole('radio', { name: /is_model_of/i })).toBeChecked()
+      expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent(
+        'Allowed relations for allele rows',
+      )
       expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
     })
 
@@ -641,6 +688,76 @@ describe('CVOptionPickerDialog', () => {
       expect(screen.getByRole('radio', { name: /Third-Party Label/i })).toBeInTheDocument()
     })
     expect(screen.queryByText('Must Not Override Third-Party Label')).not.toBeInTheDocument()
+    expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent(/^Allowed values$/)
+  })
+
+  it('ignores out-of-order stale responses so an older path presentation and scope_label never overwrite the active path', async () => {
+    const user = userEvent.setup()
+    let resolveFirst!: (value: CurationCVOptionsResponse) => void
+    const firstPromise = new Promise<CurationCVOptionsResponse>((resolve) => {
+      resolveFirst = resolve
+    })
+    serviceMocks.fetchCurationCVOptions
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce({
+        envelope_revision: 4,
+        current_candidate_key: null,
+        scope_label: null,
+        option_presentation: null,
+        options: [
+          {
+            candidate_key: 'sha256-second',
+            label: 'Second Path Label',
+            details: { display_name: 'Must Not Override Second Path' },
+          },
+        ],
+      })
+
+    render(
+      <CVOptionPickerDialog
+        envelopeId="env-1"
+        envelopeRevision={4}
+        fieldLabel="Item"
+        fieldPath="items"
+        isSaving={false}
+        objectId="obj-1"
+        onClose={vi.fn()}
+        onSave={vi.fn().mockResolvedValue(true)}
+        open
+        pickerPaths={['items[0]', 'items[1]']}
+        resolutionValues={[
+          resolvedValue({ value_path: 'items[0]', display_text: 'First', primary_label: 'First' }),
+          resolvedValue({ value_path: 'items[1]', display_text: 'Second', primary_label: 'Second' }),
+        ]}
+        saveError={null}
+        sessionId="session-1"
+      />,
+    )
+
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Item to edit' }))
+    await user.click(screen.getByRole('option', { name: /Second/i }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /Second Path Label/i })).toBeInTheDocument()
+    })
+
+    resolveFirst({
+      envelope_revision: 4,
+      current_candidate_key: null,
+      scope_label: 'Stale Alliance Scope Subtitle',
+      option_presentation: DATA_PROVIDER_PRESENTATION,
+      options: [
+        {
+          candidate_key: 'sha256-stale',
+          label: 'STALE',
+          details: { display_name: 'Stale Display Name' },
+        },
+      ],
+    })
+    await Promise.resolve()
+
+    expect(screen.getByRole('radio', { name: /Second Path Label/i })).toBeInTheDocument()
+    expect(screen.queryByText('Stale Display Name')).not.toBeInTheDocument()
     expect(screen.getByTestId('picker-scope-subtitle')).toHaveTextContent(/^Allowed values$/)
   })
 })

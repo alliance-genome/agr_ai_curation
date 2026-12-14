@@ -39,10 +39,6 @@ export interface CVOptionPickerDialogProps {
   pickerPaths: readonly string[]
   initialPickerPath?: string | null
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
-  /** Adapter-supplied scope key; changes force a fresh CV option lookup. */
-  scopeKey?: string | null
-  /** Adapter-supplied plain-English scope subtitle shown above the allowed-values list. */
-  scopeLabel?: string | null
   recordLabel?: string | null
   isSaving: boolean
   saveError: string | null
@@ -68,8 +64,6 @@ export default function CVOptionPickerDialog({
   pickerPaths,
   initialPickerPath = null,
   resolutionValues,
-  scopeKey = null,
-  scopeLabel = null,
   recordLabel = null,
   isSaving,
   saveError,
@@ -86,6 +80,7 @@ export default function CVOptionPickerDialog({
   const [selectedPickerPath, setSelectedPickerPath] = useState(resolvedInitialPath)
   const [rawOptions, setRawOptions] = useState<CurationCVOption[]>([])
   const [optionPresentation, setOptionPresentation] = useState<CurationCVOptionPresentation | null>(null)
+  const [scopeLabel, setScopeLabel] = useState<string | null>(null)
   const [serverCurrentCandidateKey, setServerCurrentCandidateKey] = useState<string | null>(null)
   const [loadedRevision, setLoadedRevision] = useState<number | null>(null)
   const [loading, setLoading] = useState(() => Boolean(open && resolvedInitialPath))
@@ -116,6 +111,7 @@ export default function CVOptionPickerDialog({
     setRevisionRefreshError(null)
     setRawOptions([])
     setOptionPresentation(null)
+    setScopeLabel(null)
     setServerCurrentCandidateKey(null)
     setLoadedRevision(null)
     setConfirmingRemovalKey(null)
@@ -140,6 +136,7 @@ export default function CVOptionPickerDialog({
           : null
         setRawOptions(response.options)
         setOptionPresentation(response.option_presentation ?? null)
+        setScopeLabel(response.scope_label ?? null)
         setServerCurrentCandidateKey(matchedCurrentKey)
         setLoadedRevision(response.envelope_revision)
         setLoading(false)
@@ -156,7 +153,7 @@ export default function CVOptionPickerDialog({
       cancelled = true
       controller.abort()
     }
-  }, [envelopeId, envelopeRevision, objectId, open, retryNonce, scopeKey, selectedPickerPath, sessionId])
+  }, [envelopeId, envelopeRevision, objectId, open, retryNonce, selectedPickerPath, sessionId])
 
   const revisionMismatch = loadedRevision !== null && loadedRevision !== envelopeRevision
   const needsWorkspaceRefresh = !loading && !loadError && loadedRevision !== null && loadedRevision > envelopeRevision
@@ -288,7 +285,7 @@ export default function CVOptionPickerDialog({
       currentValue={serverCurrentCandidateKey}
       disableSave={revisionMismatch || loadedRevision === null}
       extraFooterAction={removableAction}
-      fieldKey={`${objectId}:${selectedPickerPath}:${envelopeRevision}:${loadedRevision ?? 'pending'}:${scopeKey ?? ''}:${retryNonce}`}
+      fieldKey={`${objectId}:${selectedPickerPath}:${envelopeRevision}:${loadedRevision ?? 'pending'}:${retryNonce}`}
       fieldLabel={fieldLabel}
       isSaving={isSaving}
       loadError={loadError ?? revisionRefreshError}

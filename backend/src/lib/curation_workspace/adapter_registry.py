@@ -16,6 +16,7 @@ from src.schemas.curation_workspace import CurationCVOptionPresentation
 
 
 CVProvider = Callable[[Mapping[str, Any], int], list[dict[str, Any]]]
+CVScopeLabelResolver = Callable[[Mapping[str, Any]], str | None]
 
 
 class TypeaheadUnavailableError(RuntimeError):
@@ -113,6 +114,7 @@ class CurationAdapterRegistry:
         self._validation_prefetch_planners_by_package_id: dict[str, Any] = {}
         self._cv_providers: dict[tuple[str, str], CVProvider] = {}
         self._cv_provider_presentations: dict[tuple[str, str], CurationCVOptionPresentation] = {}
+        self._cv_provider_scope_label_resolvers: dict[tuple[str, str], CVScopeLabelResolver] = {}
         self._typeahead_providers: dict[tuple[str, str], TypeaheadProvider] = {}
 
     def register_adapter(
@@ -282,11 +284,14 @@ class CurationAdapterRegistry:
         provider: CVProvider,
         *,
         option_presentation: CurationCVOptionPresentation | Mapping[str, Any] | None = None,
+        scope_label_resolver: CVScopeLabelResolver | None = None,
     ) -> None:
         """Register a read-only catalogue returning validator result fields for a literal scope."""
         key = (package_id, agent_id)
         if key in self._cv_providers:
             raise ValueError(f"Duplicate CV provider for {key}")
+        if scope_label_resolver is not None and not callable(scope_label_resolver):
+            raise ValueError("scope_label_resolver must be callable")
         validated_presentation = (
             CurationCVOptionPresentation.model_validate(option_presentation)
             if option_presentation is not None
@@ -295,6 +300,8 @@ class CurationAdapterRegistry:
         self._cv_providers[key] = provider
         if validated_presentation is not None:
             self._cv_provider_presentations[key] = validated_presentation
+        if scope_label_resolver is not None:
+            self._cv_provider_scope_label_resolvers[key] = scope_label_resolver
 
     def get_cv_provider(self, package_id: str, agent_id: str) -> CVProvider | None:
         return self._cv_providers.get((package_id, agent_id))
@@ -303,6 +310,11 @@ class CurationAdapterRegistry:
         self, package_id: str, agent_id: str
     ) -> CurationCVOptionPresentation | None:
         return self._cv_provider_presentations.get((package_id, agent_id))
+
+    def get_cv_provider_scope_label_resolver(
+        self, package_id: str, agent_id: str
+    ) -> CVScopeLabelResolver | None:
+        return self._cv_provider_scope_label_resolvers.get((package_id, agent_id))
 
     def register_typeahead_provider(
         self, package_id: str, agent_id: str, provider: TypeaheadProvider

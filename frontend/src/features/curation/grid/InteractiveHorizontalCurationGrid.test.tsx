@@ -2092,6 +2092,13 @@ describe('InteractiveHorizontalCurationGrid', () => {
       new Response(
         JSON.stringify({
           envelope_revision: 3,
+          scope_label: 'Allowed relations for gene rows',
+          option_presentation: {
+            description_field: 'description',
+            search_fields: ['term_name'],
+            subtitle_field: 'vocabulary',
+            subtitle_prefix: 'Allowed values',
+          },
           options: [
             {
               candidate_key: 'cand-key-implicated',
@@ -2141,34 +2148,41 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }
   })
 
-  it('does not infer Alliance CV presentation from adapter_key="gene" when the response omits option_presentation', async () => {
+  it('does not infer Alliance CV presentation or disease scope subtitle from adapter_key when the response omits them', async () => {
     const user = userEvent.setup()
     const autosave = createAutosave()
     const baseCandidate = buildCandidate()
-    const geneCandidate: CurationCandidate = {
+    const thirdPartyDiseaseCandidate: CurationCandidate = {
       ...baseCandidate,
-      adapter_key: 'gene',
+      adapter_key: 'disease',
       projection_ref: {
-        envelope_id: 'env-third-party-gene',
+        envelope_id: 'env-third-party-disease',
         envelope_revision: 2,
-        object_id: 'obj-gene-1',
+        object_id: 'obj-disease-1',
       },
       draft: {
         ...baseCandidate.draft,
         fields: [
           {
             ...baseCandidate.draft.fields[0]!,
-            field_key: 'gene_category.name',
-            label: 'Category',
+            field_key: 'disease_relation.name',
+            label: 'Disease relation',
             value: null,
-            metadata: { source_field_path: 'gene_category.name' },
+            metadata: { source_field_path: 'disease_relation.name' },
+          },
+          {
+            ...baseCandidate.draft.fields[0]!,
+            field_key: 'disease_annotation_subject.subject_type',
+            label: 'Subject type',
+            value: 'gene',
+            metadata: { source_field_path: 'disease_annotation_subject.subject_type' },
           },
         ],
       },
     }
     const resolved: DomainEnvelopeReviewResolvedValue = {
       ...UNRESOLVED_SUBJECT,
-      value_path: 'gene_category',
+      value_path: 'disease_relation',
       mention: 'supplier',
       display_text: 'UNRESOLVED',
       primary_label: null,
@@ -2176,7 +2190,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
       resolution_state: 'unresolved',
       lookup_outcome: 'not_found',
       lookup_result: 'Not found',
-      identity_field_paths: ['gene_category.name'],
+      identity_field_paths: ['disease_relation.name'],
       id_key: 'id',
       label_key: 'name',
       validated_keys: ['id'],
@@ -2186,19 +2200,19 @@ describe('InteractiveHorizontalCurationGrid', () => {
     const model: HorizontalGridModel = {
       columns: [
         { key: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY, fieldPath: null, label: 'Record', kind: 'context', order: 0, required: false, readOnly: true, groupKey: null, groupLabel: null },
-        { key: 'field:gene_category.name', fieldPath: 'gene_category.name', label: 'Category', kind: 'field', order: 1, required: true, readOnly: false, groupKey: 'gene', groupLabel: 'Gene' },
+        { key: 'field:disease_relation.name', fieldPath: 'disease_relation.name', label: 'Disease relation', kind: 'field', order: 1, required: true, readOnly: false, groupKey: 'disease', groupLabel: 'Disease' },
       ],
       rows: [
         {
-          candidateId: geneCandidate.candidate_id,
+          candidateId: thirdPartyDiseaseCandidate.candidate_id,
           contextCell: {
             columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
             value: {
-              candidateId: geneCandidate.candidate_id,
-              objectId: 'obj-gene-1',
-              envelopeId: 'env-third-party-gene',
+              candidateId: thirdPartyDiseaseCandidate.candidate_id,
+              objectId: 'obj-disease-1',
+              envelopeId: 'env-third-party-disease',
               envelopeRevision: 2,
-              objectType: 'GeneAssertion',
+              objectType: 'DiseaseAnnotation',
               objectRole: 'curatable_unit',
               identityLabel: 'abc-1',
               secondaryLabel: null,
@@ -2214,9 +2228,9 @@ describe('InteractiveHorizontalCurationGrid', () => {
           },
           cells: [
             {
-              columnKey: 'field:gene_category.name',
-              fieldKey: 'gene_category.name',
-              fieldPath: 'gene_category.name',
+              columnKey: 'field:disease_relation.name',
+              fieldKey: 'disease_relation.name',
+              fieldPath: 'disease_relation.name',
               hasField: true,
               value: null,
               displayText: 'UNRESOLVED',
@@ -2228,7 +2242,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
               curatorOverride: false,
               overrideDisagreements: [],
               overrideTargets: [],
-              cvPickerPaths: ['gene_category'],
+              cvPickerPaths: ['disease_relation'],
               required: true,
               readOnly: false,
               staleValidation: false,
@@ -2251,6 +2265,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
       new Response(
         JSON.stringify({
           envelope_revision: 2,
+          scope_label: null,
           option_presentation: null,
           options: [
             {
@@ -2269,9 +2284,9 @@ describe('InteractiveHorizontalCurationGrid', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     try {
-      renderGrid({ autosave, model, workspace: buildWorkspace(geneCandidate) })
+      renderGrid({ autosave, model, workspace: buildWorkspace(thirdPartyDiseaseCandidate) })
 
-      await user.click(screen.getByRole('button', { name: /^Edit Category: UNRESOLVED/ }))
+      await user.click(screen.getByRole('button', { name: /^Edit Disease relation: UNRESOLVED/ }))
       const picker = await screen.findByTestId('cv-option-picker-dialog')
       await waitFor(() => {
         expect(within(picker).getByRole('radio', { name: /Supplier Canonical Label/i })).toBeInTheDocument()

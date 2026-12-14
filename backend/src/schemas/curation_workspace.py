@@ -2470,6 +2470,7 @@ class CurationCVOption(CurationWorkspaceBaseModel):
 class CurationCVOptionsResponse(CurationWorkspaceBaseModel):
     envelope_revision: int
     current_candidate_key: str | None = None
+    scope_label: str | None = None
     option_presentation: CurationCVOptionPresentation | None = None
     options: list[CurationCVOption]
 

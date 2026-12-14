@@ -1390,7 +1390,11 @@ def test_cv_options_presentation_follows_registered_provider_when_two_packages_s
 
     adapters = CurationAdapterRegistry()
     adapters.register_cv_provider(
-        "pkg.alpha", "catalogue", alpha_provider, option_presentation=alpha_presentation
+        "pkg.alpha",
+        "catalogue",
+        alpha_provider,
+        option_presentation=alpha_presentation,
+        scope_label_resolver=lambda scope: f"Allowed values for {scope['list']}",
     )
     adapters.register_cv_provider("pkg.beta", "catalogue", beta_provider)
 
@@ -1402,8 +1406,10 @@ def test_cv_options_presentation_follows_registered_provider_when_two_packages_s
     beta_response = cv.get_cv_options(db_session, session_b.id, "env-beta", "gene-beta-1", "gene.symbol")
 
     assert alpha_response.option_presentation == alpha_presentation
+    assert alpha_response.scope_label == "Allowed values for symbols"
     assert alpha_response.options[0].label == "ORG_A"
     assert beta_response.option_presentation is None
+    assert beta_response.scope_label is None
     assert beta_response.options[0].label == "Supplier Label Beta"
 
 
@@ -1434,3 +1440,14 @@ def test_cv_option_presentation_rejects_opaque_and_blank_keys_without_mutating_r
         )
     assert registry.get_cv_provider("pkg.invalid", "catalogue") is None
     assert registry.get_cv_provider_option_presentation("pkg.invalid", "catalogue") is None
+    assert registry.get_cv_provider_scope_label_resolver("pkg.invalid", "catalogue") is None
+
+    with pytest.raises(ValueError, match="scope_label_resolver must be callable"):
+        registry.register_cv_provider(
+            "pkg.invalid",
+            "catalogue",
+            lambda scope, timeout: [],
+            scope_label_resolver="not-callable",  # type: ignore[arg-type]
+        )
+    assert registry.get_cv_provider("pkg.invalid", "catalogue") is None
+    assert registry.get_cv_provider_scope_label_resolver("pkg.invalid", "catalogue") is None

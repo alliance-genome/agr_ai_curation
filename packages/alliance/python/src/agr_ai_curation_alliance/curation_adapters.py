@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_terms
+from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_scope_label, vocabulary_terms
 from agr_ai_curation_alliance.typeahead import (
     ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
     ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
@@ -181,6 +181,7 @@ def register_curation_adapters(registry) -> None:
         "controlled_vocabulary_validation",
         vocabulary_terms,
         option_presentation=_ALLIANCE_VOCABULARY_OPTION_PRESENTATION,
+        scope_label_resolver=vocabulary_scope_label,
     )
     registry.register_cv_provider(
         ALLIANCE_PACKAGE_ID,

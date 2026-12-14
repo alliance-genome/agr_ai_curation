@@ -4,7 +4,7 @@ import type {
 } from '@/features/curation/types'
 import type { PickerOptionItem } from '@/features/curation/grid/StaticOptionPickerDialog'
 
-export interface CvOptionPresenter {
+interface CvOptionPresenter {
   presentOption: (option: CurationCVOption) => PickerOptionItem
   deriveVocabularySubtitle?: (options: readonly CurationCVOption[]) => string | null
 }
@@ -55,12 +55,15 @@ export function presentCvOptionWithDescriptor(
   const explicitDescription = trimmedString(readOwnDetail(details, presentation.description_field))
   const descriptionList = stringList(readOwnDetail(details, presentation.description_list_field))
 
-  const usePrimaryField = Boolean(primaryLabel && primaryLabel !== option.label)
+  const trimmedOptionLabel = trimmedString(option.label)
+  const comparableOptionLabel = trimmedOptionLabel ?? option.label
+  const usePrimaryField = Boolean(primaryLabel && primaryLabel !== comparableOptionLabel)
   const label = usePrimaryField ? primaryLabel! : option.label
-  const identifierText = usePrimaryField
-    ? option.label
-    : identifierValue && identifierValue !== label
-      ? identifierValue
+  const comparableLabel = usePrimaryField ? primaryLabel! : comparableOptionLabel
+  const identifierText = identifierValue && identifierValue !== comparableLabel
+    ? identifierValue
+    : usePrimaryField
+      ? trimmedOptionLabel
       : null
 
   let description: string | null = explicitDescription
@@ -70,16 +73,16 @@ export function presentCvOptionWithDescriptor(
       : `${descriptionList.slice(0, 2).join(', ')} +${descriptionList.length - 2}`
   }
 
+  // Preserve ordered search values (including repeated abbreviations) so multi-word
+  // substring queries like "<abbr> <species>" continue matching consistently.
   const searchParts: string[] = []
-  const seenParts = new Set<string>()
   const appendSearchPart = (part: string | null) => {
-    if (part && !seenParts.has(part)) {
-      seenParts.add(part)
+    if (part) {
       searchParts.push(part)
     }
   }
 
-  appendSearchPart(trimmedString(option.label) ?? option.label)
+  appendSearchPart(trimmedOptionLabel ?? (option.label || null))
   for (const fieldKey of presentation.search_fields ?? []) {
     const rawValue = readOwnDetail(details, fieldKey)
     if (typeof rawValue === 'string') {

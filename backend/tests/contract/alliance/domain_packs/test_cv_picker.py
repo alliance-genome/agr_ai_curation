@@ -244,12 +244,27 @@ def test_alliance_provider_uses_a_dedicated_read_only_connection(monkeypatch):
 
 
 def test_alliance_cv_providers_declare_explicit_option_presentations():
-    vocab_target = cv.require_picker(*_disease("gene"), "disease_relation")
-    assert vocab_target.option_presentation is not None
-    assert vocab_target.option_presentation.primary_label_field is None
-    assert vocab_target.option_presentation.subtitle_field == "vocabulary"
-    assert vocab_target.option_presentation.subtitle_prefix == "Allowed values"
-    assert vocab_target.option_presentation.search_fields == ["term_name"]
+    for subject, expected_scope_label in (
+        ("gene", "Allowed relations for gene rows"),
+        ("allele", "Allowed relations for allele rows"),
+        ("agm", "Allowed relations for AGM rows"),
+    ):
+        vocab_target = cv.require_picker(*_disease(subject), "disease_relation")
+        assert vocab_target.option_presentation is not None
+        assert vocab_target.option_presentation.primary_label_field is None
+        assert vocab_target.option_presentation.subtitle_field == "vocabulary"
+        assert vocab_target.option_presentation.subtitle_prefix == "Allowed values"
+        assert vocab_target.option_presentation.search_fields == ["term_name"]
+        assert vocab_target.scope_label_resolver is not None
+        scope = binding_literal_inputs(vocab_target.match)
+        assert scope is not None
+        assert vocab_target.scope_label_resolver(scope) == expected_scope_label
+
+    non_disease_rel_target = cv.require_picker(*_context("disease", "DiseaseAnnotation", {}), "genetic_sex")
+    assert non_disease_rel_target.scope_label_resolver is not None
+    non_disease_rel_scope = binding_literal_inputs(non_disease_rel_target.match)
+    assert non_disease_rel_scope is not None
+    assert non_disease_rel_target.scope_label_resolver(non_disease_rel_scope) is None
 
     provider_target = cv.require_picker(*_context("disease", "DiseaseAnnotation", {}), "data_provider.abbreviation")
     assert provider_target.option_presentation is not None
@@ -258,3 +273,4 @@ def test_alliance_cv_providers_declare_explicit_option_presentations():
     assert provider_target.option_presentation.description_field == "description"
     assert provider_target.option_presentation.description_list_field == "species"
     assert provider_target.option_presentation.search_fields == ["display_name", "abbreviation", "species"]
+    assert provider_target.scope_label_resolver is None

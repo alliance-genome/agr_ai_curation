@@ -915,6 +915,7 @@ export interface CurationCVOption {
 export interface CurationCVOptionsResponse {
   envelope_revision: number
   current_candidate_key?: string | null
+  scope_label?: string | null
   option_presentation?: CurationCVOptionPresentation | null
   options: CurationCVOption[]
 }

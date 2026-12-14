@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from src.lib.curation_workspace.adapter_registry import (
-    CVProvider, load_curation_adapter_registry, resolve_curation_domain_pack_by_id,
+    CVProvider, CVScopeLabelResolver, load_curation_adapter_registry, resolve_curation_domain_pack_by_id,
 )
 from src.lib.curation_workspace.lookup_read import load_lookup_target
 from src.lib.domain_envelopes.patches import _bare_path, _resolvable_target, curator_override_allowed
@@ -43,6 +43,7 @@ class PickerTarget:
     spec: ResolvableSpec
     outputs: dict[str, str]
     option_presentation: CurationCVOptionPresentation | None = None
+    scope_label_resolver: CVScopeLabelResolver | None = None
 
     def candidate_key(self, scope: Mapping[str, Any], identity: Mapping[str, Any]) -> str:
         # Include the derived scope even when two subsets share a term.
@@ -82,6 +83,7 @@ def picker_targets(
         if provider is None:
             continue
         option_presentation = adapters.get_cv_provider_option_presentation(agent.package_id, agent.agent_id)
+        scope_label_resolver = adapters.get_cv_provider_scope_label_resolver(agent.package_id, agent.agent_id)
         target = _resolvable_target(match.field_path, specs)
         if target is None:
             continue
@@ -104,7 +106,7 @@ def picker_targets(
         }
         if set(outputs) != set(spec.identity_keys):
             raise ValueError(f"Incomplete picker binding {match.binding.binding_id}")
-        yield PickerTarget(match, provider, path, spec, outputs, option_presentation)
+        yield PickerTarget(match, provider, path, spec, outputs, option_presentation, scope_label_resolver)
 
 
 def require_picker(
@@ -389,9 +391,17 @@ def get_cv_options(
         release_read_tx=True,
     )
     resolved_options = list(options(target))
+    scope_label: str | None = None
+    if target.scope_label_resolver is not None:
+        scope = binding_literal_inputs(target.match)
+        if scope is not None:
+            raw_scope_label = target.scope_label_resolver(scope)
+            if isinstance(raw_scope_label, str) and raw_scope_label.strip():
+                scope_label = raw_scope_label.strip()
     return CurationCVOptionsResponse(
         envelope_revision=row_revision,
         current_candidate_key=_matching_candidate_key(target, obj, resolved_options),
+        scope_label=scope_label,
         option_presentation=target.option_presentation,
         options=[option for option, _ in resolved_options],
     )
