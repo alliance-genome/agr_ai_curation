@@ -4543,6 +4543,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(conflictedDraft.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedDraft.sessionId, mountIdRef.current)) {
           deliverOrBufferAuthoritativeWorkspace(
             queryClient,
@@ -4797,6 +4800,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(conflictedEnvelope.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return false
+        }
         if (isSupersededSessionOwner(queryClient, conflictedEnvelope.sessionId, mountIdRef.current)) {
           deliverOrBufferAuthoritativeWorkspace(
             queryClient,
@@ -5104,6 +5110,9 @@ export function useAutosave(
 
       try {
         const authoritativeWorkspace = await readWorkspace(remainingEnvelope.sessionId)
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         if (isSupersededSessionOwner(queryClient, remainingEnvelope.sessionId, mountIdRef.current)) {
           notifyOrBufferRejectionAfterUnmount(authoritativeWorkspace)
           deliverOrBufferAuthoritativeWorkspace(
@@ -5152,6 +5161,9 @@ export function useAutosave(
           )
         }
       } catch {
+        if (isResetMount(queryClient, mountIdRef.current)) {
+          return
+        }
         // The authoritative refresh failed after a 422/404 rejection: revert the rejected
         // field back to its known pre-edit snapshot so rejected data is never left displayed
         // as if it were saved.
@@ -5304,6 +5316,9 @@ export function useAutosave(
         let lastTransportError: unknown = null
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return false
+          }
           if (attempt > 1) {
             if (isSupersededSessionOwner(queryClient, pendingDraft.sessionId, mountIdRef.current)) {
               throw lastTransportError ?? new Error('Draft autosave owner superseded before retry.')
@@ -5322,6 +5337,9 @@ export function useAutosave(
             break
           } catch (error) {
             lastTransportError = error
+            if (isResetMount(queryClient, mountIdRef.current)) {
+              return false
+            }
             if (
               isVersionConflict(error)
               || attempt === maxAttempts
@@ -5830,6 +5848,9 @@ export function useAutosave(
 
       try {
         for (let index = 0; index < fieldPatches.length; index += 1) {
+          if (isResetMount(queryClient, mountIdRef.current)) {
+            return false
+          }
           if (
             index > 0
             && isSupersededSessionOwner(queryClient, pendingEnvelope.sessionId, mountIdRef.current)
@@ -6427,6 +6448,11 @@ export function useAutosave(
         }
       }
       if (
+        isResetMount(queryClient, mountIdRef.current)
+      ) {
+        return false
+      }
+      if (
         queryClient
         && !isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
       ) {
@@ -6477,11 +6503,17 @@ export function useAutosave(
 
         let nextCandidateIds = collectUnflushedCandidateIds()
         while (nextCandidateIds.length > 0) {
-          if (isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)) {
+          if (
+            isResetMount(queryClient, mountIdRef.current)
+            || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+          ) {
             break
           }
           for (const candidateId of nextCandidateIds) {
-            if (isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)) {
+            if (
+              isResetMount(queryClient, mountIdRef.current)
+              || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+            ) {
               break
             }
             flushedCandidateIds.add(candidateId)
@@ -6496,7 +6528,8 @@ export function useAutosave(
           break
         }
         if (
-          isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
+          isResetMount(queryClient, mountIdRef.current)
+          || isSupersededSessionOwner(queryClient, activeSessionIdRef.current, mountIdRef.current)
         ) {
           keepFlushing = false
           break

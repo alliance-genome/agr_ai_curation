@@ -257,7 +257,9 @@ function useResetClientStateOnIdentityChange(skip = false): {
     && currentUserId !== null
     && committedUserId !== currentUserId;
 
-  useEffect(() => {
+  // Run in useLayoutEffect so identity invalidation fires BEFORE unmounting children's
+  // passive useEffect cleanups (preventing previous-user keepalive flush/pause mutations).
+  React.useLayoutEffect(() => {
     if (skip) {
       lastAuthenticatedUserIdRef.current = currentUserId;
       setCommittedUserId(currentUserId);
@@ -265,11 +267,9 @@ function useResetClientStateOnIdentityChange(skip = false): {
     }
 
     const previousUserId = lastAuthenticatedUserIdRef.current;
-    if (previousUserId !== currentUserId) {
+    if (previousUserId !== null && previousUserId !== currentUserId) {
       queryClient.clear();
-      if (previousUserId !== null) {
-        notifyQueryClientReset(queryClient);
-      }
+      notifyQueryClientReset(queryClient);
       resetPausedSupplementAutoResumeState();
     }
 

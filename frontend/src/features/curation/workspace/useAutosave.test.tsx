@@ -13117,6 +13117,8 @@ describe('useAutosave', () => {
         delayedSave.reject(new Error('Network error after logout'))
         await userAFlush!
       })
+      // Must NOT retry draft autosave mutations after identity reset (1 initial call only).
+      expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
       expect(userB.result.current.autosave.hasPendingEdits).toBe(false)
       expect(userB.result.current.autosave.hasConflicts).toBe(false)
       expect(userB.result.current.autosave.warning).toBeNull()
@@ -13127,6 +13129,43 @@ describe('useAutosave', () => {
 
       // Direct clearAutosaveSessionHubs call is also safe when already empty.
       clearAutosaveSessionHubs(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+    })
+
+    it('stops draft transport retries immediately after identity reset even when no new owner has mounted', async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const sid = 'session-no-retry-after-reset'
+      const v1: CurationWorkspace = {
+        ...buildWorkspace(),
+        session: { ...buildWorkspace().session, session_id: sid },
+      }
+      const delayedSave = createDeferred<never>()
+      serviceMocks.autosaveCurationCandidateDraft.mockImplementationOnce(() => delayedSave.promise)
+
+      const userA = renderHook(() => useAutosave({ debounceMs: 60_000 }), {
+        wrapper: createWrapper(structuredClone(v1), qc),
+      })
+      act(() => {
+        userA.result.current.queueFieldChange({ field_key: 'gene_symbol', value: 'USER_A_RETRY_SECRET' })
+      })
+      let userAFlush: Promise<boolean>
+      act(() => {
+        userAFlush = userA.result.current.flush()
+      })
+      await waitFor(() => {
+        expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
+      })
+      userA.unmount()
+
+      // Clear identity with NO subsequent mount for the session.
+      notifyQueryClientReset(qc)
+      expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
+
+      await act(async () => {
+        delayedSave.reject(new Error('Transient network failure'))
+        expect(await userAFlush!).toBe(false)
+      })
+      expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1)
       expect(getRetainedAutosaveSessionIds(qc)).toEqual([])
     })
 

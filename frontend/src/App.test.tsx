@@ -800,6 +800,94 @@ describe('AppContent global notifications', () => {
       unregisterReset();
     }
   });
+
+  it('invalidates previous identity before child passive unmount cleanup on ProtectedRoutes user switch and preserves queries on initial login', async () => {
+    const events: string[] = [];
+    const unregisterReset = registerQueryClientResetHandler(() => {
+      events.push('reset');
+    });
+
+    function ChildWithPassiveCleanup() {
+      React.useEffect(() => () => {
+        events.push('child-passive-cleanup');
+      }, []);
+      return <div>Authenticated child</div>;
+    }
+
+    try {
+      queryClient.setQueryData(['connections-health'], { status: 'degraded' });
+      mockUseAuth.mockReturnValue({
+        user: null,
+        logout: vi.fn().mockResolvedValue(undefined),
+        isAuthenticated: false,
+        isLoading: true,
+        authUnavailable: false,
+        retryAuth: vi.fn().mockResolvedValue(undefined),
+        login: vi.fn(),
+      });
+
+      const view = render(
+        <ThemeModeProvider>
+          <MemoryRouter initialEntries={['/']}>
+            <ProtectedRoutes>
+              <ChildWithPassiveCleanup />
+            </ProtectedRoutes>
+          </MemoryRouter>
+        </ThemeModeProvider>
+      );
+
+      // Initial login (null -> user-1) must NOT clear pre-auth queries like connections-health.
+      mockUseAuth.mockReturnValue({
+        user: { uid: 'user-1', name: 'User One' },
+        logout: vi.fn().mockResolvedValue(undefined),
+        isAuthenticated: true,
+        isLoading: false,
+        authUnavailable: false,
+        retryAuth: vi.fn().mockResolvedValue(undefined),
+        login: vi.fn(),
+      });
+      await act(async () => {
+        view.rerender(
+          <ThemeModeProvider>
+            <MemoryRouter initialEntries={['/']}>
+              <ProtectedRoutes>
+                <ChildWithPassiveCleanup />
+              </ProtectedRoutes>
+            </MemoryRouter>
+          </ThemeModeProvider>
+        );
+      });
+      expect(screen.getByText('Authenticated child')).toBeInTheDocument();
+      expect(queryClient.getQueryData(['connections-health'])).toEqual({ status: 'degraded' });
+      expect(events).toEqual([]);
+
+      // Direct switch (user-1 -> user-2) must fire reset BEFORE child passive unmount cleanup.
+      mockUseAuth.mockReturnValue({
+        user: { uid: 'user-2', name: 'User Two' },
+        logout: vi.fn().mockResolvedValue(undefined),
+        isAuthenticated: true,
+        isLoading: false,
+        authUnavailable: false,
+        retryAuth: vi.fn().mockResolvedValue(undefined),
+        login: vi.fn(),
+      });
+      await act(async () => {
+        view.rerender(
+          <ThemeModeProvider>
+            <MemoryRouter initialEntries={['/']}>
+              <ProtectedRoutes>
+                <ChildWithPassiveCleanup />
+              </ProtectedRoutes>
+            </MemoryRouter>
+          </ThemeModeProvider>
+        );
+      });
+      expect(queryClient.getQueryData(['connections-health'])).toBeUndefined();
+      expect(events).toEqual(['reset', 'child-passive-cleanup']);
+    } finally {
+      unregisterReset();
+    }
+  });
 });
 
 describe('ProtectedRoutes logout suppression', () => {
