@@ -1650,8 +1650,10 @@ alert delivery fails. Omitting either setting disables this alert.
 Both backends report an operational provider failure during proactive browser session refresh as
 `auth_proactive_refresh`. The main backend includes only the exception class as failure detail.
 Both omit request data, tokens and provider responses. A successful exchange that returns an
-invalid ID token or a principal without a subject triggers the same report before any replacement
-cookie is staged. Rejected grants stay quiet. Both backends continue to authenticate the request
+invalid ID token, a principal without a subject, or a non-null refresh token of the wrong type
+triggers the same report before any replacement cookie is staged. Both code exchange and
+refresh accept an omitted, null, or string refresh token. Other types raise a sanitized
+`OIDCProviderResponseError`. Rejected grants stay quiet. Both backends continue to authenticate the request
 with the current valid token even when reporting fails. If the session has already expired,
 both backends reject an undecodable or subjectless replacement with HTTP 401 before staging
 cookies. This credential rejection produces no operational report.

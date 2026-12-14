@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -188,6 +189,45 @@ async def test_provider_outage_is_unavailable(provider, monkeypatch):
         await auth._get_user_from_cookie_impl(request(cookies={"auth_token": token}))
     assert exc.value.status_code == 503
     assert "private" not in exc.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+@pytest.mark.parametrize("operation", ["auth_callback", "auth_proactive_refresh"])
+async def test_malformed_refresh_token_preserves_auth_outcome(
+    provider, monkeypatch, caplog, report_fails, operation,
+):
+    p, token, _ = provider
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    monkeypatch.setenv("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "600")
+    exchange = Mock(return_value=httpx.Response(200, json={
+        "id_token": token, "refresh_token": {"value": "private-rotated"},
+    }))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    validate = AsyncMock(wraps=p.validate_token)
+    monkeypatch.setattr(p, "validate_token", validate)
+    report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
+    monkeypatch.setattr(auth, "report_failure", report)
+
+    if operation == "auth_callback":
+        req = request(cookies={"oauth_state": "s", "oauth_code_verifier": "private-verifier"})
+        with pytest.raises(HTTPException) as caught:
+            await auth.callback(req, Response(), "private-code", "s")
+        assert (caught.value.status_code, caught.value.detail) == (503, "Authentication callback failed")
+        validate.assert_not_awaited()
+    else:
+        req = request(cookies={"auth_token": token, "auth_refresh": encrypt_refresh_token("private-refresh")})
+        req.state = SimpleNamespace()
+        user = await auth._get_user_from_cookie_impl(req)
+        assert user["sub"] == "curator"
+        assert vars(req.state) == {}
+        validate.assert_awaited_once_with(token)
+
+    exchange.assert_called_once()
+    report.assert_called_once_with(operation)
+    assert "private-" not in caplog.text
+    assert token not in caplog.text
 
 
 @pytest.mark.asyncio
