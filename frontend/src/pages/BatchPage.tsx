@@ -2073,25 +2073,40 @@ const BatchPage: React.FC = () => {
     window.open(resultFile.download_url, '_blank');
   };
 
-  // Send completed papers (all or one paper) to Review & Curate
-  const handleSendToReviewAndCurate = useCallback(async (documentIds?: string[]) => {
+  // Send explicit paper selection (toolbar selection or single row) to Review & Curate
+  const handleSendToReviewAndCurate = useCallback(async (
+    request:
+      | { scope: 'toolbar'; documentIds: string[] }
+      | { scope: 'row'; documentId: string },
+  ) => {
     const targetBatchId = activeBatchIdRef.current;
     if (!targetBatchId) {
       return;
     }
-    const isSingleDoc = Boolean(documentIds && documentIds.length === 1);
-    const singleDocId = isSingleDoc ? documentIds![0] : null;
+    const isRowAction = request.scope === 'row';
+    const targetDocumentIds = isRowAction
+      ? (request.documentId ? [request.documentId] : [])
+      : Array.from(new Set(request.documentIds.filter(Boolean)));
+    if (targetDocumentIds.length === 0) {
+      return;
+    }
+    const rowDocId = isRowAction ? targetDocumentIds[0] : null;
+    const soleTargetDocId = targetDocumentIds.length === 1 ? targetDocumentIds[0] : null;
     if (isSendingBatchToCuration) {
       return;
     }
-    if (singleDocId && sendingCurationDocIds.has(singleDocId)) {
+    if (rowDocId) {
+      if (sendingCurationDocIds.has(rowDocId)) {
+        return;
+      }
+    } else if (sendingCurationDocIds.size > 0) {
       return;
     }
 
-    if (singleDocId) {
+    if (rowDocId) {
       setSendingCurationDocIds((prev) => {
         const next = new Set(prev);
-        next.add(singleDocId);
+        next.add(rowDocId);
         return next;
       });
     } else {
@@ -2103,7 +2118,7 @@ const BatchPage: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify(documentIds ? { document_ids: documentIds } : {}),
+        body: JSON.stringify({ document_ids: targetDocumentIds }),
       });
 
       if (!response.ok) {
@@ -2115,11 +2130,15 @@ const BatchPage: React.FC = () => {
           response.status === 409 && code === RESULT_QUOTES_REMOVED_FILE_ERROR_CODE
             ? LIBRARY_REMOVE_TEXT.reviewAndCurateAfterRemoval
             : (message || 'Could not send batch results to Review & Curate.');
-        if (singleDocId) {
+        if (soleTargetDocId) {
           setCurationHandoffNoticeByDocId((prev) => ({
             ...prev,
-            [singleDocId]: { status: 'failed', reason: snackbarMessage },
+            [soleTargetDocId]: { status: 'failed', reason: snackbarMessage },
           }));
+          setDismissedDerivedCurationSummaryKey(null);
+          if (!isRowAction) {
+            setBatchCurationSendSummary(null);
+          }
         }
         setSnackbar({
           open: true,
@@ -2188,7 +2207,7 @@ const BatchPage: React.FC = () => {
         return next;
       });
       setDismissedDerivedCurationSummaryKey(null);
-      if (!singleDocId) {
+      if (!isRowAction) {
         setBatchCurationSendSummary(buildBatchCurationSendSummaryAlert(payload));
       } else if (payload.failed_count === 0 && payload.skipped_count === 0) {
         setBatchCurationSendSummary(null);
@@ -2232,11 +2251,15 @@ const BatchPage: React.FC = () => {
         const errorMessage = error instanceof Error
           ? error.message
           : 'Failed to send results to Review & Curate';
-        if (singleDocId) {
+        if (soleTargetDocId) {
           setCurationHandoffNoticeByDocId((prev) => ({
             ...prev,
-            [singleDocId]: { status: 'failed', reason: errorMessage },
+            [soleTargetDocId]: { status: 'failed', reason: errorMessage },
           }));
+          setDismissedDerivedCurationSummaryKey(null);
+          if (!isRowAction) {
+            setBatchCurationSendSummary(null);
+          }
         }
         setSnackbar({
           open: true,
@@ -2245,12 +2268,12 @@ const BatchPage: React.FC = () => {
         });
       }
     } finally {
-      if (isMountedRef.current) {
-        if (singleDocId) {
+      if (isMountedRef.current && activeBatchIdRef.current === targetBatchId) {
+        if (rowDocId) {
           setSendingCurationDocIds((prev) => {
-            if (!prev.has(singleDocId)) return prev;
+            if (!prev.has(rowDocId)) return prev;
             const next = new Set(prev);
-            next.delete(singleDocId);
+            next.delete(rowDocId);
             return next;
           });
         } else {
@@ -2630,7 +2653,9 @@ const BatchPage: React.FC = () => {
   );
   const hasPreparedSessions = preparedSessionCount > 0;
   const sendableDocuments = batchState.documents.filter(hasSendableExtractedRecords);
-  const sendableCount = sendableDocuments.length;
+  const sendableDocumentIds = sendableDocuments.map((doc) => doc.document_id);
+  const sendableCount = sendableDocumentIds.length;
+  const isToolbarSendToCurationDisabled = isSendingBatchToCuration || sendingCurationDocIds.size > 0;
   const flowCapabilitySummary = batchState.flowValidation?.valid
     ? formatFlowCapabilities(batchState.flowValidation)
     : null;
@@ -3336,13 +3361,13 @@ const BatchPage: React.FC = () => {
                   type="button"
                   variant="outlined"
                   size="small"
-                  disabled={isSendingBatchToCuration}
+                  disabled={isToolbarSendToCurationDisabled}
                   startIcon={
                     isSendingBatchToCuration
                       ? <CircularProgress size={16} color="inherit" />
                       : <RateReviewIcon sx={{ fontSize: 18 }} />
                   }
-                  onClick={() => void handleSendToReviewAndCurate()}
+                  onClick={() => void handleSendToReviewAndCurate({ scope: 'toolbar', documentIds: sendableDocumentIds })}
                   sx={tactileButtonSx}
                 >
                   {isSendingBatchToCuration
@@ -3404,13 +3429,13 @@ const BatchPage: React.FC = () => {
                   type="button"
                   variant="outlined"
                   size="small"
-                  disabled={isSendingBatchToCuration}
+                  disabled={isToolbarSendToCurationDisabled}
                   startIcon={
                     isSendingBatchToCuration
                       ? <CircularProgress size={16} color="inherit" />
                       : <RateReviewIcon sx={{ fontSize: 18 }} />
                   }
-                  onClick={() => void handleSendToReviewAndCurate()}
+                  onClick={() => void handleSendToReviewAndCurate({ scope: 'toolbar', documentIds: sendableDocumentIds })}
                   sx={tactileButtonSx}
                 >
                   {isSendingBatchToCuration
@@ -4115,7 +4140,7 @@ const BatchPage: React.FC = () => {
                                         ? <CircularProgress size={14} color="inherit" />
                                         : <RateReviewIcon sx={{ fontSize: 16 }} />
                                     }
-                                    onClick={() => void handleSendToReviewAndCurate([doc.document_id])}
+                                    onClick={() => void handleSendToReviewAndCurate({ scope: 'row', documentId: doc.document_id })}
                                     sx={tactileButtonSx}
                                   >
                                     {sendingCurationDocIds.has(doc.document_id)
