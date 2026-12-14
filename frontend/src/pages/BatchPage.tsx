@@ -821,6 +821,7 @@ const BatchPage: React.FC = () => {
   // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
   const recentBatchRequestSeqRef = useRef(0);
   const recentBatchAbortControllerRef = useRef<AbortController | null>(null);
+  const suppressAutoResumeRef = useRef(false);
   const invalidatePendingRecentBatchRequest = useCallback(() => {
     recentBatchRequestSeqRef.current += 1;
     recentBatchAbortControllerRef.current?.abort();
@@ -1862,8 +1863,14 @@ const BatchPage: React.FC = () => {
 
   // Auto-resume running batch on mount
   useEffect(() => {
-    // Only auto-resume once, and only if we're not already viewing a batch
-    if (hasAutoResumed || loadingRecentBatches || activeBatchId || batchState.status !== 'setup') {
+    // Only auto-resume once, and never after an explicit batch selection/start/reset
+    if (
+      hasAutoResumed
+      || suppressAutoResumeRef.current
+      || loadingRecentBatches
+      || activeBatchId
+      || batchState.status !== 'setup'
+    ) {
       return;
     }
 
@@ -1960,6 +1967,7 @@ const BatchPage: React.FC = () => {
       selected_file_ids: selectedFileIdsByDocId[doc.document_id] ?? [],
     }));
 
+    suppressAutoResumeRef.current = true;
     invalidatePendingRecentBatchRequest();
     setIsStartingBatch(true);
 
@@ -2230,7 +2238,7 @@ const BatchPage: React.FC = () => {
       setDismissedDerivedCurationSummaryKey(null);
       if (!isRowAction) {
         setBatchCurationSendSummary(buildBatchCurationSendSummaryAlert(payload));
-      } else if (payload.failed_count === 0 && payload.skipped_count === 0) {
+      } else {
         setBatchCurationSendSummary(null);
       }
 
@@ -2412,6 +2420,8 @@ const BatchPage: React.FC = () => {
     if (isStartingBatch) {
       return;
     }
+    suppressAutoResumeRef.current = true;
+    setHasAutoResumed(true);
     invalidatePendingRecentBatchRequest();
     const requestSeq = recentBatchRequestSeqRef.current;
     const controller = new AbortController();
@@ -2521,6 +2531,7 @@ const BatchPage: React.FC = () => {
     : [];
 
   const handleStartNewBatch = useCallback(() => {
+    suppressAutoResumeRef.current = true;
     invalidatePendingRecentBatchRequest();
     setActiveBatchId(null);
     setSendToCuration(false);

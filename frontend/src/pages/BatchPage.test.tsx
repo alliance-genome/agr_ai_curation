@@ -3687,5 +3687,97 @@ describe('BatchPage', () => {
 
       expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (1) →' })).toBeInTheDocument()
     })
+
+    it('does not let a delayed active-batch list abort an explicit recent-batch selection', async () => {
+      let resolveActiveList!: (value: Response) => void
+      const activeListPromise = new Promise<Response>((resolve) => {
+        resolveActiveList = resolve
+      })
+      let resolveCompletedDetail!: (value: Response) => void
+      const completedDetailPromise = new Promise<Response>((resolve) => {
+        resolveCompletedDetail = resolve
+      })
+      let runningDetailFetchCount = 0
+      const runningBatch = {
+        id: 'batch-delayed-active',
+        flow_id: 'flow-run',
+        flow_name: 'Delayed Active Flow',
+        status: 'running',
+        total_documents: 1,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:01:00Z',
+      }
+      const completedBatch = {
+        id: 'batch-manual-pick',
+        flow_id: 'flow-pick',
+        flow_name: 'Manual Pick Flow',
+        status: 'completed',
+        total_documents: 1,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches') {
+          return Promise.resolve(jsonResponse({ batches: [completedBatch] }))
+        }
+        if (url === '/api/batches?status=active') {
+          return activeListPromise
+        }
+        if (url === '/api/batches/batch-manual-pick') {
+          return new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+            completedDetailPromise.then(resolve, reject)
+          })
+        }
+        if (url === '/api/batches/batch-delayed-active') {
+          runningDetailFetchCount += 1
+          return Promise.resolve(jsonResponse({ ...runningBatch, documents: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Manual Pick Flow'))
+
+      // Active-batch list resolves AFTER user clicked Manual Pick Flow, BEFORE Manual Pick Flow details return.
+      await act(async () => {
+        resolveActiveList(jsonResponse({ batches: [runningBatch] }))
+      })
+      expect(runningDetailFetchCount).toBe(0)
+
+      await act(async () => {
+        resolveCompletedDetail(jsonResponse({
+          ...completedBatch,
+          documents: [{
+            id: 'bd-pick',
+            document_id: 'doc-pick',
+            document_title: 'Manually picked paper',
+            position: 0,
+            status: 'completed',
+            result_files: [{ file_id: 'f1', filename: 'pick.tsv', download_url: '/api/files/f1/download' }],
+            review_session_ids: [],
+            extraction_result_refs: [{ extraction_result_id: 'er-pick', candidate_count: 1 }],
+          }],
+        }))
+      })
+
+      expect(await screen.findByText('Manually picked paper')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate (1)' })).toBeInTheDocument()
+    })
   })
 })
