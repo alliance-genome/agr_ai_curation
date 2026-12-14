@@ -30,6 +30,10 @@ for lease expiry.
 - `COMPLETED` and `FAILED` documents are terminal. Recovery preserves their
   artifacts, extraction results, and review-session references and never runs
   their flows again.
+- For batches opted into curation, recovery replays a completed document's
+  handoff before batch completion only if its committed handoff status is
+  `pending` and it has no recorded review session IDs. Adding a handoff node
+  to the flow after the checkpoint does not cancel that pending work.
 - `PENDING` documents are eligible for execution by the new lease owner.
 - `PROCESSING` means the previous process may have performed external side
   effects without reaching its final database commit. Recovery marks that row

@@ -960,7 +960,8 @@ def _prepare_claimed_batch_plan(
     batch_send_to_curation = getattr(batch, "send_to_curation", False) is True
     flow_def = copy.deepcopy(getattr(flow, "flow_definition", None) or {})
     pending_handoff_documents: tuple[_PendingBatchDocument, ...] = ()
-    if batch_send_to_curation and not flow_has_curation_handoff(flow_def):
+    # The completion checkpoint already decided on the handoff. The flow may have changed since.
+    if batch_send_to_curation:
         pending_handoff_documents = tuple(
             _PendingBatchDocument(
                 batch_doc_id=batch_doc.id,
