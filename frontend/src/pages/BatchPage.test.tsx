@@ -7,6 +7,7 @@ import BatchPage, { mapBatchDocument, parseCreatedBatchResponse, readBatchSetAsi
 import { createAppTheme } from '../theme'
 import { DEFAULT_FLOW_LIST_PAGE_SIZE } from '@/services/agentStudioService'
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache'
+import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText'
 import { submitFeedback } from '@/services/feedbackService'
 
 const openCurationWorkspaceMock = vi.fn()
@@ -2808,6 +2809,7 @@ describe('BatchPage', () => {
     })
 
     it('shows inline row reasons and batch summary alert when sending to Review & Curate has skipped or failed papers', async () => {
+      const handoffCalls: Array<Record<string, unknown>> = []
       const mixedBatch = {
         id: 'batch-mixed-send',
         flow_id: 'flow-f',
@@ -2868,6 +2870,7 @@ describe('BatchPage', () => {
           }))
         }
         if (url === '/api/batches/batch-mixed-send/curation-sessions' && init?.method === 'POST') {
+          handoffCalls.push(JSON.parse(String(init.body)))
           return Promise.resolve(jsonResponse({
             batch_id: 'batch-mixed-send',
             flow_run_id: 'batch-mixed-send',
@@ -2911,6 +2914,9 @@ describe('BatchPage', () => {
       fireEvent.click(await screen.findByText('Files Only Flow'))
       fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (3)' }))
 
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([{ document_ids: ['doc-ok', 'doc-skip', 'doc-fail'] }])
+      })
       const summaryAlert = await screen.findByTestId('batch-curation-send-summary-alert')
       expect(summaryAlert).toHaveTextContent(
         '1 sent to Review & Curate · 1 skipped (no extracted records) · 1 failed — see row details',
@@ -3124,6 +3130,654 @@ describe('BatchPage', () => {
         'Skipped for Review & Curate: No extracted records available for Review & Curate',
       )
       expect(screen.queryByTestId('batch-doc-curation-notice-doc-ready')).not.toBeInTheDocument()
+    })
+
+    it('sends only displayed sendable document IDs from the completed-batch toolbar, excluding prepared, failed, and empty papers', async () => {
+      const handoffCalls: Array<Record<string, unknown>> = []
+      const mixedCompletedBatch = {
+        id: 'batch-toolbar-subset',
+        flow_id: 'flow-files',
+        flow_name: 'Subset Files Flow',
+        status: 'completed',
+        total_documents: 5,
+        completed_documents: 4,
+        failed_documents: 1,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [mixedCompletedBatch] }))
+        }
+        if (url === '/api/batches/batch-toolbar-subset') {
+          return Promise.resolve(jsonResponse({
+            ...mixedCompletedBatch,
+            documents: [
+              {
+                id: 'bd-already',
+                document_id: 'doc-already',
+                document_title: 'Already prepared paper',
+                position: 0,
+                status: 'completed',
+                result_files: [],
+                review_session_ids: ['sess-existing'],
+                adapter_keys: ['gene'],
+                extraction_result_refs: [{ extraction_result_id: 'er-0', candidate_count: 2 }],
+              },
+              {
+                id: 'bd-empty',
+                document_id: 'doc-empty',
+                document_title: 'Zero records paper',
+                position: 1,
+                status: 'completed',
+                result_files: [],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-1', candidate_count: 0 }],
+              },
+              {
+                id: 'bd-send-1',
+                document_id: 'doc-send-1',
+                document_title: 'Sendable paper 1',
+                position: 2,
+                status: 'completed',
+                result_files: [{ file_id: 'f1', filename: 's1.tsv', download_url: '/api/files/f1/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-2', candidate_count: 3 }],
+              },
+              {
+                id: 'bd-send-2',
+                document_id: 'doc-send-2',
+                document_title: 'Sendable paper 2',
+                position: 3,
+                status: 'completed',
+                result_files: [{ file_id: 'f2', filename: 's2.tsv', download_url: '/api/files/f2/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-3', candidate_count: 1 }],
+              },
+              {
+                id: 'bd-failed',
+                document_id: 'doc-failed',
+                document_title: 'Failed paper',
+                position: 4,
+                status: 'failed',
+                result_files: [],
+                review_session_ids: [],
+                error_message: 'Extraction failed',
+              },
+            ],
+          }))
+        }
+        if (url === '/api/batches/batch-toolbar-subset/curation-sessions' && init?.method === 'POST') {
+          handoffCalls.push(JSON.parse(String(init.body)))
+          return Promise.resolve(jsonResponse({
+            batch_id: 'batch-toolbar-subset',
+            flow_run_id: 'batch-toolbar-subset',
+            prepared_session_ids: ['sess-new-1', 'sess-new-2'],
+            created_count: 2,
+            reused_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            documents: [
+              {
+                batch_document_id: 'bd-send-1',
+                document_id: 'doc-send-1',
+                status: 'created',
+                review_session_ids: ['sess-new-1'],
+                adapter_keys: ['gene'],
+              },
+              {
+                batch_document_id: 'bd-send-2',
+                document_id: 'doc-send-2',
+                status: 'created',
+                review_session_ids: ['sess-new-2'],
+                adapter_keys: ['gene'],
+              },
+            ],
+          }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Subset Files Flow'))
+      fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (2)' }))
+
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([{ document_ids: ['doc-send-1', 'doc-send-2'] }])
+      })
+      expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (3) →' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Send to Review & Curate \(/ })).not.toBeInTheDocument()
+    })
+
+    it('sends only the displayed single sendable document from the running-batch toolbar while keeping toolbar progress and summary state', async () => {
+      const handoffCalls: Array<Record<string, unknown>> = []
+      let resolveHandoff!: (value: Response) => void
+      const handoffPromise = new Promise<Response>((resolve) => {
+        resolveHandoff = resolve
+      })
+      const runningBatch = {
+        id: 'batch-running-toolbar-send',
+        flow_id: 'flow-files',
+        flow_name: 'Running Toolbar Flow',
+        status: 'running',
+        total_documents: 2,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [runningBatch] }))
+        }
+        if (url === '/api/batches/batch-running-toolbar-send') {
+          return Promise.resolve(jsonResponse({
+            ...runningBatch,
+            documents: [
+              {
+                id: 'bd-r1',
+                document_id: 'doc-r1',
+                document_title: 'Completed paper',
+                position: 0,
+                status: 'completed',
+                result_files: [{ file_id: 'f1', filename: 'r1.tsv', download_url: '/api/files/f1/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-1', candidate_count: 2 }],
+              },
+              {
+                id: 'bd-r2',
+                document_id: 'doc-r2',
+                document_title: 'Still processing paper',
+                position: 1,
+                status: 'processing',
+                result_files: [],
+                review_session_ids: [],
+              },
+            ],
+          }))
+        }
+        if (url === '/api/batches/batch-running-toolbar-send/curation-sessions' && init?.method === 'POST') {
+          handoffCalls.push(JSON.parse(String(init.body)))
+          return handoffPromise
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (1)' }))
+
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([{ document_ids: ['doc-r1'] }])
+      })
+      // Toolbar shows batch-level progress spinner; row action stays disabled without switching to row "Sending…"
+      expect(screen.getByRole('button', { name: 'Sending to Review & Curate…' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Sending…' })).not.toBeInTheDocument()
+
+      resolveHandoff(jsonResponse({
+        batch_id: 'batch-running-toolbar-send',
+        flow_run_id: 'batch-running-toolbar-send',
+        prepared_session_ids: [],
+        created_count: 0,
+        reused_count: 0,
+        skipped_count: 1,
+        failed_count: 0,
+        documents: [{
+          batch_document_id: 'bd-r1',
+          document_id: 'doc-r1',
+          status: 'skipped',
+          review_session_ids: [],
+          adapter_keys: [],
+          reason: 'No extracted records available for Review & Curate',
+        }],
+      }))
+
+      expect(await screen.findByTestId('batch-curation-send-summary-alert')).toHaveTextContent(
+        '1 skipped (no extracted records) — see row details',
+      )
+      expect(screen.getByTestId('batch-doc-curation-notice-doc-r1')).toHaveTextContent(
+        'Skipped for Review & Curate: No extracted records available for Review & Curate',
+      )
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate (1)' })).not.toBeDisabled()
+    })
+
+    it('surfaces inline row notice and summary alert when a 1-paper toolbar send returns 409 for a removed file', async () => {
+      const handoffCalls: Array<Record<string, unknown>> = []
+      const removedFileBatch = {
+        id: 'batch-toolbar-409',
+        flow_id: 'flow-files',
+        flow_name: 'Removed File Toolbar Flow',
+        status: 'completed',
+        total_documents: 3,
+        completed_documents: 3,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [removedFileBatch] }))
+        }
+        if (url === '/api/batches/batch-toolbar-409') {
+          return Promise.resolve(jsonResponse({
+            ...removedFileBatch,
+            documents: [
+              {
+                id: 'bd-ready',
+                document_id: 'doc-ready',
+                document_title: 'Ready paper',
+                position: 0,
+                status: 'completed',
+                result_files: [],
+                review_session_ids: ['sess-ready'],
+                adapter_keys: ['gene'],
+              },
+              {
+                id: 'bd-removed',
+                document_id: 'doc-removed',
+                document_title: 'Removed file paper',
+                position: 1,
+                status: 'completed',
+                result_files: [{ file_id: 'f1', filename: 'removed.tsv', download_url: '/api/files/f1/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-1', candidate_count: 1 }],
+              },
+              {
+                id: 'bd-empty',
+                document_id: 'doc-empty',
+                document_title: 'Empty paper',
+                position: 2,
+                status: 'completed',
+                result_files: [],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-2', candidate_count: 0 }],
+              },
+            ],
+          }))
+        }
+        if (url === '/api/batches/batch-toolbar-409/curation-sessions' && init?.method === 'POST') {
+          handoffCalls.push(JSON.parse(String(init.body)))
+          return Promise.resolve(new Response(
+            JSON.stringify({ detail: { error: 'result_quotes_removed_file' } }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          ))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Removed File Toolbar Flow'))
+      fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (1)' }))
+
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([{ document_ids: ['doc-removed'] }])
+      })
+      expect(await screen.findByTestId('batch-doc-curation-notice-doc-removed')).toHaveTextContent(
+        `Could not send to Review & Curate: ${LIBRARY_REMOVE_TEXT.reviewAndCurateAfterRemoval}`,
+      )
+      expect(screen.getByTestId('batch-curation-send-summary-alert')).toHaveTextContent(
+        '1 ready in Review & Curate · 1 failed — see row details',
+      )
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate (1)' })).not.toBeDisabled()
+    })
+
+    it('disables the toolbar send button while a row handoff is in flight and sends only remaining papers afterward', async () => {
+      const handoffCalls: Array<Record<string, unknown>> = []
+      let resolveRowHandoff!: (value: Response) => void
+      const rowHandoffPromise = new Promise<Response>((resolve) => {
+        resolveRowHandoff = resolve
+      })
+      const twoPaperBatch = {
+        id: 'batch-row-vs-toolbar',
+        flow_id: 'flow-files',
+        flow_name: 'Row Vs Toolbar Flow',
+        status: 'completed',
+        total_documents: 2,
+        completed_documents: 2,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [twoPaperBatch] }))
+        }
+        if (url === '/api/batches/batch-row-vs-toolbar') {
+          return Promise.resolve(jsonResponse({
+            ...twoPaperBatch,
+            documents: [
+              {
+                id: 'bd-a',
+                document_id: 'doc-a',
+                document_title: 'Paper A',
+                position: 0,
+                status: 'completed',
+                result_files: [{ file_id: 'fa', filename: 'a.tsv', download_url: '/api/files/fa/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-a', candidate_count: 2 }],
+              },
+              {
+                id: 'bd-b',
+                document_id: 'doc-b',
+                document_title: 'Paper B',
+                position: 1,
+                status: 'completed',
+                result_files: [{ file_id: 'fb', filename: 'b.tsv', download_url: '/api/files/fb/download' }],
+                review_session_ids: [],
+                extraction_result_refs: [{ extraction_result_id: 'er-b', candidate_count: 2 }],
+              },
+            ],
+          }))
+        }
+        if (url === '/api/batches/batch-row-vs-toolbar/curation-sessions' && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body)) as { document_ids?: string[] }
+          handoffCalls.push(parsed)
+          if (parsed.document_ids?.length === 1 && parsed.document_ids[0] === 'doc-a') {
+            return rowHandoffPromise
+          }
+          return Promise.resolve(jsonResponse({
+            batch_id: 'batch-row-vs-toolbar',
+            flow_run_id: 'batch-row-vs-toolbar',
+            prepared_session_ids: ['sess-b'],
+            created_count: 1,
+            reused_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            documents: [{
+              batch_document_id: 'bd-b',
+              document_id: 'doc-b',
+              status: 'created',
+              review_session_ids: ['sess-b'],
+              adapter_keys: ['gene'],
+            }],
+          }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Row Vs Toolbar Flow'))
+      const rowButtons = await screen.findAllByRole('button', { name: 'Send to Review & Curate' })
+      expect(rowButtons).toHaveLength(2)
+
+      fireEvent.click(rowButtons[0])
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([{ document_ids: ['doc-a'] }])
+      })
+      expect(screen.getByRole('button', { name: 'Sending…' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate (2)' })).toBeDisabled()
+
+      resolveRowHandoff(jsonResponse({
+        batch_id: 'batch-row-vs-toolbar',
+        flow_run_id: 'batch-row-vs-toolbar',
+        prepared_session_ids: ['sess-a'],
+        created_count: 1,
+        reused_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        documents: [{
+          batch_document_id: 'bd-a',
+          document_id: 'doc-a',
+          status: 'created',
+          review_session_ids: ['sess-a'],
+          adapter_keys: ['gene'],
+        }],
+      }))
+
+      const remainingToolbarButton = await screen.findByRole('button', { name: 'Send to Review & Curate (1)' })
+      await waitFor(() => {
+        expect(remainingToolbarButton).not.toBeDisabled()
+      })
+      fireEvent.click(remainingToolbarButton)
+
+      await waitFor(() => {
+        expect(handoffCalls).toEqual([
+          { document_ids: ['doc-a'] },
+          { document_ids: ['doc-b'] },
+        ])
+      })
+      expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (2) →' })).toBeInTheDocument()
+    })
+
+    it('ignores a delayed auto-resume response after selecting a recent batch and keeps handoff controls responsive', async () => {
+      let resolveAutoResume!: (value: Response) => void
+      const autoResumePromise = new Promise<Response>((resolve) => {
+        resolveAutoResume = resolve
+      })
+      let resolveHandoff!: (value: Response) => void
+      const handoffPromise = new Promise<Response>((resolve) => {
+        resolveHandoff = resolve
+      })
+      const runningBatch = {
+        id: 'batch-slow-resume',
+        flow_id: 'flow-run',
+        flow_name: 'Slow Running Flow',
+        status: 'running',
+        total_documents: 1,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:01:00Z',
+      }
+      const completedBatch = {
+        id: 'batch-selected-completed',
+        flow_id: 'flow-done',
+        flow_name: 'Selected Completed Flow',
+        status: 'completed',
+        total_documents: 1,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [runningBatch, completedBatch] }))
+        }
+        if (url === '/api/batches/batch-slow-resume') {
+          return autoResumePromise
+        }
+        if (url === '/api/batches/batch-selected-completed') {
+          return Promise.resolve(jsonResponse({
+            ...completedBatch,
+            documents: [{
+              id: 'bd-done',
+              document_id: 'doc-done',
+              document_title: 'Completed paper',
+              position: 0,
+              status: 'completed',
+              result_files: [{ file_id: 'f1', filename: 'done.tsv', download_url: '/api/files/f1/download' }],
+              review_session_ids: [],
+              extraction_result_refs: [{ extraction_result_id: 'er-done', candidate_count: 2 }],
+            }],
+          }))
+        }
+        if (url === '/api/batches/batch-selected-completed/curation-sessions' && init?.method === 'POST') {
+          return handoffPromise
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Selected Completed Flow'))
+      fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (1)' }))
+      expect(screen.getByRole('button', { name: 'Sending to Review & Curate…' })).toBeDisabled()
+
+      // Delayed auto-resume resolves while the explicit batch handoff is still in flight; it must be ignored.
+      await act(async () => {
+        resolveAutoResume(jsonResponse({
+          ...runningBatch,
+          documents: [{
+            id: 'bd-run',
+            document_id: 'doc-run',
+            document_title: 'Running paper',
+            position: 0,
+            status: 'completed',
+            result_files: [],
+            review_session_ids: [],
+            extraction_result_refs: [{ extraction_result_id: 'er-run', candidate_count: 1 }],
+          }],
+        }))
+      })
+
+      expect(screen.getByText('Completed paper')).toBeInTheDocument()
+      expect(screen.queryByText('Running paper')).not.toBeInTheDocument()
+
+      await act(async () => {
+        resolveHandoff(jsonResponse({
+          batch_id: 'batch-selected-completed',
+          flow_run_id: 'batch-selected-completed',
+          prepared_session_ids: ['sess-done'],
+          created_count: 1,
+          reused_count: 0,
+          skipped_count: 0,
+          failed_count: 0,
+          documents: [{
+            batch_document_id: 'bd-done',
+            document_id: 'doc-done',
+            status: 'created',
+            review_session_ids: ['sess-done'],
+            adapter_keys: ['gene'],
+          }],
+        }))
+      })
+
+      expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (1) →' })).toBeInTheDocument()
+    })
+
+    it('does not let a delayed active-batch list abort an explicit recent-batch selection', async () => {
+      let resolveActiveList!: (value: Response) => void
+      const activeListPromise = new Promise<Response>((resolve) => {
+        resolveActiveList = resolve
+      })
+      let resolveCompletedDetail!: (value: Response) => void
+      const completedDetailPromise = new Promise<Response>((resolve) => {
+        resolveCompletedDetail = resolve
+      })
+      let runningDetailFetchCount = 0
+      const runningBatch = {
+        id: 'batch-delayed-active',
+        flow_id: 'flow-run',
+        flow_name: 'Delayed Active Flow',
+        status: 'running',
+        total_documents: 1,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:01:00Z',
+      }
+      const completedBatch = {
+        id: 'batch-manual-pick',
+        flow_id: 'flow-pick',
+        flow_name: 'Manual Pick Flow',
+        status: 'completed',
+        total_documents: 1,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches') {
+          return Promise.resolve(jsonResponse({ batches: [completedBatch] }))
+        }
+        if (url === '/api/batches?status=active') {
+          return activeListPromise
+        }
+        if (url === '/api/batches/batch-manual-pick') {
+          return new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+            completedDetailPromise.then(resolve, reject)
+          })
+        }
+        if (url === '/api/batches/batch-delayed-active') {
+          runningDetailFetchCount += 1
+          return Promise.resolve(jsonResponse({ ...runningBatch, documents: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Manual Pick Flow'))
+
+      // Active-batch list resolves AFTER user clicked Manual Pick Flow, BEFORE Manual Pick Flow details return.
+      await act(async () => {
+        resolveActiveList(jsonResponse({ batches: [runningBatch] }))
+      })
+      expect(runningDetailFetchCount).toBe(0)
+
+      await act(async () => {
+        resolveCompletedDetail(jsonResponse({
+          ...completedBatch,
+          documents: [{
+            id: 'bd-pick',
+            document_id: 'doc-pick',
+            document_title: 'Manually picked paper',
+            position: 0,
+            status: 'completed',
+            result_files: [{ file_id: 'f1', filename: 'pick.tsv', download_url: '/api/files/f1/download' }],
+            review_session_ids: [],
+            extraction_result_refs: [{ extraction_result_id: 'er-pick', candidate_count: 1 }],
+          }],
+        }))
+      })
+
+      expect(await screen.findByText('Manually picked paper')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Send to Review & Curate (1)' })).toBeInTheDocument()
     })
   })
 })
