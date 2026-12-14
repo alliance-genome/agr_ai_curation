@@ -7,6 +7,7 @@ import BatchPage, { mapBatchDocument, parseCreatedBatchResponse, readBatchSetAsi
 import { createAppTheme } from '../theme'
 import { DEFAULT_FLOW_LIST_PAGE_SIZE } from '@/services/agentStudioService'
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache'
+import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText'
 import { submitFeedback } from '@/services/feedbackService'
 
 const openCurationWorkspaceMock = vi.fn()
@@ -3131,16 +3132,16 @@ describe('BatchPage', () => {
       expect(screen.queryByTestId('batch-doc-curation-notice-doc-ready')).not.toBeInTheDocument()
     })
 
-    it('sends only displayed sendable document IDs from the completed-batch toolbar, excluding prepared and empty papers', async () => {
+    it('sends only displayed sendable document IDs from the completed-batch toolbar, excluding prepared, failed, and empty papers', async () => {
       const handoffCalls: Array<Record<string, unknown>> = []
       const mixedCompletedBatch = {
         id: 'batch-toolbar-subset',
         flow_id: 'flow-files',
         flow_name: 'Subset Files Flow',
         status: 'completed',
-        total_documents: 4,
+        total_documents: 5,
         completed_documents: 4,
-        failed_documents: 0,
+        failed_documents: 1,
         skipped_documents: 0,
         review_pending_documents: 0,
         review_exhausted_documents: 0,
@@ -3200,6 +3201,16 @@ describe('BatchPage', () => {
                 result_files: [{ file_id: 'f2', filename: 's2.tsv', download_url: '/api/files/f2/download' }],
                 review_session_ids: [],
                 extraction_result_refs: [{ extraction_result_id: 'er-3', candidate_count: 1 }],
+              },
+              {
+                id: 'bd-failed',
+                document_id: 'doc-failed',
+                document_title: 'Failed paper',
+                position: 4,
+                status: 'failed',
+                result_files: [],
+                review_session_ids: [],
+                error_message: 'Extraction failed',
               },
             ],
           }))
@@ -3426,7 +3437,7 @@ describe('BatchPage', () => {
         expect(handoffCalls).toEqual([{ document_ids: ['doc-removed'] }])
       })
       expect(await screen.findByTestId('batch-doc-curation-notice-doc-removed')).toHaveTextContent(
-        'Could not send to Review & Curate:',
+        `Could not send to Review & Curate: ${LIBRARY_REMOVE_TEXT.reviewAndCurateAfterRemoval}`,
       )
       expect(screen.getByTestId('batch-curation-send-summary-alert')).toHaveTextContent(
         '1 ready in Review & Curate · 1 failed — see row details',
@@ -3558,6 +3569,123 @@ describe('BatchPage', () => {
         ])
       })
       expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (2) →' })).toBeInTheDocument()
+    })
+
+    it('ignores a delayed auto-resume response after selecting a recent batch and keeps handoff controls responsive', async () => {
+      let resolveAutoResume!: (value: Response) => void
+      const autoResumePromise = new Promise<Response>((resolve) => {
+        resolveAutoResume = resolve
+      })
+      let resolveHandoff!: (value: Response) => void
+      const handoffPromise = new Promise<Response>((resolve) => {
+        resolveHandoff = resolve
+      })
+      const runningBatch = {
+        id: 'batch-slow-resume',
+        flow_id: 'flow-run',
+        flow_name: 'Slow Running Flow',
+        status: 'running',
+        total_documents: 1,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:01:00Z',
+      }
+      const completedBatch = {
+        id: 'batch-selected-completed',
+        flow_id: 'flow-done',
+        flow_name: 'Selected Completed Flow',
+        status: 'completed',
+        total_documents: 1,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-12-08T00:00:00Z',
+      }
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [runningBatch, completedBatch] }))
+        }
+        if (url === '/api/batches/batch-slow-resume') {
+          return autoResumePromise
+        }
+        if (url === '/api/batches/batch-selected-completed') {
+          return Promise.resolve(jsonResponse({
+            ...completedBatch,
+            documents: [{
+              id: 'bd-done',
+              document_id: 'doc-done',
+              document_title: 'Completed paper',
+              position: 0,
+              status: 'completed',
+              result_files: [{ file_id: 'f1', filename: 'done.tsv', download_url: '/api/files/f1/download' }],
+              review_session_ids: [],
+              extraction_result_refs: [{ extraction_result_id: 'er-done', candidate_count: 2 }],
+            }],
+          }))
+        }
+        if (url === '/api/batches/batch-selected-completed/curation-sessions' && init?.method === 'POST') {
+          return handoffPromise
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Selected Completed Flow'))
+      fireEvent.click(await screen.findByRole('button', { name: 'Send to Review & Curate (1)' }))
+      expect(screen.getByRole('button', { name: 'Sending to Review & Curate…' })).toBeDisabled()
+
+      // Delayed auto-resume resolves while the explicit batch handoff is still in flight; it must be ignored.
+      await act(async () => {
+        resolveAutoResume(jsonResponse({
+          ...runningBatch,
+          documents: [{
+            id: 'bd-run',
+            document_id: 'doc-run',
+            document_title: 'Running paper',
+            position: 0,
+            status: 'completed',
+            result_files: [],
+            review_session_ids: [],
+            extraction_result_refs: [{ extraction_result_id: 'er-run', candidate_count: 1 }],
+          }],
+        }))
+      })
+
+      expect(screen.getByText('Completed paper')).toBeInTheDocument()
+      expect(screen.queryByText('Running paper')).not.toBeInTheDocument()
+
+      await act(async () => {
+        resolveHandoff(jsonResponse({
+          batch_id: 'batch-selected-completed',
+          flow_run_id: 'batch-selected-completed',
+          prepared_session_ids: ['sess-done'],
+          created_count: 1,
+          reused_count: 0,
+          skipped_count: 0,
+          failed_count: 0,
+          documents: [{
+            batch_document_id: 'bd-done',
+            document_id: 'doc-done',
+            status: 'created',
+            review_session_ids: ['sess-done'],
+            adapter_keys: ['gene'],
+          }],
+        }))
+      })
+
+      expect(await screen.findByRole('button', { name: 'Open Review & Curate Queue (1) →' })).toBeInTheDocument()
     })
   })
 })

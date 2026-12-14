@@ -1871,16 +1871,32 @@ const BatchPage: React.FC = () => {
     const runningBatch = activeSummaries.find(b => b.status === 'running' || b.status === 'pending');
     if (runningBatch) {
       setHasAutoResumed(true);
+      invalidatePendingRecentBatchRequest();
+      const requestSeq = recentBatchRequestSeqRef.current;
+      const controller = new AbortController();
+      recentBatchAbortControllerRef.current = controller;
       // Auto-resume this batch
       (async () => {
         try {
           const response = await fetch(`/api/batches/${runningBatch.id}`, {
             credentials: 'include',
+            signal: controller.signal,
           });
+          if (!isMountedRef.current || requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+            return;
+          }
           if (!response.ok) return;
           const batch: BatchResponse = await response.json();
+          if (!isMountedRef.current || requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+            return;
+          }
 
           setExpandedReadDocIds({});
+          setIsSendingBatchToCuration(false);
+          setSendingCurationDocIds(new Set());
+          setCurationHandoffNoticeByDocId({});
+          setBatchCurationSendSummary(null);
+          setDismissedDerivedCurationSummaryKey(null);
           setActiveBatchId(runningBatch.id);
           setBatchState({
             status: batch.status === 'pending' ? 'running' : batch.status,
@@ -1900,7 +1916,14 @@ const BatchPage: React.FC = () => {
           // Load saved audit events from localStorage
           replaceAuditEvents(loadAuditEventsFromStorage(runningBatch.id));
         } catch (error) {
+          if (requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+            return;
+          }
           console.error('Failed to auto-resume batch:', error);
+        } finally {
+          if (recentBatchAbortControllerRef.current === controller) {
+            recentBatchAbortControllerRef.current = null;
+          }
         }
       })();
     }
@@ -2136,9 +2159,7 @@ const BatchPage: React.FC = () => {
             [soleTargetDocId]: { status: 'failed', reason: snackbarMessage },
           }));
           setDismissedDerivedCurationSummaryKey(null);
-          if (!isRowAction) {
-            setBatchCurationSendSummary(null);
-          }
+          setBatchCurationSendSummary(null);
         }
         setSnackbar({
           open: true,
@@ -2257,9 +2278,7 @@ const BatchPage: React.FC = () => {
             [soleTargetDocId]: { status: 'failed', reason: errorMessage },
           }));
           setDismissedDerivedCurationSummaryKey(null);
-          if (!isRowAction) {
-            setBatchCurationSendSummary(null);
-          }
+          setBatchCurationSendSummary(null);
         }
         setSnackbar({
           open: true,
@@ -2652,8 +2671,14 @@ const BatchPage: React.FC = () => {
     0,
   );
   const hasPreparedSessions = preparedSessionCount > 0;
-  const sendableDocuments = batchState.documents.filter(hasSendableExtractedRecords);
-  const sendableDocumentIds = sendableDocuments.map((doc) => doc.document_id);
+  const sendableDocumentIds = Array.from(
+    new Set(
+      batchState.documents
+        .filter(hasSendableExtractedRecords)
+        .map((doc) => doc.document_id)
+        .filter(Boolean),
+    ),
+  );
   const sendableCount = sendableDocumentIds.length;
   const isToolbarSendToCurationDisabled = isSendingBatchToCuration || sendingCurationDocIds.size > 0;
   const flowCapabilitySummary = batchState.flowValidation?.valid
