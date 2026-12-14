@@ -454,6 +454,72 @@ def test_graceful_shutdown_releases_lease_for_immediate_restart_recovery_in_post
         ]
 
 
+@pytest.mark.parametrize("transfer", [False, True], ids=["owned", "replacement-owner"])
+def test_shutdown_during_handoff_replay_releases_only_owned_lease_in_postgres(
+    parallel_batch_fixture, monkeypatch, transfer,
+) -> None:
+    batch_id = _create_persisted_batch(
+        parallel_batch_fixture,
+        [
+            BatchDocumentInput(document_id=doc_id, selected_file_ids=[file_id])
+            for doc_id, file_id in parallel_batch_fixture.papers[:2]
+        ],
+    )
+    with SessionLocal() as db, db.begin():
+        batch = db.get(Batch, batch_id)
+        assert batch is not None
+        batch.send_to_curation = True
+        for doc in batch.documents:
+            doc.status = BatchDocumentStatus.COMPLETED
+            doc.review_details = {"curation_handoff": {"status": "pending"}}
+        first_doc_id = batch.documents[0].id
+
+    signal = processor._BatchStopSignal(batch_id)
+    next_owner = uuid4()
+    release = Mock(wraps=processor._release_batch_lease_on_shutdown)
+    report = Mock()
+
+    def stop_during_replay(**_kwargs):
+        signal.trigger_shutdown()
+        if transfer:
+            # Let another worker reclaim before the stopping worker attempts release.
+            with SessionLocal() as db, db.begin():
+                batch = db.get(Batch, batch_id)
+                assert batch is not None
+                batch.lease_expires_at = batch.lease_heartbeat_at
+            with SessionLocal() as db:
+                assert BatchService(db).claim_recoverable_batch(batch_id, next_owner, 120) is not None
+
+    replay = Mock(side_effect=stop_during_replay)
+    monkeypatch.setattr(processor, "_run_opt_in_handoff_for_completed_document", replay)
+    monkeypatch.setattr(processor, "_release_batch_lease_on_shutdown", release)
+    monkeypatch.setattr(processor, "report_runtime_exception", report)
+    processor.process_batch_task(batch_id, _stop_signal=signal)
+
+    replay.assert_called_once()
+    assert replay.call_args.kwargs["batch_doc_id"] == first_doc_id
+    release.assert_called_once()
+    report.assert_not_called()
+    with SessionLocal() as db:
+        batch = db.get(Batch, batch_id)
+        assert batch is not None
+        assert batch.status == BatchStatus.RUNNING
+        assert batch.completed_at is None
+        assert batch.lease_owner == (next_owner if transfer else None)
+
+    with SessionLocal() as db:
+        service = BatchService(db)
+        if transfer:
+            assert batch_id not in service.list_recoverable_batch_ids()
+            assert service.claim_recoverable_batch(batch_id, uuid4(), 120) is None
+        else:
+            assert batch_id in service.list_recoverable_batch_ids()
+            reclaimed = service.claim_recoverable_batch(batch_id, next_owner, 120)
+            assert reclaimed is not None
+            assert reclaimed.lease_owner == next_owner
+        assert db.scalar(select(Batch.lease_owner).where(Batch.id == batch_id)) == next_owner
+
+
 def test_failed_shutdown_release_delays_restart_recovery_until_expiry_in_postgres(
     parallel_batch_fixture, monkeypatch,
 ) -> None:

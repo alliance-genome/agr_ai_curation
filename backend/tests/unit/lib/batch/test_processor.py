@@ -1784,6 +1784,104 @@ def test_recovery_replays_pending_opt_in_handoff_before_completing_batch(monkeyp
     ]
 
 
+@pytest.fixture
+def replay_context(monkeypatch):
+    plan = processor._ClaimedBatchPlan(
+        batch_id=uuid4(),
+        lease_owner=uuid4(),
+        user_id=7,
+        cognito_sub="auth-sub",
+        active_group_ids=(),
+        flow_id=uuid4(),
+        flow_user_id=7,
+        flow_name="Replay",
+        flow_definition={},
+        total_documents=2,
+        pending_documents=(),
+        send_to_curation=True,
+        pending_handoff_documents=tuple(
+            processor._PendingBatchDocument(uuid4(), uuid4(), position) for position in range(2)
+        ),
+    )
+    service = Mock(spec=BatchService)
+    service.complete_running_batch.return_value = False
+    report = Mock()
+    monkeypatch.setattr(processor, "SessionLocal", Mock())
+    monkeypatch.setattr(processor, "BatchService", Mock(return_value=service))
+    monkeypatch.setattr(processor, "report_runtime_exception", report)
+    return plan, service, report
+
+
+@pytest.mark.parametrize(
+    "trigger, stop_after, should_release",
+    [
+        (processor._BatchStopSignal.trigger_shutdown, 1, True),
+        (processor._BatchStopSignal.trigger_shutdown, 2, True),
+        (processor._BatchStopSignal.trigger_cancelled, 1, False),
+        (processor._BatchStopSignal.trigger_lease_lost, 1, False),
+    ],
+)
+def test_stop_during_handoff_replay(monkeypatch, replay_context, trigger, stop_after, should_release):
+    replay_plan, service, report = replay_context
+    signal = processor._BatchStopSignal(replay_plan.batch_id)
+    replayed = []
+
+    def replay(*, batch_doc_id, **_kwargs):
+        replayed.append(batch_doc_id)
+        if len(replayed) == stop_after:
+            trigger(signal)
+
+    monkeypatch.setattr(processor, "_run_opt_in_handoff_for_completed_document", replay)
+
+    processor._run_claimed_batch_plan(
+        replay_plan,
+        stop_signal=signal,
+        thread_observer=processor._BatchThreadObserver(processor.PeakThreadTracker()),
+    )
+
+    assert replayed == [doc.batch_doc_id for doc in replay_plan.pending_handoff_documents[:stop_after]]
+    service.complete_running_batch.assert_not_called()
+    report.assert_not_called()
+    release = service.release_batch_lease_for_recovery
+    if should_release:
+        release.assert_called_once_with(replay_plan.batch_id, replay_plan.lease_owner)
+    else:
+        release.assert_not_called()
+
+
+def test_shutdown_during_handoff_replay_survives_release_and_reporting_failures(
+    monkeypatch, replay_context, caplog,
+):
+    replay_plan, service, report = replay_context
+    signal = processor._BatchStopSignal(replay_plan.batch_id)
+    replay = Mock(side_effect=lambda **_kwargs: signal.trigger_shutdown())
+    release = service.release_batch_lease_for_recovery
+    release.side_effect = RuntimeError("private-sql-value")
+    report.side_effect = RuntimeError("private-reporter-detail")
+    monkeypatch.setattr(processor, "_run_opt_in_handoff_for_completed_document", replay)
+
+    processor._run_claimed_batch_plan(
+        replay_plan,
+        stop_signal=signal,
+        thread_observer=processor._BatchThreadObserver(processor.PeakThreadTracker()),
+    )
+
+    replay.assert_called_once()
+    service.complete_running_batch.assert_not_called()
+    release.assert_called_once_with(replay_plan.batch_id, replay_plan.lease_owner)
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert str(error) == "Failed to release batch lease on shutdown"
+    assert error.__context__ is error.__cause__ is None
+    assert report.call_args.kwargs == {
+        "component": "batch",
+        "operation": "release_batch_lease_on_shutdown",
+        "include_request": False,
+    }
+    assert "private-sql-value" not in caplog.text
+    assert "private-reporter-detail" not in caplog.text
+
+
 def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch):
     batch, batch_doc, flow = _build_batch_context()
     result_file = {"file_id": "00000000-0000-0000-0000-000000000123", "filename": "genes.tsv",

@@ -1147,6 +1147,19 @@ def _run_claimed_batch_plan(
                 concurrent.futures.wait(still_running)
 
     thread_observer.sample_all()
+    for pending_handoff in plan.pending_handoff_documents:
+        if stop_signal.is_stopped:
+            break
+        _run_opt_in_handoff_for_completed_document(
+            batch_id=plan.batch_id,
+            batch_doc_id=pending_handoff.batch_doc_id,
+            document_id=pending_handoff.document_id,
+            cognito_sub=plan.cognito_sub,
+            active_groups=plan.active_group_ids,
+            flow_name=plan.flow_name,
+        )
+
+    # A stop during even the last replay must go through shutdown cleanup before completion.
     if stop_signal.is_stopped:
         if stop_signal.is_shutdown:
             _release_batch_lease_on_shutdown(plan.batch_id, plan.lease_owner)
@@ -1167,19 +1180,6 @@ def _run_claimed_batch_plan(
             },
         )
         return
-
-    if plan.pending_handoff_documents:
-        for pending_handoff in plan.pending_handoff_documents:
-            if stop_signal.is_stopped:
-                return
-            _run_opt_in_handoff_for_completed_document(
-                batch_id=plan.batch_id,
-                batch_doc_id=pending_handoff.batch_doc_id,
-                document_id=pending_handoff.document_id,
-                cognito_sub=plan.cognito_sub,
-                active_groups=plan.active_group_ids,
-                flow_name=plan.flow_name,
-            )
 
     with get_db_session() as db:
         service = BatchService(db)

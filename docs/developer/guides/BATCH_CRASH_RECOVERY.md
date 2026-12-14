@@ -19,6 +19,12 @@ once so a large stale backlog cannot create unbounded flow execution load.
 An expired owner cannot heartbeat, persist a document result, update counters,
 or complete the batch.
 
+If graceful shutdown starts during handoff replay, the worker finishes the
+current handoff, skips further replays and leaves the batch running. It releases
+its own lease once so a new worker can reclaim the batch immediately. A lease
+held by a replacement worker stays intact. If release fails, recovery waits
+for lease expiry.
+
 ## Resume policy
 
 - `COMPLETED` and `FAILED` documents are terminal. Recovery preserves their
