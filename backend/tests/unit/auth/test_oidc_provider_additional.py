@@ -11,6 +11,39 @@ from auth_runtime import oidc as oidc_module
 from auth_runtime.oidc import OIDCAuthProvider
 
 
+@pytest.fixture(params=["authorization_code", "refresh_token"])
+def exchange_tokens(request, monkeypatch):
+    provider = OIDCAuthProvider({"issuer_url": "https://issuer.example.org", "client_id": "client"})
+    provider._discovery = {"token_endpoint": "https://issuer.example.org/token"}
+
+    async def exchange(**fields):
+        payload = {"id_token": "private-id", **fields}
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+        client = httpx.AsyncClient(transport=transport)
+        monkeypatch.setattr(oidc_module.httpx, "AsyncClient", lambda **kwargs: client)
+        if request.param == "authorization_code":
+            return await provider.handle_callback("private-code", "private-verifier")
+        return await provider.refresh_tokens("private-refresh")
+
+    return exchange
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [{"key": "private-value"}, {}, ["private-value"], [], True, False, 1, 0, 1.5])
+async def test_exchange_rejects_non_string_refresh_token(exchange_tokens, value):
+    with pytest.raises(oidc_module.OIDCProviderResponseError) as caught:
+        await exchange_tokens(refresh_token=value)
+    assert str(caught.value) == "OIDC token response has invalid refresh_token type"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"refresh_token": None}, {"refresh_token": ""}, {"refresh_token": "rotated"}])
+async def test_exchange_preserves_optional_refresh_token(exchange_tokens, fields):
+    tokens = await exchange_tokens(**fields)
+    assert tokens.id_token == "private-id"
+    assert tokens.refresh_token == fields.get("refresh_token")
+
+
 def test_discover_fetches_and_caches(monkeypatch):
     provider = OIDCAuthProvider(
         {

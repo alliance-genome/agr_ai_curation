@@ -62,6 +62,13 @@ def _response_object(response: httpx.Response) -> Dict[str, Any]:
     return payload
 
 
+def _optional_refresh_token(payload: Dict[str, Any]) -> Optional[str]:
+    refresh_token = payload.get("refresh_token")
+    if refresh_token is not None and not isinstance(refresh_token, str):
+        raise OIDCProviderResponseError("OIDC token response has invalid refresh_token type")
+    return refresh_token
+
+
 def _code_exchange_payload(response: httpx.Response) -> Dict[str, Any]:
     if response.status_code in (400, 401):
         error = _response_object(response).get("error")
@@ -232,7 +239,7 @@ class OIDCAuthProvider(AuthProvider):
         return TokenSet(
             id_token=id_token,
             access_token=payload.get("access_token"),
-            refresh_token=payload.get("refresh_token"),
+            refresh_token=_optional_refresh_token(payload),
             expires_in=payload.get("expires_in"),
         )
 
@@ -282,7 +289,7 @@ class OIDCAuthProvider(AuthProvider):
         return TokenSet(
             id_token=id_token,
             access_token=payload.get("access_token"),
-            refresh_token=payload.get("refresh_token"),
+            refresh_token=_optional_refresh_token(payload),
             expires_in=payload.get("expires_in"),
         )
 

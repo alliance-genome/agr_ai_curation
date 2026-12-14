@@ -583,16 +583,17 @@ def callback_sentry_events(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,error,category", [
-    (401, "invalid_client", "OIDCClientAuthenticationError"),
-    (400, "invalid_client", "OIDCClientAuthenticationError"),
-    (400, "invalid_grant", None),
-    (429, "invalid_grant", "OIDCProviderResponseError"),
-    (503, "invalid_grant", "OIDCProviderResponseError"),
+@pytest.mark.parametrize("status,body,category", [
+    (401, {"error": "invalid_client"}, "OIDCClientAuthenticationError"),
+    (400, {"error": "invalid_client"}, "OIDCClientAuthenticationError"),
+    (400, {"error": "invalid_grant"}, None),
+    (429, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
+    (503, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
+    (200, {"id_token": "private-id", "refresh_token": ["private-value"]}, "OIDCProviderResponseError"),
 ])
 @pytest.mark.parametrize("report_fails", [False, True])
 async def test_callback_token_endpoint_rejection(
-    monkeypatch, caplog, callback_sentry_events, status, error, category, report_fails,
+    monkeypatch, caplog, callback_sentry_events, status, body, category, report_fails,
 ):
     import httpx
     from auth_runtime.oidc import OIDCAuthProvider
@@ -603,8 +604,10 @@ async def test_callback_token_endpoint_rejection(
     })
     endpoint = "https://issuer.example.org/token"
     provider._discovery = {"token_endpoint": endpoint}
+    validate = AsyncMock(return_value={"sub": "curator"})
+    monkeypatch.setattr(provider, "validate_token", validate)
     transport = httpx.MockTransport(lambda request: httpx.Response(status, json={
-        "error": error, "error_description": "private-body", "access_token": "private-token",
+        **body, "error_description": "private-body", "access_token": "private-token",
     }))
     client = httpx.AsyncClient(transport=transport)
     monkeypatch.setattr("auth_runtime.oidc.httpx.AsyncClient", lambda **kwargs: client)
@@ -621,6 +624,7 @@ async def test_callback_token_endpoint_rejection(
             Response(), "private-code", "s",
         )
     assert (caught.value.status_code, caught.value.detail) == (400, "Authentication callback failed")
+    validate.assert_not_awaited()
     assert "private-" not in caplog.text
     if category is None or report_fails:
         assert callback_sentry_events == []

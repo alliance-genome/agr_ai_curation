@@ -217,15 +217,18 @@ def test_transient_503_preserves_refresh_cookie_while_invalid_grant_clears_it(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
 @pytest.mark.parametrize("status,body,failure_type,clear_refresh", [
     (503, {"error": "invalid_grant"}, "HTTPStatusError", False),
     (200, {"id_token": None}, "OIDCProviderResponseError", False),
+    (200, {"id_token": "private-id", "refresh_token": {"key": "private-value"}}, "OIDCProviderResponseError", False),
+    (200, {"id_token": "private-id", "refresh_token": False}, "OIDCProviderResponseError", False),
     (401, {"error": "invalid_client"}, "OIDCClientAuthenticationError", False),
     (400, {"error": "invalid_grant"}, None, True),
     (403, {"error": "access_denied"}, None, False),
 ])
 async def test_main_proactive_refresh_failure(
-    monkeypatch, caplog, status, body, failure_type, clear_refresh,
+    monkeypatch, caplog, status, body, failure_type, clear_refresh, report_fails,
 ):
     from src.api import auth
 
@@ -242,7 +245,7 @@ async def test_main_proactive_refresh_failure(
     exchange = Mock(return_value=httpx.Response(status, json={**body, "detail": "private-response"}))
     client = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
-    report = Mock()
+    report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
     monkeypatch.setattr(auth, "report_runtime_exception", report)
     request = SimpleNamespace(
         cookies={SESSION_COOKIE_NAME: "private-token", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")},
@@ -252,6 +255,7 @@ async def test_main_proactive_refresh_failure(
     user = await auth._get_user_from_cookie_impl(request)
 
     assert (user["sub"], user["exp"]) == ("curator", exp)
+    provider.validate_token.assert_awaited_once_with("private-token")
     exchange.assert_called_once()
     assert vars(request.state) == ({"_clear_auth_refresh": True} if clear_refresh else {})
     if failure_type is None:
