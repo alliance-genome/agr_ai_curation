@@ -30,11 +30,7 @@ from src.lib.curation_workspace.adapter_registry import (
     load_curation_adapter_registry,
     resolve_curation_domain_pack_by_id,
 )
-from src.lib.curation_workspace.session_queries import (
-    load_domain_envelope_row_for_patch,
-    load_envelope_candidates_for_patch,
-)
-from src.lib.curation_workspace.workspace_layout import require_visible_candidate_for_curator_write
+from src.lib.curation_workspace.lookup_read import load_lookup_target
 from src.lib.domain_envelopes.patches import _resolvable_target, curator_override_allowed
 from src.lib.domain_packs.input_selectors import _value_at_path, binding_literal_inputs
 from src.lib.domain_packs.resolvable_values import (
@@ -65,7 +61,7 @@ from src.schemas.curation_workspace import (
     CurationTypeaheadResponse,
     CurationTypeaheadRouteOption,
 )
-from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope, validate_field_path_syntax
+from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
 logger = logging.getLogger(__name__)
 
@@ -697,36 +693,15 @@ def _load_target_for_request(
     token_revision: Any = None,
     release_read_tx: bool = False,
 ) -> tuple[int, DomainEnvelope, CuratableObjectEnvelope, TypeaheadTarget]:
-    try:
-        try:
-            validate_field_path_syntax(field_path)
-        except ValueError as exc:
-            raise HTTPException(422, "Invalid typeahead field path") from exc
-        row = load_domain_envelope_row_for_patch(db, envelope_id)
-        if row is None or row.session_id != session_id:
-            raise HTTPException(404, "Domain envelope not found")
-        row_revision = int(row.revision)
-        if expected_revision is not None and (
-            expected_revision != row_revision
-            or (token_revision is not None and token_revision != row_revision)
-        ):
-            raise HTTPException(409, "Envelope revision changed. Please re-run your lookup selection.")
-        envelope = DomainEnvelope.model_validate(row.envelope_json)
-        obj = next((o for o in envelope.extracted_objects if object_id in (o.object_id, o.pending_ref_id)), None)
-        candidates = load_envelope_candidates_for_patch(db, session_id=session_id, envelope_id=envelope_id)
-        linked = [c for c in candidates if obj and c.object_id and c.object_id in (obj.object_id, obj.pending_ref_id)]
-        if obj is None or not linked:
-            raise HTTPException(404, "Review object not found")
-        for candidate in linked:
-            require_visible_candidate_for_curator_write(candidate)
-        pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
-        if pack is None:
-            raise HTTPException(422, "Domain pack unavailable for typeahead lookup")
-        target = require_typeahead_picker(DomainPackValidationRegistry.from_domain_pack(pack), envelope, obj, field_path)
-        return row_revision, envelope, obj, target
-    finally:
-        if release_read_tx:
-            db.rollback()
+    return load_lookup_target(
+        db, session_id, envelope_id, object_id, field_path,
+        lookup_kind="typeahead",
+        resolve_domain_pack=resolve_curation_domain_pack_by_id,
+        require_picker=require_typeahead_picker,
+        expected_revision=expected_revision,
+        token_revision=token_revision,
+        release_read_tx=release_read_tx,
+    )
 
 
 def _current_identity_snapshot(target: TypeaheadTarget, obj: CuratableObjectEnvelope) -> dict[str, Any]:

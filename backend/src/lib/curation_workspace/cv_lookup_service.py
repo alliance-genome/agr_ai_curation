@@ -16,10 +16,7 @@ from sqlalchemy.orm import Session
 from src.lib.curation_workspace.adapter_registry import (
     CVProvider, load_curation_adapter_registry, resolve_curation_domain_pack_by_id,
 )
-from src.lib.curation_workspace.session_queries import (
-    load_domain_envelope_row_for_patch, load_envelope_candidates_for_patch,
-)
-from src.lib.curation_workspace.workspace_layout import require_visible_candidate_for_curator_write
+from src.lib.curation_workspace.lookup_read import load_lookup_target
 from src.lib.domain_envelopes.patches import _bare_path, _resolvable_target, curator_override_allowed
 from src.lib.domain_packs.input_selectors import _value_at_path, binding_literal_inputs
 from src.lib.domain_packs.resolvable_values import (
@@ -31,7 +28,7 @@ from src.lib.domain_packs.validation_registry import (
 )
 from src.lib.openai_agents.config import get_workspace_cv_cache_ttl_seconds, get_workspace_cv_query_timeout_seconds
 from src.schemas.curation_workspace import CurationCVOption, CurationCVOptionsResponse
-from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope, validate_field_path_syntax
+from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
 
 @dataclass(frozen=True)
@@ -377,28 +374,16 @@ def get_cv_options(
     db: Session, session_id: UUID, envelope_id: str, object_id: str, field_path: str,
 ) -> CurationCVOptionsResponse:
     """The route enforces session ownership. Require a visible projection of this exact object."""
-    try:
-        validate_field_path_syntax(field_path)
-    except ValueError as exc:
-        raise HTTPException(422, "Invalid vocabulary field path") from exc
-    row = load_domain_envelope_row_for_patch(db, envelope_id)
-    if row is None or row.session_id != session_id:
-        raise HTTPException(404, "Domain envelope not found")
-    envelope = DomainEnvelope.model_validate(row.envelope_json)
-    obj = next((o for o in envelope.extracted_objects if object_id in (o.object_id, o.pending_ref_id)), None)
-    candidates = load_envelope_candidates_for_patch(db, session_id=session_id, envelope_id=envelope_id)
-    linked = [c for c in candidates if obj and c.object_id and c.object_id in (obj.object_id, obj.pending_ref_id)]
-    if obj is None or not linked:
-        raise HTTPException(404, "Review object not found")
-    for candidate in linked:
-        require_visible_candidate_for_curator_write(candidate)
-    pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
-    if pack is None:
-        raise HTTPException(422, "Domain pack unavailable for vocabulary lookup")
-    target = require_picker(DomainPackValidationRegistry.from_domain_pack(pack), envelope, obj, field_path)
+    row_revision, _, obj, target = load_lookup_target(
+        db, session_id, envelope_id, object_id, field_path,
+        lookup_kind="vocabulary",
+        resolve_domain_pack=resolve_curation_domain_pack_by_id,
+        require_picker=require_picker,
+        release_read_tx=True,
+    )
     resolved_options = list(options(target))
     return CurationCVOptionsResponse(
-        envelope_revision=row.revision,
+        envelope_revision=row_revision,
         current_candidate_key=_matching_candidate_key(target, obj, resolved_options),
         options=[option for option, _ in resolved_options],
     )
