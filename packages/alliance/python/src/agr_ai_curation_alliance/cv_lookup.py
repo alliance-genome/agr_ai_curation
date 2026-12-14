@@ -47,3 +47,24 @@ def data_providers(scope: Mapping[str, Any], timeout: int) -> list[dict[str, Any
                      WHERE s.dataprovider_id = o.id AND NOT s.obsolete ORDER BY s.fullname) AS species
         FROM public.organization o WHERE NOT o.obsolete ORDER BY o.abbreviation
     """, {}, timeout)
+
+
+_DISEASE_RELATION_SCOPE_LABELS: dict[tuple[str, ...], str] = {
+    ("Gene Disease Relation", "Via Orthology Disease Relation"): "Allowed relations for gene rows",
+    ("Allele Disease Relation",): "Allowed relations for allele rows",
+    ("AGM Disease Relation",): "Allowed relations for AGM rows",
+}
+
+
+def vocabulary_scope_label(scope: Mapping[str, Any]) -> str | None:
+    """Return Alliance's plain-English scope subtitle for subject-scoped disease relations."""
+    if scope.get("vocabulary") != "Disease Relation":
+        return None
+    subset = scope.get("subset")
+    if isinstance(subset, str):
+        sets: tuple[str, ...] = (subset,)
+    elif isinstance(subset, (list, tuple)):
+        sets = tuple(str(item) for item in subset)
+    else:
+        return None
+    return _DISEASE_RELATION_SCOPE_LABELS.get(sets)

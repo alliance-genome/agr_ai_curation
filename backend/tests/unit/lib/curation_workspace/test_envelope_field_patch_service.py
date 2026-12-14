@@ -1240,3 +1240,214 @@ def test_static_picker_cache_expires_per_scope_and_never_masks_read_errors(monke
     now = 5
     with pytest.raises(RuntimeError, match="catalogue unavailable"):
         cv._rows(provider, {"subset": "three"}, fresh=False)
+
+
+def test_cv_options_presentation_follows_registered_provider_when_two_packages_share_adapter_key(
+    db_session, loaded_pack, monkeypatch
+):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from src.lib.curation_workspace import cv_lookup_service as cv
+    from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
+    from src.schemas.curation_workspace import CurationCVOptionPresentation
+    from src.schemas.domain_pack_metadata import DomainPackFieldDefinition
+
+    def _pack_for(pack_id: str, package_id: str):
+        metadata = deepcopy(loaded_pack.metadata).model_copy(update={"pack_id": pack_id})
+        metadata.object_definitions[0].fields.extend([
+            DomainPackFieldDefinition(
+                field_path="gene",
+                field_type="object",
+                metadata={"display": {"mention": "mention", "label": "symbol", "validated": ["catalogue_id"]}},
+            ),
+            DomainPackFieldDefinition(field_path="gene.catalogue_id", field_type="integer", metadata={"editable": True}),
+        ])
+        metadata.metadata["validator_bindings"] = {
+            "active": [
+                {
+                    "binding_id": f"{package_id}_symbol_lookup",
+                    "validator_agent": {"package_id": package_id, "agent_id": "catalogue"},
+                    "applies_to": {"object_types": ["GeneAssertion"], "field_paths": ["gene.symbol"]},
+                    "input_fields": {"list": {"source": "literal", "value": "symbols"}},
+                    "expected_result_fields": {"name": "gene.symbol", "internal_id": "gene.catalogue_id"},
+                }
+            ]
+        }
+        return SimpleNamespace(pack_id=pack_id, metadata=metadata)
+
+    # Both packages register sessions with the same adapter_key ("gene") to prove
+    # presentation metadata comes from the registered (package_id, agent_id) provider,
+    # never from the shared adapter_key name.
+    alliance_like_pack = _pack_for("pkg.alpha.gene", "pkg.alpha")
+    third_party_pack = _pack_for("pkg.beta.gene", "pkg.beta")
+    packs_by_id = {
+        alliance_like_pack.pack_id: alliance_like_pack,
+        third_party_pack.pack_id: third_party_pack,
+    }
+
+    session_a, candidate_a = _create_session_with_envelope_projection(db_session)
+    session_a.adapter_key = "gene"
+    candidate_a.adapter_key = "gene"
+    envelope_row_a = db_session.get(DomainEnvelopeModel, "env-1")
+    assert envelope_row_a is not None
+    envelope_row_a.adapter_key = "gene"
+    envelope_row_a.envelope_json = {**envelope_row_a.envelope_json, "domain_pack_id": alliance_like_pack.pack_id}
+    db_session.commit()
+
+    now = _now()
+    session_b = CurationReviewSession(
+        id=uuid4(),
+        status=CurationSessionStatus.NEW,
+        adapter_key="gene",
+        document_id=session_a.document_id,
+        created_by_id="curator-1",
+        session_version=1,
+        total_candidates=1,
+        pending_candidates=1,
+        reviewed_candidates=0,
+        accepted_candidates=0,
+        rejected_candidates=0,
+        manual_candidates=0,
+        warnings=[],
+        tags=[],
+        prepared_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(session_b)
+    db_session.flush()
+    envelope_b = DomainEnvelope(
+        envelope_id="env-beta",
+        domain_pack_id=third_party_pack.pack_id,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="gene-beta-1",
+                object_type="GeneAssertion",
+                payload={"gene": {"symbol": "beta-1"}},
+            )
+        ],
+    )
+    write_domain_envelope_checkpoint(
+        db_session,
+        DomainEnvelopeCheckpointRequest(
+            project_key="third_party",
+            envelope=envelope_b,
+            expected_revision=0,
+            document_id=session_a.document_id,
+            session_id=session_b.id,
+            adapter_key="gene",
+        ),
+    )
+    db_session.add(
+        CurationCandidate(
+            id=uuid4(),
+            session_id=session_b.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="gene",
+            display_label="beta-1",
+            envelope_id="env-beta",
+            object_id="gene-beta-1",
+            envelope_revision=1,
+            normalized_payload={"gene": {"symbol": "beta-1"}},
+            candidate_metadata={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    alpha_presentation = CurationCVOptionPresentation(
+        primary_label_field="display_name",
+        identifier_field="abbreviation",
+        description_list_field="species",
+        search_fields=["display_name", "abbreviation", "species"],
+    )
+
+    def alpha_provider(scope, timeout):
+        return [
+            {
+                "label": "ORG_A",
+                "name": "ORG_A",
+                "abbreviation": "ORG_A",
+                "display_name": "Model Organism Database A",
+                "species": ["Species alpha (NCBITaxon:1)"],
+                "internal_id": 10,
+            }
+        ]
+
+    def beta_provider(scope, timeout):
+        return [
+            {
+                "label": "Supplier Label Beta",
+                "name": "Supplier Label Beta",
+                "display_name": "Should Not Override Supplier Label",
+                "internal_id": 20,
+            }
+        ]
+
+    adapters = CurationAdapterRegistry()
+    adapters.register_cv_provider(
+        "pkg.alpha",
+        "catalogue",
+        alpha_provider,
+        option_presentation=alpha_presentation,
+        scope_label_resolver=lambda scope: f"Allowed values for {scope['list']}",
+    )
+    adapters.register_cv_provider("pkg.beta", "catalogue", beta_provider)
+
+    monkeypatch.setattr(cv, "load_curation_adapter_registry", lambda: adapters)
+    monkeypatch.setattr(cv, "resolve_curation_domain_pack_by_id", lambda pack_id: packs_by_id.get(pack_id))
+    monkeypatch.setattr(cv, "_cache", {})
+
+    alpha_response = cv.get_cv_options(db_session, session_a.id, "env-1", "gene-1", "gene.symbol")
+    beta_response = cv.get_cv_options(db_session, session_b.id, "env-beta", "gene-beta-1", "gene.symbol")
+
+    assert alpha_response.option_presentation == alpha_presentation
+    assert alpha_response.scope_label == "Allowed values for symbols"
+    assert alpha_response.options[0].label == "ORG_A"
+    assert beta_response.option_presentation is None
+    assert beta_response.scope_label is None
+    assert beta_response.options[0].label == "Supplier Label Beta"
+
+
+def test_cv_option_presentation_rejects_opaque_and_blank_keys_without_mutating_registry():
+    from pydantic import ValidationError
+
+    from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
+    from src.schemas.curation_workspace import CurationCVOptionPresentation
+
+    for invalid_kwargs in (
+        {"primary_label_field": "candidate_key"},
+        {"identifier_field": "internal_id"},
+        {"description_field": "   "},
+        {"subtitle_field": "internal_id"},
+        {"search_fields": ["term_name", "candidate_key"]},
+        {"search_fields": ["  "]},
+    ):
+        with pytest.raises(ValidationError):
+            CurationCVOptionPresentation(**invalid_kwargs)
+
+    registry = CurationAdapterRegistry()
+    with pytest.raises(ValidationError):
+        registry.register_cv_provider(
+            "pkg.invalid",
+            "catalogue",
+            lambda scope, timeout: [],
+            option_presentation={"primary_label_field": "internal_id"},
+        )
+    assert registry.get_cv_provider("pkg.invalid", "catalogue") is None
+    assert registry.get_cv_provider_option_presentation("pkg.invalid", "catalogue") is None
+    assert registry.get_cv_provider_scope_label_resolver("pkg.invalid", "catalogue") is None
+
+    with pytest.raises(ValueError, match="scope_label_resolver must be callable"):
+        registry.register_cv_provider(
+            "pkg.invalid",
+            "catalogue",
+            lambda scope, timeout: [],
+            scope_label_resolver="not-callable",  # type: ignore[arg-type]
+        )
+    assert registry.get_cv_provider("pkg.invalid", "catalogue") is None
+    assert registry.get_cv_provider_scope_label_resolver("pkg.invalid", "catalogue") is None

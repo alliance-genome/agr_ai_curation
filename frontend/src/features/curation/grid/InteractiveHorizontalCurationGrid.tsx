@@ -8,8 +8,6 @@ import { alpha } from '@mui/material/styles'
 
 import {
   getCurationAdapterEditorPack,
-  getCurationCvOptionPresenter,
-  resolveCurationCvPickerScope,
 } from '@/features/curation/adapters'
 import {
   buildNavigationCommandFromEnvelopeEvidenceProjection,
@@ -422,10 +420,6 @@ export default function InteractiveHorizontalCurationGrid({
     if (!envelopeId || !objectId || pickerPaths.length === 0) {
       return null
     }
-    const activePickerPath = cvPickerTarget.initialPickerPath && pickerPaths.includes(cvPickerTarget.initialPickerPath)
-      ? cvPickerTarget.initialPickerPath
-      : pickerPaths[0]!
-    const scopeDescriptor = resolveCurationCvPickerScope(candidate, activePickerPath)
     return {
       envelopeId,
       objectId,
@@ -433,9 +427,6 @@ export default function InteractiveHorizontalCurationGrid({
       pickerPaths,
       resolutionValues: cell?.resolution?.values ?? [],
       recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
-      optionPresenter: getCurationCvOptionPresenter(candidate?.adapter_key),
-      scopeKey: scopeDescriptor?.key ?? null,
-      scopeLabel: scopeDescriptor?.label ?? null,
     }
   }, [candidates, cvPickerTarget, model])
 
@@ -1434,7 +1425,6 @@ export default function InteractiveHorizontalCurationGrid({
           isSaving={cvPickerSaving}
           key={`${cvPickerTarget.candidateId}:${cvPickerTarget.fieldPath}:${cvPickerTarget.openedAt}`}
           objectId={cvPickerContext.objectId}
-          optionPresenter={cvPickerContext.optionPresenter}
           onClearSaveError={() => setCvPickerError(null)}
           onClose={() => {
             setCvPickerTarget(null)
@@ -1452,8 +1442,6 @@ export default function InteractiveHorizontalCurationGrid({
           recordLabel={cvPickerContext.recordLabel}
           resolutionValues={cvPickerContext.resolutionValues}
           saveError={cvPickerError}
-          scopeKey={cvPickerContext.scopeKey}
-          scopeLabel={cvPickerContext.scopeLabel}
           sessionId={session.session_id}
         />
       ) : null}

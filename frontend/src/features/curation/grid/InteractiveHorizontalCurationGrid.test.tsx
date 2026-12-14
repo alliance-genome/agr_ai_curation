@@ -2092,6 +2092,13 @@ describe('InteractiveHorizontalCurationGrid', () => {
       new Response(
         JSON.stringify({
           envelope_revision: 3,
+          scope_label: 'Allowed relations for gene rows',
+          option_presentation: {
+            description_field: 'description',
+            search_fields: ['term_name'],
+            subtitle_field: 'vocabulary',
+            subtitle_prefix: 'Allowed values',
+          },
           options: [
             {
               candidate_key: 'cand-key-implicated',
@@ -2136,6 +2143,156 @@ describe('InteractiveHorizontalCurationGrid', () => {
       await user.click(within(inspector).getByRole('tab', { name: 'Validation & Edit' }))
       await user.click(within(inspector).getByRole('button', { name: 'Edit / override field' }))
       expect(await screen.findByTestId('cv-option-picker-dialog')).toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not infer Alliance CV presentation or disease scope subtitle from adapter_key when the response omits them', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const baseCandidate = buildCandidate()
+    const thirdPartyDiseaseCandidate: CurationCandidate = {
+      ...baseCandidate,
+      adapter_key: 'disease',
+      projection_ref: {
+        envelope_id: 'env-third-party-disease',
+        envelope_revision: 2,
+        object_id: 'obj-disease-1',
+      },
+      draft: {
+        ...baseCandidate.draft,
+        fields: [
+          {
+            ...baseCandidate.draft.fields[0]!,
+            field_key: 'disease_relation.name',
+            label: 'Disease relation',
+            value: null,
+            metadata: { source_field_path: 'disease_relation.name' },
+          },
+          {
+            ...baseCandidate.draft.fields[0]!,
+            field_key: 'disease_annotation_subject.subject_type',
+            label: 'Subject type',
+            value: 'gene',
+            metadata: { source_field_path: 'disease_annotation_subject.subject_type' },
+          },
+        ],
+      },
+    }
+    const resolved: DomainEnvelopeReviewResolvedValue = {
+      ...UNRESOLVED_SUBJECT,
+      value_path: 'disease_relation',
+      mention: 'supplier',
+      display_text: 'UNRESOLVED',
+      primary_label: null,
+      identifier_text: null,
+      resolution_state: 'unresolved',
+      lookup_outcome: 'not_found',
+      lookup_result: 'Not found',
+      identity_field_paths: ['disease_relation.name'],
+      id_key: 'id',
+      label_key: 'name',
+      validated_keys: ['id'],
+      stored_identity: { name: null, id: null },
+      overridable: false,
+    }
+    const model: HorizontalGridModel = {
+      columns: [
+        { key: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY, fieldPath: null, label: 'Record', kind: 'context', order: 0, required: false, readOnly: true, groupKey: null, groupLabel: null },
+        { key: 'field:disease_relation.name', fieldPath: 'disease_relation.name', label: 'Disease relation', kind: 'field', order: 1, required: true, readOnly: false, groupKey: 'disease', groupLabel: 'Disease' },
+      ],
+      rows: [
+        {
+          candidateId: thirdPartyDiseaseCandidate.candidate_id,
+          contextCell: {
+            columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+            value: {
+              candidateId: thirdPartyDiseaseCandidate.candidate_id,
+              objectId: 'obj-disease-1',
+              envelopeId: 'env-third-party-disease',
+              envelopeRevision: 2,
+              objectType: 'DiseaseAnnotation',
+              objectRole: 'curatable_unit',
+              identityLabel: 'abc-1',
+              secondaryLabel: null,
+              candidateStatus: 'pending',
+              candidateSource: 'extracted',
+              candidateMetadata: {},
+              summaryFields: null,
+              reviewRowMetadata: null,
+              rationale: null,
+            },
+            evidence: [],
+            validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          },
+          cells: [
+            {
+              columnKey: 'field:disease_relation.name',
+              fieldKey: 'disease_relation.name',
+              fieldPath: 'disease_relation.name',
+              hasField: true,
+              value: null,
+              displayText: 'UNRESOLVED',
+              displayPairs: [],
+              resolution: { display_text: 'UNRESOLVED', values: [resolved] },
+              resolutionDetails: [resolved],
+              resolutionLinesId: null,
+              resolutionDescribedBy: [],
+              curatorOverride: false,
+              overrideDisagreements: [],
+              overrideTargets: [],
+              cvPickerPaths: ['disease_relation'],
+              required: true,
+              readOnly: false,
+              staleValidation: false,
+              state: 'needs-review',
+              fieldValidation: null,
+              evidence: [],
+              validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+              extractorComparison: null,
+            },
+          ],
+          evidence: [],
+          validation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+          unmappedEvidence: [],
+          unmappedValidation: { summaries: [], statuses: [], summaryCount: 0, findingCount: 0, openFindingCount: 0 },
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          envelope_revision: 2,
+          scope_label: null,
+          option_presentation: null,
+          options: [
+            {
+              candidate_key: 'third-party-key-1',
+              label: 'Supplier Canonical Label',
+              details: {
+                display_name: 'Internal Alliance-Shaped Display Name',
+                vocabulary: 'Should Not Render As Subtitle',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      renderGrid({ autosave, model, workspace: buildWorkspace(thirdPartyDiseaseCandidate) })
+
+      await user.click(screen.getByRole('button', { name: /^Edit Disease relation: UNRESOLVED/ }))
+      const picker = await screen.findByTestId('cv-option-picker-dialog')
+      await waitFor(() => {
+        expect(within(picker).getByRole('radio', { name: /Supplier Canonical Label/i })).toBeInTheDocument()
+      })
+      expect(within(picker).queryByText('Internal Alliance-Shaped Display Name')).not.toBeInTheDocument()
+      expect(within(picker).getByTestId('picker-scope-subtitle')).toHaveTextContent(/^Allowed values$/)
     } finally {
       vi.unstubAllGlobals()
     }

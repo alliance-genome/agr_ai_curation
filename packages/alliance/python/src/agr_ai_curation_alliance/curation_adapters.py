@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_terms
+from agr_ai_curation_alliance.cv_lookup import data_providers, vocabulary_scope_label, vocabulary_terms
 from agr_ai_curation_alliance.typeahead import (
     ALLIANCE_AGM_TYPEAHEAD_PROVIDER,
     ALLIANCE_ALLELE_TYPEAHEAD_PROVIDER,
@@ -78,6 +78,7 @@ from src.lib.domain_packs.materialization import (
     DomainPackMetadataReviewRowMaterializer,
 )
 from src.lib.curation_workspace.export_adapters.json_bundle import JsonBundleExportAdapter
+from src.schemas.curation_workspace import CurationCVOptionPresentation
 
 
 _STRUCTURED_ADAPTER_DOMAIN_PACKS = {
@@ -137,6 +138,21 @@ _BUILDER_CANDIDATE_MATERIALIZERS = {
 }
 
 
+_ALLIANCE_VOCABULARY_OPTION_PRESENTATION = CurationCVOptionPresentation(
+    description_field="description",
+    search_fields=["term_name"],
+    subtitle_field="vocabulary",
+    subtitle_prefix="Allowed values",
+)
+_ALLIANCE_DATA_PROVIDER_OPTION_PRESENTATION = CurationCVOptionPresentation(
+    primary_label_field="display_name",
+    identifier_field="abbreviation",
+    description_field="description",
+    description_list_field="species",
+    search_fields=["display_name", "abbreviation", "species"],
+)
+
+
 def register_curation_adapters(registry) -> None:
     """Register the Alliance curation adapters needed by the shared workspace runtime."""
 
@@ -160,8 +176,19 @@ def register_curation_adapters(registry) -> None:
             builder_candidate_materializer=_BUILDER_CANDIDATE_MATERIALIZERS.get(adapter_key),
         )
 
-    registry.register_cv_provider(ALLIANCE_PACKAGE_ID, "controlled_vocabulary_validation", vocabulary_terms)
-    registry.register_cv_provider(ALLIANCE_PACKAGE_ID, "data_provider_validation", data_providers)
+    registry.register_cv_provider(
+        ALLIANCE_PACKAGE_ID,
+        "controlled_vocabulary_validation",
+        vocabulary_terms,
+        option_presentation=_ALLIANCE_VOCABULARY_OPTION_PRESENTATION,
+        scope_label_resolver=vocabulary_scope_label,
+    )
+    registry.register_cv_provider(
+        ALLIANCE_PACKAGE_ID,
+        "data_provider_validation",
+        data_providers,
+        option_presentation=_ALLIANCE_DATA_PROVIDER_OPTION_PRESENTATION,
+    )
     registry.register_typeahead_provider(
         ALLIANCE_PACKAGE_ID,
         "ontology_term_validation",

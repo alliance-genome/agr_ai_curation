@@ -896,6 +896,16 @@ export interface CurationCandidateDraftUpdateResponse {
   action_log_entry?: CurationActionLogEntry | null
 }
 
+export interface CurationCVOptionPresentation {
+  primary_label_field?: string | null
+  identifier_field?: string | null
+  description_field?: string | null
+  description_list_field?: string | null
+  search_fields?: string[]
+  subtitle_field?: string | null
+  subtitle_prefix?: string | null
+}
+
 export interface CurationCVOption {
   candidate_key: string
   label: string
@@ -905,6 +915,8 @@ export interface CurationCVOption {
 export interface CurationCVOptionsResponse {
   envelope_revision: number
   current_candidate_key?: string | null
+  scope_label?: string | null
+  option_presentation?: CurationCVOptionPresentation | null
   options: CurationCVOption[]
 }
 
