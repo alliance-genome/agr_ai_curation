@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -144,20 +144,20 @@ describe('CVOptionPickerDialog', () => {
     })
 
     // Preserves multi-word "<abbr> <species>" search queries across ordered search parts
-    const mgiItem = presentCvOptionWithDescriptor(
+    const orgBItem = presentCvOptionWithDescriptor(
       {
-        candidate_key: 'opaque-mgi',
-        label: 'MGI',
+        candidate_key: 'opaque-org-b',
+        label: 'ORG_B',
         details: {
-          abbreviation: 'MGI',
-          display_name: 'Mouse Genome Informatics',
-          species: ['Mus musculus (NCBITaxon:10090)', 42, null, '   '],
+          abbreviation: 'ORG_B',
+          display_name: 'Model Organism Database B',
+          species: ['Species delta (NCBITaxon:4)', 42, null, '   '],
         },
       },
       DATA_PROVIDER_PRESENTATION,
     )
-    expect(mgiItem.description).toBe('Mus musculus (NCBITaxon:10090)')
-    expect((mgiItem.searchText ?? '').toLowerCase()).toContain('mgi mus')
+    expect(orgBItem.description).toBe('Species delta (NCBITaxon:4)')
+    expect((orgBItem.searchText ?? '').toLowerCase()).toContain('org_b species')
 
     // Honors distinct identifier_field when primary_label_field overrides option.label
     expect(
@@ -182,30 +182,30 @@ describe('CVOptionPickerDialog', () => {
       presentCvOptionWithDescriptor(
         {
           candidate_key: 'opaque-padded',
-          label: ' WormBase ',
-          details: { display_name: 'WormBase' },
+          label: ' Catalogue Alpha ',
+          details: { display_name: 'Catalogue Alpha' },
         },
         { primary_label_field: 'display_name' },
       ),
     ).toEqual({
       value: 'opaque-padded',
-      label: ' WormBase ',
+      label: ' Catalogue Alpha ',
       identifierText: null,
       description: null,
-      searchText: 'WormBase',
+      searchText: 'Catalogue Alpha',
     })
     expect(
       presentCvOptionWithDescriptor(
         {
           candidate_key: 'opaque-blank',
           label: '   ',
-          details: { display_name: 'WormBase' },
+          details: { display_name: 'Catalogue Alpha' },
         },
         { primary_label_field: 'display_name' },
       ),
     ).toEqual({
       value: 'opaque-blank',
-      label: 'WormBase',
+      label: 'Catalogue Alpha',
       identifierText: null,
       description: null,
       searchText: '   ',
@@ -741,20 +741,22 @@ describe('CVOptionPickerDialog', () => {
       expect(screen.getByRole('radio', { name: /Second Path Label/i })).toBeInTheDocument()
     })
 
-    resolveFirst({
-      envelope_revision: 4,
-      current_candidate_key: null,
-      scope_label: 'Stale Alliance Scope Subtitle',
-      option_presentation: DATA_PROVIDER_PRESENTATION,
-      options: [
-        {
-          candidate_key: 'sha256-stale',
-          label: 'STALE',
-          details: { display_name: 'Stale Display Name' },
-        },
-      ],
+    await act(async () => {
+      resolveFirst({
+        envelope_revision: 4,
+        current_candidate_key: null,
+        scope_label: 'Stale Package Scope Subtitle',
+        option_presentation: DATA_PROVIDER_PRESENTATION,
+        options: [
+          {
+            candidate_key: 'sha256-stale',
+            label: 'STALE',
+            details: { display_name: 'Stale Display Name' },
+          },
+        ],
+      })
+      await firstPromise
     })
-    await Promise.resolve()
 
     expect(screen.getByRole('radio', { name: /Second Path Label/i })).toBeInTheDocument()
     expect(screen.queryByText('Stale Display Name')).not.toBeInTheDocument()
