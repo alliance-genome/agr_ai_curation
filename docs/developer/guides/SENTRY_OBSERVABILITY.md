@@ -989,6 +989,12 @@ fixed error message. It omits request data, identifiers and database error
 details. The shutdown warning records that the lease is retained until expiry.
 A release rejected because ownership has changed stays quiet.
 
+If saving a batch handoff outcome fails, the handler attempts one
+`batch` / `curation_handoff_outcome_persist_failed` report after rollback.
+The event includes the hashed batch ID and omits the batch-document ID,
+request data and database error details. A reporting failure leaves the
+original handoff result unchanged. Both warnings skip Sentry log promotion.
+
 If the database fails during a batch output file ownership check, the worker
 withholds the file and reports `batch` / `validate_file_ownership`. The event
 contains a fixed message and the exception class in `failure_type`. It omits

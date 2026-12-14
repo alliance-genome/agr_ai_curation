@@ -92,18 +92,21 @@ def _persist_document_handoff_outcome(
             batch_doc_id,
             extra={"sentry_skip_event": True},
         )
-        report_runtime_exception(
-            sanitized_runtime_error(
-                f"Batch Review & Curate outcome persistence failed ({type(exc).__name__})"
-            ),
-            component="batch",
-            operation="curation_handoff_outcome_persist_failed",
-            context={
-                "batch_id": str(batch_id),
-                "batch_doc_id": str(batch_doc_id),
-            },
-            include_request=False,
-        )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(
+                    f"Batch Review & Curate outcome persistence failed ({type(exc).__name__})"
+                ),
+                component="batch",
+                operation="curation_handoff_outcome_persist_failed",
+                context={"batch_id": str(batch_id)},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report batch handoff outcome persistence failure to Sentry",
+                extra={"sentry_skip_event": True},
+            )
 
 
 @contextmanager

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4, uuid5
 
 import pytest
+import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.transport import Transport
 
 from src.lib.batch import curation_handoff as module
 from src.lib.curation_workspace.bootstrap_service import FlowCurationHandoffResult
 from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
+from src.lib.observability.sentry import before_send, hash_sentry_identifier
 from src.models.sql.batch import BatchDocumentStatus
 from src.schemas.curation_workspace import (
     CurationExtractionResultRecord,
@@ -473,8 +479,49 @@ def test_prepare_batch_curation_sessions_sync_skips_empty_prep_cleanly(monkeypat
     assert response.documents[0].reason == module.NO_EXTRACTED_RECORDS_REASON
 
 
+@pytest.mark.parametrize("redaction", ["false", "true"])
+def test_persist_document_handoff_outcome_sends_only_hashed_batch_id(monkeypatch, redaction):
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", redaction)
+    batch_id, batch_doc_id = uuid4(), uuid4()
+    factory, _ = _make_session_factory({batch_doc_id: SimpleNamespace()})
+    db = factory()
+    db.commit.side_effect = RuntimeError("SENSITIVE_COMMIT_SECRET_77777")
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1",
+        transport=MemoryTransport,
+        before_send=before_send,
+        include_local_variables=False,
+        default_integrations=False,
+        integrations=[LoggingIntegration(event_level=logging.WARNING)],
+    ) as client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"url": "https://example.invalid/"}})
+        module._persist_document_handoff_outcome(
+            db, batch_id=batch_id, batch_doc_id=batch_doc_id, outcome={"status": "skipped"},
+        )
+
+    db.rollback.assert_called_once()
+    event, = events
+    serialized = json.dumps(event)
+    assert str(batch_id) not in serialized
+    assert str(batch_doc_id) not in serialized
+    assert "SENSITIVE_COMMIT_SECRET_77777" not in serialized
+    assert "request" not in event
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "batch",
+        "operation": "curation_handoff_outcome_persist_failed",
+        "batch_id": hash_sentry_identifier(str(batch_id)),
+    }
+
+
 @pytest.mark.asyncio
-async def test_persist_document_handoff_outcome_reports_sanitized_sentry_error_on_commit_failure(
+async def test_persist_document_handoff_outcome_preserves_skip_when_reporting_raises(
     monkeypatch,
     caplog,
 ):
@@ -495,13 +542,9 @@ async def test_persist_document_handoff_outcome_reports_sanitized_sentry_error_o
         db.commit.side_effect = RuntimeError("SENSITIVE_COMMIT_SECRET_77777")
         return db
 
-    reported: list[tuple[BaseException, dict]] = []
+    reporter = MagicMock(side_effect=RuntimeError("SENSITIVE_REPORTER_ERROR"))
     monkeypatch.setattr(module, "list_extraction_results", lambda **_kwargs: [])
-    monkeypatch.setattr(
-        module,
-        "report_runtime_exception",
-        lambda exc, **kwargs: reported.append((exc, kwargs)),
-    )
+    monkeypatch.setattr(module, "report_runtime_exception", reporter)
 
     response = await module.prepare_batch_curation_sessions(
         batch_id=batch_id,
@@ -518,17 +561,21 @@ async def test_persist_document_handoff_outcome_reports_sanitized_sentry_error_o
     assert response.failed_count == 0
     assert response.documents[0].status == "skipped"
     assert response.documents[0].reason == module.NO_EXTRACTED_RECORDS_REASON
-    assert len(reported) == 1
-    reported_exc, reported_kwargs = reported[0]
+    reporter.assert_called_once()
+    reported_exc, = reporter.call_args.args
+    reported_kwargs = reporter.call_args.kwargs
     assert reported_kwargs["component"] == "batch"
     assert reported_kwargs["operation"] == "curation_handoff_outcome_persist_failed"
     assert reported_kwargs["include_request"] is False
-    assert reported_kwargs["context"] == {
-        "batch_id": str(batch_id),
-        "batch_doc_id": str(bd_id),
-    }
+    assert reported_kwargs["context"] == {"batch_id": str(batch_id)}
     assert "SENSITIVE_COMMIT_SECRET_77777" not in str(reported_exc)
     assert reported_exc.__cause__ is None
     assert reported_exc.__context__ is None
     assert "SENSITIVE_COMMIT_SECRET_77777" not in caplog.text
+    assert "SENSITIVE_REPORTER_ERROR" not in caplog.text
+    warnings = [record for record in caplog.records if record.name == module.__name__]
+    assert len(warnings) == 2
+    assert all(record.sentry_skip_event for record in warnings)
     assert len(sessions) == 1
+    # Release the initial read lock, then roll back the failed outcome write.
+    assert sessions[0].rollback.call_count == 2
