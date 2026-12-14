@@ -191,8 +191,23 @@ def unlink_wait_spool(job_id: UUID) -> None:
     path.with_name(f".{path.name}.tmp").unlink(missing_ok=True)
 
 
-def clean_terminal_wait_spool(session, job_id: UUID) -> None:
-    """Unlink only after the terminal commit. A failed cleanup remains eligible for the sweep."""
+def _report_wait_spool_cleanup_failure() -> None:
+    operation = "terminal_wait_spool_cleanup_failed"
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error("PDF wait spool cleanup failed"),
+            component="pdf_jobs",
+            operation=operation,
+            fingerprint=[operation],
+            level="warning",
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Failed to report PDF wait spool cleanup failure", extra={"sentry_skip_event": True})
+
+
+def clean_terminal_wait_spool(session, job_id: UUID, *, defer_unlink_failure: bool = False) -> None:
+    """Only cancel and expired resume defer unlink failures to the recovery sweep."""
     pending = session.scalar(select(PdfProcessingJob.id).where(
         PdfProcessingJob.id == job_id,
         PdfProcessingJob.status.in_(_TERMINAL_STATUSES),
@@ -200,7 +215,13 @@ def clean_terminal_wait_spool(session, job_id: UUID) -> None:
     ))
     if pending is None:
         return
-    unlink_wait_spool(job_id)
+    try:
+        unlink_wait_spool(job_id)
+    except OSError:
+        if not defer_unlink_failure:
+            raise
+        _report_wait_spool_cleanup_failure()
+        return
     session.execute(update(PdfProcessingJob).where(PdfProcessingJob.id == job_id).values(
         metadata_json=PdfProcessingJob.metadata_json.op("-")("spool_cleanup_pending")
     ))
@@ -556,7 +577,7 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
             cleanup = job.metadata_json.get("spool_cleanup_pending")
             session.commit()
             if cleanup:
-                clean_terminal_wait_spool(session, job_id)
+                clean_terminal_wait_spool(session, job_id, defer_unlink_failure=True)
             raise WaitNotResumable("The supplement wait has expired.")
         metadata = dict(job.metadata_json)
         entries = metadata.get("supplements")
@@ -1668,7 +1689,7 @@ def request_cancel(*, job_id: UUID | str, user_id: int) -> Optional[PdfJobRespon
             session.refresh(job)
 
         if (job.metadata_json or {}).get("spool_cleanup_pending"):
-            clean_terminal_wait_spool(session, job.id)
+            clean_terminal_wait_spool(session, job.id, defer_unlink_failure=True)
             session.refresh(job)
         return _to_response(job)
     finally:

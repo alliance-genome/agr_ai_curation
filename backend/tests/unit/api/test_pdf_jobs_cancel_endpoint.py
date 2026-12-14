@@ -8,6 +8,7 @@ terminal". All values are made up.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -59,9 +60,38 @@ async def test_a_job_that_was_already_terminal_still_says_so(monkeypatch, status
 
 
 @pytest.mark.asyncio
-async def test_resume_requires_a_curator_bearer_before_claiming(monkeypatch):
-    from unittest.mock import AsyncMock, Mock
+@pytest.mark.parametrize("failed_commit", ["cancellation", "cleanup"])
+async def test_cancel_propagates_database_errors_even_when_they_are_oserrors(monkeypatch, failed_commit):
+    from src.models.sql.pdf_processing_job import PdfProcessingJob
 
+    job = PdfProcessingJob(
+        id=uuid4(), document_id=uuid4(), user_id=7, status="paused",
+        created_at=datetime.now(timezone.utc), metadata_json={"upload_mode": "provider_conversion"},
+    )
+    session = Mock()
+    session.execute.return_value.scalar_one_or_none.side_effect = [job, None]
+    session.scalar.return_value = job.id
+    failure = OSError("database unavailable")
+    session.commit.side_effect = [failure] if failed_commit == "cancellation" else [None, failure]
+    monkeypatch.setattr(api, "_resolve_db_user_id", AsyncMock(return_value=7))
+    monkeypatch.setattr(api.job_service, "get_job", Mock(return_value=_job("paused")))
+    monkeypatch.setattr(api.job_service, "SessionLocal", Mock(return_value=session))
+    unlink = Mock()
+    report = Mock()
+    monkeypatch.setattr(api.job_service, "unlink_wait_spool", unlink)
+    monkeypatch.setattr(api.job_service, "report_runtime_exception", report)
+
+    with pytest.raises(OSError, match="database unavailable"):
+        await api.cancel_pdf_job(job_id=str(job.id), user={"sub": "curator"})
+    if failed_commit == "cancellation":
+        unlink.assert_not_called()
+    else:
+        unlink.assert_called_once_with(job.id)
+    report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resume_requires_a_curator_bearer_before_claiming(monkeypatch):
     from fastapi import BackgroundTasks, HTTPException, Request
     from src.lib.document_sources.access import DocumentSourceRequestContext
     from src.lib.document_sources.models import ProviderBearerKind

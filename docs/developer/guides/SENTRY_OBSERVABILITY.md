@@ -1347,6 +1347,14 @@ write rollback. The event omits the request, path, filename and raw storage
 error text. An already absent file is quiet. Cleanup drains preserve the
 original job outcome or cancellation even if the reporter fails.
 
+When a cancel or resume request ends a supplement wait, the service commits
+the terminal state before removing the spool file. A failed unlink leaves
+the job marked for the recovery sweep. The service attempts one
+`terminal_wait_spool_cleanup_failed` warning under `pdf_jobs`, grouped by
+operation. The fixed error omits the request, paths, filenames and underlying
+exception. Even if reporting fails, cancellation returns its committed result
+and an expired resume returns HTTP 409.
+
 When an advertised PDF page-provenance sidecar cannot be downloaded due to
 an outage, manual uploads and supplement adds emit
 `supplement_page_provenance_download_unavailable` with only
