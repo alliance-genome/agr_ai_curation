@@ -332,6 +332,24 @@ def _wire_stub_provider(monkeypatch, pack: LoadedDomainPack, provider: _StubType
     return adapters
 
 
+@pytest.mark.parametrize("expected_revision, token_revision", [(2, 1), (1, 2)])
+def test_typeahead_checks_stale_revision_before_object_lookup(
+    db_session,  # noqa: F811
+    tmp_path,
+    expected_revision,
+    token_revision,
+):
+    session, _, _ = _create_ontology_envelope_fixture(db_session, _make_ontology_pack(tmp_path))
+    with pytest.raises(HTTPException) as error:
+        ta._load_target_for_request(
+            db_session, session.id, "env-ta-1", "missing", "disease_term.curie",
+            expected_revision=expected_revision, token_revision=token_revision, release_read_tx=True,
+        )
+    assert db_session.in_transaction() is False
+    assert error.value.status_code == 409
+    assert error.value.detail == "Envelope revision changed. Please re-run your lookup selection."
+
+
 def test_typeahead_end_to_end_search_sign_verify_and_save(db_session, tmp_path, monkeypatch):  # noqa: F811
     pack = _make_ontology_pack(tmp_path)
     session, _, _ = _create_ontology_envelope_fixture(db_session, pack)
@@ -381,6 +399,7 @@ def test_typeahead_end_to_end_search_sign_verify_and_save(db_session, tmp_path, 
         )
     )
     assert ok_resp.status == "ok"
+    assert db_session.in_transaction() is False
     assert ok_resp.scope_label == "Disease Ontology (DOID)"
     assert len(ok_resp.options) == 1
     opt = ok_resp.options[0]
@@ -417,6 +436,7 @@ def test_typeahead_end_to_end_search_sign_verify_and_save(db_session, tmp_path, 
         )
     )
     assert provider.resolve_calls == ["DOID:14330"]
+    assert db_session.in_transaction() is False
     assert pre_resolved["value"] == {"curie": "DOID:14330", "name": "Parkinson's disease"}
     assert not pre_resolved["verified_candidate_key"].startswith("ta1.")
 

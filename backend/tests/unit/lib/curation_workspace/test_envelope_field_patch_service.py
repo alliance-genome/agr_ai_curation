@@ -645,11 +645,10 @@ def test_patch_rejects_envelope_without_owning_session(db_session, loaded_pack):
     assert exc.value.detail == "Domain envelope env-1 not found"
 
 
-def test_patch_refreshes_every_candidate_linked_to_owned_envelope(db_session, loaded_pack):
-    session, candidate = _create_session_with_envelope_projection(db_session)
+def _add_sibling_projection(db_session, candidate):
     sibling = CurationCandidate(
         id=uuid4(),
-        session_id=session.id,
+        session_id=candidate.session_id,
         source=CurationCandidateSource.EXTRACTED,
         status=CurationCandidateStatus.PENDING,
         order=1,
@@ -669,6 +668,12 @@ def test_patch_refreshes_every_candidate_linked_to_owned_envelope(db_session, lo
     )
     db_session.add(sibling)
     db_session.flush()
+    return sibling
+
+
+def test_patch_refreshes_every_candidate_linked_to_owned_envelope(db_session, loaded_pack):
+    session, candidate = _create_session_with_envelope_projection(db_session)
+    sibling = _add_sibling_projection(db_session, candidate)
 
     response = module.patch_envelope_field(
         db_session,
@@ -1049,6 +1054,53 @@ def test_checkpoint_patch_maps_a_review_stop_by_reason(monkeypatch, reason, stat
     assert raised.value.detail == (REVIEW_SYSTEM_ERROR_DETAIL if status_code == 500 else CURATOR_REVALIDATION_WORDING)
 
 
+@pytest.mark.parametrize(
+    "envelope_id, object_id, field_path, status, detail",
+    [
+        ("missing", "gene-1", "gene.symbol", 404, "Domain envelope not found"),
+        ("env-1", "missing", "gene.symbol", 404, "Review object not found"),
+        ("env-1", "gene-1", "gene..symbol", 422, "Invalid vocabulary field path"),
+        ("env-1", "gene-1", "gene.symbol", 422, "Domain pack unavailable for vocabulary lookup"),
+    ],
+)
+def test_cv_options_releases_read_on_error(
+    db_session, monkeypatch, envelope_id, object_id, field_path, status, detail,
+):
+    from src.lib.curation_workspace import cv_lookup_service as cv
+
+    session, _ = _create_session_with_envelope_projection(db_session)
+    monkeypatch.setattr(cv, "resolve_curation_domain_pack_by_id", lambda _: None)
+    db_session.begin()  # Even invalid paths must release an existing request read.
+    with pytest.raises(HTTPException) as error:
+        cv.get_cv_options(db_session, session.id, envelope_id, object_id, field_path)
+    assert db_session.in_transaction() is False
+    assert (error.value.status_code, error.value.detail) == (status, detail)
+
+
+@pytest.mark.parametrize("requested_id, hidden_id", [("gene-1", "pending-1"), ("pending-1", "gene-1")])
+@pytest.mark.parametrize("retired", [False, True])
+def test_cv_options_rejects_hidden_sibling_across_aliases(db_session, requested_id, hidden_id, retired):
+    from src.lib.curation_workspace import cv_lookup_service as cv
+    from src.lib.curation_workspace.workspace_layout import LAYOUT_HIDDEN_WRITE_ERROR_DETAIL
+
+    session, candidate = _create_session_with_envelope_projection(db_session)
+    row = db_session.get(DomainEnvelopeModel, "env-1")
+    payload = deepcopy(row.envelope_json)
+    payload["extracted_objects"][0]["pending_ref_id"] = "pending-1"
+    row.envelope_json = payload
+    candidate.object_id = requested_id
+    sibling = _add_sibling_projection(db_session, candidate)
+    sibling.object_id = hidden_id
+    sibling.candidate_metadata = {"layout_hidden": True, "record_retired": retired}
+    db_session.commit()
+    db_session.expire_all()
+
+    with pytest.raises(HTTPException) as error:
+        cv.get_cv_options(db_session, session.id, "env-1", requested_id, "gene.symbol")
+    assert db_session.in_transaction() is False
+    assert (error.value.status_code, error.value.detail) == (409, LAYOUT_HIDDEN_WRITE_ERROR_DETAIL)
+
+
 def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_session, loaded_pack, monkeypatch):
     from src.lib.curation_workspace import cv_lookup_service as cv
     from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
@@ -1077,7 +1129,7 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     rows = [{"label": "abc-2", "name": "abc-2", "internal_id": 42}]
 
     def read(scope, timeout):
-        calls.append(scope)
+        calls.append((scope, db_session.in_transaction()))
         return rows.copy()
 
     adapters = CurationAdapterRegistry()
@@ -1096,10 +1148,13 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     assert not calls
     args = (db_session, session.id, "env-1", "gene-1", "gene.symbol")
     options = cv.get_cv_options(*args)
+    assert calls == [({"list": "symbols"}, False)]
+    assert db_session.in_transaction() is False
     assert options.envelope_revision == 1
     assert options.current_candidate_key is None
     assert cv.get_cv_options(*args) == options
-    assert calls == [{"list": "symbols"}]
+    assert db_session.in_transaction() is False
+    assert len(calls) == 1
     key = options.options[0].candidate_key
     request = CurationEnvelopeFieldPatchRequest(
         session_id=str(session.id), envelope_id="env-1", object_id="gene-1",
@@ -1123,17 +1178,25 @@ def test_picker_saves_authoritative_identity_and_mirror_in_one_checkpoint(db_ses
     assert error.value.status_code == 422
     assert db_session.get(DomainEnvelopeModel, "env-1").revision == 1
     rows[0]["internal_id"] = 42
+    save_tx = db_session.get_transaction()
     response = module.patch_envelope_field(db_session, session.id, request, actor)
+    assert calls[1:] == [({"list": "symbols"}, True), ({"list": "symbols"}, True)]
+    assert db_session.get_transaction() is save_tx
     assert response.envelope_revision == 2
     assert response.value == {"symbol": "abc-2", "catalogue_id": 42}
     assert response.candidates[0].draft.fields[0].value == "abc-2"
+    db_session.commit()
     refreshed_options = cv.get_cv_options(*args)
+    assert db_session.in_transaction() is False
+    assert len(calls) == 3
     assert refreshed_options.envelope_revision == 2
     assert refreshed_options.current_candidate_key == key
     # A retired/mismatched canonical ID never falls back to matching by label.
     rows[0]["internal_id"] = 999
     monkeypatch.setattr(cv, "_cache", {})
     retired_options = cv.get_cv_options(*args)
+    assert db_session.in_transaction() is False
+    assert calls[3:] == [({"list": "symbols"}, False)]
     assert retired_options.current_candidate_key is None
     rows[0]["internal_id"] = 42
     monkeypatch.setattr(cv, "_cache", {})
