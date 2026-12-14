@@ -1333,6 +1333,12 @@ uses `manual_supplement_conversion_poll_unavailable` with phase
 omit the request and use a fixed message. Recovered reads, expired logins,
 and ordinary file refusals stay quiet.
 
+For provider-converted manual PDF uploads, the worker checks the stored copy
+against the original byte count and SHA-256 before indexing. A mismatch rolls
+back the staged files and row and fails the job. The worker attempts one
+`manual_provider_supplement_failed` report with exception type
+`_StoredPdfIntegrityError`. It omits the request, paths, filenames and digests.
+
 If a manual upload cannot unlink a spooled supplement PDF, `_safe_unlink`
 reports one warning under `document_files`. Local PDF uploads use
 `manual_pdf_supplement_spool_cleanup_failed` and provider-conversion uploads use
