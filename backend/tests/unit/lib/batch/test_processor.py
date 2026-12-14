@@ -7,7 +7,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -56,13 +56,14 @@ def _build_batch_context() -> tuple[Any, Any, Any]:
 
 def _checkpoint_factory(batch: Any, batch_doc: Any, *, execute_side_effect=None):
     """Return a short-lived checkpoint session factory for unit tests."""
-    state = {"commits": 0, "opened": 0, "active": 0}
 
     class _CheckpointDB:
+        state = {"commits": 0, "opened": 0, "active": 0}
+
         def __init__(self):
             self.closed = False
-            state["opened"] += 1
-            state["active"] += 1
+            self.state["opened"] += 1
+            self.state["active"] += 1
 
         def get(self, model, _identifier):
             if model is processor.Batch:
@@ -75,7 +76,7 @@ def _checkpoint_factory(batch: Any, batch_doc: Any, *, execute_side_effect=None)
             return None
 
         def commit(self):
-            state["commits"] += 1
+            self.state["commits"] += 1
 
         def rollback(self):
             return None
@@ -88,11 +89,9 @@ def _checkpoint_factory(batch: Any, batch_doc: Any, *, execute_side_effect=None)
         def close(self):
             if not self.closed:
                 self.closed = True
-                state["active"] -= 1
+                self.state["active"] -= 1
 
-    factory = lambda: _CheckpointDB()  # noqa: E731
-    factory.state = state
-    return factory
+    return _CheckpointDB
 
 
 @pytest.fixture(autouse=True)
@@ -1610,8 +1609,21 @@ def test_process_single_document_opt_in_send_to_curation_runs_after_completed_ch
         assert batch_doc.review_session_ids is None
 
 
+@pytest.fixture
+def flow_with_handoff():
+    return {
+        "version": "1.1",
+        "entry_node_id": "1",
+        "nodes": [
+            {"id": "1", "type": "agent", "data": {"agent_id": "pdf_extraction"}},
+            {"id": "2", "type": "agent", "data": {"agent_id": "curation_handoff"}},
+        ],
+        "edges": [{"id": "e1", "source": "1", "target": "2", "role": "control_flow"}],
+    }
+
+
 def test_process_single_document_opt_in_does_not_mask_broken_zero_output_flow_and_emits_notice_on_skip(
-    monkeypatch,
+    monkeypatch, flow_with_handoff
 ):
     from src.schemas.batch import BatchCurationSessionsResponse, BatchDocumentCurationSessionResult
 
@@ -1701,15 +1713,7 @@ def test_process_single_document_opt_in_does_not_mask_broken_zero_output_flow_an
     # 3. Flow that already has curation_handoff skips opt-in handoff.
     batch_handoff, doc_handoff, flow_handoff = _build_batch_context()
     batch_handoff.send_to_curation = True
-    flow_handoff.flow_definition = {
-        "version": "1.1",
-        "entry_node_id": "1",
-        "nodes": [
-            {"id": "1", "type": "agent", "data": {"agent_id": "pdf_extraction"}},
-            {"id": "2", "type": "agent", "data": {"agent_id": "curation_handoff"}},
-        ],
-        "edges": [{"id": "e1", "source": "1", "target": "2", "role": "control_flow"}],
-    }
+    flow_handoff.flow_definition = flow_with_handoff
     skip_spy.reset_mock()
     processor._process_single_document(
         batch_id=batch_handoff.id,
@@ -1720,16 +1724,61 @@ def test_process_single_document_opt_in_does_not_mask_broken_zero_output_flow_an
         session_factory=_checkpoint_factory(batch_handoff, doc_handoff),
     )
     skip_spy.assert_not_called()
+    assert doc_handoff.review_details is None
 
 
-def test_recovery_replays_pending_opt_in_handoff_before_completing_batch(monkeypatch):
+@pytest.mark.parametrize("edit_flow", [False, True], ids=["unchanged", "handoff-added"])
+def test_recovery_replays_pending_opt_in_handoff_before_completing_batch(
+    monkeypatch, flow_with_handoff, edit_flow
+):
     batch, batch_doc, flow = _build_batch_context()
     batch.flow_id = uuid4()
     batch.send_to_curation = True
-    batch.documents = [batch_doc]
-    batch_doc.status = BatchDocumentStatus.COMPLETED
-    batch_doc.review_session_ids = None
-    batch_doc.review_details = {"curation_handoff": {"status": "pending"}}
+    for marker, sessions in [
+        ("pending", ["already-published"]),
+        (None, None),
+        ("skipped", None),
+        ("failed", None),
+    ]:
+        batch.documents.append(
+            SimpleNamespace(
+                id=uuid4(),
+                document_id=uuid4(),
+                position=len(batch.documents),
+                status=BatchDocumentStatus.COMPLETED,
+                review_session_ids=sessions,
+                review_details={"curation_handoff": {"status": marker}} if marker else None,
+            )
+        )
+    batch.total_documents = len(batch.documents)
+
+    checkpoints = _checkpoint_factory(batch, batch_doc)
+    monkeypatch.setattr(
+        processor,
+        "_execute_flow_for_document",
+        AsyncMock(return_value=([{"file_id": str(uuid4())}], [], "complete", [], None, None)),
+    )
+    monkeypatch.setattr(
+        processor,
+        "_run_opt_in_handoff_for_completed_document",
+        Mock(side_effect=SystemExit("worker crashed")),
+    )
+    with pytest.raises(SystemExit, match="worker crashed"):
+        processor._process_single_document(
+            batch_id=batch.id,
+            batch_doc_id=batch_doc.id,
+            flow=flow,
+            cognito_sub="auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=checkpoints,
+        )
+    assert checkpoints.state["commits"] == 2
+    assert batch_doc.status == BatchDocumentStatus.COMPLETED
+    assert batch_doc.review_details == {"curation_handoff": {"status": "pending"}}
+    assert batch_doc.review_session_ids is None
+
+    if edit_flow:
+        flow.flow_definition = flow_with_handoff
 
     fake_user = SimpleNamespace(id=batch.user_id, auth_sub="auth-sub")
     claim_db = Mock()
