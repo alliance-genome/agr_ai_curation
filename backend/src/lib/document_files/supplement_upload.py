@@ -1504,10 +1504,22 @@ async def _commit_text_supplement_sync(
     return viewer_ref, warnings
 
 
-def _copy_spooled_pdf_to_storage(spooled_pdf_path: Path, relative_path: str) -> None:
+def _copy_spooled_pdf_to_storage(spooled_pdf_path: Path, relative_path: str) -> Path:
     target = Path(get_pdf_storage_path()) / relative_path
     ensure_writable_directory(target.parent)
     shutil.copyfile(spooled_pdf_path, target)
+    return target
+
+
+class _StoredPdfIntegrityError(DocumentFileError):
+    """The stored supplement differs from the PDF accepted at upload."""
+
+
+def _copy_provider_pdf_and_measure(spooled_pdf_path: Path, relative_path: str) -> tuple[int, str]:
+    # A paused upload can outlive its original spool contents. Measure the copy we will publish.
+    target = _copy_spooled_pdf_to_storage(spooled_pdf_path, relative_path)
+    with target.open("rb") as stored:
+        return os.fstat(stored.fileno()).st_size, hashlib.file_digest(stored, "sha256").hexdigest()
 
 
 async def upload_manual_supplement(
@@ -2819,9 +2831,11 @@ async def run_provider_uploaded_supplement_job(
         if (saved_md, saved_json) != (markdown_path, processed_path):
             raise DocumentFileError("Stored supplement path mismatch")
         if request.spooled_pdf_path is not None and pdf_path is not None:
-            await _finish_mutation(
-                asyncio.to_thread(_copy_spooled_pdf_to_storage, request.spooled_pdf_path, pdf_path)
+            stored_size, stored_sha256 = await _finish_mutation(
+                asyncio.to_thread(_copy_provider_pdf_and_measure, request.spooled_pdf_path, pdf_path)
             )
+            if stored_size != request.pdf_size or stored_sha256 != request.pdf_sha256:
+                raise _StoredPdfIntegrityError("Stored supplement PDF integrity mismatch")
 
         await checkpoint("vector_storage")
         weaviate_client = resolve_weaviate()

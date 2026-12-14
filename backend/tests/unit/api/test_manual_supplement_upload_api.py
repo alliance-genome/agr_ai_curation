@@ -7,6 +7,7 @@ import errno
 import hashlib
 import io
 import logging
+import sys
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,16 +24,10 @@ from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from sqlalchemy.exc import SQLAlchemyError
 
-from agr_ai_curation_alliance.document_sources.abc_literature import ABCLiteratureDocumentSourceProvider
-from agr_ai_curation_alliance.literature.client import (
-    ABCLiteratureClient,
-    ABCLiteratureClientConfig,
-    ABCLiteratureHTTPError,
-)
 from src.api import documents as documents_api
 from src.lib.config import groups_loader
 from src.lib.document_files import supplement_upload as upload_mod
-from src.lib.document_sources import access
+from src.lib.document_sources import access, supplement_add
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileCheckLimits
 from src.lib.document_sources.models import (
@@ -57,6 +52,20 @@ from src.lib.document_sources.models import (
 from src.lib.observability.runtime import report_runtime_exception
 from src.schemas.pdf_jobs import PdfJobResponse
 from src.schemas.viewer_files import ViewerFileRef
+
+# This API test also runs independently of the document-source provider suite.
+ALLIANCE_PACKAGE_SRC = Path(__file__).resolve().parents[4] / "packages/alliance/python/src"
+if str(ALLIANCE_PACKAGE_SRC) not in sys.path:
+    sys.path.insert(0, str(ALLIANCE_PACKAGE_SRC))
+
+from agr_ai_curation_alliance.document_sources.abc_literature import (  # noqa: E402
+    ABCLiteratureDocumentSourceProvider,
+)
+from agr_ai_curation_alliance.literature.client import (  # noqa: E402
+    ABCLiteratureClient,
+    ABCLiteratureClientConfig,
+    ABCLiteratureHTTPError,
+)
 
 
 def _make_xlsx_bytes() -> bytes:
@@ -1078,8 +1087,8 @@ async def test_unknown_answer_with_empty_listing_fails_without_another_poll(prov
     assert now == 0
 
 
-@pytest.mark.asyncio
-async def test_download_auth_expiry_pauses_and_resumes_with_original_pdf(provider_upload, monkeypatch, tmp_path):
+@pytest.fixture
+async def paused_pdf_upload(provider_upload, monkeypatch, tmp_path):
     provider = provider_upload.provider
     original_download = provider.download_artifact
     tokens = []
@@ -1095,11 +1104,11 @@ async def test_download_auth_expiry_pauses_and_resumes_with_original_pdf(provide
     monkeypatch.setattr(upload_mod.pdf_job_service, "pause_supplement_wait", lambda **kw: pauses.append(kw))
     monkeypatch.setattr(upload_mod, "_clean_provider_upload_spool", lambda job_id: None)
     pdf = _make_pdf_bytes(1)
-    spool = tmp_path / "upload.pdf"
+    spool = tmp_path / "private-spool.pdf"
     spool.write_bytes(pdf)
     request = replace(
         provider_upload.request, spooled_pdf_path=spool, pdf_sha256=hashlib.sha256(pdf).hexdigest(),
-        pdf_size=len(pdf), pdf_page_count=1, file_extension="pdf",
+        pdf_size=len(pdf), pdf_page_count=1, file_extension="pdf", display_name="private-upload.pdf",
     )
     await provider_upload.run(job_request=request, resuming=False)
     assert pauses == [{"job_id": request.job_id, "reason": "auth_expired"}]
@@ -1108,13 +1117,93 @@ async def test_download_auth_expiry_pauses_and_resumes_with_original_pdf(provide
 
     provider.expected_token = "renewed-curator-token"
     fresh = replace(request.context, curator_token=provider.expected_token)
-    await provider_upload.run(job_request=replace(request, context=fresh))
+    return replace(request, context=fresh), pdf, tokens
+
+
+@pytest.mark.asyncio
+async def test_download_auth_expiry_pauses_and_resumes_with_original_pdf(provider_upload, paused_pdf_upload, tmp_path):
+    request, pdf, tokens = paused_pdf_upload
+    provider = provider_upload.provider
+    await provider_upload.run(job_request=request)
     assert tokens == ["curator-jwt", "renewed-curator-token"]
     assert provider.conversion_requests == ["REF:101"]
     assert provider.status_calls == 1
-    assert len(provider_upload.marked_ready) == 1
-    assert (tmp_path / provider_upload.inserted_rows[0].file_path).read_bytes() == pdf
+    (row,) = provider_upload.inserted_rows
+    assert row.id == request.file_id
+    assert row.file_size == len(pdf)
+    assert row.file_hash == upload_mod._scoped_file_hash(request.owner_user_id, request.pdf_sha256)
+    assert (tmp_path / row.file_path).read_bytes() == pdf
+    (ready,) = provider_upload.marked_ready
+    assert request.file_id in ready
+    assert not provider_upload.failures
     assert not provider_upload.reports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["truncated", "replaced", "destination", "wrong_size"])
+async def test_resume_rejects_changed_pdf_before_vector_storage(
+    provider_upload, paused_pdf_upload, monkeypatch, tmp_path, caplog, change,
+):
+    request, pdf, _ = paused_pdf_upload
+    replacement = pdf[:-1] + b"!"
+    assert replacement != pdf
+    if change == "truncated":
+        request.spooled_pdf_path.write_bytes(pdf[:-1])
+    elif change == "replaced":
+        request.spooled_pdf_path.write_bytes(replacement)
+    elif change == "wrong_size":
+        # Isolate the size check with a matching SHA-256.
+        request = replace(request, pdf_size=len(pdf) + 1)
+    elif change == "destination":
+        copy_pdf = upload_mod._copy_spooled_pdf_to_storage
+
+        def corrupt_copy(spool, relative_path):
+            target = copy_pdf(spool, relative_path)
+            target.write_bytes(replacement)
+            return target
+
+        monkeypatch.setattr(upload_mod, "_copy_spooled_pdf_to_storage", corrupt_copy)
+
+    def rollback_files(document_id, file_ids):
+        (row,) = provider_upload.inserted_rows
+        assert document_id == request.document_id and file_ids == [row.id]
+        leftover = supplement_add._Leftover.from_row(row)
+        assert all((tmp_path / path).is_file() for path in leftover.paths)
+        return [leftover]
+
+    def report(exc, **event):
+        provider_upload.reports.append((exc, event))
+        if change == "replaced":
+            raise RuntimeError("private reporter failure")
+
+    delete_rows = Mock()
+    checkpoint = AsyncMock()
+    monkeypatch.setattr(supplement_add, "_rollback_files", rollback_files)
+    monkeypatch.setattr(supplement_add, "_delete_rows", delete_rows)
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *a, **kw: checkpoint)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    await provider_upload.run(job_request=request)
+
+    (failure,) = provider_upload.failures
+    assert failure["stage"] == "failed"
+    assert failure["metadata"] == {"error_code": "provider_supplement_upload_failed"}
+    delete_rows.assert_called_once_with(request.document_id, [request.file_id])
+    assert not any(path.is_file() for path in (tmp_path / request.user_id).rglob("*"))
+    assert "vector_storage" not in [call.args[0] for call in checkpoint.await_args_list]
+    assert not provider_upload.stored_pieces
+    assert not provider_upload.marked_ready
+    assert not provider_upload.after_add_calls
+    ((error, event),) = provider_upload.reports
+    assert event["operation"] == "manual_provider_supplement_failed"
+    assert event["context"]["exception_type"] == "_StoredPdfIntegrityError"
+    assert event["include_request"] is False
+    assert error.__context__ is None and error.__cause__ is None
+    diagnostics = repr((failure, error, event)) + caplog.text
+    for sensitive in (
+        "private", request.context.curator_token, str(tmp_path), request.user_id, request.pdf_sha256,
+        hashlib.sha256(replacement).hexdigest(), hashlib.sha256(pdf[:-1]).hexdigest(), "%PDF", request.uploaded_md5,
+    ):
+        assert sensitive not in diagnostics
 
 
 @pytest.mark.asyncio
