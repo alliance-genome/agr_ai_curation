@@ -16,6 +16,18 @@ durable from a trace or finalization acknowledgment alone.
 - Check the document's bootstrap availability through the existing Curation
   workspace entry point. A trace alone is not a supported recovery source.
 
+## Batch publication
+
+A batch handoff releases its initial paper lock and database connection before
+committing source envelopes. It then locks the paper again and checks the
+current extraction results and existing session IDs. The quoted files must
+still be ready when the paper first adopts or creates sessions.
+
+The prep records, review sessions and paper’s session IDs commit together for
+each paper. If publication fails, independently committed source checkpoints
+can remain available for retry. A checkpoint alone does not establish that a
+review session was published.
+
 ## Supported retry
 
 Use **Review & Curate** for the affected document/run/adapter, or the existing

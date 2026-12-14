@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 
@@ -27,7 +27,8 @@ def _extraction_record(
     origin_session_id: str | None = "batch-origin-1",
 ) -> CurationExtractionResultRecord:
     return CurationExtractionResultRecord(
-        extraction_result_id=str(uuid4()),
+        # Both locked reads must see the same persisted source identity.
+        extraction_result_id=str(uuid5(document_id, str(adapter_key))),
         document_id=str(document_id),
         adapter_key=adapter_key,
         agent_key="gene_extractor",
@@ -87,6 +88,7 @@ async def test_prepare_batch_curation_sessions_reuses_existing_ids_without_calli
         review_session_ids=[existing_session_id],
     )
     factory, sessions = _make_session_factory({batch_doc_id: batch_doc})
+    monkeypatch.setattr(module, "materialize_curation_sources", lambda _: pytest.fail("unexpected prep"))
     handoff_mock = AsyncMock(side_effect=AssertionError("must not call run_flow_curation_handoff"))
     monkeypatch.setattr(module, "run_flow_curation_handoff", handoff_mock)
     monkeypatch.setattr(

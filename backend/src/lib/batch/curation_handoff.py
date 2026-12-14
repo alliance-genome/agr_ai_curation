@@ -17,6 +17,7 @@ from src.lib.curation_workspace.bootstrap_service import (
     run_flow_curation_handoff,
 )
 from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
+from src.lib.curation_workspace.curation_prep_service import materialize_curation_sources
 from src.lib.curation_workspace.extraction_results import list_extraction_results
 from src.lib.curation_workspace.models import CurationReviewSession as ReviewSessionModel
 from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
@@ -201,6 +202,113 @@ def _report_handoff_failure(
     )
 
 
+def _lock_handoff_inputs(
+    paper_db: Session,
+    *,
+    batch_id: UUID,
+    batch_doc_id: UUID,
+    document_id: UUID,
+    flow_run_id: str,
+    runner_user_id: str,
+) -> BatchDocumentCurationSessionResult | tuple[BatchDocument, list[CurationExtractionResultRecord]]:
+    """Resolve terminal outcomes or return the locked paper and its current sources."""
+    batch_doc = paper_db.scalars(
+        select(BatchDocument)
+        .where(
+            BatchDocument.id == batch_doc_id,
+            BatchDocument.batch_id == batch_id,
+            BatchDocument.document_id == document_id,
+        )
+        .with_for_update()
+    ).first()
+
+    if batch_doc is None:
+        paper_db.rollback()
+        return BatchDocumentCurationSessionResult(
+            batch_document_id=batch_doc_id,
+            document_id=document_id,
+            status="skipped",
+            reason="Batch document not found",
+        )
+
+    if batch_doc.status != BatchDocumentStatus.COMPLETED:
+        status_label = batch_doc.status.value
+        paper_db.rollback()
+        return BatchDocumentCurationSessionResult(
+            batch_document_id=batch_doc_id,
+            document_id=document_id,
+            status="skipped",
+            reason=f"Document is {status_label}, not completed",
+        )
+
+    existing_session_ids = _normalized_session_ids(batch_doc.review_session_ids)
+    if existing_session_ids:
+        adapter_map = _session_adapter_map(paper_db, existing_session_ids)
+        missing_session_ids = [
+            sid for sid in existing_session_ids if sid not in adapter_map
+        ]
+        if missing_session_ids:
+            paper_db.rollback()
+            _persist_document_handoff_outcome(
+                paper_db,
+                batch_id=batch_id,
+                batch_doc_id=batch_doc_id,
+                outcome={
+                    "status": "failed",
+                    "reason": MISSING_REVIEW_SESSION_REASON,
+                    "error_code": "missing_review_session",
+                },
+                allow_existing_session_ids=True,
+            )
+            return BatchDocumentCurationSessionResult(
+                batch_document_id=batch_doc_id,
+                document_id=document_id,
+                status="failed",
+                reason=MISSING_REVIEW_SESSION_REASON,
+                error_code="missing_review_session",
+            )
+        existing_details = getattr(batch_doc, "review_details", None)
+        if isinstance(existing_details, dict) and "curation_handoff" in existing_details:
+            _set_curation_handoff_detail(batch_doc, None)
+            paper_db.commit()
+        else:
+            paper_db.rollback()
+        return BatchDocumentCurationSessionResult(
+            batch_document_id=batch_doc_id,
+            document_id=document_id,
+            status="reused",
+            review_session_ids=existing_session_ids,
+            adapter_keys=[adapter_map[sid] for sid in existing_session_ids],
+        )
+
+    records = list_extraction_results(
+        db=paper_db,
+        document_id=str(batch_doc.document_id),
+        flow_run_id=flow_run_id,
+        user_id=runner_user_id,
+        exclude_agent_keys=(CURATION_PREP_AGENT_ID,),
+    )
+    eligible = _eligible_extraction_results(records)
+    if not eligible:
+        paper_db.rollback()
+        _persist_document_handoff_outcome(
+            paper_db,
+            batch_id=batch_id,
+            batch_doc_id=batch_doc_id,
+            outcome={
+                "status": "skipped",
+                "reason": NO_EXTRACTED_RECORDS_REASON,
+            },
+        )
+        return BatchDocumentCurationSessionResult(
+            batch_document_id=batch_doc_id,
+            document_id=document_id,
+            status="skipped",
+            reason=NO_EXTRACTED_RECORDS_REASON,
+        )
+    return batch_doc, eligible
+
+
 def _prepare_single_batch_document_sync(
     *,
     batch_id: UUID,
@@ -214,102 +322,34 @@ def _prepare_single_batch_document_sync(
     session_factory: Callable[[], Session],
     operation: str = "prepare_curation_sessions",
 ) -> BatchDocumentCurationSessionResult:
-    """Prepare Review & Curate sessions for one paper inside one atomic DB transaction."""
+    """Commit independent sources, then publish all sessions for one paper atomically."""
     with _open_session(session_factory) as paper_db:
         try:
-            batch_doc = paper_db.scalars(
-                select(BatchDocument)
-                .where(
-                    BatchDocument.id == batch_doc_id,
-                    BatchDocument.batch_id == batch_id,
-                )
-                .with_for_update()
-            ).first()
-
-            if batch_doc is None:
-                paper_db.rollback()
-                return BatchDocumentCurationSessionResult(
-                    batch_document_id=batch_doc_id,
-                    document_id=document_id,
-                    status="skipped",
-                    reason="Batch document not found",
-                )
-
-            if batch_doc.status != BatchDocumentStatus.COMPLETED:
-                status_label = batch_doc.status.value
-                paper_db.rollback()
-                return BatchDocumentCurationSessionResult(
-                    batch_document_id=batch_doc_id,
-                    document_id=batch_doc.document_id,
-                    status="skipped",
-                    reason=f"Document is {status_label}, not completed",
-                )
-
-            existing_session_ids = _normalized_session_ids(batch_doc.review_session_ids)
-            if existing_session_ids:
-                adapter_map = _session_adapter_map(paper_db, existing_session_ids)
-                missing_session_ids = [
-                    sid for sid in existing_session_ids if sid not in adapter_map
-                ]
-                if missing_session_ids:
-                    paper_db.rollback()
-                    _persist_document_handoff_outcome(
-                        paper_db,
-                        batch_id=batch_id,
-                        batch_doc_id=batch_doc_id,
-                        outcome={
-                            "status": "failed",
-                            "reason": MISSING_REVIEW_SESSION_REASON,
-                            "error_code": "missing_review_session",
-                        },
-                        allow_existing_session_ids=True,
-                    )
-                    return BatchDocumentCurationSessionResult(
-                        batch_document_id=batch_doc_id,
-                        document_id=batch_doc.document_id,
-                        status="failed",
-                        reason=MISSING_REVIEW_SESSION_REASON,
-                        error_code="missing_review_session",
-                    )
-                existing_details = getattr(batch_doc, "review_details", None)
-                if isinstance(existing_details, dict) and "curation_handoff" in existing_details:
-                    _set_curation_handoff_detail(batch_doc, None)
-                    paper_db.commit()
-                else:
-                    paper_db.rollback()
-                return BatchDocumentCurationSessionResult(
-                    batch_document_id=batch_doc_id,
-                    document_id=batch_doc.document_id,
-                    status="reused",
-                    review_session_ids=existing_session_ids,
-                    adapter_keys=[adapter_map[sid] for sid in existing_session_ids],
-                )
-
-            records = list_extraction_results(
-                db=paper_db,
-                document_id=str(batch_doc.document_id),
-                flow_run_id=flow_run_id,
-                user_id=runner_user_id,
-                exclude_agent_keys=(CURATION_PREP_AGENT_ID,),
-            )
-            eligible = _eligible_extraction_results(records)
-            if not eligible:
-                paper_db.rollback()
-                _persist_document_handoff_outcome(
+            def lock_inputs():
+                return _lock_handoff_inputs(
                     paper_db,
                     batch_id=batch_id,
                     batch_doc_id=batch_doc_id,
-                    outcome={
-                        "status": "skipped",
-                        "reason": NO_EXTRACTED_RECORDS_REASON,
-                    },
+                    document_id=document_id,
+                    flow_run_id=flow_run_id,
+                    runner_user_id=runner_user_id,
                 )
-                return BatchDocumentCurationSessionResult(
-                    batch_document_id=batch_doc_id,
-                    document_id=batch_doc.document_id,
-                    status="skipped",
-                    reason=NO_EXTRACTED_RECORDS_REASON,
-                )
+
+            initial = lock_inputs()
+            if isinstance(initial, BatchDocumentCurationSessionResult):
+                return initial
+            _, sources = initial
+            # Only detached schema values cross this boundary. Release both the
+            # lock and the connection before taking independent source commits.
+            paper_db.rollback()
+            committed_sources = materialize_curation_sources(sources)
+
+            current = lock_inputs()
+            if isinstance(current, BatchDocumentCurationSessionResult):
+                return current
+            batch_doc, eligible = current
+            if eligible != sources:
+                raise ValueError("Batch extraction results changed during curation handoff.")
 
             preexisting_session_ids = _load_existing_batch_document_session_ids(
                 paper_db,
@@ -326,6 +366,7 @@ def _prepare_single_batch_document_sync(
             handoff_result = asyncio.run(
                 run_flow_curation_handoff(
                     extraction_results=eligible,
+                    committed_sources=committed_sources,
                     document_id=str(doc_uuid),
                     runner_user_id=runner_user_id,
                     active_groups=active_groups,
@@ -551,7 +592,7 @@ async def prepare_batch_curation_sessions(
 ) -> BatchCurationSessionsResponse:
     """Idempotently prepare Review & Curate sessions for completed batch papers.
 
-    Each document runs in its own isolated database session/transaction inside a
+    Each document publishes in its own isolated database transaction inside a
     worker thread so synchronous DB/lock work never blocks the FastAPI event loop
     and one document failure never rolls back another document's sessions.
     """

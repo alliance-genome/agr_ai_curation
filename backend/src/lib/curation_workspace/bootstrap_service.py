@@ -20,6 +20,7 @@ from src.lib.curation_workspace.curation_prep_invocation import (
     validate_chat_curation_prep_request,
 )
 from src.lib.curation_workspace.curation_prep_service import (
+    CommittedPrepSources,
     CurationPrepPersistenceContext,
     build_flow_scope_confirmation,
     run_curation_prep,
@@ -38,6 +39,7 @@ from src.lib.curation_workspace.pipeline import (
     run_post_curation_pipeline,
 )
 from src.lib.http_errors import raise_sanitized_http_exception
+from src.lib.curation_workspace.removed_file_gate import require_quoted_files_ready
 from src.lib.curation_workspace.session_service import (
     PreparedSessionUpsertRequest,
     find_reusable_prepared_session,
@@ -175,6 +177,7 @@ async def run_flow_curation_handoff(
     curation_layout: Any = None,
     db: Session,
     manage_transaction: bool = True,
+    committed_sources: CommittedPrepSources | None = None,
 ) -> FlowCurationHandoffResult:
     """Run curation prep and bootstrap one runner-owned session per adapter."""
 
@@ -213,6 +216,7 @@ async def run_flow_curation_handoff(
                 curation_layout=curation_layout,
                 db=db,
                 adapter_keys=adapter_keys,
+                committed_sources=committed_sources,
                 trace_id=trace_id,
                 manage_transaction=manage_transaction,
             )
@@ -489,6 +493,7 @@ async def _run_flow_curation_handoff_impl(
     adapter_keys: Sequence[str],
     trace_id: str | None,
     manage_transaction: bool = True,
+    committed_sources: CommittedPrepSources | None = None,
 ) -> FlowCurationHandoffResult:
     try:
         if not adapter_keys:
@@ -514,6 +519,18 @@ async def _run_flow_curation_handoff_impl(
             curation_layout=curation_layout,
         )
         if reusable_session_ids is not None:
+            if committed_sources is not None:
+                # Adopting an existing flow session bypasses the bootstrap pipeline.
+                # Its first publication on a batch paper still needs the file gate.
+                require_quoted_files_ready(
+                    db,
+                    document_id=document_id,
+                    envelope_jsons=db.scalars(
+                        select(DomainEnvelopeModel.envelope_json).where(
+                            DomainEnvelopeModel.session_id.in_([UUID(sid) for sid in reusable_session_ids])
+                        )
+                    ),
+                )
             if curation_layout is not None:
                 from src.lib.curation_workspace.workspace_layout import (
                     apply_flow_curation_layout_to_session,
@@ -605,6 +622,7 @@ async def _run_flow_curation_handoff_impl(
                     user_id=runner_user_id,
                     conversation_summary=conversation_summary,
                     workflow="curation_handoff",
+                    committed_sources=committed_sources,
                     on_persisted=persisted_ids.append,
                 ),
                 db=db,
