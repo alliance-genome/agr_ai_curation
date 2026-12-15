@@ -38,6 +38,8 @@ from src.lib.openai_agents.config import (
     get_workspace_typeahead_read_timeout_ms,
     get_workspace_typeahead_search_concurrency,
     get_workspace_typeahead_signing_secret,
+    get_workspace_typeahead_token_refresh_skew_seconds,
+    get_workspace_typeahead_token_timeout_ms,
     get_workspace_typeahead_token_ttl_seconds,
     get_workspace_typeahead_verify_concurrency,
     is_workspace_typeahead_enabled,
@@ -184,6 +186,14 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
         ("WORKSPACE_TYPEAHEAD_ACQUIRE_TIMEOUT_MS", 150, 75, get_workspace_typeahead_acquire_timeout_ms, ("backend",)),
         ("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500, 250, get_workspace_typeahead_connect_timeout_ms, ("backend",)),
         ("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500, 800, get_workspace_typeahead_read_timeout_ms, ("backend",)),
+        ("WORKSPACE_TYPEAHEAD_TOKEN_TIMEOUT_MS", 3000, 1800, get_workspace_typeahead_token_timeout_ms, ("backend",)),
+        (
+            "WORKSPACE_TYPEAHEAD_TOKEN_REFRESH_SKEW_SECONDS",
+            60,
+            120,
+            get_workspace_typeahead_token_refresh_skew_seconds,
+            ("backend",),
+        ),
         ("WORKSPACE_TYPEAHEAD_DB_POOL_SIZE", 4, 2, get_workspace_typeahead_db_pool_size, ("backend",)),
         ("WORKSPACE_TYPEAHEAD_DB_POOL_TIMEOUT_MS", 250, 125, get_workspace_typeahead_db_pool_timeout_ms, ("backend",)),
         ("WORKSPACE_TYPEAHEAD_DB_STATEMENT_TIMEOUT_MS", 750, 400, get_workspace_typeahead_db_statement_timeout_ms, ("backend",)),
@@ -1127,6 +1137,10 @@ def test_workspace_typeahead_kill_switch_reaches_backend(monkeypatch):
         "AGR_TYPEAHEAD_API_URL",
         "AGR_TYPEAHEAD_AUTH_MODE",
         "AGR_TYPEAHEAD_API_TOKEN",
+        "AGR_TYPEAHEAD_COGNITO_TOKEN_URL",
+        "AGR_TYPEAHEAD_COGNITO_CLIENT_ID",
+        "AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET",
+        "AGR_TYPEAHEAD_COGNITO_SCOPE",
     ):
         for compose in (_load_dev_compose(), _load_compose()):
             environment = compose["services"]["backend"]["environment"]

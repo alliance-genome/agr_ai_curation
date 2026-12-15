@@ -11,14 +11,23 @@ Save-time canonicalization and obsolete checks use exact B-tree SQL lookups via
 
 from __future__ import annotations
 
+import base64
 from datetime import timedelta
 import hashlib
+from http.cookiejar import DefaultCookiePolicy
 import json
+import math
 import os
 import re
 import threading
 import time
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping, TypeVar
+from urllib.parse import urlparse
+
+import requests
+from requests.adapters import HTTPAdapter
+from requests.auth import AuthBase
+from urllib3.util import parse_url as _urllib3_parse_url
 
 from src.lib.curation_workspace.adapter_registry import (
     TypeaheadContext,
@@ -28,6 +37,8 @@ from src.lib.curation_workspace.adapter_registry import (
     TypeaheadScope,
     TypeaheadUnavailableError,
 )
+
+_T = TypeVar("_T")
 
 
 # Matches agr_curation_api.db_methods.DatabaseMethods.search_anatomy_terms exactly
@@ -178,11 +189,340 @@ def _find_matched_synonym(query: str, label: str, identifier: str | None, synony
     return None
 
 
-def _build_default_api_client() -> Any:
-    """Build a dedicated REST client for A-Team OpenSearch autocomplete.
+class _RejectAllCookiesPolicy(DefaultCookiePolicy):
+    """Keep the Cognito token HTTP session stateless."""
 
-    Fails closed when no explicit token is configured so we never invoke
-    implicit Cognito admin-token acquisition during interactive traffic.
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+
+class _NoNetrcAuth(AuthBase):
+    """Explicit no-op auth preventing requests from overriding headers via ~/.netrc."""
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        return request
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_https_or_loopback_url(raw_url: str, *, env_var_name: str) -> str:
+    """Validate an HTTPS URL (or explicit loopback HTTP URL for local tests).
+
+    Cross-checks stdlib ``urlparse`` against ``urllib3.util.parse_url`` (used by
+    ``requests``) and rejects embedded credentials, backslashes, whitespace, and
+    malformed ports so authority-confusion URLs cannot downgrade credentials to
+    plaintext HTTP.
+    """
+    cleaned = raw_url.strip()
+    if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned) or "\\" in cleaned:
+        raise TypeaheadUnavailableError(f"{env_var_name} must be a valid HTTPS URL.")
+
+    parsed = urlparse(cleaned)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise TypeaheadUnavailableError(
+            f"{env_var_name} must not contain embedded userinfo credentials."
+        )
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        raise TypeaheadUnavailableError(f"{env_var_name} contains an invalid port.") from None
+
+    try:
+        u3 = _urllib3_parse_url(cleaned)
+    except Exception:
+        raise TypeaheadUnavailableError(f"{env_var_name} must be a valid HTTPS URL.") from None
+
+    if u3.auth is not None:
+        raise TypeaheadUnavailableError(
+            f"{env_var_name} must not contain embedded userinfo credentials."
+        )
+
+    scheme = (parsed.scheme or "").lower()
+    u3_scheme = (u3.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    u3_host = (u3.host or "").strip("[]").lower()
+    if not hostname or scheme != u3_scheme or hostname != u3_host or parsed_port != u3.port:
+        raise TypeaheadUnavailableError(f"{env_var_name} must be a valid HTTPS URL.")
+
+    is_loopback = hostname in ("localhost", "127.0.0.1", "::1")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and is_loopback:
+        return cleaned
+    raise TypeaheadUnavailableError(
+        f"{env_var_name} must use https:// (or http:// on loopback for local tests)."
+    )
+
+
+def _parse_expires_in_seconds(raw_value: Any) -> int:
+    """Parse OAuth2 ``expires_in`` without inventing a lifetime when missing/invalid."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return 0
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(parsed) or parsed <= 0:
+        return 0
+    try:
+        return int(parsed)
+    except (ValueError, OverflowError):
+        return 0
+
+
+class _InFlightTokenFetch:
+    """Shared single-flight state so concurrent waiters share success or failure."""
+
+    __slots__ = ("event", "token", "generation", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.token: str | None = None
+        self.generation: int = 0
+        self.error: Exception | None = None
+
+
+class _CognitoClientCredentialsTokenProvider:
+    """Thread-safe OAuth2 client_credentials token supplier for A-Team Curation API."""
+
+    def __init__(
+        self,
+        *,
+        token_url: str,
+        client_id: str,
+        client_secret: str,
+        scope: str,
+        connect_timeout_seconds: float,
+        read_timeout_seconds: float,
+        refresh_skew_seconds: int = 60,
+        session_factory: Callable[[], requests.Session] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._token_url = _validate_https_or_loopback_url(
+            token_url, env_var_name="AGR_TYPEAHEAD_COGNITO_TOKEN_URL"
+        )
+        cleaned_id = client_id.strip()
+        cleaned_secret = client_secret.strip()
+        cleaned_scope = scope.strip()
+        if not cleaned_id or _has_control_chars(cleaned_id) or ":" in cleaned_id:
+            raise TypeaheadUnavailableError("AGR_TYPEAHEAD_COGNITO_CLIENT_ID is invalid.")
+        if not cleaned_secret or _has_control_chars(cleaned_secret):
+            raise TypeaheadUnavailableError("AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET is invalid.")
+        if not cleaned_scope or _has_control_chars(cleaned_scope):
+            raise TypeaheadUnavailableError("AGR_TYPEAHEAD_COGNITO_SCOPE is invalid.")
+        self._client_id = cleaned_id
+        self._client_secret = cleaned_secret
+        self._scope = cleaned_scope
+        self._connect_timeout_seconds = max(0.05, float(connect_timeout_seconds))
+        self._read_timeout_seconds = max(0.1, float(read_timeout_seconds))
+        self._refresh_skew_seconds = max(0, int(refresh_skew_seconds))
+        self._session_factory = session_factory
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._closed = False
+        self._session: requests.Session | None = None
+        self._cached_token: str | None = None
+        self._cached_expires_at: float = 0.0
+        self._generation: int = 0
+        self._inflight: _InFlightTokenFetch | None = None
+        self._thread_local = threading.local()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} scope={self._scope!r}>"
+
+    def _get_session_locked(self) -> requests.Session:
+        if self._session is None:
+            if self._session_factory is not None:
+                self._session = self._session_factory()
+            else:
+                session = requests.Session()
+                session.auth = _NoNetrcAuth()
+                session.cookies.set_policy(_RejectAllCookiesPolicy())
+                adapter = HTTPAdapter(pool_connections=1, pool_maxsize=2)
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                self._session = session
+        return self._session
+
+    def _has_live_cache_locked(self, now: float) -> bool:
+        return self._cached_token is not None and now < (
+            self._cached_expires_at - self._refresh_skew_seconds
+        )
+
+    def clear_last_supplied(self) -> None:
+        self._thread_local.last_supplied = None
+
+    def last_supplied(self) -> tuple[str, int, bool] | None:
+        """Return ``(token, generation, was_cached)`` supplied to the current thread."""
+        return getattr(self._thread_local, "last_supplied", None)
+
+    def invalidate_if_stale(self, supplied: tuple[str, int, bool] | None) -> bool:
+        """Invalidate a cached token after an upstream HTTP 401.
+
+        Returns ``True`` only when the caller actually sent a previously cached
+        token and the provider is still open. Concurrent co-failing callers for
+        the same stale generation all return ``True`` and join a single
+        replacement fetch.
+        """
+        if supplied is None:
+            return False
+        used_token, used_generation, was_cached = supplied
+        if not was_cached:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            if self._generation == used_generation:
+                if self._cached_token == used_token:
+                    self._cached_token = None
+                    self._cached_expires_at = 0.0
+                return True
+            return self._cached_token != used_token
+
+    def get_token(self) -> str:
+        """Return a cached or freshly fetched Cognito M2M bearer token."""
+        with self._lock:
+            if self._closed:
+                raise TypeaheadUnavailableError(
+                    "Alliance typeahead Cognito token provider is closed."
+                )
+            now = self._clock()
+            if self._has_live_cache_locked(now):
+                assert self._cached_token is not None
+                token = self._cached_token
+                generation = self._generation
+                self._thread_local.last_supplied = (token, generation, True)
+                return token
+            if self._inflight is not None:
+                inflight = self._inflight
+                is_owner = False
+            else:
+                session = self._get_session_locked()
+                inflight = _InFlightTokenFetch()
+                self._inflight = inflight
+                is_owner = True
+
+        if not is_owner:
+            inflight.event.wait()
+            if inflight.error is not None:
+                raise inflight.error
+            assert inflight.token is not None
+            self._thread_local.last_supplied = (inflight.token, inflight.generation, False)
+            return inflight.token
+
+        started_at = self._clock()
+        token: str | None = None
+        ttl = 0
+        error: Exception | None = None
+        try:
+            token, ttl = self._request_token(session)
+        except Exception as exc:
+            error = exc
+        finally:
+            session_to_close: requests.Session | None = None
+            with self._lock:
+                self._inflight = None
+                if self._closed:
+                    error = TypeaheadUnavailableError(
+                        "Alliance typeahead Cognito token provider is closed."
+                    )
+                    if self._session is not None:
+                        session_to_close = self._session
+                        self._session = None
+                elif error is None:
+                    assert token is not None
+                    self._generation += 1
+                    inflight.token = token
+                    inflight.generation = self._generation
+                    if ttl > 0:
+                        self._cached_token = token
+                        self._cached_expires_at = started_at + ttl
+                    else:
+                        self._cached_token = None
+                        self._cached_expires_at = 0.0
+                inflight.error = error
+                inflight.event.set()
+            if session_to_close is not None:
+                session_to_close.close()
+
+        if error is not None:
+            raise error
+        assert token is not None
+        self._thread_local.last_supplied = (token, inflight.generation, False)
+        return token
+
+    def _request_token(self, session: requests.Session) -> tuple[str, int]:
+        auth_basic = base64.b64encode(
+            f"{self._client_id}:{self._client_secret}".encode("utf-8")
+        ).decode("ascii")
+        try:
+            response = session.post(
+                self._token_url,
+                data={"grant_type": "client_credentials", "scope": self._scope},
+                headers={
+                    "Authorization": f"Basic {auth_basic}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                timeout=(self._connect_timeout_seconds, self._read_timeout_seconds),
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise TypeaheadUnavailableError(
+                f"Alliance typeahead Cognito token request failed ({type(exc).__name__})."
+            ) from None
+
+        if response.status_code != 200:
+            raise TypeaheadUnavailableError(
+                f"Alliance typeahead Cognito token endpoint returned HTTP {response.status_code}."
+            )
+
+        try:
+            payload = response.json()
+        except ValueError:
+            raise TypeaheadUnavailableError(
+                "Alliance typeahead Cognito token endpoint returned invalid JSON."
+            ) from None
+
+        if not isinstance(payload, Mapping):
+            raise TypeaheadUnavailableError(
+                "Alliance typeahead Cognito token response was not a JSON object."
+            )
+
+        raw_token = payload.get("access_token")
+        if not isinstance(raw_token, str):
+            raise TypeaheadUnavailableError(
+                "Alliance typeahead Cognito token response missing access_token."
+            )
+        token = raw_token.strip()
+        if not token or _has_control_chars(token):
+            raise TypeaheadUnavailableError(
+                "Alliance typeahead Cognito token response contained an invalid access_token."
+            )
+
+        ttl = _parse_expires_in_seconds(payload.get("expires_in"))
+        return token, ttl
+
+    def close(self) -> None:
+        session_to_close: requests.Session | None = None
+        with self._lock:
+            self._closed = True
+            self._cached_token = None
+            self._cached_expires_at = 0.0
+            if self._inflight is None and self._session is not None:
+                session_to_close = self._session
+                self._session = None
+        if session_to_close is not None:
+            session_to_close.close()
+
+
+def _build_default_api_client_bundle() -> tuple[Any, _CognitoClientCredentialsTokenProvider | None]:
+    """Build a dedicated REST client (and optional Cognito M2M token supplier).
+
+    Fails closed when required credentials are unset so we never invoke
+    implicit ``agr_cognito_py`` credential discovery during interactive traffic.
     """
     from agr_curation_api import AGRCurationAPIClient, APIConfig
 
@@ -191,25 +531,72 @@ def _build_default_api_client() -> Any:
         or os.getenv("ATEAM_API_URL", "").strip()
         or "https://curation.alliancegenome.org/api"
     )
-    api_token = os.getenv("AGR_TYPEAHEAD_API_TOKEN", "").strip() or None
     raw_auth_mode = os.getenv("AGR_TYPEAHEAD_AUTH_MODE", "").strip().lower()
     if not raw_auth_mode:
         auth_mode = "api_token"
-    elif raw_auth_mode in ("api_token", "bearer"):
+    elif raw_auth_mode in ("api_token", "bearer", "cognito_client_credentials"):
         auth_mode = raw_auth_mode
     else:
         raise TypeaheadUnavailableError(
             f"Unsupported AGR_TYPEAHEAD_AUTH_MODE '{raw_auth_mode}'."
         )
 
+    search_concurrency = _env_int("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8, minimum=1)
+    connect_ms = _env_int("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500, minimum=50)
+    read_ms = _env_int("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500, minimum=100)
+
+    if auth_mode == "cognito_client_credentials":
+        validated_api_url = _validate_https_or_loopback_url(
+            base_url, env_var_name="AGR_TYPEAHEAD_API_URL"
+        )
+        token_url = os.getenv("AGR_TYPEAHEAD_COGNITO_TOKEN_URL", "").strip()
+        client_id = os.getenv("AGR_TYPEAHEAD_COGNITO_CLIENT_ID", "").strip()
+        client_secret = os.getenv("AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET", "").strip()
+        scope = os.getenv("AGR_TYPEAHEAD_COGNITO_SCOPE", "").strip()
+        missing = [
+            name
+            for name, value in (
+                ("AGR_TYPEAHEAD_COGNITO_TOKEN_URL", token_url),
+                ("AGR_TYPEAHEAD_COGNITO_CLIENT_ID", client_id),
+                ("AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET", client_secret),
+                ("AGR_TYPEAHEAD_COGNITO_SCOPE", scope),
+            )
+            if not value
+        ]
+        if missing:
+            raise TypeaheadUnavailableError(
+                f"{', '.join(missing)} required when "
+                "AGR_TYPEAHEAD_AUTH_MODE=cognito_client_credentials."
+            )
+        token_timeout_ms = _env_int("WORKSPACE_TYPEAHEAD_TOKEN_TIMEOUT_MS", 3000, minimum=100)
+        refresh_skew_seconds = _env_int(
+            "WORKSPACE_TYPEAHEAD_TOKEN_REFRESH_SKEW_SECONDS", 60, minimum=0
+        )
+        token_provider = _CognitoClientCredentialsTokenProvider(
+            token_url=token_url,
+            client_id=client_id,
+            client_secret=client_secret,
+            scope=scope,
+            connect_timeout_seconds=connect_ms / 1000.0,
+            read_timeout_seconds=token_timeout_ms / 1000.0,
+            refresh_skew_seconds=refresh_skew_seconds,
+        )
+        api_config = APIConfig(
+            base_url=validated_api_url,
+            auth_token=None,
+            auth_mode="bearer",
+            connect_timeout=timedelta(milliseconds=connect_ms),
+            timeout=timedelta(milliseconds=read_ms),
+            pool_connections=search_concurrency,
+            pool_maxsize=search_concurrency,
+        )
+        return AGRCurationAPIClient(config=api_config, token_provider=token_provider.get_token), token_provider
+
+    api_token = os.getenv("AGR_TYPEAHEAD_API_TOKEN", "").strip() or None
     if not api_token:
         raise TypeaheadUnavailableError(
             "AGR_TYPEAHEAD_API_TOKEN is required for live ontology typeahead discovery."
         )
-
-    search_concurrency = _env_int("WORKSPACE_TYPEAHEAD_SEARCH_CONCURRENCY", 8, minimum=1)
-    connect_ms = _env_int("WORKSPACE_TYPEAHEAD_CONNECT_TIMEOUT_MS", 500, minimum=50)
-    read_ms = _env_int("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500, minimum=100)
 
     api_config = APIConfig(
         base_url=base_url,
@@ -220,7 +607,7 @@ def _build_default_api_client() -> Any:
         pool_connections=search_concurrency,
         pool_maxsize=search_concurrency,
     )
-    return AGRCurationAPIClient(config=api_config)
+    return AGRCurationAPIClient(config=api_config), None
 
 
 def _build_default_db_client() -> Any:
@@ -309,6 +696,7 @@ class _AllianceTypeaheadClients:
         self._lock = threading.Lock()
         self._injected_client: Any | None = None
         self._api_client: Any | None = None
+        self._token_provider: _CognitoClientCredentialsTokenProvider | None = None
         self._verify_db_client: Any | None = None
         self._search_db_client: Any | None = None
 
@@ -319,13 +707,33 @@ class _AllianceTypeaheadClients:
                 self._injected_client = self._client_factory()
             return self._injected_client
 
-    def get_api(self) -> Any:
+    def _get_api_and_token_provider(
+        self,
+    ) -> tuple[Any, _CognitoClientCredentialsTokenProvider | None]:
         if self._client_factory is not None:
-            return self._get_injected_client().api
+            return self._get_injected_client().api, None
         with self._lock:
             if self._api_client is None:
-                self._api_client = _build_default_api_client()
-            return self._api_client.api
+                self._api_client, self._token_provider = _build_default_api_client_bundle()
+            return self._api_client.api, self._token_provider
+
+    def call_api(self, fn: Callable[[Any], _T]) -> _T:
+        """Execute a read-only REST autocomplete call with one stale-401 retry."""
+        from agr_curation_api.exceptions import AGRAuthenticationError
+
+        api, token_provider = self._get_api_and_token_provider()
+        if token_provider is None:
+            return fn(api)
+        token_provider.clear_last_supplied()
+        try:
+            return fn(api)
+        except AGRAuthenticationError as exc:
+            if getattr(exc, "status_code", None) == 401 and token_provider.invalidate_if_stale(
+                token_provider.last_supplied()
+            ):
+                token_provider.clear_last_supplied()
+                return fn(api)
+            raise
 
     def get_verify_db(self) -> Any:
         if self._verify_db_factory is not None:
@@ -358,11 +766,13 @@ class _AllianceTypeaheadClients:
             clients = [
                 self._injected_client,
                 self._api_client,
+                self._token_provider,
                 self._verify_db_client,
                 self._search_db_client,
             ]
             self._injected_client = None
             self._api_client = None
+            self._token_provider = None
             self._verify_db_client = None
             self._search_db_client = None
         for client in clients:
@@ -393,9 +803,6 @@ class AllianceOntologyTypeaheadProvider:
         # In-process TTL cache + per-scope single-flight locks for small explicit allowlists.
         self._slim_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._slim_fill_locks: dict[str, threading.Lock] = {}
-
-    def _get_api(self) -> Any:
-        return self._clients.get_api()
 
     def _get_verify_db(self) -> Any:
         return self._clients.get_verify_db()
@@ -661,15 +1068,16 @@ class AllianceOntologyTypeaheadProvider:
         max_synonyms = _env_int("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, minimum=0)
 
         try:
-            api = self._get_api()
-            raw_hits = api.autocomplete_ontology(
-                endpoint,
-                query,
-                namespace=namespace,
-                subset=subset,
-                include_obsolete=False,
-                include_internal=False,
-                limit=limit,
+            raw_hits = self._clients.call_api(
+                lambda api: api.autocomplete_ontology(
+                    endpoint,
+                    query,
+                    namespace=namespace,
+                    subset=subset,
+                    include_obsolete=False,
+                    include_internal=False,
+                    limit=limit,
+                )
             )
         except Exception as exc:
             raise self._translate_exception(exc) from None
@@ -923,15 +1331,16 @@ class AllianceEntityTypeaheadProvider:
         max_synonyms = _env_int("WORKSPACE_TYPEAHEAD_MAX_SYNONYMS", 5, minimum=0)
 
         try:
-            api = self._clients.get_api()
-            raw_hits = api.autocomplete_entities(
-                self._entity_type,
-                query,
-                limit=limit,
-                taxa=taxa or None,
-                include_obsolete=False,
-                include_internal=False,
-                expand_compact_allele=True,
+            raw_hits = self._clients.call_api(
+                lambda api: api.autocomplete_entities(
+                    self._entity_type,
+                    query,
+                    limit=limit,
+                    taxa=taxa or None,
+                    include_obsolete=False,
+                    include_internal=False,
+                    expand_compact_allele=True,
+                )
             )
         except Exception as exc:
             raise _translate_typeahead_exception(exc, label=f"Alliance {self._entity_type} lookup") from None
@@ -1121,8 +1530,9 @@ class AllianceReferenceTypeaheadProvider:
         if not scope.supported:
             return []
         try:
-            api = self._clients.get_api()
-            raw_hits = api.autocomplete_references(query, limit=limit)
+            raw_hits = self._clients.call_api(
+                lambda api: api.autocomplete_references(query, limit=limit)
+            )
         except Exception as exc:
             raise _translate_typeahead_exception(exc, label="Alliance reference lookup") from None
 
@@ -1195,8 +1605,9 @@ class AllianceReferenceTypeaheadProvider:
         # Step 2: exact curie.keyword literature lookup for canonical title + active PMID/DOI xrefs.
         verify_limit = _env_int("WORKSPACE_TYPEAHEAD_VERIFY_MAX_RESULTS", 2, minimum=2)
         try:
-            api = self._clients.get_api()
-            raw_hits = api.autocomplete_references(canonical_curie, limit=verify_limit)
+            raw_hits = self._clients.call_api(
+                lambda api: api.autocomplete_references(canonical_curie, limit=verify_limit)
+            )
         except Exception as exc:
             raise _translate_typeahead_exception(exc, label="Alliance reference metadata verification") from None
 

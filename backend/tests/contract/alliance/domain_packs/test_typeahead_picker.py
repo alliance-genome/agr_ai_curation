@@ -602,22 +602,405 @@ def test_alliance_provider_fails_closed_when_credentials_or_db_url_missing(monke
     monkeypatch.delenv("AGR_TYPEAHEAD_API_TOKEN", raising=False)
     monkeypatch.delenv("AGR_TYPEAHEAD_AUTH_MODE", raising=False)
     with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_API_TOKEN"):
-        alliance_ta._build_default_api_client()
+        alliance_ta._build_default_api_client_bundle()
 
     monkeypatch.setenv("AGR_TYPEAHEAD_AUTH_MODE", "bearer")
     with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_API_TOKEN"):
-        alliance_ta._build_default_api_client()
+        alliance_ta._build_default_api_client_bundle()
 
     monkeypatch.setenv("AGR_TYPEAHEAD_AUTH_MODE", "invalid_mode")
     monkeypatch.setenv("AGR_TYPEAHEAD_API_TOKEN", "fake-token")
     with pytest.raises(TypeaheadUnavailableError, match="Unsupported AGR_TYPEAHEAD_AUTH_MODE"):
-        alliance_ta._build_default_api_client()
+        alliance_ta._build_default_api_client_bundle()
+
+    monkeypatch.setenv("AGR_TYPEAHEAD_AUTH_MODE", "cognito_client_credentials")
+    monkeypatch.setenv("AGR_TYPEAHEAD_API_URL", "https://curation.alliancegenome.org/api")
+    for var in (
+        "AGR_TYPEAHEAD_COGNITO_TOKEN_URL",
+        "AGR_TYPEAHEAD_COGNITO_CLIENT_ID",
+        "AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET",
+        "AGR_TYPEAHEAD_COGNITO_SCOPE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_COGNITO_TOKEN_URL"):
+        alliance_ta._build_default_api_client_bundle()
+
+    # Plaintext HTTP, backslash authority-confusion, userinfo, and bad port all fail closed.
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_CLIENT_ID", "test-client-id")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET", "test-client-secret")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_SCOPE", "curation-api/admin")
+
+    userinfo_prefix = "".join(("example-user", ":", "example-secret", "@"))
+    for bad_token_url in (
+        "http://example.org/oauth2/token",
+        "http://localhost\\@evil.example/oauth2/token",
+        f"https://{userinfo_prefix}auth.example.org/oauth2/token",
+        "https://auth.example.org:notaport/oauth2/token",
+    ):
+        monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_TOKEN_URL", bad_token_url)
+        with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_COGNITO_TOKEN_URL"):
+            alliance_ta._build_default_api_client_bundle()
+
+    # Downstream API URL must also enforce HTTPS (or explicit loopback) in M2M mode.
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_TOKEN_URL", "https://auth.example.org/oauth2/token")
+    for bad_api_url in (
+        "http://curation.alliancegenome.org/api",
+        "http://localhost\\@evil.example/api",
+        f"https://{userinfo_prefix}curation.alliancegenome.org/api",
+    ):
+        monkeypatch.setenv("AGR_TYPEAHEAD_API_URL", bad_api_url)
+        with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_API_URL"):
+            alliance_ta._build_default_api_client_bundle()
+
+    monkeypatch.setenv("AGR_TYPEAHEAD_API_URL", "https://curation.alliancegenome.org/api")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_CLIENT_ID", "bad:client-id")
+    with pytest.raises(TypeaheadUnavailableError, match="AGR_TYPEAHEAD_COGNITO_CLIENT_ID"):
+        alliance_ta._build_default_api_client_bundle()
 
     fake_resolver = MagicMock()
     fake_resolver.get_connection_url.return_value = None
     monkeypatch.setattr("agr_ai_curation_runtime.get_curation_resolver", lambda: fake_resolver)
     with pytest.raises(TypeaheadUnavailableError, match="Curation database connection URL"):
         alliance_ta._build_default_db_client()
+
+
+def test_cognito_client_credentials_caches_refreshes_and_redacts_errors(monkeypatch):
+    import base64
+    import requests
+    from agr_ai_curation_alliance import typeahead as alliance_ta
+
+    now = [1000.0]
+    calls = []
+
+    class _FakeResponse:
+        def __init__(self, status_code, payload=None, json_error=False):
+            self.status_code = status_code
+            self._payload = payload
+            self._json_error = json_error
+
+        def json(self):
+            if self._json_error:
+                raise ValueError("not json")
+            return self._payload
+
+    responses = [
+        _FakeResponse(200, {"access_token": "tok-1", "expires_in": 3600}),
+        _FakeResponse(200, {"access_token": "tok-2", "expires_in": 3600}),
+        # Missing, null, boolean, zero, and overflow expires_in must not invent a 3600s cache TTL.
+        _FakeResponse(200, {"access_token": "tok-no-exp"}),
+        _FakeResponse(200, {"access_token": "tok-overflow", "expires_in": 10**400}),
+        _FakeResponse(200, {"access_token": "tok-bool", "expires_in": True}),
+        _FakeResponse(200, {"access_token": "tok-zero", "expires_in": 0}),
+    ]
+
+    class _FakeSession:
+        def __init__(self):
+            self.closed = False
+
+        def post(self, url, *, data, headers, timeout, allow_redirects):
+            calls.append((url, data, headers, timeout, allow_redirects))
+            return responses.pop(0)
+
+        def close(self):
+            self.closed = True
+
+    fake_session = _FakeSession()
+    provider = alliance_ta._CognitoClientCredentialsTokenProvider(
+        token_url="https://auth.example.org/oauth2/token",
+        client_id="m2m-client",
+        client_secret="super-secret-value",
+        scope="curation-api/admin",
+        connect_timeout_seconds=0.5,
+        read_timeout_seconds=3.0,
+        refresh_skew_seconds=60,
+        session_factory=lambda: fake_session,
+        clock=lambda: now[0],
+    )
+
+    assert "super-secret-value" not in repr(provider)
+    assert "m2m-client" not in repr(provider)
+    assert "https://auth.example.org" not in repr(provider)
+
+    # First call fetches token and verifies Basic auth, scope, timeout, and no redirects.
+    assert provider.get_token() == "tok-1"
+    assert len(calls) == 1
+    url, data, headers, timeout, allow_redirects = calls[0]
+    assert url == "https://auth.example.org/oauth2/token"
+    assert data == {"grant_type": "client_credentials", "scope": "curation-api/admin"}
+    expected_basic = base64.b64encode(b"m2m-client:super-secret-value").decode("ascii")
+    assert headers["Authorization"] == f"Basic {expected_basic}"
+    assert timeout == (0.5, 3.0)
+    assert allow_redirects is False
+
+    # Within TTL minus skew: cached token reused without another HTTP request.
+    now[0] = 4539.0
+    assert provider.get_token() == "tok-1"
+    assert len(calls) == 1
+
+    # Inside proactive refresh skew window (4600 - 60 = 4540): fetches fresh token.
+    now[0] = 4540.0
+    assert provider.get_token() == "tok-2"
+    assert len(calls) == 2
+
+    # Missing/malformed/overflow/zero expires_in returns token once without caching it.
+    now[0] = 9000.0
+    assert provider.get_token() == "tok-no-exp"
+    assert provider.get_token() == "tok-overflow"
+    assert provider.get_token() == "tok-bool"
+    assert provider.get_token() == "tok-zero"
+    assert len(calls) == 6
+
+    # Invalid responses fail closed without leaking secrets.
+    for bad_resp, match in (
+        (_FakeResponse(401, {"error": "invalid_client super-secret-value"}), "HTTP 401"),
+        (_FakeResponse(200, json_error=True), "invalid JSON"),
+        (_FakeResponse(200, ["not-an-object"]), "JSON object"),
+        (_FakeResponse(200, {"expires_in": 3600}), "missing access_token"),
+        (_FakeResponse(200, {"access_token": "bad\r\ntok", "expires_in": 3600}), "invalid access_token"),
+    ):
+        responses.append(bad_resp)
+        with pytest.raises(TypeaheadUnavailableError, match=match) as exc_info:
+            provider.get_token()
+        assert "super-secret-value" not in str(exc_info.value)
+
+    # Default session installs _NoNetrcAuth so ~/.netrc cannot override Basic auth.
+    netrc_provider = alliance_ta._CognitoClientCredentialsTokenProvider(
+        token_url="https://auth.example.org/oauth2/token",
+        client_id="m2m-client",
+        client_secret="super-secret-value",
+        scope="curation-api/admin",
+        connect_timeout_seconds=0.5,
+        read_timeout_seconds=1.0,
+    )
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda _url: ("wrong-user", "wrong-pass"))
+    captured_auth = []
+
+    def _fake_send(self, prepared, **kwargs):
+        captured_auth.append(prepared.headers.get("Authorization"))
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b'{"access_token":"tok-netrc","expires_in":300}'
+        return resp
+
+    monkeypatch.setattr(requests.Session, "send", _fake_send)
+    assert netrc_provider.get_token() == "tok-netrc"
+    assert captured_auth == [f"Basic {expected_basic}"]
+    netrc_provider.close()
+
+    # Closed provider never resurrects a new session.
+    with pytest.raises(TypeaheadUnavailableError, match="closed"):
+        netrc_provider.get_token()
+    assert netrc_provider._session is None
+
+    provider.close()
+    assert fake_session.closed is True
+
+
+def test_cognito_client_credentials_concurrency_401_403_and_failure_sharing(monkeypatch):
+    import concurrent.futures
+    import threading
+    import time
+    import requests
+    from agr_ai_curation_alliance import typeahead as alliance_ta
+    from agr_curation_api.exceptions import AGRAuthenticationError
+
+    # 1) 8 concurrent callers during a token-endpoint timeout share ONE single-flight POST.
+    timeout_posts = 0
+    timeout_barrier = threading.Barrier(8)
+    timeout_started = threading.Event()
+    timeout_release = threading.Event()
+
+    class _TimeoutSession:
+        def post(self, *args, **kwargs):
+            nonlocal timeout_posts
+            timeout_posts += 1
+            timeout_started.set()
+            timeout_release.wait(timeout=2.0)
+            raise requests.Timeout("timed out with super-secret")
+
+        def close(self):
+            pass
+
+    timeout_provider = alliance_ta._CognitoClientCredentialsTokenProvider(
+        token_url="http://127.0.0.1:9999/oauth2/token",
+        client_id="m2m-client",
+        client_secret="super-secret",
+        scope="curation-api/admin",
+        connect_timeout_seconds=0.5,
+        read_timeout_seconds=1.0,
+        session_factory=lambda: _TimeoutSession(),
+    )
+
+    def _call_timeout(_):
+        timeout_barrier.wait(timeout=2.0)
+        try:
+            timeout_provider.get_token()
+        except TypeaheadUnavailableError as exc:
+            assert "super-secret" not in str(exc)
+            return str(exc)
+        return "unexpected"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_call_timeout, i) for i in range(8)]
+        assert timeout_started.wait(timeout=2.0)
+        time.sleep(0.05)
+        timeout_release.set()
+        results = [f.result(timeout=5.0) for f in futs]
+    assert timeout_posts == 1
+    assert all("Timeout" in msg for msg in results)
+    timeout_provider.close()
+
+    # 2) Concurrent stale-token 401 recovery: 2 callers on tok-1 both recover via 1 refresh to tok-2.
+    now = [1000.0]
+    fetch_count = 0
+    refresh_started = threading.Event()
+    refresh_release = threading.Event()
+
+    class _FakeResponse:
+        def __init__(self, token):
+            self.status_code = 200
+            self._token = token
+
+        def json(self):
+            return {"access_token": self._token, "expires_in": 3600}
+
+    class _MultiFetchSession:
+        def post(self, *args, **kwargs):
+            nonlocal fetch_count
+            fetch_count += 1
+            if fetch_count == 2:
+                refresh_started.set()
+                refresh_release.wait(timeout=2.0)
+            return _FakeResponse(f"tok-{fetch_count}")
+
+        def close(self):
+            pass
+
+    token_provider = alliance_ta._CognitoClientCredentialsTokenProvider(
+        token_url="https://auth.example.org/oauth2/token",
+        client_id="m2m-client",
+        client_secret="m2m-secret",
+        scope="curation-api/admin",
+        connect_timeout_seconds=0.5,
+        read_timeout_seconds=1.0,
+        session_factory=lambda: _MultiFetchSession(),
+        clock=lambda: now[0],
+    )
+    assert token_provider.get_token() == "tok-1"
+    assert fetch_count == 1
+
+    both_hit_401 = threading.Barrier(2)
+
+    class _Stale401API:
+        def ping(self):
+            tok = token_provider.get_token()
+            if tok == "tok-1":
+                both_hit_401.wait(timeout=2.0)
+                raise AGRAuthenticationError("Authentication failed", status_code=401)
+            return f"ok:{tok}"
+
+    class _FakeClient:
+        def __init__(self, api):
+            self.api = api
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    fake_client = _FakeClient(_Stale401API())
+    monkeypatch.setattr(
+        alliance_ta,
+        "_build_default_api_client_bundle",
+        lambda: (fake_client, token_provider),
+    )
+    clients = alliance_ta._AllianceTypeaheadClients()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(clients.call_api, lambda api: api.ping())
+        f2 = pool.submit(clients.call_api, lambda api: api.ping())
+        assert refresh_started.wait(timeout=2.0)
+        time.sleep(0.05)
+        refresh_release.set()
+        assert f1.result(timeout=5.0) == "ok:tok-2"
+        assert f2.result(timeout=5.0) == "ok:tok-2"
+    assert fetch_count == 2
+
+    # 3) HTTP 403 and token-provider errors (status_code=None) must NOT refresh or retry.
+    for status_code in (403, None):
+        calls_seen = []
+
+        class _NoRetryAPI:
+            def __init__(self, sc):
+                self._sc = sc
+
+            def ping(self):
+                calls_seen.append(token_provider.get_token())
+                raise AGRAuthenticationError("Forbidden or provider error", status_code=self._sc)
+
+        no_retry_client = _FakeClient(_NoRetryAPI(status_code))
+        monkeypatch.setattr(
+            alliance_ta,
+            "_build_default_api_client_bundle",
+            lambda c=no_retry_client: (c, token_provider),
+        )
+        c_no_retry = alliance_ta._AllianceTypeaheadClients()
+        before_fetches = fetch_count
+        with pytest.raises(AGRAuthenticationError):
+            c_no_retry.call_api(lambda api: api.ping())
+        assert len(calls_seen) == 1
+        assert fetch_count == before_fetches
+
+    # 4) Proactive-refresh boundary 401 (fresh tok-3 minted during call) must NOT double-submit.
+    boundary_calls = []
+
+    class _BoundaryAPI:
+        def ping(self):
+            now[0] = 5000.0  # cross refresh threshold inside call
+            tok = token_provider.get_token()
+            boundary_calls.append(tok)
+            raise AGRAuthenticationError("Fresh token rejected", status_code=401)
+
+    boundary_client = _FakeClient(_BoundaryAPI())
+    monkeypatch.setattr(
+        alliance_ta,
+        "_build_default_api_client_bundle",
+        lambda: (boundary_client, token_provider),
+    )
+    c_boundary = alliance_ta._AllianceTypeaheadClients()
+    before_fetches = fetch_count
+    with pytest.raises(AGRAuthenticationError):
+        c_boundary.call_api(lambda api: api.ping())
+    assert boundary_calls == ["tok-3"]
+    assert fetch_count == before_fetches + 1
+
+    clients.close()
+    assert fake_client.closed is True
+
+
+def test_build_default_api_client_wires_cognito_client_credentials(monkeypatch):
+    from agr_ai_curation_alliance import typeahead as alliance_ta
+
+    monkeypatch.setenv("AGR_TYPEAHEAD_API_URL", "https://curation.alliancegenome.org/api")
+    monkeypatch.setenv("AGR_TYPEAHEAD_AUTH_MODE", "cognito_client_credentials")
+    monkeypatch.delenv("AGR_TYPEAHEAD_API_TOKEN", raising=False)
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_TOKEN_URL", "https://auth.example.org/oauth2/token")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_CLIENT_ID", "m2m-client")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_CLIENT_SECRET", "m2m-secret")
+    monkeypatch.setenv("AGR_TYPEAHEAD_COGNITO_SCOPE", "curation-api/admin")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_TOKEN_TIMEOUT_MS", "2500")
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_TOKEN_REFRESH_SKEW_SECONDS", "45")
+
+    client, provider = alliance_ta._build_default_api_client_bundle()
+    try:
+        assert client.config.auth_mode == "bearer"
+        assert client.config.auth_token is None
+        assert client._token_provider is not None
+        assert provider is not None
+        assert provider._read_timeout_seconds == 2.5
+        assert provider._refresh_skew_seconds == 45
+    finally:
+        client.close()
+        if provider is not None:
+            provider.close()
 
 
 def test_stale_revision_returns_409_even_when_list_element_was_removed(
