@@ -81,6 +81,7 @@ def test_format_suggestion_email_omits_optional_sections_when_missing():
 
 @pytest.mark.asyncio
 async def test_submit_suggestion_logs_when_sns_disabled(monkeypatch):
+    monkeypatch.delenv("FEEDBACK_USE_SNS", raising=False)
     monkeypatch.setenv("PROMPT_SUGGESTIONS_USE_SNS", "false")
     monkeypatch.delenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN", raising=False)
 
@@ -196,6 +197,7 @@ async def test_submit_suggestion_treats_missing_topic_as_failed_when_enabled(mon
 async def test_suggestion_delivery_incident_is_explicit_and_sanitized(monkeypatch, mode, expected):
     captures = []
     monkeypatch.setattr(svc, 'report_runtime_exception', lambda *a, **k: captures.append((a, k)))
+    monkeypatch.delenv('FEEDBACK_USE_SNS', raising=False)
     monkeypatch.setenv('PROMPT_SUGGESTIONS_USE_SNS', 'false' if mode == 'disabled' else 'true')
     monkeypatch.delenv('PROMPT_SUGGESTIONS_SNS_TOPIC_ARN', raising=False)
     if mode == 'failed':
@@ -211,3 +213,61 @@ async def test_suggestion_delivery_incident_is_explicit_and_sanitized(monkeypatc
         assert result['status'] == 'failed'
     assert 'PRIVATE TRANSPORT' not in str(captures)
     assert 'private@example.org' not in str(captures)
+
+
+@pytest.mark.asyncio
+async def test_submit_suggestion_reports_sentry_when_disabled_while_feedback_sns_enabled(monkeypatch):
+    captures = []
+    monkeypatch.setattr(svc, 'report_runtime_exception', lambda *a, **k: captures.append((a, k)))
+    monkeypatch.setenv('FEEDBACK_USE_SNS', 'true')
+    monkeypatch.setenv('PROMPT_SUGGESTIONS_USE_SNS', 'false')
+    monkeypatch.setenv('PROMPT_SUGGESTIONS_SNS_TOPIC_ARN', 'arn:aws:sns:us-east-1:123456789012:prompt-suggestions')
+
+    result = await svc.submit_suggestion_sns(_build_suggestion(), submitted_by='private@example.org')
+
+    assert result['status'] == 'success'
+    assert result['sns_status'] == 'disabled'
+    assert len(captures) == 1
+    assert captures[0][1]['component'] == 'notification_delivery'
+    assert captures[0][1]['operation'] == 'suggestion_sns_disabled_while_feedback_sns_enabled'
+    assert captures[0][1]['level'] == 'warning'
+    assert captures[0][1]['include_request'] is False
+    assert captures[0][1]['context']['topic_configured'] is True
+    assert 'private@example.org' not in str(captures)
+    assert 'arn:aws:sns' not in str(captures)
+
+
+@pytest.mark.parametrize(
+    'feedback_sns,prompt_sns,topic,expected_ok,expected_captures',
+    [
+        ('false', 'false', None, True, 0),
+        ('true', 'true', 'arn:aws:sns:us-east-1:123456789012:prompt-suggestions', True, 0),
+        (' TRUE ', ' TRUE ', ' arn:aws:sns:us-east-1:123456789012:prompt-suggestions ', True, 0),
+        ('true', 'false', None, False, 1),
+        ('true', 'false', 'arn:aws:sns:us-east-1:123456789012:prompt-suggestions', False, 1),
+        ('false', 'true', None, False, 1),
+        ('true', 'true', '   ', False, 1),
+    ],
+)
+def test_startup_prompt_suggestion_sns_config_check(
+    monkeypatch, feedback_sns, prompt_sns, topic, expected_ok, expected_captures
+):
+    captures = []
+    monkeypatch.setattr(svc, 'report_runtime_exception', lambda *a, **k: captures.append((a, k)))
+    monkeypatch.setenv('FEEDBACK_USE_SNS', feedback_sns)
+    monkeypatch.setenv('PROMPT_SUGGESTIONS_USE_SNS', prompt_sns)
+    if topic is None:
+        monkeypatch.delenv('PROMPT_SUGGESTIONS_SNS_TOPIC_ARN', raising=False)
+    else:
+        monkeypatch.setenv('PROMPT_SUGGESTIONS_SNS_TOPIC_ARN', topic)
+
+    ok = svc.check_prompt_suggestion_sns_config_at_startup()
+
+    assert ok is expected_ok
+    assert len(captures) == expected_captures
+    if expected_captures:
+        assert captures[0][1]['component'] == 'notification_delivery'
+        assert captures[0][1]['operation'] == 'suggestion_sns_misconfigured_at_startup'
+        assert captures[0][1]['level'] == 'warning'
+        assert captures[0][1]['include_request'] is False
+        assert 'arn:aws:sns' not in str(captures)

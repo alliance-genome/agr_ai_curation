@@ -569,6 +569,10 @@ async def lifespan(app: FastAPI):
 
     from src.lib.curation_workspace import review_worker
     review_worker.start()
+
+    from src.lib.agent_studio.suggestion_service import check_prompt_suggestion_sns_config_at_startup
+    check_prompt_suggestion_sns_config_at_startup()
+
     app.state.connections_health_monitor = ConnectionsHealthMonitor()
     app.state.main_loop_lag_monitor = MainLoopLagMonitor()
     app.state.main_loop_lag_monitor.start()

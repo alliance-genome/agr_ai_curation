@@ -144,6 +144,63 @@ def _log_suggestion_locally(message: dict, reason: str) -> None:
     )
 
 
+def _env_flag_enabled(name: str) -> bool:
+    return os.getenv(name, "false").strip().lower() == "true"
+
+
+def check_prompt_suggestion_sns_config_at_startup() -> bool:
+    """Validate prompt-suggestion SNS configuration at backend startup.
+
+    Reports a sanitized Sentry warning if feedback SNS is enabled while prompt
+    suggestion SNS is silently disabled, or if prompt suggestion SNS is enabled
+    without a topic ARN. Returns True when configuration is consistent.
+    """
+    feedback_use_sns = _env_flag_enabled("FEEDBACK_USE_SNS")
+    use_sns = _env_flag_enabled("PROMPT_SUGGESTIONS_USE_SNS")
+    topic_configured = bool((os.getenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN") or "").strip())
+
+    if use_sns and not topic_configured:
+        report_runtime_exception(
+            RuntimeError("Prompt suggestion SNS is enabled at startup without a topic ARN"),
+            component="notification_delivery",
+            operation="suggestion_sns_misconfigured_at_startup",
+            level="warning",
+            context={
+                "feedback_use_sns": feedback_use_sns,
+                "prompt_suggestions_use_sns": True,
+                "topic_configured": False,
+            },
+            include_request=False,
+        )
+        logger.warning(
+            "Startup check: PROMPT_SUGGESTIONS_USE_SNS=true but PROMPT_SUGGESTIONS_SNS_TOPIC_ARN is not configured.",
+            extra={"sentry_skip_event": True},
+        )
+        return False
+
+    if feedback_use_sns and not use_sns:
+        report_runtime_exception(
+            RuntimeError("Prompt suggestion SNS is disabled at startup while feedback SNS is enabled"),
+            component="notification_delivery",
+            operation="suggestion_sns_misconfigured_at_startup",
+            level="warning",
+            context={
+                "feedback_use_sns": True,
+                "prompt_suggestions_use_sns": False,
+                "topic_configured": topic_configured,
+            },
+            include_request=False,
+        )
+        logger.warning(
+            "Startup check: FEEDBACK_USE_SNS=true but PROMPT_SUGGESTIONS_USE_SNS is not enabled; "
+            "Agent Studio prompt suggestions will only be logged locally.",
+            extra={"sentry_skip_event": True},
+        )
+        return False
+
+    return True
+
+
 async def submit_suggestion_sns(
     suggestion: PromptSuggestion,
     submitted_by: str,
@@ -181,10 +238,23 @@ async def submit_suggestion_sns(
     }
 
     # Check if SNS is configured (uses separate topic from user feedback)
-    sns_topic_arn = os.getenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN")
-    use_sns = os.getenv("PROMPT_SUGGESTIONS_USE_SNS", "false").lower() == "true"
+    sns_topic_arn = (os.getenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN") or "").strip()
+    use_sns = _env_flag_enabled("PROMPT_SUGGESTIONS_USE_SNS")
 
     if not use_sns:
+        if _env_flag_enabled("FEEDBACK_USE_SNS"):
+            report_runtime_exception(
+                RuntimeError("Prompt suggestion SNS is disabled while feedback SNS is enabled"),
+                component="notification_delivery",
+                operation="suggestion_sns_disabled_while_feedback_sns_enabled",
+                level="warning",
+                context={
+                    "feedback_use_sns": True,
+                    "prompt_suggestions_use_sns": False,
+                    "topic_configured": bool(sns_topic_arn),
+                },
+                include_request=False,
+            )
         _log_suggestion_locally(message, "sns_disabled")
         return {
             "status": "success",

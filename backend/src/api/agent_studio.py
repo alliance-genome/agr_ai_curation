@@ -4535,8 +4535,8 @@ def _send_error_notification_sns(user_email: str, error_message: str, context: O
     """
     try:
         # Use same topic and guard as suggestion service
-        sns_topic_arn = os.getenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN")
-        use_sns = os.getenv("PROMPT_SUGGESTIONS_USE_SNS", "false").lower() == "true"
+        sns_topic_arn = (os.getenv("PROMPT_SUGGESTIONS_SNS_TOPIC_ARN") or "").strip()
+        use_sns = os.getenv("PROMPT_SUGGESTIONS_USE_SNS", "false").strip().lower() == "true"
 
         if not use_sns or not sns_topic_arn:
             logger.info("SNS notifications disabled or not configured, skipping error notification")

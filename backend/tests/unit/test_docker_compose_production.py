@@ -1154,6 +1154,24 @@ def test_workspace_typeahead_kill_switch_reaches_backend(monkeypatch):
     assert get_workspace_typeahead_signing_secret() == "shared-key"
 
 
+def test_prompt_suggestions_sns_env_reaches_backend():
+    expected = {
+        "FEEDBACK_USE_SNS": ("${FEEDBACK_USE_SNS:-false}", "false"),
+        "SNS_TOPIC_ARN": ("${SNS_TOPIC_ARN:-}", ""),
+        "SNS_REGION": ("${SNS_REGION:-us-east-1}", "us-east-1"),
+        "PROMPT_SUGGESTIONS_USE_SNS": ("${PROMPT_SUGGESTIONS_USE_SNS:-false}", "false"),
+        "PROMPT_SUGGESTIONS_SNS_TOPIC_ARN": ("${PROMPT_SUGGESTIONS_SNS_TOPIC_ARN:-}", ""),
+    }
+    env_example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    for key, (compose_val, example_val) in expected.items():
+        for compose in (_load_dev_compose(), _load_compose()):
+            environment = compose["services"]["backend"]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == compose_val
+        assert env_example[key] == example_val
+
+
 def test_document_intake_vite_limits_reach_standard_frontend_builds():
     frontend_build_args = _load_dev_compose()["services"]["frontend"]["build"]["args"]
     expected = {
