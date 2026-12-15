@@ -40,7 +40,8 @@ answer need not trigger another validation, but judge its record on the evidence
 any other. When scope or use is unclear and follow-up is available,
 defer and investigate with targeted follow-up before accepting: defer those records in
 the same save, then send one request_targeted_extraction covering all of them, with
-their target_id values and what to check for each. A record needing closer attention
+their R or D handles from the packet (or target_id values), parent_decision_id null,
+and what to check for each. A record needing closer attention
 does not hold up the rest. Once follow-up finishes or cannot run, read a fresh packet
 and decide what remains; do not leave a record deferred over remaining uncertainty:
 accept with it recorded, retire it, or decide any retirement recommendation. If a save

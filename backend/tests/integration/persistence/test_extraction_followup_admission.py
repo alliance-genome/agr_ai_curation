@@ -512,3 +512,263 @@ async def test_malformed_followup_transport_reports_once_without_sensitive_value
             ValidationFact.kind == "extraction_contribution")) is None
     assert (await extraction_execution.execute(item.scope, wid,
         resolve_agent=lambda _: pytest.fail("Must not replay malformed output")))["state"] == "not_claimed"
+
+
+def test_targeted_extraction_accepts_packet_handles_and_auto_parent_decision(planned):
+    from src.lib.validation_review import reads
+
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    args = request_args(item)
+    explicit_parent = args["parent_decision_id"]
+    canonical_entry = args["entry_ids"][0]
+
+    packet = reads.review_packet(item.scope, item.ep, check_followup=lambda: True)
+    record_handle = next(
+        rec["record"] for rec in packet["records"]
+        if rec.get("target_id") == canonical_entry
+    )
+    pinned = store.read_fact(item.scope, item.aid, packet["packet_id"])["content"]
+    decision_handles = [
+        handle for handle, info in pinned["handles"].items()
+        if info.get("record") == record_handle
+    ]
+    handle_inputs = [record_handle, *decision_handles]
+
+    # Passing packet handle(s) + parent_decision_id=None resolves to the canonical
+    # entry UUID and binds to the latest covering decision in this episode.
+    wid = extraction_scheduling.request(
+        context,
+        operation_id=args["operation_id"],
+        entry_ids=handle_inputs,
+        instructions=args["instructions"],
+        receipt=args["receipt"],
+        current_entries=args["current_entries"],
+        parent_decision_id=None,
+    )
+    with store.SessionLocal() as db:
+        row = db.get(ValidationReviewWork, wid)
+        assert row is not None
+        assert row.payload["entry_ids"] == [canonical_entry]
+        assert row.payload["identity"]["entry_ids"] == [canonical_entry]
+        assert row.payload["identity"]["parent_decision_id"] == explicit_parent
+
+    # Idempotent retry works with parent_decision_id=None OR explicit parent_decision_id.
+    assert extraction_scheduling.request(
+        context,
+        operation_id=args["operation_id"],
+        entry_ids=[record_handle],
+        instructions=args["instructions"],
+        receipt=args["receipt"],
+        current_entries=args["current_entries"],
+        parent_decision_id=None,
+    ) == wid
+    assert extraction_scheduling.request(context, **args) == wid
+
+    # Conflicting instructions on the same operation_id still raises HistoryConflict.
+    with pytest.raises(store.HistoryConflict, match="identity conflict"):
+        extraction_scheduling.request(
+            context,
+            operation_id=args["operation_id"],
+            entry_ids=[record_handle],
+            instructions="Different instructions on retry",
+            receipt=args["receipt"],
+            current_entries=args["current_entries"],
+            parent_decision_id=None,
+        )
+
+
+def test_resolve_entry_handles_maps_d_handles_and_rejects_recordless_handle(planned):
+    from src.lib.validation_review.reads import PACKET_KIND
+
+    item = planned
+    canonical_entry = item.plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+    with store.SessionLocal.begin() as db:
+        store._append(
+            db,
+            item.aid,
+            operation_id="review-decision-packet:" + item.ep + ":synthetic-handles",
+            kind=PACKET_KIND,
+            parent_id=item.ep,
+            body={
+                "records": [{"record": "R1", "target_id": canonical_entry}],
+                "handles": {
+                    "D1": {"record": "R1", "target_id": "binding-target"},
+                    "D2": {"record": None, "target_id": "envelope-target"},
+                },
+            },
+        )
+        assert extraction_scheduling.resolve_entry_handles(
+            db, item.aid, item.ep, ["D1", "R1"]
+        ) == [canonical_entry]
+        with pytest.raises(ValueError, match="belongs to no record"):
+            extraction_scheduling.resolve_entry_handles(db, item.aid, item.ep, ["D2"])
+
+
+def test_targeted_extraction_auto_parent_requires_covering_decision_in_episode(planned):
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    entry = item.plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+    # No decision has been recorded in this episode yet.
+    with pytest.raises(store.HistoryConflict, match="Parent decision must concern every requested entry"):
+        extraction_scheduling.request(
+            context,
+            operation_id=uuid4().hex,
+            entry_ids=[entry],
+            instructions="Check Methods for the organism.",
+            receipt={"agent_key": "saved", "execution_receipt": None,
+                     "contract": {"instructions": "Keep reagents used in this study."}},
+            current_entries={entry: item.plan.envelope.extracted_objects[0].model_dump(mode="json")},
+            parent_decision_id=None,
+        )
+
+
+def test_targeted_extraction_auto_parent_picks_newest_covering_and_isolates_episodes(planned):
+    from src.models.sql.validation_review import ValidationReviewEpisode
+
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    args = request_args(item)
+    first_parent = args["parent_decision_id"]
+    canonical_entry = args["entry_ids"][0]
+    binding = runtime.binding_target(item.plan.history_binding, item.plan.matches[0])
+
+    # Record a newer covering decision, then an even newer non-covering decision.
+    with store.SessionLocal.begin() as db:
+        op_newer_covering = uuid4().hex
+        newer_covering = store._append(
+            db, item.aid, operation_id="decision:" + op_newer_covering,
+            kind="decision", body={"actor": {"type": "agent", "id": "supervisor"},
+                "entries": [{"target_id": binding, "action": "defer", "reason": "Second defer"}]},
+        )
+        store._append(
+            db, item.aid, operation_id="episode-disposition:" + op_newer_covering,
+            kind="episode_disposition", parent_id=item.ep, body={"selection_ids": []},
+        )
+        newer_covering_id = newer_covering.id
+
+        op_non_covering = uuid4().hex
+        store._append(
+            db, item.aid, operation_id="decision:" + op_non_covering,
+            kind="decision", body={"actor": {"type": "agent", "id": "supervisor"},
+                "entries": [{"target_id": "unrelated-target-id", "action": "defer", "reason": "Other"}]},
+        )
+        store._append(
+            db, item.aid, operation_id="episode-disposition:" + op_non_covering,
+            kind="episode_disposition", parent_id=item.ep, body={"selection_ids": []},
+        )
+
+    assert newer_covering_id != first_parent
+    wid = extraction_scheduling.request(
+        context,
+        operation_id=args["operation_id"],
+        entry_ids=[canonical_entry],
+        instructions=args["instructions"],
+        receipt=args["receipt"],
+        current_entries=args["current_entries"],
+        parent_decision_id=None,
+    )
+    with store.SessionLocal() as db:
+        row = db.get(ValidationReviewWork, wid)
+        assert row.payload["identity"]["parent_decision_id"] == newer_covering_id
+
+    # Admit a renewed episode on the same scope/artifact: it must neither select ep1's
+    # covering decision nor borrow ep1's prior_parent when reusing the same operation_id.
+    from src.lib.validation_history import selections
+
+    with store.SessionLocal.begin() as db:
+        obligations = selections.effective_episode(
+            db, store._fact(db, item.aid, item.ep)
+        )["obligations"]
+        db.get(ValidationReviewEpisode, item.ep).state = "complete"
+    ep2_id = selections.start_episode(
+        item.scope, item.aid,
+        episode={"episode_id": str(uuid4()), "reason": "Another review round", "obligations": obligations},
+    )
+    admission.attach_episode(
+        item.scope, artifact_id=item.aid, episode_id=ep2_id,
+        scope_id=item.scope_id, predecessor_id=item.ep,
+        renewal_actor_id=item.scope.owner_id, renewal_reason="Explicit renewal",
+        curator_round=False,
+    )
+    ctx2 = ReviewContext(item.scope, ep2_id, "supervisor")
+    with pytest.raises(store.HistoryConflict, match="identity conflict"):
+        extraction_scheduling.request(
+            ctx2,
+            operation_id=args["operation_id"],
+            entry_ids=[canonical_entry],
+            instructions=args["instructions"],
+            receipt=args["receipt"],
+            current_entries=args["current_entries"],
+            parent_decision_id=None,
+        )
+    with pytest.raises(store.HistoryConflict, match="Parent decision must concern every requested entry"):
+        extraction_scheduling.request(
+            ctx2,
+            operation_id=uuid4().hex,
+            entry_ids=[canonical_entry],
+            instructions=args["instructions"],
+            receipt=args["receipt"],
+            current_entries=args["current_entries"],
+            parent_decision_id=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_extractor_adapter_request_resolves_packet_handles_and_auto_parent(planned, monkeypatch):
+    from types import SimpleNamespace
+    from agents import Agent
+    from src.lib.validation_review import (
+        extraction_execution,
+        extractor_adapter,
+        extractor_phase,
+        reads,
+    )
+
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    args = request_args(item)
+    canonical_entry = args["entry_ids"][0]
+    explicit_parent = args["parent_decision_id"]
+
+    packet = reads.review_packet(item.scope, item.ep, check_followup=lambda: True)
+    record_handle = next(
+        rec["record"] for rec in packet["records"]
+        if rec.get("target_id") == canonical_entry
+    )
+
+    agent = Agent(name="Saved extractor", model="test", instructions="Saved policy")
+    receipt = {"agent_key": "saved", "execution_receipt": None, "contract": extractor_phase.contract(agent, max_turns=8)}
+    checkpoint = SimpleNamespace(envelope=item.plan.envelope)
+    adapter = extractor_adapter.ExtractorAdapter(
+        context,
+        item.aid,
+        authenticated_groups=(),
+        checkpoint_provider=lambda: checkpoint,
+        source_agent=agent,
+    )
+    adapter.receipt = receipt
+
+    captured_work_ids = []
+
+    async def fake_execute(scope_, work_id_, *, resolve_agent):
+        captured_work_ids.append(work_id_)
+        return {"state": "completed", "work_id": work_id_, "contributions": []}
+
+    monkeypatch.setattr(extraction_execution, "execute", fake_execute)
+
+    result = await adapter.request(
+        operation_id=args["operation_id"],
+        entry_ids=[record_handle],
+        instructions=args["instructions"],
+        parent_decision_id=None,
+    )
+    assert result["state"] == "completed"
+    assert len(captured_work_ids) == 1
+    with store.SessionLocal() as db:
+        row = db.get(ValidationReviewWork, captured_work_ids[0])
+        assert row.payload["entry_ids"] == [canonical_entry]
+        assert row.payload["identity"]["parent_decision_id"] == explicit_parent
+        specialist_ctx = row.payload["specialist_input"]["context"]
+        assert specialist_ctx["original_entries"][0]["entry_id"] == canonical_entry
+        assert set(specialist_ctx["current_selected_entries"]) == {canonical_entry}

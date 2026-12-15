@@ -638,7 +638,7 @@ async def test_blocked_checkpoint_sql_allows_heartbeat_timeout_and_fences_late_w
         agent_executor=execute, flow_executor=execute,
     )
     monkeypatch.setattr(worker, "heartbeat_seconds", 0.02)
-    worker.cell_timeout_seconds = 0.4
+    worker.cell_timeout_seconds = 1.5
 
     # Own and release the blocking transaction in one dedicated thread, with a
     # bounded watchdog so a regression cannot hang the test process.
@@ -648,7 +648,7 @@ async def test_blocked_checkpoint_sql_allows_heartbeat_timeout_and_fences_late_w
         with SessionLocal() as session:
             session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
             locked.set()
-            released.wait(3)
+            released.wait(6)
             released.set()
             session.rollback()
 

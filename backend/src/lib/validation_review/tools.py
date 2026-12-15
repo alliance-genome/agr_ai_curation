@@ -414,11 +414,19 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
 
     @function_tool(failure_error_function=None)
     @recoverable
-    async def request_targeted_extraction(operation_id: str, parent_decision_id: str,
-                                           entry_ids: list[str], instructions: str) -> dict:
+    async def request_targeted_extraction(
+        operation_id: str,
+        entry_ids: list[str],
+        instructions: str,
+        parent_decision_id: str | None = None,
+    ) -> dict:
         """Ask the saved extractor to investigate named existing entries in this paper.
 
-        First record the review decision motivating the investigation. Explain
+        First record the review decision motivating the investigation. Prefer
+        short R or D handles from the latest read_review_packet for entry_ids
+        (exact entry target IDs also work) and pass parent_decision_id null so
+        the runtime binds automatically to your latest covering decision in
+        this round (an exact decision_id from this round also works). Explain
         what is missing or ambiguous and useful search guidance. Runtime supplies
         originals, exact prior validator inputs/answers/caveats, your decision and
         current attempt state automatically. The extractor can use only its saved
