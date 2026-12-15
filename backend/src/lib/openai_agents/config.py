@@ -5233,6 +5233,16 @@ def get_workspace_typeahead_read_timeout_ms() -> int:
     return max(100, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_READ_TIMEOUT_MS", 1500))
 
 
+def get_workspace_typeahead_token_timeout_ms() -> int:
+    """HTTP read timeout for typeahead Cognito M2M token requests (milliseconds)."""
+    return max(100, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_TOKEN_TIMEOUT_MS", 3000))
+
+
+def get_workspace_typeahead_token_refresh_skew_seconds() -> int:
+    """Seconds before expiry to proactively refresh cached typeahead Cognito M2M tokens."""
+    return max(0, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_TOKEN_REFRESH_SKEW_SECONDS", 60))
+
+
 def get_workspace_typeahead_db_pool_size() -> int:
     """Isolated read-only SQL pool size for save-time exact-ID verification."""
     return max(1, _get_env_int_with_fallback("WORKSPACE_TYPEAHEAD_DB_POOL_SIZE", 4))
