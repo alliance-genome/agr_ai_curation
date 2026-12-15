@@ -73,8 +73,68 @@ def followup_available(db, episode, entry_ids, check_followup):
     return dict.fromkeys(entry_ids, False)
 
 
-def request(context, *, operation_id, parent_decision_id, entry_ids, instructions,
-            receipt, current_entries, contributions=(), expected_source_sha=None):
+def _latest_episode_packet(db, artifact_id, episode_id):
+    from .reads import PACKET_KIND
+
+    fact = db.scalar(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == PACKET_KIND,
+        ValidationFact.parent_id == episode_id,
+    ).order_by(ValidationFact.sequence.desc()).limit(1))
+    return store._content(db, fact) if fact is not None else None
+
+
+def resolve_entry_handles(db, artifact_id, episode_id, entry_ids):
+    """Map packet R/D handles from this episode's latest review packet to canonical entry IDs.
+
+    Raw entry target UUIDs pass through unchanged. Duplicate handles pointing at
+    the same record collapse to one entry ID in first-seen order.
+    """
+    if not entry_ids:
+        return list(entry_ids)
+    packet = _latest_episode_packet(db, artifact_id, episode_id)
+    if packet is None:
+        return list(dict.fromkeys(entry_ids))
+    roots = {item["record"]: item["target_id"] for item in packet["records"] if item["record"] is not None}
+    handles = packet["handles"]
+    resolved = []
+    for raw in entry_ids:
+        if raw in roots:
+            resolved.append(roots[raw])
+        elif raw in handles:
+            root = roots.get(handles[raw]["record"])
+            if root is None:
+                raise ValueError(f"{raw}: this item belongs to no record, so targeted extraction cannot run")
+            resolved.append(root)
+        else:
+            resolved.append(raw)
+    return list(dict.fromkeys(resolved))
+
+
+def _latest_covering_decision(db, ep, coverage):
+    """Find the most recent decision in ``ep`` whose entries cover every requested entry."""
+    dispositions = db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == ep.artifact_id,
+        ValidationFact.kind == "episode_disposition",
+        ValidationFact.parent_id == ep.id,
+    ).order_by(ValidationFact.sequence.desc()))
+    for disp in dispositions:
+        decision_op = "decision:" + disp.operation_id.removeprefix("episode-disposition:")
+        candidate = db.scalar(select(ValidationFact).where(
+            ValidationFact.artifact_id == ep.artifact_id,
+            ValidationFact.kind == "decision",
+            ValidationFact.operation_id == decision_op,
+        ))
+        if candidate is None:
+            continue
+        named = {item["target_id"] for item in store._content(db, candidate)["entries"]}
+        if all(named.intersection(descendants) for descendants in coverage.values()):
+            return candidate
+    raise store.HistoryConflict("Parent decision must concern every requested entry")
+
+
+def request(context, *, operation_id, entry_ids, instructions,
+            receipt, current_entries, parent_decision_id=None, contributions=(), expected_source_sha=None):
     """Atomically freeze context, consume entitlement and enqueue one invocation.
 
     receipt/current_entries/contributions are runtime-owned, not tool arguments.
@@ -87,17 +147,32 @@ def request(context, *, operation_id, parent_decision_id, entry_ids, instruction
         )
         bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
         bounded_text(instructions, ep.policy["instruction_chars"], "Follow-up instructions")
-        identity = store.canonical({
-            "entry_ids": entry_ids, "parent_decision_id": parent_decision_id,
-            "instructions": instructions, "receipt": receipt,
-            "actor": {"type": context.actor_type, "id": context.actor_id},
-        })[1]
+        entry_ids = resolve_entry_handles(db, ep.artifact_id, ep.id, entry_ids)
+        if parent_decision_id is not None and not isinstance(parent_decision_id, str):
+            raise ValueError("parent_decision_id must be a string or null")
+        normalized_parent = parent_decision_id.strip() if isinstance(parent_decision_id, str) else None
+        if not normalized_parent:
+            normalized_parent = None
+
         prior = db.scalar(select(Work).join(Episode, Episode.id == Work.episode_id).where(
             Episode.scope_id == ep.scope_id, Episode.artifact_id == ep.artifact_id,
             Work.operation_id == operation_id,
         ))
         if prior is not None:
-            if prior.kind != "extraction_followup" or prior.payload["identity"] != identity:
+            if prior.kind != "extraction_followup":
+                raise store.HistoryConflict("Follow-up operation identity conflict")
+            prior_parent = (prior.payload.get("identity") or {}).get("parent_decision_id")
+            effective_parent = (
+                normalized_parent
+                if normalized_parent is not None
+                else (prior_parent if prior.episode_id == ep.id else None)
+            )
+            identity = store.canonical({
+                "entry_ids": entry_ids, "parent_decision_id": effective_parent,
+                "instructions": instructions, "receipt": receipt,
+                "actor": {"type": context.actor_type, "id": context.actor_id},
+            })[1]
+            if prior.payload["identity"] != identity:
                 raise store.HistoryConflict("Follow-up operation identity conflict")
             return prior.id
         admission.lock_episode(db, context.history_scope, ep.id)
@@ -106,21 +181,31 @@ def request(context, *, operation_id, parent_decision_id, entry_ids, instruction
             if source_state_digest(db, ep.artifact_id) != expected_source_sha:
                 raise store.HistoryConflict("Source changed before targeted extraction admission")
         specialist_context.entry_coverage(db, ep.artifact_id, entry_ids)
-        parent = store._fact(db, ep.artifact_id, parent_decision_id, kind="decision")
-        disposition = db.scalar(select(ValidationFact).where(
-            ValidationFact.artifact_id == ep.artifact_id,
-            ValidationFact.operation_id == "episode-disposition:" + parent.operation_id.removeprefix("decision:"),
-        ))
-        if disposition is None or disposition.parent_id != ep.id:
-            raise store.HistoryConflict("Parent decision is outside this review episode")
-        named = {item["target_id"] for item in store._content(db, parent)["entries"]}
         # Every entry must have a reviewed descendant, not merely one entry in a
         # multi-entry request. No scientific inference about the decision reason.
         coverage = {entry_id: specialist_context.entry_coverage(db, ep.artifact_id, [entry_id])[1]
                     for entry_id in entry_ids}
-        for descendants in coverage.values():
-            if not named.intersection(descendants):
-                raise store.HistoryConflict("Parent decision must concern every requested entry")
+        if normalized_parent is None:
+            parent = _latest_covering_decision(db, ep, coverage)
+            parent_decision_id = parent.id
+        else:
+            parent = store._fact(db, ep.artifact_id, normalized_parent, kind="decision")
+            disposition = db.scalar(select(ValidationFact).where(
+                ValidationFact.artifact_id == ep.artifact_id,
+                ValidationFact.operation_id == "episode-disposition:" + parent.operation_id.removeprefix("decision:"),
+            ))
+            if disposition is None or disposition.parent_id != ep.id:
+                raise store.HistoryConflict("Parent decision is outside this review episode")
+            named = {item["target_id"] for item in store._content(db, parent)["entries"]}
+            for descendants in coverage.values():
+                if not named.intersection(descendants):
+                    raise store.HistoryConflict("Parent decision must concern every requested entry")
+            parent_decision_id = parent.id
+        identity = store.canonical({
+            "entry_ids": entry_ids, "parent_decision_id": parent_decision_id,
+            "instructions": instructions, "receipt": receipt,
+            "actor": {"type": context.actor_type, "id": context.actor_id},
+        })[1]
         from src.lib.validation_history.selections import effective_episode
         from .record_scope import allowed_units
         episode_body = effective_episode(db, store._fact(db, ep.artifact_id, ep.id))

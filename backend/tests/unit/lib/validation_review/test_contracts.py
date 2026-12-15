@@ -579,6 +579,14 @@ def test_review_and_followup_text_state_reject_retire_and_follow_up_rules():
     followup_tool = " ".join(tools["request_targeted_extraction"]["description"].split())
     assert "Each record gets one follow-up per review round; a curator-requested round grants a fresh one" in followup_tool
     assert "exhausted" in followup_tool
+    assert "R or D handles" in followup_tool
+    assert "parent_decision_id null" in followup_tool
+    parent_schema = tools["request_targeted_extraction"]["parameters"]["properties"]["parent_decision_id"]
+    assert any(opt.get("type") == "null" for opt in parent_schema.get("anyOf", []))
+    assert set(tools["request_targeted_extraction"]["parameters"]["required"]) == {
+        "operation_id", "entry_ids", "instructions", "parent_decision_id",
+    }
+    assert tools["request_targeted_extraction"]["parameters"]["additionalProperties"] is False
 
 
 @pytest.mark.asyncio

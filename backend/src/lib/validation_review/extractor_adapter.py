@@ -74,7 +74,7 @@ class ExtractorAdapter:
         self._checked_blocker = blocker
         return blocker is None
 
-    async def request(self, *, operation_id, parent_decision_id, entry_ids, instructions):
+    async def request(self, *, operation_id, entry_ids, instructions, parent_decision_id=None):
         def prepare():
             # A reviewer can request directly without first reading a packet.
             # After an offer, execution reauthorizes and checks the contract again.
@@ -84,14 +84,17 @@ class ExtractorAdapter:
                 raise admission.ReviewStopped(self._checked_blocker)
             checkpoint = self.checkpoint_provider()
             with store.SessionLocal.begin() as db:
+                resolved_entry_ids = extraction_scheduling.resolve_entry_handles(
+                    db, self.artifact_id, self.context.episode_id, entry_ids
+                )
                 source = projection.source_envelope_in_transaction(
                     db, self.context.history_scope, self.artifact_id, checkpoint.envelope)
                 source_sha = selections.source_state_digest(db, self.artifact_id)
             entries = {obj.metadata["validation_history"]["target_id"]: obj.model_dump(mode="json")
                        for obj in source.extracted_objects
-                       if obj.metadata["validation_history"]["target_id"] in entry_ids}
+                       if obj.metadata["validation_history"]["target_id"] in resolved_entry_ids}
             work_id = extraction_scheduling.request(self.context, operation_id=operation_id,
-                parent_decision_id=parent_decision_id, entry_ids=entry_ids, instructions=instructions,
+                parent_decision_id=parent_decision_id, entry_ids=resolved_entry_ids, instructions=instructions,
                 receipt=self.receipt, current_entries=entries, expected_source_sha=source_sha)
             return work_id, extraction_scheduling.exhausted_entries(self.context.history_scope, work_id)
 
