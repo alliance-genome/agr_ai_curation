@@ -3228,6 +3228,167 @@ describe('Chat local container auto-scroll', () => {
     expect(screen.getAllByText('reagents.tsv')).toHaveLength(1)
   })
 
+  it('attaches review-and-curate target when restoredTranscript arrives after activeDocument is loaded', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/api/chat/document')) {
+        return new Response(
+          JSON.stringify({
+            active: true,
+            document: {
+              id: 'doc-restore-1',
+              filename: 'paper.pdf',
+              chunk_count: 10,
+              vector_count: 10,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/chat/conversation')) {
+        return new Response(
+          JSON.stringify({ message_count: 0, max_messages: 50 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+
+    try {
+      const baseProps = {
+        sessionId: 'session-restore-ev',
+        restoredTranscript: null as ComponentProps<typeof Chat>['restoredTranscript'],
+        events: [] as ComponentProps<typeof Chat>['events'],
+        eventStreamVersion: 0,
+        processedEventCount: 0,
+        isLoading: false,
+        sendMessage: vi.fn().mockResolvedValue(undefined),
+        markEventsProcessed: vi.fn(),
+        onSessionChange: vi.fn(),
+      }
+      const { rerender } = renderChat(baseProps)
+
+      // Wait for activeDocument to hydrate first (mirroring Home -> Review & Curate -> Home).
+      expect(await screen.findByRole('button', { name: /Unload paper/i })).toBeInTheDocument()
+
+      const restoredMessages = buildRestorableChatMessages([
+        {
+          message_id: 'assistant-ev-1',
+          session_id: 'session-restore-ev',
+          chat_kind: 'assistant_chat',
+          role: 'assistant',
+          message_type: 'text',
+          turn_id: 'turn-ev-1',
+          created_at: '2026-12-16T14:00:00Z',
+          content: 'Extracted three crb alleles.',
+          payload_json: {
+            evidence_records: [
+              {
+                entity: 'crb 11A22',
+                verified_quote: 'crb 11A22 caused rhabdomere defects.',
+                page: 6,
+                section: 'Results',
+                chunk_id: 'chunk-crb-1',
+                evidence_record_id: 'evidence-crb-1',
+              },
+            ],
+            curation_supported: true,
+            curation_agent_key: 'allele_extractor',
+            curation_adapter_key: 'allele',
+          },
+        },
+      ])
+
+      rerender(
+        <MemoryRouter>
+          <Chat
+            {...baseProps}
+            restoredTranscript={{
+              sessionId: 'session-restore-ev',
+              messages: restoredMessages,
+            }}
+          />
+        </MemoryRouter>,
+      )
+
+      const entityChip = await screen.findByText('crb 11A22')
+      expect(entityChip).toBeInTheDocument()
+      fireEvent.click(entityChip)
+      expect(await screen.findByText(/crb 11A22 caused rhabdomere defects\./)).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: /Review & Curate/i })).toBeInTheDocument()
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  it('clears stale evidence chips when replayed evidence_summary emits an explicit empty array with curation_supported false', async () => {
+    const restoredMessages = buildRestorableChatMessages([
+      {
+        message_id: 'assistant-stale-ev',
+        session_id: 'session-clear-ev',
+        chat_kind: 'assistant_chat',
+        role: 'assistant',
+        message_type: 'text',
+        turn_id: 'turn-clear-ev',
+        created_at: '2026-12-16T14:00:00Z',
+        content: 'Stale response before all records were retired.',
+        payload_json: {
+          evidence_records: [
+            {
+              entity: 'w*',
+              verified_quote: 'w* served as the genetic control.',
+              page: 7,
+              section: 'Methods',
+              chunk_id: 'chunk-w-star',
+              evidence_record_id: 'evidence-w-star',
+            },
+          ],
+          curation_supported: false,
+        },
+      },
+    ])
+
+    const baseProps = {
+      sessionId: 'session-clear-ev',
+      restoredTranscript: {
+        sessionId: 'session-clear-ev',
+        messages: restoredMessages,
+      },
+      events: [] as ComponentProps<typeof Chat>['events'],
+      eventStreamVersion: 0,
+      processedEventCount: 0,
+      isLoading: false,
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      markEventsProcessed: vi.fn(),
+      onSessionChange: vi.fn(),
+    }
+    const { rerender } = renderChat(baseProps)
+    expect(await screen.findByText('w*')).toBeInTheDocument()
+
+    rerender(
+      <MemoryRouter>
+        <Chat
+          {...baseProps}
+          eventStreamVersion={1}
+          events={[
+            {
+              type: 'evidence_summary',
+              session_id: 'session-clear-ev',
+              turn_id: 'turn-clear-ev',
+              timestamp: '2026-12-16T14:01:00Z',
+              evidence_records: [],
+              curation_supported: false,
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByText('w*')).not.toBeInTheDocument()
+    })
+  })
+
   it('deduplicates replayed FILE_READY and reconciled text against a turn restored from durable history', async () => {
     const answerText = 'No re-embedding is needed; the TSV is ready above.'
     const restoredTranscript = {

@@ -306,6 +306,10 @@ async def chat_endpoint(
         persisted_extraction_refs: List[PersistedExtractionResultRef] = []
         validation_review = None
         flow_outcome = FlowRunOutcome()
+        evidence_records: List[Dict[str, Any]] = []
+        evidence_curation_metadata: Dict[str, Any] = {}
+        evidence_summary_event_received = False
+        reviewable_extractions: List[Dict[str, Any]] = []
 
         from contextlib import nullcontext
         from src.lib.document_files.readable import pending_supplements_snapshot_scope
@@ -370,6 +374,28 @@ async def chat_endpoint(
                                 },
                             )
 
+                        if event_type == "evidence_summary":
+                            raw_evidence_records = event.get("evidence_records")
+                            if raw_evidence_records is None and isinstance(event.get("details"), dict):
+                                raw_evidence_records = event["details"].get("evidence_records")
+                            event_evidence_records = _extract_evidence_records(raw_evidence_records)
+                            event_curation_metadata = _build_evidence_curation_metadata(
+                                event=event,
+                                tool_agent_map=tool_agent_map,
+                            ) or _resolve_fallback_evidence_curation_metadata(
+                                extraction_candidates,
+                                reviewable_extractions,
+                            )
+                            if isinstance(raw_evidence_records, list):
+                                evidence_records = event_evidence_records
+                                evidence_curation_metadata = event_curation_metadata
+                                evidence_summary_event_received = True
+                            continue
+
+                        reviewable_extraction = _reviewable_extraction_curation_metadata(event)
+                        if reviewable_extraction is not None:
+                            reviewable_extractions.append(reviewable_extraction)
+
                         persisted_ref = _build_persisted_extraction_result_ref_from_tool_event(
                             event,
                             tool_agent_map=tool_agent_map,
@@ -395,6 +421,11 @@ async def chat_endpoint(
                         )
                         if candidate:
                             extraction_candidates.append(candidate)
+
+                        if not evidence_summary_event_received:
+                            evidence_record = _build_evidence_record_from_tool_event(event)
+                            if evidence_record:
+                                evidence_records.append(evidence_record)
 
                         if event_type == "TEXT_MESSAGE_CONTENT" and not run_finished:
                             # Match the visible turn buffer. On failure no RUN_FINISHED
@@ -477,6 +508,13 @@ async def chat_endpoint(
                         trace_id=trace_id,
                         flow_terminal_events=flow_terminal_events,
                     )
+                    persisted_evidence_records, persisted_curation_metadata, _ = _resolve_post_run_evidence_summary(
+                        evidence_records=evidence_records,
+                        evidence_curation_metadata=evidence_curation_metadata,
+                        evidence_summary_event_received=evidence_summary_event_received,
+                        extraction_candidates=extraction_candidates,
+                        reviewable_extractions=reviewable_extractions,
+                    )
                     assistant_turn = repository.append_message(
                         session_id=session_id,
                         user_auth_sub=user_id,
@@ -485,10 +523,11 @@ async def chat_endpoint(
                         content=full_response,
                         turn_id=turn_id,
                         trace_id=trace_id,
-                        payload_json=(
-                            {**(_flow_transcript_payload(flow_terminal_events) if flow_terminal_events else {}),
-                             **({"validation_review": validation_review} if validation_review else {})}
-                            if flow_terminal_events or validation_review else None
+                        payload_json=_build_assistant_turn_payload(
+                            flow_terminal_events=flow_terminal_events,
+                            validation_review=validation_review,
+                            evidence_records=persisted_evidence_records,
+                            evidence_curation_metadata=persisted_curation_metadata,
                         ),
                     )
                     if requested_turn_id and not assistant_turn.created:
@@ -759,6 +798,7 @@ async def chat_stream_endpoint(
         async def replay_stream():
             review_status = _refresh_turn_review(prepared_turn.replay_assistant_turn, user_id, session_id)
             review_response = _refresh_turn_response(prepared_turn.replay_assistant_turn, user_id, session_id, review_status)
+            refreshed_evidence = _refresh_turn_evidence(user_id, session_id, review_status)
             replay_events = _preferred_flow_replay_events(
                 prepared_turn.replay_assistant_turn
             )
@@ -790,6 +830,49 @@ async def chat_stream_endpoint(
                     "VALIDATION_REVIEW_STATUS", session_id=session_id, turn_id=prepared_turn.turn_id,
                     validation_review=review_status))
             saved_payload = prepared_turn.replay_assistant_turn.payload_json
+            saved_curation_metadata = (
+                _build_evidence_curation_metadata(event=saved_payload, tool_agent_map={})
+                if isinstance(saved_payload, dict)
+                else {}
+            )
+            if refreshed_evidence is not None:
+                replay_evidence_records = _extract_evidence_records(
+                    refreshed_evidence.get("evidence_records")
+                )
+                replay_curation_metadata = (
+                    saved_curation_metadata
+                    or dict(refreshed_evidence.get("curation_metadata") or {})
+                )
+                yield _stream_event_sse(
+                    _stream_event_payload(
+                        "evidence_summary",
+                        session_id=session_id,
+                        turn_id=prepared_turn.turn_id,
+                        trace_id=prepared_turn.replay_assistant_turn.trace_id,
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        evidence_records=replay_evidence_records,
+                        **replay_curation_metadata,
+                    )
+                )
+            elif isinstance(saved_payload, dict):
+                has_saved_evidence_list = isinstance(
+                    saved_payload.get("evidence_records"), list
+                )
+                saved_evidence_records = _extract_evidence_records(
+                    saved_payload.get("evidence_records")
+                )
+                if has_saved_evidence_list or saved_curation_metadata.get("curation_supported") is True:
+                    yield _stream_event_sse(
+                        _stream_event_payload(
+                            "evidence_summary",
+                            session_id=session_id,
+                            turn_id=prepared_turn.turn_id,
+                            trace_id=prepared_turn.replay_assistant_turn.trace_id,
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            evidence_records=saved_evidence_records,
+                            **saved_curation_metadata,
+                        )
+                    )
             saved_terminal = saved_payload.get("terminal_state") if isinstance(saved_payload, dict) else None
             failed_summary = saved_terminal in {"turn_failed", "turn_interrupted"}
             yield _stream_event_sse(
@@ -869,6 +952,7 @@ async def chat_stream_endpoint(
         validation_review = None
         flow_outcome = FlowRunOutcome()
         evidence_records: List[Dict[str, Any]] = []
+        evidence_curation_metadata: Dict[str, Any] = {}
         evidence_summary_event_received = False
         reviewable_extractions: List[Dict[str, Any]] = []
         sentry_error_event_count = 0
@@ -1023,17 +1107,20 @@ async def chat_stream_endpoint(
                                     flat_event[key] = event[key]
 
                         if event_type == "evidence_summary":
-                            event_evidence_records = _extract_evidence_records(event.get("evidence_records"))
-                            if not event_evidence_records:
-                                event_evidence_records = _extract_evidence_records(
-                                    (event.get("details") or {}).get("evidence_records", [])
-                                )
-                            evidence_curation_metadata = _build_evidence_curation_metadata(
+                            raw_evidence_records = event.get("evidence_records")
+                            if raw_evidence_records is None and isinstance(event.get("details"), dict):
+                                raw_evidence_records = event["details"].get("evidence_records")
+                            event_evidence_records = _extract_evidence_records(raw_evidence_records)
+                            event_curation_metadata = _build_evidence_curation_metadata(
                                 event=event,
                                 tool_agent_map=tool_agent_map,
+                            ) or _resolve_fallback_evidence_curation_metadata(
+                                extraction_candidates,
+                                reviewable_extractions,
                             )
-                            if event_evidence_records:
+                            if isinstance(raw_evidence_records, list):
                                 evidence_records = event_evidence_records
+                                evidence_curation_metadata = event_curation_metadata
                                 evidence_summary_event_received = True
                             if "evidence_records" not in flat_event:
                                 if event_evidence_records:
@@ -1042,7 +1129,7 @@ async def chat_stream_endpoint(
                                     flat_event["evidence_records"] = event["evidence_records"]
                                 elif "evidence_records" in (event.get("details") or {}):
                                     flat_event["evidence_records"] = event["details"]["evidence_records"]
-                            for key, value in evidence_curation_metadata.items():
+                            for key, value in event_curation_metadata.items():
                                 flat_event[key] = value
                             yield _stream_event_sse(flat_event)
                             continue
@@ -1144,10 +1231,18 @@ async def chat_stream_endpoint(
                 flow_terminal_events = flow_outcome.events_for_persistence()
                 sentry_terminal_status = "completed"
                 set_sentry_span_status(sentry_transaction, "ok")
-                if evidence_records and not evidence_summary_event_received:
-                    evidence_curation_metadata = _build_candidate_evidence_curation_metadata(
-                        extraction_candidates,
-                    )
+                (
+                    persisted_evidence_records,
+                    persisted_curation_metadata,
+                    should_emit_fallback_summary,
+                ) = _resolve_post_run_evidence_summary(
+                    evidence_records=evidence_records,
+                    evidence_curation_metadata=evidence_curation_metadata,
+                    evidence_summary_event_received=evidence_summary_event_received,
+                    extraction_candidates=extraction_candidates,
+                    reviewable_extractions=reviewable_extractions,
+                )
+                if should_emit_fallback_summary and persisted_evidence_records is not None:
                     yield _stream_event_sse(
                         _stream_event_payload(
                             "evidence_summary",
@@ -1155,27 +1250,10 @@ async def chat_stream_endpoint(
                             turn_id=current_turn_id,
                             trace_id=trace_id,
                             timestamp=datetime.now(timezone.utc).isoformat(),
-                            evidence_records=evidence_records,
-                            **evidence_curation_metadata,
+                            evidence_records=persisted_evidence_records,
+                            **persisted_curation_metadata,
                         )
                     )
-                elif not evidence_records and not evidence_summary_event_received:
-                    # A record may need no evidence, and a curator must still reach it.
-                    reviewable_adapter_keys = {
-                        item["curation_adapter_key"] for item in reviewable_extractions
-                    }
-                    if len(reviewable_adapter_keys) == 1:
-                        yield _stream_event_sse(
-                            _stream_event_payload(
-                                "evidence_summary",
-                                session_id=current_session_id,
-                                turn_id=current_turn_id,
-                                trace_id=trace_id,
-                                timestamp=datetime.now(timezone.utc).isoformat(),
-                                evidence_records=[],
-                                **reviewable_extractions[0],
-                            )
-                        )
 
                 try:
                     assistant_turn = _persist_completed_chat_stream_turn(
@@ -1190,6 +1268,8 @@ async def chat_stream_endpoint(
                         document_id=document_id,
                         flow_terminal_events=flow_terminal_events,
                         validation_review=validation_review,
+                        evidence_records=persisted_evidence_records,
+                        evidence_curation_metadata=persisted_curation_metadata,
                         pending_supplements=prepared_turn.pending_supplements,
                     )
                 except ChatHistorySessionNotFoundError:
@@ -1703,3 +1783,8 @@ def _refresh_turn_review(turn, owner_id, session_id):
 def _refresh_turn_response(turn, owner_id, session_id, status):
     from src.lib.validation_review.chat import refresh_saved_response
     return refresh_saved_response(owner_id=owner_id, session_id=session_id, status=status, original=turn.content)
+
+
+def _refresh_turn_evidence(owner_id, session_id, status):
+    from src.lib.validation_review.chat import refresh_saved_evidence
+    return refresh_saved_evidence(owner_id=owner_id, session_id=session_id, status=status)

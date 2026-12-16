@@ -1344,10 +1344,10 @@ export function useChatController({
       }
 
       if (parsed.type === 'evidence_summary') {
+        const hasExplicitEvidenceList = Array.isArray(parsed.evidence_records)
         const evidenceRecords = extractEvidenceRecords(parsed.evidence_records)
         const curationSupport = extractEvidenceCurationSupport(parsed)
-        // A result may have records to review without any evidence to show.
-        if (evidenceRecords.length === 0 && !curationSupport?.supported) {
+        if (!hasExplicitEvidenceList && !curationSupport?.supported) {
           return
         }
 
@@ -1392,7 +1392,7 @@ export function useChatController({
       activeDocument.id,
       propSessionId,
     ))
-  }, [activeDocument?.id, propSessionId])
+  }, [activeDocument?.id, propSessionId, restoredTranscript])
 
   // Update conversation status when messages change (to update memory counter)
   useEffect(() => {

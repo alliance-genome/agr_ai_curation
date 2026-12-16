@@ -1298,11 +1298,20 @@ def _retained_evidence_record_ids(payload: Dict[str, Any]) -> List[str]:
     return evidence_record_ids
 
 
+def _has_retained_collection_container(payload: Dict[str, Any]) -> bool:
+    """Whether payload carries an explicit retained-findings collection."""
+
+    return any(
+        isinstance(payload.get(field_name), list)
+        for field_name in ("extracted_objects", "curatable_objects", "items")
+    )
+
+
 def _prune_unreferenced_evidence_records(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Drop live evidence records that are not referenced by retained findings."""
 
     retained_ids = set(_retained_evidence_record_ids(payload))
-    if not retained_ids:
+    if not retained_ids and not _has_retained_collection_container(payload):
         return payload
 
     def _filtered(records_value: Any) -> Any:
