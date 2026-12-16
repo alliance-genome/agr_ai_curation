@@ -265,25 +265,34 @@ def _field_status_for_finding(
     lookup_status = _lookup_status_from_details(details)
     failure_classification = _optional_string(details.get("failure_classification"))
 
-    if lookup_status == "not_found" or failure_classification == "not_found":
+    if failure_classification == "not_found":
         return FieldValidationStatus.NOT_FOUND
-    if lookup_status == "ambiguous" or failure_classification == "ambiguous":
+    if failure_classification == "ambiguous":
         return FieldValidationStatus.AMBIGUOUS
-    if (
-        lookup_status in {"transient", "blocked", "under_development"}
-        or failure_classification
-        in {
-            "transient",
-            "blocked",
-            "under_development",
-            "conflict",
-            "missing_expected_result_field",
-        }
-    ):
+    if failure_classification == "rejected_candidates":
+        return FieldValidationStatus.UNRESOLVED
+    if failure_classification in {
+        "transient",
+        "blocked",
+        "under_development",
+        "conflict",
+        "missing_expected_result_field",
+    }:
+        return FieldValidationStatus.CONFLICT
+
+    if lookup_status == "not_found":
+        return FieldValidationStatus.NOT_FOUND
+    if lookup_status == "ambiguous":
+        return FieldValidationStatus.AMBIGUOUS
+    if lookup_status in {"transient", "blocked", "under_development"}:
         return FieldValidationStatus.CONFLICT
     if lookup_status == "success":
         result = details.get("validation_result")
-        if isinstance(result, Mapping) and result.get("status") == "unresolved":
+        if (
+            code == "domain_pack.validator_unresolved"
+            or failure_classification is not None
+            or (isinstance(result, Mapping) and result.get("status") == "unresolved")
+        ):
             return FieldValidationStatus.UNRESOLVED
         return FieldValidationStatus.VALIDATED
     if (

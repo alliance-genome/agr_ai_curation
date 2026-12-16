@@ -678,7 +678,7 @@ def _materialize_one_result(
         findings.append(validator_finding)
         findings.extend(
             _as_curator_override_finding(finding)
-            if finding.field_ref is not None and overrides.covers_field(finding.field_ref.field_path)
+            if overrides.covers_finding(finding)
             else finding
             for finding in _field_findings_for_expected_result_fields(
                 working_envelope,
@@ -761,6 +761,28 @@ class _CuratorOverrides:
         except ValueError:
             return False
         return _format_field_path(parts[:-1]) in self.values or field_path in self.values
+
+    def covers_result_field(self, result_field: str) -> bool:
+        return any(
+            entry_field == result_field
+            for entries in self.fields.values()
+            for entry_field, _ in entries
+        )
+
+    def covers_finding(self, finding: ValidationFinding) -> bool:
+        if finding.field_ref is None:
+            return False
+        if (
+            self.target is not None
+            and finding.field_ref.object_ref.ref_key() in set(self.target.ref_keys())
+        ):
+            return self.covers_field(finding.field_ref.field_path)
+        validation_metadata = finding.details.get("validation_metadata")
+        if isinstance(validation_metadata, Mapping):
+            result_field = validation_metadata.get("materialized_result_field")
+            if isinstance(result_field, str) and self.covers_result_field(result_field):
+                return True
+        return False
 
 
 def _curator_overridden_values(
@@ -1629,6 +1651,9 @@ def _with_referencing_objects_following(
             domain_object,
             declared,
             decision,
+            declared_fields={field.field_path: field for field in object_definition.fields}
+            if object_definition is not None
+            else {},
             resolvable_fields=resolvable_fields_by_type.get(domain_object.object_type, {}),
             validated_references=validated_references,
             objects_by_ref=objects_by_ref,
@@ -1641,6 +1666,18 @@ def _with_referencing_objects_following(
     if not changed:
         return envelope
     return envelope.model_copy(update={"extracted_objects": objects})
+
+
+@dataclass(frozen=True)
+class _ReferencedFieldDecision:
+    """Per-field write-back decision for one referencing path."""
+
+    resolved: bool
+    value: Any
+    outcome: str | None = None
+    source: Mapping[str, Any] | None = None
+    explanation: str | None = None
+    curator_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1658,6 +1695,9 @@ class _ReferencedDecision:
     values: Mapping[str, Any]
     target_keys: Mapping[str, str]
     source: Mapping[str, Any] | None
+    # Per-field decisions when components carry independent source containers,
+    # outcomes, or curator overrides (e.g. composite validator results).
+    field_decisions: Mapping[str, _ReferencedFieldDecision] | None = None
 
 
 def _source_paths(
@@ -1689,34 +1729,85 @@ def _source_decision(
     target_fields: Mapping[str, DomainPackFieldDefinition],
     target_resolvable_fields: Mapping[str, ResolvableSpec],
 ) -> _ReferencedDecision | None:
-    """The decision the target's resolvable value (validated or curator-set) makes, if it has one."""
+    """The decision the target's resolvable value(s) (validated or curator-set) make, if any."""
 
     source_paths = _source_paths(expected_result_fields, declared, target_fields)
-    containers = {
-        _resolvable_container_path(target.payload, source, resolvable_fields=target_resolvable_fields)
-        for source in source_paths.values()
-        if source is not None
-    }
-    if len(containers) != 1 or None in containers:
+    if not source_paths:
         return None
-    source = _payload_container(target.payload, next(iter(containers)))
-    if not has_resolution_state(source):
+    containers_by_path: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for path, source_path in source_paths.items():
+        if source_path is None:
+            continue
+        container_path = _resolvable_container_path(
+            target.payload,
+            source_path,
+            resolvable_fields=target_resolvable_fields,
+        )
+        if container_path is None:
+            continue
+        source = _payload_container(target.payload, container_path)
+        if not has_resolution_state(source):
+            continue
+        containers_by_path[path] = (container_path, source)
+    if not containers_by_path:
         return None
-    values = {
-        path: _payload_value(target.payload, source_path)
-        for path, source_path in source_paths.items()
-        if source_path is not None
-    }
-    resolved = source[RESOLUTION_STATE_KEY] == RESOLVED
-    return _ReferencedDecision(
-        resolved=resolved,
-        outcome=None if resolved else str(source[LOOKUP_OUTCOME_KEY]),
-        values={path: None if value is _MISSING else value for path, value in values.items()},
-        target_keys={
-            path: str(parse_field_path(source_path)[-1]) if source_path else ""
+
+    distinct_containers = {container_path for container_path, _ in containers_by_path.values()}
+    mapped_count = sum(1 for source_path in source_paths.values() if source_path is not None)
+    if len(distinct_containers) == 1 and len(containers_by_path) == mapped_count:
+        source = next(iter(containers_by_path.values()))[1]
+        values = {
+            path: _payload_value(target.payload, source_path)
             for path, source_path in source_paths.items()
+            if source_path is not None
+        }
+        resolved = source[RESOLUTION_STATE_KEY] == RESOLVED
+        return _ReferencedDecision(
+            resolved=resolved,
+            outcome=None if resolved else str(source[LOOKUP_OUTCOME_KEY]),
+            values={path: None if value is _MISSING else value for path, value in values.items()},
+            target_keys={
+                path: str(parse_field_path(source_path)[-1]) if source_path else ""
+                for path, source_path in source_paths.items()
+                if path in values
+            },
+            source=source,
+        )
+
+    values: dict[str, Any] = {}
+    field_decisions: dict[str, _ReferencedFieldDecision] = {}
+    for path, (_, source) in containers_by_path.items():
+        source_path = source_paths[path]
+        assert source_path is not None
+        raw_value = _payload_value(target.payload, source_path)
+        value = None if raw_value is _MISSING else raw_value
+        resolved = source[RESOLUTION_STATE_KEY] == RESOLVED
+        outcome = None if resolved else str(source[LOOKUP_OUTCOME_KEY])
+        values[path] = value
+        field_decisions[path] = _ReferencedFieldDecision(
+            resolved=resolved,
+            value=value,
+            outcome=outcome,
+            source=source,
+            explanation=source.get(VALIDATOR_EXPLANATION_KEY),
+            curator_message=source.get(VALIDATOR_CURATOR_MESSAGE_KEY),
+        )
+    all_resolved = all(entry.resolved for entry in field_decisions.values())
+    first_unresolved_outcome = next(
+        (entry.outcome for entry in field_decisions.values() if not entry.resolved and entry.outcome),
+        None,
+    )
+    return _ReferencedDecision(
+        resolved=all_resolved,
+        outcome=None if all_resolved else first_unresolved_outcome,
+        values=values,
+        target_keys={
+            path: str(parse_field_path(source_paths[path])[-1])
+            for path in values
+            if source_paths.get(path)
         },
-        source=source,
+        source=None,
+        field_decisions=field_decisions,
     )
 
 
@@ -1728,7 +1819,107 @@ def _referenced_decision(
     target_fields: Mapping[str, DomainPackFieldDefinition],
     target_resolvable_fields: Mapping[str, ResolvableSpec],
     validated_references: Sequence[CuratableObjectEnvelope] | None,
-) -> _ReferencedDecision:
+) -> _ReferencedDecision | None:
+    result = item.result
+    source_paths = _source_paths(item.request.expected_result_fields, declared, target_fields)
+    all_target_keys = {
+        path: str(parse_field_path(source)[-1]) if source else ""
+        for path, source in source_paths.items()
+    }
+    if result.field_resolutions and result.is_complete:
+        values: dict[str, Any] = {}
+        field_decisions: dict[str, _ReferencedFieldDecision] = {}
+        for field in declared:
+            result_field = field.metadata.get("validation_result_field")
+            if not result_field:
+                continue
+            rf = str(result_field)
+            source_path = source_paths.get(field.field_path)
+            source_container_path = (
+                _resolvable_container_path(
+                    target.payload,
+                    source_path,
+                    resolvable_fields=target_resolvable_fields,
+                )
+                if source_path is not None
+                else None
+            )
+            component_resolution = (
+                _field_resolution_for(item, source_path, target_fields)
+                if source_path is not None
+                else None
+            )
+            if component_resolution is None:
+                if source_container_path is not None:
+                    # Composite validator made no decision for this component: preserve it.
+                    continue
+                component_resolution = result.field_resolutions.get(rf)
+            if component_resolution is None:
+                continue
+            source_container = (
+                _payload_container(target.payload, source_container_path)
+                if source_container_path is not None
+                else None
+            )
+            if source_container is not None and has_resolution_state(source_container):
+                comp_resolved = source_container[RESOLUTION_STATE_KEY] == RESOLVED
+                raw_value = _payload_value(target.payload, source_path) if source_path is not None else _MISSING
+                comp_value = None if raw_value is _MISSING else raw_value
+                comp_outcome = None if comp_resolved else str(source_container[LOOKUP_OUTCOME_KEY])
+                field_decision = _ReferencedFieldDecision(
+                    resolved=comp_resolved,
+                    value=comp_value,
+                    outcome=comp_outcome,
+                    source=source_container,
+                    explanation=source_container.get(VALIDATOR_EXPLANATION_KEY),
+                    curator_message=source_container.get(VALIDATOR_CURATOR_MESSAGE_KEY),
+                )
+            else:
+                comp_value = component_resolution.resolved_values.get(rf)
+                comp_resolved = (
+                    component_resolution.status == "resolved"
+                    and not missing_resolved_value(comp_value)
+                    and validated_references is not None
+                )
+                comp_outcome = (
+                    None
+                    if comp_resolved
+                    else OUTCOME_INVALID_SCHEMA
+                    if validated_references is None
+                    else (
+                        component_resolution.lookup_outcome
+                        if component_resolution.status == "unresolved"
+                        and component_resolution.lookup_outcome
+                        else OUTCOME_MISSING_EXPECTED_RESULT_FIELD
+                    )
+                )
+                field_decision = _ReferencedFieldDecision(
+                    resolved=comp_resolved,
+                    value=comp_value if comp_resolved else None,
+                    outcome=comp_outcome,
+                    source=None,
+                    explanation=component_resolution.explanation,
+                    curator_message=component_resolution.curator_message,
+                )
+            values[field.field_path] = field_decision.value
+            field_decisions[field.field_path] = field_decision
+        if not field_decisions:
+            # Every declared component on this referencing object was omitted by the composite.
+            return None
+        all_resolved = all(entry.resolved for entry in field_decisions.values())
+        first_unresolved_outcome = next(
+            (entry.outcome for entry in field_decisions.values() if not entry.resolved and entry.outcome),
+            None,
+        )
+        return _ReferencedDecision(
+            resolved=all_resolved,
+            outcome=None if all_resolved else (first_unresolved_outcome or OUTCOME_MISSING_EXPECTED_RESULT_FIELD),
+            values=values,
+            target_keys={path: key for path, key in all_target_keys.items() if path in values},
+            source=None,
+            field_decisions=field_decisions,
+        )
+
     # The target's value, as the materializer (or a curator override) left it.
     decision = _source_decision(
         item.request.expected_result_fields,
@@ -1739,12 +1930,6 @@ def _referenced_decision(
     )
     if decision is not None:
         return decision
-    result = item.result
-    source_paths = _source_paths(item.request.expected_result_fields, declared, target_fields)
-    target_keys = {
-        path: str(parse_field_path(source)[-1]) if source else ""
-        for path, source in source_paths.items()
-    }
     values = {
         field.field_path: result.resolved_values.get(str(field.metadata["validation_result_field"]))
         for field in declared
@@ -1761,7 +1946,11 @@ def _referenced_decision(
     else:
         outcome = None
     return _ReferencedDecision(
-        resolved=outcome is None, outcome=outcome, values=values, target_keys=target_keys, source=None,
+        resolved=outcome is None,
+        outcome=outcome,
+        values=values,
+        target_keys={path: key for path, key in all_target_keys.items() if path in values},
+        source=None,
     )
 
 
@@ -1771,7 +1960,7 @@ def _reference_matches(reference: CuratableObjectEnvelope, decision: _Referenced
     return all(
         reference.payload.get(key) == decision.values[path]
         for path, key in decision.target_keys.items()
-        if key and key in reference.payload
+        if key and path in decision.values and key in reference.payload
     )
 
 
@@ -1780,6 +1969,7 @@ def _referencing_object_with_result(
     declared: Sequence[DomainPackFieldDefinition],
     decision: _ReferencedDecision,
     *,
+    declared_fields: Mapping[str, DomainPackFieldDefinition] | None = None,
     resolvable_fields: Mapping[str, ResolvableSpec],
     validated_references: Sequence[CuratableObjectEnvelope],
     objects_by_ref: Mapping[tuple[str, str], CuratableObjectEnvelope],
@@ -1791,21 +1981,63 @@ def _referencing_object_with_result(
         for field in declared
         if field.field_type is DomainPackFieldType.OBJECT_REF and field.object_type_ref
     }
+    declared_fields_map = dict(declared_fields) if declared_fields else {
+        field.field_path: field for field in declared
+    }
     payload = copy.deepcopy(domain_object.payload)
+
+    # Expand declared write-back paths (including materializes_to_field_paths) before
+    # partitioning into resolvable containers vs plain scalar paths so resolvable mirror
+    # sub-containers update their resolution_state/lookup_outcome symmetrically.
+    expanded_decisions: dict[str, _ReferencedFieldDecision] = {}
+    for field_path, value in decision.values.items():
+        field_decision = (
+            decision.field_decisions[field_path]
+            if decision.field_decisions is not None and field_path in decision.field_decisions
+            else _ReferencedFieldDecision(
+                resolved=decision.resolved,
+                value=value,
+                outcome=decision.outcome,
+                source=decision.source,
+                explanation=(
+                    decision.source.get(VALIDATOR_EXPLANATION_KEY)
+                    if decision.source is not None
+                    else fallback_text[0]
+                ),
+                curator_message=(
+                    decision.source.get(VALIDATOR_CURATOR_MESSAGE_KEY)
+                    if decision.source is not None
+                    else fallback_text[1]
+                ),
+            )
+        )
+        expanded_paths = (
+            _materialized_field_paths(field_path, declared_fields=declared_fields_map)
+            or (field_path,)
+        )
+        for target_path in expanded_paths:
+            expanded_decisions.setdefault(target_path, field_decision)
+
     containers: dict[str, list[str]] = {}
-    for field_path in decision.values:
+    plain_paths: list[str] = []
+    for target_path in expanded_decisions:
         container_path = _resolvable_container_path(
-            payload, field_path, resolvable_fields=resolvable_fields
+            payload, target_path, resolvable_fields=resolvable_fields
         )
         if container_path is not None:
-            containers.setdefault(container_path, []).append(field_path)
-    explanation, curator_message = (
-        (decision.source.get(VALIDATOR_EXPLANATION_KEY), decision.source.get(VALIDATOR_CURATOR_MESSAGE_KEY))
-        if decision.source is not None
-        else fallback_text
-    )
+            containers.setdefault(container_path, []).append(target_path)
+        else:
+            # Do not create an un-contracted dict when a declared resolvable sub-container
+            # is absent from the payload.
+            parts = parse_field_path(target_path)
+            if (
+                len(parts) > 1
+                and declared_spec_for(resolvable_fields, parts[:-1]) is not None
+            ):
+                continue
+            plain_paths.append(target_path)
 
-    source_overridden = decision.source is not None and is_curator_override(decision.source)
+    validator_written_paths: list[str] = []
     for container_path, field_paths in containers.items():
         container = _payload_container(payload, container_path)
         spec = declared_spec_for(
@@ -1815,7 +2047,25 @@ def _referencing_object_with_result(
             *(spec.identity_keys if spec is not None else ()),
             *(str(parse_field_path(path)[-1]) for path in field_paths),
         ]))
-        if is_curator_override(container) and not source_overridden:
+        container_decisions = [expanded_decisions[path] for path in field_paths]
+        container_resolved = all(entry.resolved for entry in container_decisions)
+        container_sources = [entry.source for entry in container_decisions if entry.source is not None]
+        container_source = container_sources[0] if container_sources else None
+        container_source_overridden = any(is_curator_override(src) for src in container_sources)
+        container_outcome = next(
+            (entry.outcome for entry in container_decisions if not entry.resolved and entry.outcome),
+            decision.outcome,
+        )
+        use_fallback_text = decision.field_decisions is None and container_source is None
+        container_explanation = next(
+            (entry.explanation for entry in container_decisions if entry.explanation is not None),
+            fallback_text[0] if use_fallback_text else None,
+        )
+        container_curator_message = next(
+            (entry.curator_message for entry in container_decisions if entry.curator_message is not None),
+            fallback_text[1] if use_fallback_text else None,
+        )
+        if is_curator_override(container) and not container_source_overridden:
             # The value only follows its source: a curator override copied from the
             # source is withdrawn with it, and the value takes the source's state.
             container.pop(CURATOR_OVERRIDE_KEY, None)
@@ -1823,27 +2073,45 @@ def _referencing_object_with_result(
                 container[key] = None
             container[RESOLUTION_STATE_KEY] = UNRESOLVED
             container[LOOKUP_OUTCOME_KEY] = OUTCOME_NOT_VALIDATED
-        if decision.resolved:
-            identity = {str(parse_field_path(path)[-1]): decision.values[path] for path in field_paths}
-            if decision.source is not None:
+        if container_resolved:
+            identity = {
+                str(parse_field_path(path)[-1]): expanded_decisions[path].value
+                for path in field_paths
+            }
+            if container_source is not None:
                 container.update(identity)
-                copy_resolution(decision.source, container, identity_keys=identity_keys)
+                copy_resolution(container_source, container, identity_keys=identity_keys)
             else:
                 mark_resolved(
-                    container, identity, explanation=explanation, curator_message=curator_message,
+                    container,
+                    identity,
+                    explanation=container_explanation,
+                    curator_message=container_curator_message,
                 )
+            if not container_source_overridden:
+                for path in field_paths:
+                    if path not in validator_written_paths:
+                        validator_written_paths.append(path)
         else:
             mark_unresolved(
                 container,
-                str(decision.outcome),
-                explanation=explanation,
-                curator_message=curator_message,
+                str(container_outcome),
+                explanation=container_explanation,
+                curator_message=container_curator_message,
                 identity_keys=identity_keys,
             )
-    if decision.resolved:
-        for field_path, value in decision.values.items():
-            if not any(field_path in paths for paths in containers.values()):
-                _set_payload_value(payload, field_path, value)
+
+    for target_path in plain_paths:
+        entry = expanded_decisions[target_path]
+        if entry.resolved:
+            _set_payload_value(payload, target_path, entry.value)
+            if not (entry.source is not None and is_curator_override(entry.source)):
+                if target_path not in validator_written_paths:
+                    validator_written_paths.append(target_path)
+        else:
+            existing = _payload_value(payload, target_path)
+            if existing is not _MISSING and existing is not None:
+                _set_payload_value(payload, target_path, None)
 
     states = [
         _payload_container(payload, container_path).get(RESOLUTION_STATE_KEY)
@@ -1876,7 +2144,7 @@ def _referencing_object_with_result(
         object_refs = [ref for ref in object_refs if ref.object_type not in ref_types]
     if payload == domain_object.payload and object_refs == list(domain_object.object_refs):
         return domain_object
-    if not decision.resolved or event is None or source_overridden:
+    if not validator_written_paths or event is None:
         # Only a validator's resolution is a write-back event; a curator's identity is
         # recorded by the copied curator_override.
         return domain_object.model_copy(update={"payload": payload, "object_refs": object_refs})
@@ -1885,7 +2153,7 @@ def _referencing_object_with_result(
     events = metadata.get(VALIDATOR_MATERIALIZATION_METADATA_KEY)
     metadata[VALIDATOR_MATERIALIZATION_METADATA_KEY] = [
         *(events if isinstance(events, list) else []),
-        {**event, "materialized_field_paths": list(decision.values)},
+        {**event, "materialized_field_paths": validator_written_paths},
     ]
     return domain_object.model_copy(
         update={"payload": payload, "object_refs": object_refs, "metadata": metadata}
@@ -2778,6 +3046,13 @@ def _field_findings_for_expected_result_fields(
     if not targets:
         return []
 
+    source_target = (
+        targets[0]
+        if targets and targets[0].write_back_paths_by_result_field is None
+        and item.match.object_envelope is not None
+        and _same_object_identity(targets[0].domain_object, item.match.object_envelope)
+        else None
+    )
     findings: list[ValidationFinding] = []
     seen_targets: set[tuple[tuple[str, str], str, str]] = set()
     unmapped_fields: list[tuple[str, str]] = []
@@ -2785,28 +3060,74 @@ def _field_findings_for_expected_result_fields(
     for result_field, raw_field_path in item.request.expected_result_fields.items():
         if not isinstance(raw_field_path, str) or not raw_field_path.strip():
             continue
+        source_field_resolution: ValidatorFieldResolution | None = None
+        source_skipped = False
+        if item.result.field_resolutions:
+            if source_target is not None:
+                source_paths = _materialized_field_paths(
+                    raw_field_path,
+                    declared_fields=source_target.declared_fields,
+                )
+                if source_paths:
+                    source_field_resolution = _field_resolution_for(
+                        item,
+                        source_paths[0],
+                        source_target.declared_fields,
+                    )
+                    if (
+                        source_field_resolution is None
+                        and _resolvable_container_path(
+                            source_target.domain_object.payload,
+                            source_paths[0],
+                            resolvable_fields=resolvable_fields_by_type.get(
+                                source_target.domain_object.object_type
+                            ),
+                        )
+                        is not None
+                    ):
+                        source_skipped = True
+            if source_field_resolution is None and not source_skipped:
+                source_field_resolution = item.result.field_resolutions.get(result_field)
         mapped_result_field = False
         for target in targets:
-            materialized_paths = _materialized_field_paths(
-                raw_field_path,
-                declared_fields=target.declared_fields,
-            )
+            if target.write_back_paths_by_result_field is not None:
+                declared_paths = target.write_back_paths_by_result_field.get(result_field, ())
+                materialized_paths = tuple(
+                    dict.fromkeys(
+                        path
+                        for declared_path in declared_paths
+                        for path in _materialized_field_paths(
+                            declared_path,
+                            declared_fields=target.declared_fields,
+                        )
+                    )
+                )
+                field_resolution = source_field_resolution if materialized_paths else None
+            else:
+                materialized_paths = _materialized_field_paths(
+                    raw_field_path,
+                    declared_fields=target.declared_fields,
+                )
+                field_resolution = (
+                    _field_resolution_for(item, materialized_paths[0], target.declared_fields)
+                    if materialized_paths and item.result.field_resolutions
+                    else None
+                )
             if materialized_paths:
                 mapped_result_field = True
-            field_resolution = (
-                _field_resolution_for(item, materialized_paths[0], target.declared_fields)
-                if materialized_paths and item.result.field_resolutions
-                else None
-            )
             if (
                 item.result.field_resolutions
                 and field_resolution is None
                 and materialized_paths
-                and _resolvable_container_path(
-                    target.domain_object.payload,
-                    materialized_paths[0],
-                    resolvable_fields=resolvable_fields_by_type.get(target.domain_object.object_type),
-                ) is not None
+                and (
+                    (target.write_back_paths_by_result_field is not None and source_skipped)
+                    or _resolvable_container_path(
+                        target.domain_object.payload,
+                        materialized_paths[0],
+                        resolvable_fields=resolvable_fields_by_type.get(target.domain_object.object_type),
+                    )
+                    is not None
+                )
             ):
                 # A composite validator made no decision for this value: no write, no finding.
                 continue
@@ -2859,6 +3180,7 @@ def _field_findings_for_expected_result_fields(
 class _ExpectedResultFieldTarget:
     domain_object: CuratableObjectEnvelope
     declared_fields: Mapping[str, DomainPackFieldDefinition]
+    write_back_paths_by_result_field: Mapping[str, tuple[str, ...]] | None = None
 
 
 def _expected_result_field_targets(
@@ -2871,7 +3193,11 @@ def _expected_result_field_targets(
     targets: list[_ExpectedResultFieldTarget] = []
     seen_refs: set[tuple[str, str]] = set()
 
-    def add_target(domain_object: CuratableObjectEnvelope) -> None:
+    def add_target(
+        domain_object: CuratableObjectEnvelope,
+        *,
+        write_back_paths_by_result_field: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> None:
         ref_key = domain_object.to_object_ref().ref_key()
         if ref_key in seen_refs:
             return
@@ -2886,9 +3212,11 @@ def _expected_result_field_targets(
             _ExpectedResultFieldTarget(
                 domain_object=domain_object,
                 declared_fields=declared_fields,
+                write_back_paths_by_result_field=write_back_paths_by_result_field,
             )
         )
 
+    current_target: CuratableObjectEnvelope | None = None
     if item.match.object_envelope is not None:
         current_target = _current_object_for_match(envelope, item.match.object_envelope)
         if current_target is not None:
@@ -2896,6 +3224,34 @@ def _expected_result_field_targets(
 
     for materialized_object in materialized_objects:
         add_target(materialized_object)
+
+    if current_target is not None:
+        target_keys = set(current_target.ref_keys())
+        binding_id = item.request.validator_binding_id
+        for domain_object in envelope.extracted_objects:
+            if _same_object_identity(domain_object, current_target):
+                continue
+            if not any(ref.ref_key() in target_keys for ref in domain_object.object_refs):
+                continue
+            object_definition = object_definitions.get(domain_object.object_type)
+            if object_definition is None:
+                continue
+            paths_by_result_field: dict[str, list[str]] = {}
+            for field in object_definition.fields:
+                if field.metadata.get("validation_result_binding_id") != binding_id:
+                    continue
+                result_field = field.metadata.get("validation_result_field")
+                if not isinstance(result_field, str) or not result_field.strip():
+                    continue
+                paths_by_result_field.setdefault(result_field.strip(), []).append(field.field_path)
+            if paths_by_result_field:
+                add_target(
+                    domain_object,
+                    write_back_paths_by_result_field={
+                        result_field: tuple(paths)
+                        for result_field, paths in paths_by_result_field.items()
+                    },
+                )
 
     return tuple(targets)
 

@@ -472,8 +472,17 @@ def apply_curator_field_patch(
             picker_binding_id=patch.verified_binding_id,
         )
         # Objects that mirror this value (fields naming a binding that validates it)
-        # follow the curator's identity now, as the next validator run would.
-        settled_envelope = _follow_mirrors(settled_envelope, updated_object, domain_pack, validation_registry)
+        # follow the curator's identity and finding settlement now, as the next validator run would.
+        settled_envelope = _follow_mirrors(
+            settled_envelope,
+            updated_object,
+            domain_pack,
+            validation_registry,
+            value_path=override_audit["value_path"],
+            action=override_audit["action"],
+            actor_id=actor_id,
+            picker_binding_id=patch.verified_binding_id,
+        )
     changed_companion_paths = {
         cpath for cpath, change in companion_audit.items() if change["before"] != change["after"]
     }
@@ -632,25 +641,299 @@ def apply_curator_field_patch(
     )
 
 
+_OVERRIDE_REOPENABLE_FINDING_CODES = frozenset(
+    {
+        "domain_pack.validator_unresolved",
+        "domain_pack.validator_error",
+        "domain_pack.validator_output_incomplete",
+        "domain_pack.validator_expected_field_missing",
+    }
+)
+_CLEARED_REMOVABLE_FINDING_CODES = frozenset(
+    {
+        "domain_pack.curator_override",
+        "domain_pack.validator_resolved",
+    }
+)
+
+
+def _path_within_value(
+    field_path: str,
+    *,
+    value_path: str,
+    root_keys: set[str],
+) -> bool:
+    if value_path:
+        return field_path == value_path or field_path.startswith((f"{value_path}.", f"{value_path}["))
+    try:
+        parts = parse_field_path(field_path)
+    except ValueError:
+        return False
+    return len(parts) == 1 and str(parts[0]) in root_keys
+
+
 def _follow_mirrors(
     envelope: DomainEnvelope,
     source: CuratableObjectEnvelope,
     domain_pack: LoadedDomainPack,
     registry: DomainPackValidationRegistry,
+    *,
+    value_path: str,
+    action: str,
+    actor_id: str | None,
+    picker_binding_id: str | None,
 ) -> DomainEnvelope:
     """Carry an override, clear or restore of ``source``'s value to the objects mirroring it."""
 
-    from src.lib.domain_packs.materialization import follow_referenced_value
+    from src.lib.domain_packs.materialization import _materialized_field_path, follow_referenced_value
 
-    return follow_referenced_value(
+    expected_result_fields_by_binding = {
+        binding.binding_id: binding.for_payload(source.payload).expected_result_fields
+        for binding in registry.bindings
+        if source.object_type in binding.object_types
+    }
+    source_definition = registry.object_definitions_by_type.get(source.object_type)
+    if source_definition is not None:
+        source_fields = {field.field_path: field for field in source_definition.fields}
+        source_resolvable_fields = declared_resolvable_fields(domain_pack.metadata, source.object_type)
+        source_spec = declared_spec_for(
+            source_resolvable_fields,
+            parse_field_path(value_path) if value_path else (),
+        )
+        source_root_keys = set(CONTRACT_KEYS) | set(source_spec.identity_keys if source_spec is not None else ())
+        scoped_expected_by_binding: dict[str, dict[str, str]] = {}
+        for binding_id, expected_fields in expected_result_fields_by_binding.items():
+            scoped = {
+                result_field: raw_path
+                for result_field, raw_path in expected_fields.items()
+                if isinstance(raw_path, str)
+                and raw_path.strip()
+                and (materialized := _materialized_field_path(raw_path, declared_fields=source_fields))
+                is not None
+                and _path_within_value(materialized, value_path=value_path, root_keys=source_root_keys)
+            }
+            if scoped:
+                scoped_expected_by_binding[binding_id] = scoped
+    else:
+        scoped_expected_by_binding = expected_result_fields_by_binding
+
+    envelope = follow_referenced_value(
         envelope,
         source,
         metadata=domain_pack.metadata,
-        expected_result_fields_by_binding={
-            binding.binding_id: binding.for_payload(source.payload).expected_result_fields
-            for binding in registry.bindings
-            if source.object_type in binding.object_types
-        },
+        expected_result_fields_by_binding=scoped_expected_by_binding,
+    )
+    return settle_mirror_findings(
+        envelope,
+        source,
+        value_path=value_path,
+        action=action,
+        registry=registry,
+        actor_id=actor_id,
+        picker_binding_id=picker_binding_id,
+    )
+
+
+def settle_mirror_findings(
+    envelope: DomainEnvelope,
+    source: CuratableObjectEnvelope,
+    *,
+    value_path: str,
+    action: str,
+    registry: DomainPackValidationRegistry,
+    actor_id: str | None,
+    picker_binding_id: str | None,
+) -> DomainEnvelope:
+    """Settle or reopen mirrored write-back findings on objects referencing ``source``.
+
+    Scoped strictly by ``(binding_id, source object, result_field)`` so edits to one
+    binding, component, or source mention never touch unrelated mirrored findings.
+    """
+
+    from src.lib.domain_packs.materialization import (
+        CURATOR_OVERRIDE_DISAGREEMENT_CODE,
+        _materialized_field_path,
+        _materialized_field_paths,
+        _source_decision,
+    )
+    from src.lib.domain_packs.validation_findings import _history_event_for_resolved_finding
+    from src.lib.validation_history.assessments import FINDING_CODE as ASSESSMENT_CODE
+
+    if not envelope.validation_findings:
+        return envelope
+    source_definition = registry.object_definitions_by_type.get(source.object_type)
+    if source_definition is None:
+        return envelope
+
+    source_fields = {field.field_path: field for field in source_definition.fields}
+    source_resolvable_fields = declared_resolvable_fields(registry.domain_pack.metadata, source.object_type)
+    source_spec = declared_spec_for(
+        source_resolvable_fields,
+        parse_field_path(value_path) if value_path else (),
+    )
+    source_root_keys = set(CONTRACT_KEYS) | set(source_spec.identity_keys if source_spec is not None else ())
+    expected_result_fields_by_binding = {
+        binding.binding_id: binding.for_payload(source.payload).expected_result_fields
+        for binding in registry.bindings
+        if source.object_type in binding.object_types
+        and (picker_binding_id is None or binding.binding_id == picker_binding_id)
+    }
+
+    affected_result_fields_by_binding: dict[str, set[str]] = {}
+    for binding_id, expected_fields in expected_result_fields_by_binding.items():
+        for result_field, raw_path in expected_fields.items():
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            materialized = _materialized_field_path(raw_path, declared_fields=source_fields)
+            if materialized is None:
+                continue
+            if _path_within_value(materialized, value_path=value_path, root_keys=source_root_keys):
+                affected_result_fields_by_binding.setdefault(binding_id, set()).add(result_field)
+    if not affected_result_fields_by_binding:
+        return envelope
+
+    source_keys = set(source.ref_keys())
+    source_container = _payload_value(source.payload, value_path) if value_path else source.payload
+    value_now_unresolved = action in {"cleared", "withdrawn"} and (
+        not isinstance(source_container, Mapping)
+        or source_container.get(RESOLUTION_STATE_KEY) != RESOLVED
+    )
+
+    mirror_targets_by_ref_key: dict[
+        tuple[str, str],
+        tuple[dict[str, set[str]], dict[tuple[str, str], set[str]]],
+    ] = {}
+    for domain_object in envelope.extracted_objects:
+        if source_keys.intersection(domain_object.ref_keys()):
+            continue
+        if not any(ref.ref_key() in source_keys for ref in domain_object.object_refs):
+            continue
+        object_definition = registry.object_definitions_by_type.get(domain_object.object_type)
+        if object_definition is None:
+            continue
+        ref_declared_fields = {field.field_path: field for field in object_definition.fields}
+        matched_paths_by_binding: dict[str, set[str]] = {}
+        matched_paths_by_binding_and_rf: dict[tuple[str, str], set[str]] = {}
+        for binding_id, affected_rfs in affected_result_fields_by_binding.items():
+            declared_for_binding = [
+                field
+                for field in object_definition.fields
+                if field.metadata.get("validation_result_binding_id") == binding_id
+            ]
+            if not declared_for_binding:
+                continue
+            # Follow the same source-decision rule as follow_referenced_value: if value
+            # propagation did not apply for this component, do not touch its findings.
+            source_decision = _source_decision(
+                expected_result_fields_by_binding[binding_id],
+                declared_for_binding,
+                target=source,
+                target_fields=source_fields,
+                target_resolvable_fields=source_resolvable_fields,
+            )
+            if source_decision is None:
+                continue
+            for field in declared_for_binding:
+                if field.field_path not in source_decision.values:
+                    continue
+                raw_rf = field.metadata.get("validation_result_field")
+                if not isinstance(raw_rf, str):
+                    continue
+                rf = raw_rf.strip()
+                if rf not in affected_rfs:
+                    continue
+                expanded = _materialized_field_paths(
+                    field.field_path,
+                    declared_fields=ref_declared_fields,
+                )
+                if not expanded:
+                    continue
+                matched_paths_by_binding.setdefault(binding_id, set()).update(expanded)
+                matched_paths_by_binding_and_rf.setdefault((binding_id, rf), set()).update(expanded)
+        if not matched_paths_by_binding:
+            continue
+        for ref_key in domain_object.ref_keys():
+            mirror_targets_by_ref_key[ref_key] = (
+                matched_paths_by_binding,
+                matched_paths_by_binding_and_rf,
+            )
+
+    if not mirror_targets_by_ref_key:
+        return envelope
+
+    updated_findings: list[ValidationFinding] = []
+    events: list[HistoryEvent] = []
+    changed = False
+    for finding in envelope.validation_findings:
+        target = finding.field_ref.object_ref if finding.field_ref is not None else finding.object_ref
+        target_match = mirror_targets_by_ref_key.get(target.ref_key()) if target is not None else None
+        if target_match is None or finding.code == ASSESSMENT_CODE:
+            updated_findings.append(finding)
+            continue
+        matched_paths_by_binding, matched_paths_by_binding_and_rf = target_match
+        if finding.code == CURATOR_OVERRIDE_DISAGREEMENT_CODE:
+            owner = finding.details.get("validator_binding_id")
+            matched = isinstance(owner, str) and owner in matched_paths_by_binding
+        elif finding.field_ref is not None:
+            metadata = finding.details.get("validation_metadata")
+            owner = metadata.get("validator_binding_id") if isinstance(metadata, Mapping) else None
+            matched = isinstance(owner, str) and owner in matched_paths_by_binding
+            if matched and isinstance(metadata, Mapping):
+                target_meta = metadata.get("target")
+                if isinstance(target_meta, Mapping):
+                    target_ref_keys: set[tuple[str, str]] = set()
+                    if isinstance(target_meta.get("object_id"), str):
+                        target_ref_keys.add(("object_id", target_meta["object_id"]))
+                    if isinstance(target_meta.get("pending_ref_id"), str):
+                        target_ref_keys.add(("pending_ref_id", target_meta["pending_ref_id"]))
+                    if target_ref_keys and not source_keys.intersection(target_ref_keys):
+                        matched = False
+            if matched and isinstance(metadata, Mapping):
+                result_field = metadata.get("materialized_result_field")
+                if isinstance(result_field, str):
+                    matched = finding.field_ref.field_path in matched_paths_by_binding_and_rf.get(
+                        (owner, result_field), ()
+                    )
+                else:
+                    matched = finding.field_ref.field_path in matched_paths_by_binding[owner]
+        else:
+            matched = False
+
+        if not matched:
+            updated_findings.append(finding)
+            continue
+
+        if finding.status is ValidationFindingStatus.OPEN:
+            if action == "override" or finding.code == CURATOR_OVERRIDE_DISAGREEMENT_CODE:
+                finding = finding.model_copy(update={"status": ValidationFindingStatus.RESOLVED})
+                changed = True
+                if actor_id is not None:
+                    events.append(
+                        _history_event_for_resolved_finding(
+                            envelope=envelope,
+                            finding=finding,
+                            actor_id=actor_id,
+                        )
+                    )
+            updated_findings.append(finding)
+            continue
+
+        if finding.status is ValidationFindingStatus.RESOLVED and value_now_unresolved:
+            if finding.code in _CLEARED_REMOVABLE_FINDING_CODES:
+                changed = True
+                continue
+            if finding.code in _OVERRIDE_REOPENABLE_FINDING_CODES:
+                finding = finding.model_copy(update={"status": ValidationFindingStatus.OPEN})
+                changed = True
+        updated_findings.append(finding)
+
+    if not changed:
+        return envelope
+    return envelope.model_copy(
+        update={
+            "validation_findings": updated_findings,
+            "history": [*envelope.history, *events],
+        }
     )
 
 
@@ -1210,6 +1493,7 @@ def settle_value_findings(
 
     from src.lib.domain_packs.materialization import (
         CURATOR_OVERRIDE_DISAGREEMENT_CODE,
+        _materialized_field_path,
         expected_writes_settled_by_overrides,
     )
     from src.lib.domain_packs.validation_findings import _history_event_for_resolved_finding
@@ -1225,6 +1509,16 @@ def settle_value_findings(
     )
     root_keys = set(CONTRACT_KEYS) | set(spec.identity_keys if spec is not None else ())
     object_definition = registry.object_definitions_by_type.get(domain_object.object_type)
+    declared_fields = (
+        {field.field_path: field for field in object_definition.fields}
+        if object_definition is not None
+        else {}
+    )
+    current_container = _payload_value(domain_object.payload, value_path) if value_path else domain_object.payload
+    value_now_unresolved = action in {"cleared", "withdrawn"} and (
+        not isinstance(current_container, Mapping)
+        or current_container.get(RESOLUTION_STATE_KEY) != RESOLVED
+    )
 
     def on_value(finding: ValidationFinding) -> bool:
         if finding.field_ref is None:
@@ -1233,6 +1527,21 @@ def settle_value_findings(
         if value_path:
             return field_path == value_path or field_path.startswith((f"{value_path}.", f"{value_path}["))
         return str(parse_field_path(field_path)[0]) in root_keys
+
+    def binding_targets_value(finding: ValidationFinding) -> bool:
+        metadata = finding.details.get("validation_metadata")
+        if isinstance(metadata, Mapping) and metadata.get("generated_from_expected_result_field"):
+            return False
+        request = finding.details.get("validation_request")
+        expected = request.get("expected_result_fields") if isinstance(request, Mapping) else None
+        if not isinstance(expected, Mapping) or not declared_fields:
+            return False
+        return any(
+            (materialized := _materialized_field_path(raw_path, declared_fields=declared_fields)) is not None
+            and _path_within_value(materialized, value_path=value_path, root_keys=root_keys)
+            for raw_path in expected.values()
+            if isinstance(raw_path, str) and raw_path.strip()
+        )
 
     def settled_binding(finding: ValidationFinding) -> bool:
         request = finding.details.get("validation_request")
@@ -1314,6 +1623,16 @@ def settle_value_findings(
                 finding, value_path,
             )
         if finding.status is not ValidationFindingStatus.OPEN:
+            if (
+                finding.status is ValidationFindingStatus.RESOLVED
+                and value_now_unresolved
+                and finding.code != ASSESSMENT_CODE
+                and (on or binding_targets_value(finding))
+            ):
+                if finding.code in _CLEARED_REMOVABLE_FINDING_CODES:
+                    continue
+                if finding.code in _OVERRIDE_REOPENABLE_FINDING_CODES:
+                    finding = finding.model_copy(update={"status": ValidationFindingStatus.OPEN})
             findings.append(finding)
             continue
         if action == "removed":

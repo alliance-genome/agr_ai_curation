@@ -16,6 +16,7 @@ from src.schemas.domain_envelope import (
     ValidationFindingSeverity,
     field_path_exists,
 )
+from src.schemas.domain_pack_metadata import DomainPackFieldType
 
 from src.lib.domain_packs.evidence_snapshot import evidence_records
 from src.schemas.evidence_workspace import evidence_record_page, evidence_record_section
@@ -85,6 +86,11 @@ def _required_field_findings(
 ) -> list[ValidationFinding]:
     object_definitions = registry.object_definitions_by_type
     not_validatable = not_validatable_object_keys(envelope)
+    objects_by_ref = {
+        ref_key: obj
+        for obj in envelope.extracted_objects
+        for ref_key in obj.ref_keys()
+    }
     findings: list[ValidationFinding] = []
     for domain_object in envelope.extracted_objects:
         object_definition = object_definitions.get(domain_object.object_type)
@@ -95,6 +101,12 @@ def _required_field_findings(
             if not field_definition.required:
                 continue
             if field_path_exists(domain_object.payload, field_definition.field_path):
+                continue
+            if _object_ref_field_exists(
+                domain_object,
+                field_definition,
+                objects_by_ref=objects_by_ref,
+            ):
                 continue
             if _locator_may_be_empty(envelope, domain_object, field_definition):
                 continue
@@ -146,6 +158,37 @@ def _required_field_findings(
                 )
             )
     return findings
+
+
+def _object_ref_field_exists(
+    domain_object: CuratableObjectEnvelope,
+    field_definition: Any,
+    *,
+    objects_by_ref: Mapping[tuple[str, str], CuratableObjectEnvelope],
+) -> bool:
+    """Whether a required top-level ``object_ref`` field is satisfied by ``object_refs``."""
+
+    if field_definition.field_type is not DomainPackFieldType.OBJECT_REF:
+        return False
+    # Nested or indexed paths (e.g. ``items[0]``) name payload locations,
+    # not top-level ``CuratableObjectEnvelope.object_refs`` links.
+    if "." in field_definition.field_path or "[" in field_definition.field_path:
+        return False
+    expected_type = field_definition.object_type_ref
+    for ref in domain_object.object_refs:
+        if (
+            expected_type is not None
+            and ref.object_type is not None
+            and ref.object_type != expected_type
+        ):
+            continue
+        target = objects_by_ref.get(ref.ref_key())
+        if target is None:
+            continue
+        if expected_type is not None and target.object_type != expected_type:
+            continue
+        return True
+    return False
 
 
 # Evidence-locator fields that the one evidence rule lets be empty when the
