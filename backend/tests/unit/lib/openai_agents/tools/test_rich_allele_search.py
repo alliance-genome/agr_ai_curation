@@ -230,7 +230,348 @@ def test_fuzzy_session_has_transaction_local_timeout(monkeypatch):
     statement, params = session.execute.call_args_list[0].args
     assert "set_config('statement_timeout', :timeout, true)" in str(statement)
     assert params == {"timeout": "1234"}
+    fuzzy_sql = str(session.execute.call_args_list[2].args[0])
+    assert "be.obsolete = false" in fuzzy_sql
+    assert "be.internal = false" in fuzzy_sql
+    assert "sa.obsolete = false" in fuzzy_sql
+    assert "sa.internal = false" in fuzzy_sql
+    assert "UNION ALL" not in fuzzy_sql
+    assert "matched_text ASC" in fuzzy_sql
+    assert "entity_curie ASC" in fuzzy_sql
+    assert "CASE WHEN match_type = 'fuzzy_symbol' THEN 0 ELSE 1 END ASC" in fuzzy_sql
     session.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("query_symbol", "expected_html_variant"),
+    [
+        ("vg 1", "vg<sup>1</sup>"),
+        ("vg[1]", "vg<sup>1</sup>"),
+        ("Arx<tm1Gldn>", "Arx<sup>tm1Gldn</sup>"),
+    ],
+)
+def test_superscript_literal_retry_matches_html_allele_without_fuzzy_scan(
+    monkeypatch, query_symbol, expected_html_variant
+):
+    calls = []
+    fuzzy_called = False
+
+    class DB:
+        def search_allele_candidates(self, symbol, **kwargs):
+            calls.append((symbol, kwargs))
+            if symbol == expected_html_variant:
+                hit = response(1, match_type="exact")
+                hit["candidates"][0].update(
+                    curie="FB:FBti0014740",
+                    symbol="412{}vg<sup>1</sup>",
+                    taxon="NCBITaxon:7227",
+                    synonyms=["vg<sup>1</sup>"],
+                    matched_text="vg<sup>1</sup>",
+                )
+                return hit
+            return response(0)
+
+    def fail_if_fuzzy(*_args, **_kwargs):
+        nonlocal fuzzy_called
+        fuzzy_called = True
+        raise AssertionError("fuzzy trigram fallback should not run when HTML superscript matches")
+
+    monkeypatch.setattr(tool, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=lambda: DB()))
+    monkeypatch.setattr(tool, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(tool, "TAXON_TO_PROVIDER", {"NCBITaxon:7227": "FB"})
+    monkeypatch.setattr(tool, "_GROUP_MAPPING_LOAD_ERROR", None)
+    monkeypatch.setattr(tool, "is_valid_curie", lambda _: True)
+    monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", fail_if_fuzzy)
+
+    query = tool._unwrap_function_tool_callable(tool.agr_curation_query, "agr_curation_query")
+    result = query(method="search_alleles", allele_symbol=query_symbol, data_provider="FB")
+
+    assert [symbol for symbol, _ in calls] == [query_symbol, expected_html_variant]
+    assert fuzzy_called is False
+    assert result.status == "ok"
+    assert result.lookup_status == "ambiguous"
+    assert result.count == 1
+    assert result.data[0]["curie"] == "FB:FBti0014740"
+    assert result.data[0]["matched_text"] == "vg<sup>1</sup>"
+    assert result.coverage["retrieval_method"] == "literal"
+    assert result.coverage["matched_query_variant"] == expected_html_variant
+
+
+@pytest.mark.parametrize(
+    ("query_symbol", "expected_calls"),
+    [
+        ("zz 1", ["zz 1", "zz<sup>1</sup>"]),
+        ("zz[1]", ["zz[1]", "zz<sup>1</sup>"]),
+        ("zz<sup>1</sup>", ["zz<sup>1</sup>"]),
+    ],
+)
+def test_short_spaced_and_superscript_tag_queries_skip_unselective_fuzzy_trigram_scan(
+    context, monkeypatch, query_symbol, expected_calls
+):
+    query, db, calls = context
+    db.result = response(0)
+    real_fuzzy = tool._search_alleles_fuzzy_via_db
+    fuzzy_calls = []
+
+    def record_fuzzy(*_args, **kwargs):
+        fuzzy_calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", record_fuzzy)
+
+    result = query(method="search_alleles", allele_symbol=query_symbol, data_provider="MGI")
+    assert result.status == "ok"
+    assert result.lookup_status == "not_found"
+    assert result.count == 0
+    assert result.coverage["retrieval_method"] == "literal"
+    assert result.coverage["fuzzy_skipped_reason"] == "query_too_short_for_trigram"
+    assert [symbol for symbol, _ in calls] == expected_calls
+    assert fuzzy_calls == []
+
+    # Direct helper guard also avoids opening a DB session on short-token queries.
+    session_opened = False
+
+    def fail_session(_db):
+        nonlocal session_opened
+        session_opened = True
+        raise AssertionError("DB session should not open for ineligible short-token fuzzy queries")
+
+    monkeypatch.setattr(tool, "create_db_session", fail_session)
+    assert (
+        real_fuzzy(
+            object(),
+            search_pattern=query_symbol,
+            taxon_curie="NCBITaxon:7227",
+            include_synonyms=True,
+            limit=20,
+        )
+        == []
+    )
+    assert session_opened is False
+
+    # Env override AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH=2 allows 2-char tokens.
+    monkeypatch.setenv("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "2")
+    query(method="search_alleles", allele_symbol=query_symbol, data_provider="MGI")
+    assert len(fuzzy_calls) == 1
+
+
+def test_fuzzy_query_timeout_is_logged_and_redacts_driver_details(context, monkeypatch, caplog):
+    from unittest.mock import MagicMock
+
+    query, db, _ = context
+    db.result = response(0)
+
+    class QueryCanceled(Exception):
+        pgcode = "57014"
+
+    class FakeOperationalError(Exception):
+        def __init__(self, message, orig):
+            super().__init__(message)
+            self.orig = orig
+
+    raw_detail = "host=prod-db.internal bound_val=synthetic_fuzzy_private_marker"
+    orig = QueryCanceled(
+        f"canceling statement due to statement timeout\nDETAIL: {raw_detail}\nCONTEXT: bound_param_leak"
+    )
+    db_exc = FakeOperationalError(
+        f"(psycopg2.errors.QueryCanceled) canceling statement due to statement timeout\n"
+        f"[SQL: SELECT secret_sql FROM slotannotation]\n[parameters: {{'detail': '{raw_detail}'}}]",
+        orig=orig,
+    )
+
+    session = MagicMock()
+    session.execute.side_effect = [None, None, db_exc]
+    monkeypatch.setattr(tool, "create_db_session", lambda _: session)
+
+    with caplog.at_level("WARNING", logger=tool.logger.name):
+        result = query(method="search_alleles", allele_symbol="missing", data_provider="MGI")
+
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert result.message == "Fuzzy allele search timed out"
+    assert result.coverage["retrieval_method"] == "fuzzy_trigram"
+    assert result.coverage["source_failed"] is True
+    assert result.coverage["error_category"] == "query_timeout"
+    assert result.coverage["sqlstate"] == "57014"
+    err = result.lookup_attempts[0]["error"]
+    assert err == {
+        "type": "RuntimeError",
+        "message": "Database query exceeded statement timeout",
+        "cause_type": "QueryCanceled",
+        "sqlstate": "57014",
+        "category": "query_timeout",
+    }
+    serialized = str(result.model_dump())
+    for leaked in ("secret_sql", raw_detail, "synthetic_fuzzy_private_marker", "bound_param_leak"):
+        assert leaked not in serialized
+        assert all(leaked not in rec.getMessage() for rec in caplog.records)
+    assert any("57014" in rec.getMessage() and "query_timeout" in rec.getMessage() for rec in caplog.records)
+    session.close.assert_called_once()
+
+
+def test_primary_literal_search_exception_is_redacted_and_preserves_timeout_category(
+    monkeypatch, caplog
+):
+    class QueryCanceled(Exception):
+        pgcode = "57014"
+
+    class FakeOperationalError(Exception):
+        def __init__(self, message, orig):
+            super().__init__(message)
+            self.orig = orig
+
+    raw_detail = "host=prod-db.internal bound_val=synthetic_primary_private_marker"
+
+    class DB:
+        def search_allele_candidates(self, _symbol, **_kwargs):
+            raise FakeOperationalError(
+                f"statement timeout [SQL: SELECT * FROM secret_primary] {raw_detail}",
+                orig=QueryCanceled(
+                    f"canceling statement due to statement timeout DETAIL: {raw_detail}"
+                ),
+            )
+
+    monkeypatch.setattr(
+        tool, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=lambda: DB())
+    )
+    monkeypatch.setattr(tool, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(tool, "TAXON_TO_PROVIDER", {"NCBITaxon:7227": "FB"})
+    monkeypatch.setattr(tool, "_GROUP_MAPPING_LOAD_ERROR", None)
+    monkeypatch.setattr(tool, "is_valid_curie", lambda _: True)
+
+    query = tool._unwrap_function_tool_callable(tool.agr_curation_query, "agr_curation_query")
+    with caplog.at_level("WARNING", logger=tool.logger.name):
+        result = query(method="search_alleles", allele_symbol="vg 1", data_provider="FB")
+
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert result.message == "Allele search timed out"
+    assert result.coverage["retrieval_method"] == "literal"
+    assert result.coverage["source_failed"] is True
+    assert result.coverage["error_category"] == "query_timeout"
+    assert result.coverage["sqlstate"] == "57014"
+    assert result.lookup_attempts[0]["error"] == {
+        "type": "FakeOperationalError",
+        "message": "Database query exceeded statement timeout",
+        "cause_type": "QueryCanceled",
+        "sqlstate": "57014",
+        "category": "query_timeout",
+    }
+    serialized = str(result.model_dump())
+    for leaked in ("secret_primary", raw_detail, "synthetic_primary_private_marker"):
+        assert leaked not in serialized
+        assert all(leaked not in rec.getMessage() for rec in caplog.records)
+
+
+def test_superscript_retry_exception_is_redacted_and_preserves_timeout_category(monkeypatch, caplog):
+    class QueryCanceled(Exception):
+        pgcode = "57014"
+
+    class FakeOperationalError(Exception):
+        def __init__(self, message, orig):
+            super().__init__(message)
+            self.orig = orig
+
+    raw_detail = "host=prod-db.internal bound_val=synthetic_retry_private_marker"
+
+    class DB:
+        def search_allele_candidates(self, symbol, **_kwargs):
+            if symbol == "vg<sup>1</sup>":
+                raise FakeOperationalError(
+                    f"statement timeout [SQL: SELECT * FROM secret_retry] {raw_detail}",
+                    orig=QueryCanceled(f"canceling statement due to statement timeout DETAIL: {raw_detail}"),
+                )
+            return response(0)
+
+    monkeypatch.setattr(tool, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=lambda: DB()))
+    monkeypatch.setattr(tool, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(tool, "TAXON_TO_PROVIDER", {"NCBITaxon:7227": "FB"})
+    monkeypatch.setattr(tool, "_GROUP_MAPPING_LOAD_ERROR", None)
+    monkeypatch.setattr(tool, "is_valid_curie", lambda _: True)
+
+    query = tool._unwrap_function_tool_callable(tool.agr_curation_query, "agr_curation_query")
+    with caplog.at_level("WARNING", logger=tool.logger.name):
+        result = query(method="search_alleles", allele_symbol="vg 1", data_provider="FB")
+
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert result.message == "Allele search timed out"
+    assert result.coverage["error_category"] == "query_timeout"
+    assert result.coverage["sqlstate"] == "57014"
+    assert result.lookup_attempts[0]["error"] == {
+        "type": "FakeOperationalError",
+        "message": "Database query exceeded statement timeout",
+        "cause_type": "QueryCanceled",
+        "sqlstate": "57014",
+        "category": "query_timeout",
+    }
+    serialized = str(result.model_dump())
+    for leaked in ("secret_retry", raw_detail, "synthetic_retry_private_marker"):
+        assert leaked not in serialized
+        assert all(leaked not in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_fuzzy_detail_fetch_timeout_preserves_sanitized_metadata_and_retained_rows(
+    context, monkeypatch, caplog, partial
+):
+    from agr_ai_curation_alliance.tools import agr_lookup as alliance_lookup
+
+    query, db, _ = context
+    db.result = response(0)
+
+    class QueryCanceled(Exception):
+        pgcode = "57014"
+
+    raw_detail = "host=prod-db.internal bound_val=synthetic_detail_private_marker"
+    timeout_exc = QueryCanceled(
+        f"canceling statement due to statement timeout DETAIL: {raw_detail}"
+    )
+
+    monkeypatch.setattr(
+        tool,
+        "_search_alleles_fuzzy_via_db",
+        lambda *_a, **_kw: [
+            {"entity_curie": "MGI:1", "entity": "fixture-1", "match_type": "fuzzy_symbol"},
+            {"entity_curie": "MGI:2", "entity": "fixture-2", "match_type": "fuzzy_symbol"},
+        ],
+    )
+    # Chunk size 1 forces two batches so we can simulate both complete and partial timeouts.
+    monkeypatch.setattr(alliance_lookup, "chunk_values", lambda vals: [[v] for v in vals])
+
+    def fake_details(chunk):
+        if partial and chunk == ["MGI:1"]:
+            return [{"curie": "MGI:1", "symbol": "fixture-1", "taxon": "NCBITaxon:10090"}]
+        raise timeout_exc
+
+    monkeypatch.setattr(db, "get_allele_candidate_details", fake_details)
+
+    with caplog.at_level("WARNING", logger=alliance_lookup.logger.name):
+        result = query(method="search_alleles", allele_symbol="fixture", data_provider="MGI")
+
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert result.coverage["source_failed"] is True
+    assert result.coverage["error_category"] == "query_timeout"
+    assert result.coverage["sqlstate"] == "57014"
+    assert "Detail retrieval timed out" in result.message
+    assert result.lookup_attempts[0]["error"] == {
+        "type": "QueryCanceled",
+        "message": "Database query exceeded statement timeout",
+        "sqlstate": "57014",
+        "category": "query_timeout",
+    }
+    if partial:
+        assert [row["curie"] for row in result.data] == ["MGI:1"]
+        assert result.coverage["detail_missing_count"] == 1
+    else:
+        assert result.data == []
+        assert result.coverage["detail_missing_count"] == 2
+    serialized = str(result.model_dump())
+    assert raw_detail not in serialized
+    assert "synthetic_detail_private_marker" not in serialized
+    assert all(raw_detail not in rec.getMessage() for rec in caplog.records)
+    assert any("57014" in rec.getMessage() and "query_timeout" in rec.getMessage() for rec in caplog.records)
 
 
 @pytest.mark.parametrize("provider", [None, "MGI"])
