@@ -4,6 +4,25 @@ import type { EvidenceSourceFragment } from '../types'
 export const TABLE_ROW_SPAN_TYPE = 'table_row'
 
 /**
+ * The PDF search text for one source fragment.
+ *
+ * A table-row fragment uses its backend-served `search_text` (cell text without Markdown
+ * pipes) when present; otherwise, and for all non-table-row fragments, the trimmed
+ * fragment text is returned unchanged.
+ */
+export function fragmentViewerSearchText(
+  fragment: Pick<EvidenceSourceFragment, 'text' | 'span_type' | 'search_text'>,
+): string {
+  if (fragment.span_type === TABLE_ROW_SPAN_TYPE) {
+    const searchText = typeof fragment.search_text === 'string' ? fragment.search_text.trim() : ''
+    if (searchText) {
+      return searchText
+    }
+  }
+  return typeof fragment.text === 'string' ? fragment.text.trim() : ''
+}
+
+/**
  * The PDF search text for a quote built from its source fragments, or null to
  * search the exact quote.
  *

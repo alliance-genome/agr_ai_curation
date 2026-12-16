@@ -11,7 +11,10 @@ import {
   showPaperFilesInViewer,
 } from '@/components/pdfViewer/pdfEvents'
 import { normalizePdfViewerDocumentUrl } from '@/components/pdfViewer/viewerDocumentUrl'
-import type { EvidenceNavigationCommand } from '@/features/curation/evidence'
+import type {
+  EvidenceNavigationCommand,
+  EvidenceNavigationFragment,
+} from '@/features/curation/evidence'
 import {
   fuzzyMatchPdfEvidenceQuote,
   type PdfEvidenceFuzzyMatchPage,
@@ -130,6 +133,52 @@ interface NativeHighlightElement extends HTMLElement {
   __pdfEvidenceKeydownHandler?: EventListener
 }
 
+interface ActiveEvidencePassageSession {
+  command: EvidenceNavigationCommand
+  fragments: EvidenceNavigationFragment[]
+  activeIndex: number
+  renderOverlay: boolean
+}
+
+interface PassagePendingNavigation {
+  id: number
+  command: EvidenceNavigationCommand
+  renderOverlay: boolean
+}
+
+function clampFragmentIndex(index: number | undefined, length: number): number {
+  if (length <= 0 || typeof index !== 'number' || !Number.isInteger(index)) {
+    return 0
+  }
+  return Math.max(0, Math.min(length - 1, index))
+}
+
+function buildTextCommandForExplicitPassage(
+  command: EvidenceNavigationCommand,
+): EvidenceNavigationCommand {
+  if (command.activeFragmentIndex === undefined) {
+    return command
+  }
+  const rawFragments = command.textEvidence.fragments
+  if (!rawFragments || rawFragments.length <= 1) {
+    return command
+  }
+  const activeIndex = clampFragmentIndex(command.activeFragmentIndex, rawFragments.length)
+  const rawFragment = rawFragments[activeIndex]
+  if (!rawFragment) {
+    return command
+  }
+  return {
+    ...command,
+    sectionTitle: rawFragment.section,
+    textEvidence: {
+      fragments: [rawFragment],
+      section: rawFragment.section,
+      subsection: rawFragment.subsection,
+    },
+  }
+}
+
 export function PdfViewer({
   activeDocumentOwnerToken,
   storageUserId = null,
@@ -146,7 +195,12 @@ export function PdfViewer({
   const viewerStateRef = useRef<ViewerState>({ ...DEFAULT_STATE })
   const loadPendingRef = useRef(false)
   const handledNavigationKeyRef = useRef<string | null>(null)
+  const handledPassageIdRef = useRef<number | null>(null)
+  const passageNavigationIdRef = useRef(0)
+  const lastPendingNavigationPropRef = useRef<EvidenceNavigationCommand | null>(pendingNavigation)
+  const eventPendingNavigationRef = useRef<EvidenceNavigationCommand | null>(null)
   const navigationRequestIdRef = useRef(0)
+  const navigationInFlightRef = useRef(false)
   // The pdf.js page-text corpus of each PDF file, keyed by file; never shared across files.
   const evidencePageTextCorporaRef = useRef<Map<string, PdfEvidencePageTextCorpusCache>>(new Map())
   // Page and scroll of each file, so a tab switch returns to where the curator was.
@@ -161,6 +215,8 @@ export function PdfViewer({
   const [retryKey, setRetryKey] = useState(0)
   const [overlayRenderKey, setOverlayRenderKey] = useState(0)
   const [navigationResult, setNavigationResult] = useState<PdfViewerNavigationResult | null>(null)
+  const [activePassageSession, setActivePassageSession] =
+    useState<ActiveEvidencePassageSession | null>(null)
   const [evidenceHighlight, setEvidenceHighlight] = useState<EvidenceTextLayerHighlight | null>(null)
   const [viewerUiState, setViewerUiState] = useState({
     currentPage: DEFAULT_STATE.currentPage,
@@ -172,11 +228,14 @@ export function PdfViewer({
   })
   const [eventPendingNavigation, setEventPendingNavigation] =
     useState<EvidenceNavigationCommand | null>(null)
+  const [passagePendingNavigation, setPassagePendingNavigation] =
+    useState<PassagePendingNavigation | null>(null)
   const [textNavigation, setTextNavigation] = useState<TextNavigationRequest | null>(null)
   const [fileAnnouncement, setFileAnnouncement] = useState('')
   // Shown instead of the empty viewer when the loaded paper has nothing to show yet.
   const [idleNotice, setIdleNotice] = useState<string | null>(null)
-  const effectivePendingNavigation = pendingNavigation ?? eventPendingNavigation
+  const effectivePendingNavigation =
+    passagePendingNavigation?.command ?? pendingNavigation ?? eventPendingNavigation
   const viewerSessionStorageKey = useMemo(
     () => (storageUserId ? getChatLocalStorageKeys(storageUserId).pdfViewerSession : null),
     [storageUserId],
@@ -222,12 +281,21 @@ export function PdfViewer({
     persistSession(viewerSessionStorageKey, document, state)
   }, [storageUserId, viewerSessionStorageKey])
 
+  const invalidatePendingNavigation = useCallback(() => {
+    navigationRequestIdRef.current += 1
+    navigationInFlightRef.current = false
+  }, [])
+
   const resetViewerToIdle = useCallback((nextError: string | null = null) => {
     handledNavigationKeyRef.current = null
-    navigationRequestIdRef.current += 1
+    handledPassageIdRef.current = null
+    invalidatePendingNavigation()
     // A queued evidence navigation names no document; it must not run against
     // whichever PDF loads next.
+    eventPendingNavigationRef.current = null
     setEventPendingNavigation(null)
+    setPassagePendingNavigation(null)
+    setActivePassageSession(null)
     viewerStateRef.current = {
       ...DEFAULT_STATE,
       lastInteraction: new Date().toISOString(),
@@ -260,7 +328,7 @@ export function PdfViewer({
         workflowCritical: true,
       })
     }
-  }, [commitNavigationResult, viewerSessionStorageKey])
+  }, [commitNavigationResult, invalidatePendingNavigation, viewerSessionStorageKey])
 
   /**
    * Signal terminal document load states to the Home overlay.
@@ -441,460 +509,605 @@ export function PdfViewer({
     options?: {
       pageHints?: number[]
       renderOverlay?: boolean
+      explicitFragmentSelection?: boolean
     },
   ): Promise<PdfViewerNavigationResult> => {
     const requestId = ++navigationRequestIdRef.current
-    const assertCurrentRequest = () => {
-      if (navigationRequestIdRef.current !== requestId) {
-        logPdfEvidenceDebug('Ignoring stale evidence navigation result', {
-          anchorId: command.anchorId,
-          requestId,
-          latestRequestId: navigationRequestIdRef.current,
-        })
-        throw new StaleEvidenceNavigationError()
+    navigationInFlightRef.current = true
+    try {
+      const assertCurrentRequest = () => {
+        if (navigationRequestIdRef.current !== requestId) {
+          logPdfEvidenceDebug('Ignoring stale evidence navigation result', {
+            anchorId: command.anchorId,
+            requestId,
+            latestRequestId: navigationRequestIdRef.current,
+          })
+          throw new StaleEvidenceNavigationError()
+        }
       }
-    }
-    const anchor = command.anchor
-    const quote = (
-      anchor.snippet_text
-      ?? anchor.sentence_text
-      ?? command.searchText
-      ?? anchor.viewer_search_text
-      ?? ''
-    ).trim()
-    const searchText = (
-      command.searchText
-      ?? anchor.viewer_search_text
-      ?? ''
-    ).trim()
-    const pageHints = normalizeEvidenceSpikePageHints({
-      pageNumbers: options?.pageHints,
-      pageNumber: command.pageNumber ?? anchor.page_number ?? null,
-    })
-    const renderOverlay = options?.renderOverlay ?? true
-    const sectionTitle = normalizeEvidenceSpikeText(command.sectionTitle ?? anchor.section_title ?? '') || null
-    const attemptedQueries: string[] = []
-    const baseResult = {
-      documentId: activeDocument?.documentId ?? null,
-      fileId: activeDocument?.activeFileId ?? null,
-      quote,
-      pageHints,
-      sectionTitle,
-      attemptedQueries,
-      mode: command.mode,
-    }
-    const iframeWindow = iframeRef.current?.contentWindow
-    const iframeDoc = iframeWindow?.document
-    const pdfApp = pdfAppRef.current ?? iframeWindow?.PDFViewerApplication ?? null
+      const anchor = command.anchor
+      const quote = (
+        anchor.snippet_text
+        ?? anchor.sentence_text
+        ?? command.searchText
+        ?? anchor.viewer_search_text
+        ?? ''
+      ).trim()
+      const searchText = (
+        command.searchText
+        ?? anchor.viewer_search_text
+        ?? ''
+      ).trim()
+      const commandFragments = command.sourceFragments && command.sourceFragments.length > 0
+        ? command.sourceFragments
+        : null
+      const isMultiFragment = commandFragments !== null && commandFragments.length > 1
+      const requestedFragmentIndex = commandFragments
+        ? clampFragmentIndex(command.activeFragmentIndex, commandFragments.length)
+        : 0
+      const requestedFragment = isMultiFragment ? commandFragments[requestedFragmentIndex]! : null
+      const explicitFragmentSelection =
+        options?.explicitFragmentSelection === true || command.activeFragmentIndex !== undefined
+      const anyFragmentHasPage = Boolean(commandFragments?.some((fragment) => fragment.pageNumber !== null))
+      const fallbackPageHints = normalizeEvidenceSpikePageHints({
+        pageNumbers: options?.pageHints,
+        pageNumber: command.pageNumber ?? anchor.page_number ?? null,
+      })
+      const pageHintsForFragment = (fragment: EvidenceNavigationFragment): number[] => {
+        if (fragment.pageNumber !== null) {
+          return normalizeEvidenceSpikePageHints({ pageNumber: fragment.pageNumber })
+        }
+        return anyFragmentHasPage ? [] : fallbackPageHints
+      }
+      const pageHints = requestedFragment
+        ? pageHintsForFragment(requestedFragment)
+        : fallbackPageHints
+      const renderOverlay = options?.renderOverlay ?? true
+      const sectionTitle = requestedFragment
+        ? (normalizeEvidenceSpikeText(requestedFragment.sectionTitle ?? '') || null)
+        : (normalizeEvidenceSpikeText(command.sectionTitle ?? anchor.section_title ?? '') || null)
+      const subsectionTitle = requestedFragment
+        ? requestedFragment.subsectionTitle
+        : (anchor.subsection_title ?? null)
+      const passageMetadata = isMultiFragment
+        ? {
+            passageIndex: requestedFragmentIndex + 1,
+            passageCount: commandFragments.length,
+          }
+        : {}
+      const attemptedQueries: string[] = []
+      const baseResult = {
+        documentId: activeDocument?.documentId ?? null,
+        fileId: activeDocument?.activeFileId ?? null,
+        quote,
+        pageHints,
+        sectionTitle,
+        attemptedQueries,
+        mode: command.mode,
+        ...passageMetadata,
+      }
+      const iframeWindow = iframeRef.current?.contentWindow
+      const iframeDoc = iframeWindow?.document
+      const pdfApp = pdfAppRef.current ?? iframeWindow?.PDFViewerApplication ?? null
 
-    if (pdfApp && pdfAppRef.current !== pdfApp) {
-      pdfAppRef.current = pdfApp
-    }
+      if (pdfApp && pdfAppRef.current !== pdfApp) {
+        pdfAppRef.current = pdfApp
+      }
 
-    if (!pdfApp?.eventBus || !pdfApp?.findController || !pdfApp?.pdfViewer) {
+      if (!pdfApp?.eventBus || !pdfApp?.findController || !pdfApp?.pdfViewer) {
+        setEvidenceHighlight(null)
+        return {
+          ...baseResult,
+          status: 'viewer-not-ready',
+          strategy: 'document',
+          locatorQuality: anchor.locator_quality,
+          degraded: isDegradedLocatorQuality(anchor.locator_quality),
+          matchedQuery: null,
+          matchedPage: null,
+          matchesTotal: 0,
+          currentMatch: 0,
+          note: 'The PDF viewer is not ready yet. Load a PDF and wait for the iframe viewer to finish initialising.',
+        }
+      }
+
+      toolbarSearchQueryRef.current = ''
+      setViewerUiState((current) => ({
+        ...current,
+        searchQuery: '',
+        searchCurrent: null,
+        searchTotal: null,
+        searchNotFound: false,
+      }))
       setEvidenceHighlight(null)
-      return {
-        ...baseResult,
-        status: 'viewer-not-ready',
-        strategy: 'document',
-        locatorQuality: anchor.locator_quality,
-        degraded: isDegradedLocatorQuality(anchor.locator_quality),
-        matchedQuery: null,
-        matchedPage: null,
-        matchesTotal: 0,
-        currentMatch: 0,
-        note: 'The PDF viewer is not ready yet. Load a PDF and wait for the iframe viewer to finish initialising.',
-      }
-    }
+      clearPdfJsFindHighlights(pdfApp)
 
-    toolbarSearchQueryRef.current = ''
-    setViewerUiState((current) => ({
-      ...current,
-      searchQuery: '',
-      searchCurrent: null,
-      searchTotal: null,
-      searchNotFound: false,
-    }))
-    setEvidenceHighlight(null)
-    clearPdfJsFindHighlights(pdfApp)
-
-    const quoteSearchText = (searchText || quote).trim()
-    const preferredPage = pageHints[0] ?? null
-    let quoteMatchedPageContext: {
-      currentMatch: number
-      matchedPage: number | null
-      matchedQuery: string
-      matchesTotal: number
-    } | null = null
-
-    logPdfEvidenceDebug('Starting evidence navigation', {
-      anchorId: command.anchorId,
-      requestId,
-      mode: command.mode,
-      quote,
-      searchText,
-      quoteSearchText,
-      pageHints,
-      preferredPage,
-      sectionTitle,
-      renderOverlay,
-    })
-    if (quoteSearchText) {
-      assertCurrentRequest()
-      attemptedQueries.push(quoteSearchText)
-      let fuzzyMatch: PdfEvidenceFuzzyMatchResult | null = null
-
-      try {
-        const pageCorpus = await ensureEvidencePageTextCorpus(pdfApp)
-        assertCurrentRequest()
-        fuzzyMatch = await fuzzyMatchPdfEvidenceQuote({
-          quote: quoteSearchText,
+      const quoteSearchText = (searchText || quote).trim()
+      const preferredPage = pageHints[0] ?? null
+      const searchTargets: Array<{
+        fragmentIndex: number
+        query: string
+        pageHints: number[]
+        sectionTitle: string | null
+      }> = []
+      if (isMultiFragment) {
+        const candidateIndices: number[] = [requestedFragmentIndex]
+        if (!explicitFragmentSelection) {
+          commandFragments.forEach((_fragment, index) => {
+            if (index !== requestedFragmentIndex) {
+              candidateIndices.push(index)
+            }
+          })
+        }
+        for (const candidateIndex of candidateIndices) {
+          const fragment = commandFragments[candidateIndex]!
+          const fragmentQuery = fragment.searchText.trim()
+          if (!fragmentQuery) {
+            continue
+          }
+          searchTargets.push({
+            fragmentIndex: candidateIndex,
+            query: fragmentQuery,
+            pageHints: pageHintsForFragment(fragment),
+            sectionTitle: normalizeEvidenceSpikeText(fragment.sectionTitle ?? '') || null,
+          })
+        }
+      } else if (quoteSearchText) {
+        searchTargets.push({
+          fragmentIndex: 0,
+          query: quoteSearchText,
           pageHints,
-          minScore: PDF_EVIDENCE_FUZZY_MATCH_MIN_SCORE,
-          pages: pageCorpus,
-        })
-        assertCurrentRequest()
-      } catch (quoteMatchError) {
-        logPdfEvidenceDebug('RapidFuzz quote localization request failed', {
-          anchorId: command.anchorId,
-          quoteSearchText,
-          pageHints,
-          error: quoteMatchError instanceof Error ? quoteMatchError.message : String(quoteMatchError),
+          sectionTitle,
         })
       }
 
-      logPdfEvidenceDebug('RapidFuzz quote localization result', {
+      let quoteMatchedPageContext: {
+        currentMatch: number
+        matchedPage: number | null
+        matchedQuery: string
+        matchesTotal: number
+      } | null = null
+
+      logPdfEvidenceDebug('Starting evidence navigation', {
         anchorId: command.anchorId,
+        requestId,
+        mode: command.mode,
+        quote,
+        searchText,
         quoteSearchText,
         pageHints,
-        result: fuzzyMatch,
+        preferredPage,
+        sectionTitle,
+        renderOverlay,
+        isMultiFragment,
+        requestedFragmentIndex,
+        fragmentCount: commandFragments?.length ?? 0,
       })
+      if (searchTargets.length > 0) {
+        assertCurrentRequest()
+        let pageCorpus: PdfEvidenceFuzzyMatchPage[] | null = null
+        try {
+          pageCorpus = await ensureEvidencePageTextCorpus(pdfApp)
+          assertCurrentRequest()
+        } catch (corpusError) {
+          if (isStaleEvidenceNavigationError(corpusError)) {
+            throw corpusError
+          }
+          logPdfEvidenceDebug('RapidFuzz quote localization request failed', {
+            anchorId: command.anchorId,
+            quoteSearchText: searchTargets[0]!.query,
+            pageHints: searchTargets[0]!.pageHints,
+            error: corpusError instanceof Error ? corpusError.message : String(corpusError),
+          })
+        }
 
-      if (fuzzyMatch && fuzzyMatch.matchedPage !== null) {
-        quoteMatchedPageContext = {
-          currentMatch: 0,
-          matchedPage: fuzzyMatch.matchedPage,
-          matchedQuery: fuzzyMatch.matchedQuery ?? quoteSearchText,
-          matchesTotal: 0,
+        if (pageCorpus) {
+          for (const target of searchTargets) {
+            assertCurrentRequest()
+            attemptedQueries.push(target.query)
+            let fuzzyMatch: PdfEvidenceFuzzyMatchResult | null = null
+
+            try {
+              fuzzyMatch = await fuzzyMatchPdfEvidenceQuote({
+                quote: target.query,
+                pageHints: target.pageHints,
+                minScore: PDF_EVIDENCE_FUZZY_MATCH_MIN_SCORE,
+                pages: pageCorpus,
+              })
+              assertCurrentRequest()
+            } catch (quoteMatchError) {
+              if (isStaleEvidenceNavigationError(quoteMatchError)) {
+                throw quoteMatchError
+              }
+              assertCurrentRequest()
+              logPdfEvidenceDebug('RapidFuzz quote localization request failed', {
+                anchorId: command.anchorId,
+                quoteSearchText: target.query,
+                pageHints: target.pageHints,
+                error: quoteMatchError instanceof Error ? quoteMatchError.message : String(quoteMatchError),
+              })
+              // Do not mask a matcher/network failure as a section/page fallback or silently fall forward.
+              setEvidenceHighlight(null)
+              clearPdfJsFindHighlights(pdfApp)
+              return {
+                ...baseResult,
+                status: 'not-found',
+                strategy: 'document',
+                locatorQuality: 'unresolved',
+                degraded: true,
+                matchedQuery: null,
+                matchedPage: null,
+                matchesTotal: 0,
+                currentMatch: 0,
+                note: 'Quote matching failed due to a backend or network error before the viewer could localize this passage.',
+                curatorMessage: 'Could not verify this quote in the PDF because the quote matcher request failed.',
+              }
+            }
+
+            logPdfEvidenceDebug('RapidFuzz quote localization result', {
+              anchorId: command.anchorId,
+              quoteSearchText: target.query,
+              pageHints: target.pageHints,
+              fragmentIndex: target.fragmentIndex,
+              result: fuzzyMatch,
+            })
+
+            if (
+              fuzzyMatch
+              && fuzzyMatch.matchedPage !== null
+              && target.fragmentIndex === requestedFragmentIndex
+            ) {
+              quoteMatchedPageContext = {
+                currentMatch: 0,
+                matchedPage: fuzzyMatch.matchedPage,
+                matchedQuery: fuzzyMatch.matchedQuery ?? target.query,
+                matchesTotal: 0,
+              }
+            }
+
+            if (
+              fuzzyMatch?.found
+              && fuzzyMatch.matchedPage !== null
+              && fuzzyMatch.matchedRange
+              && fuzzyMatch.matchedQuery
+              && iframeDoc
+            ) {
+              const matchedTarget: NativePdfJsQuoteTarget = {
+                query: fuzzyMatch.matchedQuery,
+                pageNumber: fuzzyMatch.matchedPage,
+                expectedRange: {
+                  rawStart: fuzzyMatch.matchedRange.rawStart,
+                  rawEndExclusive: fuzzyMatch.matchedRange.rawEndExclusive,
+                },
+              }
+              if (matchedTarget.query.trim() !== target.query) {
+                attemptedQueries.push(matchedTarget.query)
+              }
+
+              const locatorQuality = resolveFuzzyQuoteMatchLocatorQuality(
+                anchor.locator_quality,
+                target.query,
+                matchedTarget.query,
+              )
+              const matchedSync = await synchronizeNativePdfJsQuoteHighlight(
+                iframeDoc,
+                pdfApp,
+                matchedTarget,
+                {
+                  assertCurrentRequest,
+                  pageTextLookup: getCachedEvidencePageText,
+                  reason: fuzzyMatch.crossPage ? 'rapidfuzz-cross-page' : 'rapidfuzz-quote-match',
+                },
+              )
+              assertCurrentRequest()
+
+              const matchedPassageMetadata = isMultiFragment
+                ? {
+                    passageIndex: target.fragmentIndex + 1,
+                    passageCount: commandFragments.length,
+                  }
+                : {}
+
+              if (matchedSync.success) {
+                const matchedPage = matchedSync.matchedPage ?? matchedTarget.pageNumber
+                const degradedQuoteMatch = fuzzyMatch.crossPage
+                setEvidenceHighlight({
+                  anchorId: command.anchorId,
+                  kind: 'quote',
+                  mode: command.mode,
+                  pageNumber: matchedPage,
+                  query: matchedTarget.query,
+                  pageMatchIndex: matchedSync.pageMatchIndex,
+                  rects: null,
+                  renderOverlay: false,
+                  nativeTarget: matchedTarget,
+                })
+                maybeClearPdfJsFindHighlights(pdfApp, {
+                  preserveNativeHighlight: true,
+                  reason: 'rapidfuzz-quote-match',
+                })
+                logPdfEvidenceDebug('Evidence navigation matched successfully with RapidFuzz localization and native PDF.js highlighting', {
+                  anchorId: command.anchorId,
+                  quoteSearchText: target.query,
+                  matchedTarget,
+                  locatorQuality,
+                  degradedQuoteMatch,
+                  strategy: fuzzyMatch.strategy,
+                  score: fuzzyMatch.score,
+                  pageRanges: fuzzyMatch.pageRanges,
+                  occurrence: matchedSync.occurrence,
+                  ...matchedPassageMetadata,
+                })
+                const baseNote = buildRapidFuzzQuoteMatchNavigationNote(fuzzyMatch, {
+                  crossPage: degradedQuoteMatch,
+                })
+                return {
+                  ...baseResult,
+                  pageHints: target.pageHints,
+                  sectionTitle: target.sectionTitle,
+                  ...matchedPassageMetadata,
+                  status: 'matched',
+                  strategy: fuzzyMatch.strategy,
+                  locatorQuality,
+                  degraded: degradedQuoteMatch,
+                  matchedQuery: matchedTarget.query,
+                  matchedPage,
+                  matchesTotal: matchedSync.matchesTotal,
+                  currentMatch: matchedSync.currentMatch,
+                  note: isMultiFragment
+                    ? `Passage ${target.fragmentIndex + 1} of ${commandFragments.length}: ${baseNote}`
+                    : baseNote,
+                }
+              }
+
+              logPdfEvidenceDebug('RapidFuzz localized quote could not be verified as a visible native PDF.js occurrence', {
+                anchorId: command.anchorId,
+                quoteSearchText: target.query,
+                matchedTarget,
+                result: fuzzyMatch,
+                matchedSync,
+              })
+              clearPdfJsFindHighlights(pdfApp)
+
+              const pageCorpusText = getCachedEvidencePageText(matchedTarget.pageNumber)
+              const trustedOccurrenceIndex = pageCorpusText
+                ? findEvidenceOccurrenceIndexForRange(
+                  pageCorpusText,
+                  matchedTarget.query,
+                  matchedTarget.expectedRange,
+                )
+                : null
+              const textLayerRects = matchedSync.occurrence && trustedOccurrenceIndex !== null
+                ? findTextLayerMatchRects(
+                  iframeDoc,
+                  matchedTarget.pageNumber,
+                  matchedTarget.query,
+                  trustedOccurrenceIndex,
+                )
+                : []
+              if (textLayerRects.length > 0) {
+                setEvidenceHighlight({
+                  anchorId: command.anchorId,
+                  kind: 'quote',
+                  mode: command.mode,
+                  pageNumber: matchedTarget.pageNumber,
+                  query: matchedTarget.query,
+                  pageMatchIndex: trustedOccurrenceIndex,
+                  rects: textLayerRects,
+                  renderOverlay: true,
+                  nativeTarget: null,
+                })
+                logPdfEvidenceDebug('Used the RapidFuzz-localized text-layer range after native PDF.js occurrence verification failed', {
+                  anchorId: command.anchorId,
+                  quoteSearchText: target.query,
+                  matchedTarget,
+                  rectCount: textLayerRects.length,
+                  ...matchedPassageMetadata,
+                })
+                const fallbackRectNote = 'Localized the quote with RapidFuzz and highlighted the independently matched PDF text layer span.'
+                return {
+                  ...baseResult,
+                  pageHints: target.pageHints,
+                  sectionTitle: target.sectionTitle,
+                  ...matchedPassageMetadata,
+                  status: 'matched',
+                  strategy: fuzzyMatch.strategy,
+                  locatorQuality,
+                  degraded: fuzzyMatch.crossPage,
+                  matchedQuery: matchedTarget.query,
+                  matchedPage: matchedTarget.pageNumber,
+                  matchesTotal: 1,
+                  currentMatch: 1,
+                  note: isMultiFragment
+                    ? `Passage ${target.fragmentIndex + 1} of ${commandFragments.length}: ${fallbackRectNote}`
+                    : fallbackRectNote,
+                }
+              }
+            }
+          }
         }
       }
 
-      if (
-        fuzzyMatch?.found
-        && fuzzyMatch.matchedPage !== null
-        && fuzzyMatch.matchedRange
-        && fuzzyMatch.matchedQuery
-        && iframeDoc
-      ) {
-        const matchedTarget: NativePdfJsQuoteTarget = {
-          query: fuzzyMatch.matchedQuery,
-          pageNumber: fuzzyMatch.matchedPage,
-          expectedRange: {
-            rawStart: fuzzyMatch.matchedRange.rawStart,
-            rawEndExclusive: fuzzyMatch.matchedRange.rawEndExclusive,
-          },
-        }
-        if (matchedTarget.query.trim() !== quoteSearchText) {
-          attemptedQueries.push(matchedTarget.query)
-        }
-
-        const locatorQuality = resolveFuzzyQuoteMatchLocatorQuality(
-          anchor.locator_quality,
-          quoteSearchText,
-          matchedTarget.query,
-        )
-        const matchedSync = await synchronizeNativePdfJsQuoteHighlight(
-          iframeDoc,
-          pdfApp,
-          matchedTarget,
-          {
-            assertCurrentRequest,
-            pageTextLookup: getCachedEvidencePageText,
-            reason: fuzzyMatch.crossPage ? 'rapidfuzz-cross-page' : 'rapidfuzz-quote-match',
-          },
-        )
+      const sectionCandidates = buildEvidenceSpikeSectionCandidates(sectionTitle, subsectionTitle)
+      const quoteContextPage = quoteMatchedPageContext?.matchedPage
+        ?? getSelectedEvidenceSpikePage(pdfApp)
+        ?? preferredPage
+      const sectionPreferredPage = quoteContextPage ?? preferredPage
+      for (const candidate of sectionCandidates) {
         assertCurrentRequest()
-
-        if (matchedSync.success) {
-          const matchedPage = matchedSync.matchedPage ?? matchedTarget.pageNumber
-          const degradedQuoteMatch = fuzzyMatch.crossPage
-          setEvidenceHighlight({
-            anchorId: command.anchorId,
-            kind: 'quote',
-            mode: command.mode,
-            pageNumber: matchedPage,
-            query: matchedTarget.query,
-            pageMatchIndex: matchedSync.pageMatchIndex,
-            rects: null,
-            renderOverlay: false,
-            nativeTarget: matchedTarget,
-          })
-          maybeClearPdfJsFindHighlights(pdfApp, {
-            preserveNativeHighlight: true,
-            reason: 'rapidfuzz-quote-match',
-          })
-          logPdfEvidenceDebug('Evidence navigation matched successfully with RapidFuzz localization and native PDF.js highlighting', {
-            anchorId: command.anchorId,
-            quoteSearchText,
-            matchedTarget,
-            locatorQuality,
-            degradedQuoteMatch,
-            strategy: fuzzyMatch.strategy,
-            score: fuzzyMatch.score,
-            pageRanges: fuzzyMatch.pageRanges,
-            occurrence: matchedSync.occurrence,
-          })
-          return {
-            ...baseResult,
-            status: 'matched',
-            strategy: fuzzyMatch.strategy,
-            locatorQuality,
-            degraded: degradedQuoteMatch,
-            matchedQuery: matchedTarget.query,
-            matchedPage,
-            matchesTotal: matchedSync.matchesTotal,
-            currentMatch: matchedSync.currentMatch,
-            note: buildRapidFuzzQuoteMatchNavigationNote(fuzzyMatch, {
-              crossPage: degradedQuoteMatch,
-            }),
-          }
+        if (sectionPreferredPage !== null) {
+          setEvidenceSpikePage(pdfApp, sectionPreferredPage)
         }
-
-        logPdfEvidenceDebug('RapidFuzz localized quote could not be verified as a visible native PDF.js occurrence', {
+        attemptedQueries.push(candidate.query)
+        const outcome = await dispatchEvidenceSpikeFind(pdfApp, candidate)
+        assertCurrentRequest()
+        logPdfEvidenceDebug('Section candidate find result', {
           anchorId: command.anchorId,
-          quoteSearchText,
-          matchedTarget,
-          result: fuzzyMatch,
-          matchedSync,
+          query: candidate.query,
+          reason: candidate.reason,
+          found: outcome.found,
+          matchState: outcome.matchState,
+          matchesTotal: outcome.matchesTotal,
+          currentMatch: outcome.currentMatch,
+          matchedPage: outcome.matchedPage,
+          pageMatchIndex: outcome.pageMatchIndex,
         })
-        clearPdfJsFindHighlights(pdfApp)
+        if (outcome.found || outcome.matchesTotal > 0) {
+          const matchedPage = outcome.matchedPage ?? preferredPage
+          const textLayerMatch = iframeDoc && matchedPage !== null
+            ? await waitForTextLayerMatch(
+              iframeDoc,
+              matchedPage,
+              candidate.query,
+              outcome.pageMatchIndex,
+              PDF_TEXT_LAYER_MATCH_TIMEOUT_MS,
+              { pdfApp },
+            )
+            : null
+          assertCurrentRequest()
+          const textLayerRects = textLayerMatch?.rects ?? []
+          const localizedPage = textLayerMatch?.matchedPage ?? matchedPage
 
-        const pageCorpusText = getCachedEvidencePageText(matchedTarget.pageNumber)
-        const trustedOccurrenceIndex = pageCorpusText
-          ? findEvidenceOccurrenceIndexForRange(
-            pageCorpusText,
-            matchedTarget.query,
-            matchedTarget.expectedRange,
-          )
-          : null
-        const textLayerRects = matchedSync.occurrence && trustedOccurrenceIndex !== null
-          ? findTextLayerMatchRects(
-            iframeDoc,
-            matchedTarget.pageNumber,
-            matchedTarget.query,
-            trustedOccurrenceIndex,
-          )
-          : []
-        if (textLayerRects.length > 0) {
-          setEvidenceHighlight({
-            anchorId: command.anchorId,
-            kind: 'quote',
-            mode: command.mode,
-            pageNumber: matchedTarget.pageNumber,
-            query: matchedTarget.query,
-            pageMatchIndex: trustedOccurrenceIndex,
-            rects: textLayerRects,
-            renderOverlay: true,
-            nativeTarget: null,
+          if (textLayerRects.length > 0 && localizedPage !== null) {
+            setEvidenceHighlight({
+              anchorId: command.anchorId,
+              kind: 'section',
+              mode: command.mode,
+              pageNumber: localizedPage,
+              query: candidate.query,
+              pageMatchIndex: outcome.pageMatchIndex,
+              rects: textLayerRects,
+              renderOverlay,
+              nativeTarget: null,
+            })
+          } else {
+            setEvidenceHighlight(null)
+          }
+
+          maybeClearPdfJsFindHighlights(pdfApp, {
+            preserveNativeHighlight: !renderOverlay,
+            reason: 'section-match',
           })
-          logPdfEvidenceDebug('Used the RapidFuzz-localized text-layer range after native PDF.js occurrence verification failed', {
+          logPdfEvidenceDebug('Falling back to section context', {
             anchorId: command.anchorId,
-            quoteSearchText,
-            matchedTarget,
+            query: candidate.query,
+            matchedPage: localizedPage,
             rectCount: textLayerRects.length,
           })
           return {
             ...baseResult,
-            status: 'matched',
-            strategy: fuzzyMatch.strategy,
-            locatorQuality,
-            degraded: fuzzyMatch.crossPage,
-            matchedQuery: matchedTarget.query,
-            matchedPage: matchedTarget.pageNumber,
-            matchesTotal: 1,
-            currentMatch: 1,
-            note: 'Localized the quote with RapidFuzz and highlighted the independently matched PDF text layer span.',
+            status: 'section-fallback',
+            strategy: candidate.reason,
+            locatorQuality: 'section_only',
+            degraded: true,
+            matchedQuery: candidate.query,
+            matchedPage: localizedPage,
+            matchesTotal: outcome.matchesTotal,
+            currentMatch: outcome.currentMatch,
+            note: textLayerRects.length > 0
+              ? 'The quote itself did not match, but a section heading on the hinted page was highlighted as degraded context.'
+              : 'The quote itself did not match, but section metadata navigated to a relevant page in the PDF viewer.',
           }
         }
       }
-    }
 
-    const sectionCandidates = buildEvidenceSpikeSectionCandidates(sectionTitle, anchor.subsection_title)
-    const quoteContextPage = quoteMatchedPageContext?.matchedPage
-      ?? getSelectedEvidenceSpikePage(pdfApp)
-      ?? preferredPage
-    const sectionPreferredPage = quoteContextPage ?? preferredPage
-    for (const candidate of sectionCandidates) {
       assertCurrentRequest()
-      if (sectionPreferredPage !== null) {
-        setEvidenceSpikePage(pdfApp, sectionPreferredPage)
-      }
-      attemptedQueries.push(candidate.query)
-      const outcome = await dispatchEvidenceSpikeFind(pdfApp, candidate)
-      assertCurrentRequest()
-      logPdfEvidenceDebug('Section candidate find result', {
-        anchorId: command.anchorId,
-        query: candidate.query,
-        reason: candidate.reason,
-        found: outcome.found,
-        matchState: outcome.matchState,
-        matchesTotal: outcome.matchesTotal,
-        currentMatch: outcome.currentMatch,
-        matchedPage: outcome.matchedPage,
-        pageMatchIndex: outcome.pageMatchIndex,
-      })
-      if (outcome.found || outcome.matchesTotal > 0) {
-        const matchedPage = outcome.matchedPage ?? preferredPage
-        const textLayerMatch = iframeDoc && matchedPage !== null
-          ? await waitForTextLayerMatch(
-            iframeDoc,
-            matchedPage,
-            candidate.query,
-            outcome.pageMatchIndex,
-            PDF_TEXT_LAYER_MATCH_TIMEOUT_MS,
-            { pdfApp },
-          )
-          : null
-        assertCurrentRequest()
-        const textLayerRects = textLayerMatch?.rects ?? []
-        const localizedPage = textLayerMatch?.matchedPage ?? matchedPage
-
-        if (textLayerRects.length > 0 && localizedPage !== null) {
-          setEvidenceHighlight({
-            anchorId: command.anchorId,
-            kind: 'section',
-            mode: command.mode,
-            pageNumber: localizedPage,
-            query: candidate.query,
-            pageMatchIndex: outcome.pageMatchIndex,
-            rects: textLayerRects,
-            renderOverlay,
-            nativeTarget: null,
-          })
-        } else {
-          setEvidenceHighlight(null)
-        }
-
-        maybeClearPdfJsFindHighlights(pdfApp, {
-          preserveNativeHighlight: !renderOverlay,
-          reason: 'section-match',
-        })
-        logPdfEvidenceDebug('Falling back to section context', {
+      if (quoteMatchedPageContext && quoteContextPage !== null) {
+        setEvidenceSpikePage(pdfApp, quoteContextPage)
+        clearPdfJsFindHighlights(pdfApp)
+        setEvidenceHighlight(null)
+        logPdfEvidenceDebug('Falling back to matched page without stable highlight rects after section localization failed', {
           anchorId: command.anchorId,
-          query: candidate.query,
-          matchedPage: localizedPage,
-          rectCount: textLayerRects.length,
+          quoteContextPage,
+          quoteMatchedPageContext,
         })
         return {
           ...baseResult,
-          status: 'section-fallback',
-          strategy: candidate.reason,
-          locatorQuality: 'section_only',
+          status: 'page-fallback',
+          strategy: 'page-hint',
+          locatorQuality: 'page_only',
           degraded: true,
-          matchedQuery: candidate.query,
-          matchedPage: localizedPage,
-          matchesTotal: outcome.matchesTotal,
-          currentMatch: outcome.currentMatch,
-          note: textLayerRects.length > 0
-            ? 'The quote itself did not match, but a section heading on the hinted page was highlighted as degraded context.'
-            : 'The quote itself did not match, but section metadata navigated to a relevant page in the PDF viewer.',
+          matchedQuery: quoteMatchedPageContext.matchedQuery,
+          matchedPage: quoteContextPage,
+          matchesTotal: quoteMatchedPageContext.matchesTotal,
+          currentMatch: quoteMatchedPageContext.currentMatch,
+          note: 'Quote search resolved this evidence to the correct page, but the viewer could not derive a stable text highlight or a section-level fallback. Staying on the matched page instead.',
         }
       }
-    }
 
-    assertCurrentRequest()
-    if (quoteMatchedPageContext && quoteContextPage !== null) {
-      setEvidenceSpikePage(pdfApp, quoteContextPage)
-      clearPdfJsFindHighlights(pdfApp)
-      setEvidenceHighlight(null)
-      logPdfEvidenceDebug('Falling back to matched page without stable highlight rects after section localization failed', {
-        anchorId: command.anchorId,
-        quoteContextPage,
-        quoteMatchedPageContext,
-      })
-      return {
-        ...baseResult,
-        status: 'page-fallback',
-        strategy: 'page-hint',
-        locatorQuality: 'page_only',
-        degraded: true,
-        matchedQuery: quoteMatchedPageContext.matchedQuery,
-        matchedPage: quoteContextPage,
-        matchesTotal: quoteMatchedPageContext.matchesTotal,
-        currentMatch: quoteMatchedPageContext.currentMatch,
-        note: 'Quote search resolved this evidence to the correct page, but the viewer could not derive a stable text highlight or a section-level fallback. Staying on the matched page instead.',
+      assertCurrentRequest()
+      if (anchor.locator_quality === 'document_only') {
+        clearPdfJsFindHighlights(pdfApp)
+        setEvidenceHighlight(null)
+        logPdfEvidenceDebug('Falling back to document-only context by anchor design', {
+          anchorId: command.anchorId,
+        })
+        return {
+          ...baseResult,
+          status: 'document-fallback',
+          strategy: 'document',
+          locatorQuality: 'document_only',
+          degraded: true,
+          matchedQuery: null,
+          matchedPage: null,
+          matchesTotal: 0,
+          currentMatch: 0,
+          note: 'Opened the document without a precise page or text target because this anchor is intentionally document-scoped.',
+        }
       }
-    }
 
-    assertCurrentRequest()
-    if (anchor.locator_quality === 'document_only') {
+      assertCurrentRequest()
+      if (preferredPage !== null) {
+        setEvidenceSpikePage(pdfApp, preferredPage)
+        clearPdfJsFindHighlights(pdfApp)
+        setEvidenceHighlight(null)
+        logPdfEvidenceDebug('Falling back to page hint only', {
+          anchorId: command.anchorId,
+          pageNumber: preferredPage,
+          attemptedQueries,
+        })
+        return {
+          ...baseResult,
+          status: 'page-fallback',
+          strategy: 'page-hint',
+          locatorQuality: 'page_only',
+          degraded: true,
+          matchedQuery: null,
+          matchedPage: preferredPage,
+          matchesTotal: 0,
+          currentMatch: 0,
+          note: 'Navigated to the hinted page because quote and section search did not resolve a reliable text-layer match.',
+        }
+      }
+
+      assertCurrentRequest()
       clearPdfJsFindHighlights(pdfApp)
       setEvidenceHighlight(null)
-      logPdfEvidenceDebug('Falling back to document-only context by anchor design', {
+      logPdfEvidenceDebug('Evidence navigation failed to localize anchor', {
         anchorId: command.anchorId,
+        attemptedQueries,
       })
+
       return {
         ...baseResult,
-        status: 'document-fallback',
+        status: 'not-found',
         strategy: 'document',
-        locatorQuality: 'document_only',
+        locatorQuality: 'unresolved',
         degraded: true,
         matchedQuery: null,
         matchedPage: null,
         matchesTotal: 0,
         currentMatch: 0,
-        note: 'Opened the document without a precise page or text target because this anchor is intentionally document-scoped.',
+        note: 'The PDF viewer could not localize this evidence to quote, section, or page-level text in the current document.',
+        // Page-less evidence (PDF supplements, ABC main papers) opened its file but has
+        // no page to fall back to; say so instead of pretending a page.
+        curatorMessage: pageHints.length === 0 && activeFileName
+          ? pageLessQuoteNotLocatedMessage(activeFileName)
+          : null,
       }
-    }
-
-    assertCurrentRequest()
-    if (preferredPage !== null) {
-      setEvidenceSpikePage(pdfApp, preferredPage)
-      clearPdfJsFindHighlights(pdfApp)
-      setEvidenceHighlight(null)
-      logPdfEvidenceDebug('Falling back to page hint only', {
-        anchorId: command.anchorId,
-        pageNumber: preferredPage,
-        attemptedQueries,
-      })
-      return {
-        ...baseResult,
-        status: 'page-fallback',
-        strategy: 'page-hint',
-        locatorQuality: 'page_only',
-        degraded: true,
-        matchedQuery: null,
-        matchedPage: preferredPage,
-        matchesTotal: 0,
-        currentMatch: 0,
-        note: 'Navigated to the hinted page because quote and section search did not resolve a reliable text-layer match.',
+    } finally {
+      if (navigationRequestIdRef.current === requestId) {
+        navigationInFlightRef.current = false
       }
-    }
-
-    assertCurrentRequest()
-    clearPdfJsFindHighlights(pdfApp)
-    setEvidenceHighlight(null)
-    logPdfEvidenceDebug('Evidence navigation failed to localize anchor', {
-      anchorId: command.anchorId,
-      attemptedQueries,
-    })
-
-    return {
-      ...baseResult,
-      status: 'not-found',
-      strategy: 'document',
-      locatorQuality: 'unresolved',
-      degraded: true,
-      matchedQuery: null,
-      matchedPage: null,
-      matchesTotal: 0,
-      currentMatch: 0,
-      note: 'The PDF viewer could not localize this evidence to quote, section, or page-level text in the current document.',
-      // Page-less evidence (PDF supplements, ABC main papers) opened its file but has
-      // no page to fall back to; say so instead of pretending a page.
-      curatorMessage: pageHints.length === 0 && activeFileName
-        ? pageLessQuoteNotLocatedMessage(activeFileName)
-        : null,
     }
   }, [
     activeDocument?.activeFileId,
@@ -1172,7 +1385,7 @@ export function PdfViewer({
     // A text file has no PDF to load: its pane loads its own text.
     loadPendingRef.current = showsPdf
     handledNavigationKeyRef.current = null
-    navigationRequestIdRef.current += 1
+    invalidatePendingNavigation()
     textNavigationRequestIdRef.current += 1
     setTextNavigation(null)
     // The previous file's PDF application must never answer for this one.
@@ -1195,7 +1408,7 @@ export function PdfViewer({
     commitNavigationResult(null)
     setOverlayRenderKey((prev) => prev + 1)
     persistViewerSession(document, viewerStateRef.current)
-  }, [commitNavigationResult, persistViewerSession, storageUserId])
+  }, [commitNavigationResult, invalidatePendingNavigation, persistViewerSession, storageUserId])
 
   /**
    * Show another file of the paper. Page, scroll, corpus and highlight are per file.
@@ -1217,8 +1430,12 @@ export function PdfViewer({
     cleanupRefs.current = []
     toolbarSearchQueryRef.current = ''
     if (reason === 'curator') {
+      setActivePassageSession(null)
+      setPassagePendingNavigation(null)
+      handledPassageIdRef.current = null
       if (effectivePendingNavigation) {
         handledNavigationKeyRef.current = buildNavigationCommandKey(effectivePendingNavigation)
+        eventPendingNavigationRef.current = null
         setEventPendingNavigation(null)
         if (pendingNavigation) {
           onNavigationComplete?.()
@@ -1262,7 +1479,12 @@ export function PdfViewer({
     storageUserIdRef.current = storageUserId
     viewerSessionStorageUserIdRef.current = null
     handledNavigationKeyRef.current = null
-    navigationRequestIdRef.current += 1
+    handledPassageIdRef.current = null
+    invalidatePendingNavigation()
+    eventPendingNavigationRef.current = null
+    setEventPendingNavigation(null)
+    setPassagePendingNavigation(null)
+    setActivePassageSession(null)
     viewerStateRef.current = {
       ...DEFAULT_STATE,
       lastInteraction: new Date().toISOString(),
@@ -1281,7 +1503,7 @@ export function PdfViewer({
     })
     setEvidenceHighlight(null)
     commitNavigationResult(null)
-  }, [commitNavigationResult, storageUserId])
+  }, [commitNavigationResult, invalidatePendingNavigation, storageUserId])
 
   useEffect(() => {
     const unregisterDocument = onPDFDocumentChanged((event: PDFViewerDocumentChangedEvent) => {
@@ -1386,6 +1608,9 @@ export function PdfViewer({
 
       evidencePageTextCorporaRef.current = new Map()
       fileViewerStatesRef.current = new Map()
+      setActivePassageSession(null)
+      setPassagePendingNavigation(null)
+      handledPassageIdRef.current = null
       setFileAnnouncement('')
       setIdleNotice(null)
       viewerStateRef.current = {
@@ -1565,7 +1790,7 @@ export function PdfViewer({
     } else {
       debug.log('🔍 [PDF VIEWER DEBUG] No active document, resetting to idle')
       handledNavigationKeyRef.current = null
-      navigationRequestIdRef.current += 1
+      invalidatePendingNavigation()
       if (viewerSessionStorageKey && viewerSessionStorageUserIdRef.current === storageUserId) {
         safeRemoveItem(() => window.localStorage, viewerSessionStorageKey, {
           owner: 'pdf-viewer',
@@ -1579,13 +1804,24 @@ export function PdfViewer({
       setEvidenceHighlight(null)
       commitNavigationResult(null)
     }
-  }, [activeDocument?.documentId, clearDropState, commitNavigationResult, persistViewerSession, storageUserId, viewerSessionStorageKey])
+  }, [activeDocument?.documentId, clearDropState, commitNavigationResult, invalidatePendingNavigation, persistViewerSession, storageUserId, viewerSessionStorageKey])
 
   useEffect(() => {
     if (!activeDocument) {
       viewerSessionStorageUserIdRef.current = storageUserId
     }
   }, [activeDocument, storageUserId])
+
+  useEffect(() => {
+    if (lastPendingNavigationPropRef.current === pendingNavigation) {
+      return
+    }
+    lastPendingNavigationPropRef.current = pendingNavigation
+    if (pendingNavigation !== null) {
+      setPassagePendingNavigation(null)
+      handledPassageIdRef.current = null
+    }
+  }, [pendingNavigation])
 
   useEffect(() => {
     if (!effectivePendingNavigation) {
@@ -1597,24 +1833,76 @@ export function PdfViewer({
       return
     }
 
+    const usesPassageNavigation = passagePendingNavigation !== null
     const navigationKey = buildNavigationCommandKey(effectivePendingNavigation)
-    if (handledNavigationKeyRef.current === navigationKey) {
+    if (usesPassageNavigation) {
+      if (handledPassageIdRef.current === passagePendingNavigation.id) {
+        return
+      }
+    } else if (handledNavigationKeyRef.current === navigationKey) {
       return
     }
 
     const usesEventNavigation =
-      pendingNavigation === null && eventPendingNavigation === effectivePendingNavigation
+      !usesPassageNavigation
+      && pendingNavigation === null
+      && eventPendingNavigation === effectivePendingNavigation
+    const commandFragments = effectivePendingNavigation.sourceFragments
+      && effectivePendingNavigation.sourceFragments.length > 0
+      ? effectivePendingNavigation.sourceFragments
+      : null
+    const isMultiFragment = commandFragments !== null && commandFragments.length > 1
+    const requestedFragmentIndex = commandFragments
+      ? clampFragmentIndex(effectivePendingNavigation.activeFragmentIndex, commandFragments.length)
+      : 0
+    const activeFragment = commandFragments ? commandFragments[requestedFragmentIndex] : null
+    const renderOverlay = usesPassageNavigation
+      ? passagePendingNavigation.renderOverlay
+      : !usesEventNavigation
+
+    const markExternalHandled = () => {
+      if (usesPassageNavigation) {
+        handledPassageIdRef.current = passagePendingNavigation.id
+        handledNavigationKeyRef.current = pendingNavigation
+          ? buildNavigationCommandKey(pendingNavigation)
+          : null
+      } else {
+        handledNavigationKeyRef.current = navigationKey
+      }
+    }
+
+    const completePendingSource = () => {
+      if (usesPassageNavigation) {
+        const completedId = passagePendingNavigation.id
+        setPassagePendingNavigation((current) => (current?.id === completedId ? null : current))
+      } else {
+        if (usesEventNavigation) {
+          const completedEvent = effectivePendingNavigation
+          if (eventPendingNavigationRef.current === completedEvent) {
+            eventPendingNavigationRef.current = null
+          }
+          setEventPendingNavigation((current) => (current === completedEvent ? null : current))
+        }
+        onNavigationComplete?.()
+      }
+    }
+
     // Evidence the viewer cannot show changes nothing on screen but the banner:
     // no tab switch, no scroll, and the current highlight stays.
     const finishWithoutSearch = (result: PdfViewerNavigationResult | null) => {
-      handledNavigationKeyRef.current = navigationKey
+      markExternalHandled()
       if (result) {
+        if (navigationInFlightRef.current) {
+          const pdfApp = pdfAppRef.current ?? iframeRef.current?.contentWindow?.PDFViewerApplication ?? null
+          if (pdfApp) {
+            clearPdfJsFindHighlights(pdfApp)
+          }
+        }
+        invalidatePendingNavigation()
+        setActivePassageSession(null)
         commitNavigationResult(result)
       }
-      if (usesEventNavigation) {
-        setEventPendingNavigation(null)
-      }
-      onNavigationComplete?.()
+      completePendingSource()
     }
 
     // The evidence's file decides first. A hover never opens or explains anything.
@@ -1649,12 +1937,17 @@ export function PdfViewer({
     }
     if (!activeFileIsPdf) {
       // A text file: its pane locates the copied quote; never pdf.js or the fuzzy matcher.
-      handledNavigationKeyRef.current = navigationKey
+      markExternalHandled()
+      if (!isHover) {
+        invalidatePendingNavigation()
+        setActivePassageSession(null)
+      }
       textNavigationRequestIdRef.current += 1
       setTextNavigation({
         requestId: textNavigationRequestIdRef.current,
         fileId: targetFileId,
-        command: effectivePendingNavigation,
+        command: buildTextCommandForExplicitPassage(effectivePendingNavigation),
+        sourceCommand: effectivePendingNavigation,
       })
       return
     }
@@ -1662,21 +1955,33 @@ export function PdfViewer({
       return
     }
 
-    handledNavigationKeyRef.current = navigationKey
+    markExternalHandled()
     let cancelled = false
+    let completed = false
 
     void executeEvidenceNavigation(effectivePendingNavigation, {
-      renderOverlay: !usesEventNavigation,
+      renderOverlay,
+      explicitFragmentSelection: usesPassageNavigation
+        || effectivePendingNavigation.activeFragmentIndex !== undefined,
     })
       .then((result) => {
         if (cancelled) {
           return
         }
-        commitNavigationResult(result)
-        if (usesEventNavigation) {
-          setEventPendingNavigation(null)
+        completed = true
+        if (isMultiFragment) {
+          const resolvedIndex = result.passageIndex ? result.passageIndex - 1 : requestedFragmentIndex
+          setActivePassageSession({
+            command: effectivePendingNavigation,
+            fragments: commandFragments,
+            activeIndex: resolvedIndex,
+            renderOverlay,
+          })
+        } else {
+          setActivePassageSession(null)
         }
-        onNavigationComplete?.()
+        commitNavigationResult(result)
+        completePendingSource()
       })
       .catch((error) => {
         if (isStaleEvidenceNavigationError(error)) {
@@ -1686,7 +1991,18 @@ export function PdfViewer({
         if (cancelled) {
           return
         }
+        completed = true
         setEvidenceHighlight(null)
+        if (isMultiFragment) {
+          setActivePassageSession({
+            command: effectivePendingNavigation,
+            fragments: commandFragments,
+            activeIndex: requestedFragmentIndex,
+            renderOverlay,
+          })
+        } else {
+          setActivePassageSession(null)
+        }
         commitNavigationResult({
           status: 'not-found',
           strategy: 'document',
@@ -1700,12 +2016,14 @@ export function PdfViewer({
             ?? '',
           pageHints: normalizeEvidenceSpikePageHints({
             pageNumber:
-              effectivePendingNavigation.pageNumber
+              activeFragment?.pageNumber
+              ?? effectivePendingNavigation.pageNumber
               ?? effectivePendingNavigation.anchor.page_number
               ?? null,
           }),
           sectionTitle: normalizeEvidenceSpikeText(
-            effectivePendingNavigation.sectionTitle
+            activeFragment?.sectionTitle
+            ?? effectivePendingNavigation.sectionTitle
             ?? effectivePendingNavigation.anchor.section_title
             ?? '',
           ) || null,
@@ -1715,15 +2033,21 @@ export function PdfViewer({
           currentMatch: 0,
           attemptedQueries: [],
           note: 'Typed evidence navigation failed unexpectedly before the viewer could localize the requested anchor.',
+          ...(isMultiFragment
+            ? {
+                passageIndex: requestedFragmentIndex + 1,
+                passageCount: commandFragments.length,
+              }
+            : {}),
         })
-        if (usesEventNavigation) {
-          setEventPendingNavigation(null)
-        }
-        onNavigationComplete?.()
+        completePendingSource()
       })
 
     return () => {
       cancelled = true
+      if (!completed && usesEventNavigation && handledNavigationKeyRef.current === navigationKey) {
+        handledNavigationKeyRef.current = null
+      }
     }
   }, [
     activeDocument,
@@ -1732,7 +2056,9 @@ export function PdfViewer({
     effectivePendingNavigation,
     eventPendingNavigation,
     executeEvidenceNavigation,
+    invalidatePendingNavigation,
     onNavigationComplete,
+    passagePendingNavigation,
     pendingNavigation,
     status,
     switchActiveFile,
@@ -1751,11 +2077,13 @@ export function PdfViewer({
     if (result !== null) {
       commitNavigationResult(result)
     }
-    if (pendingNavigation === null && eventPendingNavigation === request.command) {
-      setEventPendingNavigation(null)
+    const pendingSource = request.sourceCommand ?? request.command
+    if (pendingNavigation === null && eventPendingNavigationRef.current === pendingSource) {
+      eventPendingNavigationRef.current = null
+      setEventPendingNavigation((current) => (current === pendingSource ? null : current))
     }
     onNavigationComplete?.()
-  }, [commitNavigationResult, eventPendingNavigation, onNavigationComplete, pendingNavigation])
+  }, [commitNavigationResult, onNavigationComplete, pendingNavigation])
 
   useEffect(() => {
     return onPDFViewerNavigateEvidence((event) => {
@@ -1770,7 +2098,13 @@ export function PdfViewer({
         pageNumber: command.pageNumber,
         sectionTitle: command.sectionTitle,
         searchText: command.searchText,
+        fragmentCount: command.sourceFragments?.length ?? 0,
+        activeFragmentIndex: command.activeFragmentIndex ?? null,
       })
+      setPassagePendingNavigation(null)
+      handledPassageIdRef.current = null
+      handledNavigationKeyRef.current = null
+      eventPendingNavigationRef.current = command
       setEventPendingNavigation(command)
     })
   }, [])
@@ -1814,6 +2148,7 @@ export function PdfViewer({
       || !pdfApp?.findController
       || !activeDocument
       || status !== 'ready'
+      || navigationInFlightRef.current
       || !evidenceHighlight
       || evidenceHighlight.kind !== 'quote'
       || evidenceHighlight.renderOverlay
@@ -1822,6 +2157,7 @@ export function PdfViewer({
       return
     }
 
+    const reconcileRequestId = navigationRequestIdRef.current
     const currentOccurrence = createPdfJsQuoteSearchAdapter(pdfApp, {
       getPageText: getCachedEvidencePageText,
     }).getSelectedOccurrence()
@@ -1847,16 +2183,30 @@ export function PdfViewer({
       pdfApp,
       evidenceHighlight.nativeTarget,
       {
+        assertCurrentRequest: () => {
+          if (
+            cancelled
+            || navigationInFlightRef.current
+            || navigationRequestIdRef.current !== reconcileRequestId
+          ) {
+            throw new StaleEvidenceNavigationError()
+          }
+        },
         pageTextLookup: getCachedEvidencePageText,
         reason: 'quote-highlight-reconcile',
       },
     ).then((result) => {
-      if (cancelled || !result.success) {
+      if (
+        cancelled
+        || navigationInFlightRef.current
+        || navigationRequestIdRef.current !== reconcileRequestId
+        || !result.success
+      ) {
         return
       }
       setOverlayRenderKey((prev) => prev + 1)
     }).catch((error) => {
-      if (cancelled) {
+      if (cancelled || isStaleEvidenceNavigationError(error)) {
         return
       }
       console.warn('Unable to reconcile native PDF.js evidence highlight', error)
@@ -2194,8 +2544,10 @@ export function PdfViewer({
     }
 
     toolbarSearchQueryRef.current = trimmedQuery
-    navigationRequestIdRef.current += 1
+    invalidatePendingNavigation()
     setEvidenceHighlight(null)
+    setActivePassageSession(null)
+    setPassagePendingNavigation(null)
     commitNavigationResult(null)
     pdfApp.eventBus.dispatch('find', {
       source: 'pdf-viewer-toolbar',
@@ -2207,7 +2559,7 @@ export function PdfViewer({
       findPrevious: options?.findPrevious ?? false,
       matchDiacritics: false,
     })
-  }, [commitNavigationResult, getPdfApplication])
+  }, [commitNavigationResult, getPdfApplication, invalidatePendingNavigation])
 
   const handleSearchQueryChange = useCallback((query: string) => {
     setViewerUiState((current) => ({
@@ -2228,12 +2580,57 @@ export function PdfViewer({
     dispatchPdfSearch(viewerUiState.searchQuery, { type: 'again', findPrevious: true })
   }, [dispatchPdfSearch, viewerUiState.searchQuery])
 
+  const handleStepEvidencePassage = useCallback((delta: -1 | 1) => {
+    if (!activePassageSession || activePassageSession.fragments.length <= 1) {
+      return
+    }
+    const total = activePassageSession.fragments.length
+    const inFlightEvent = eventPendingNavigationRef.current
+    eventPendingNavigationRef.current = null
+    setEventPendingNavigation(null)
+    setPassagePendingNavigation((current) => {
+      const baseIndex =
+        current?.command.activeFragmentIndex
+        ?? (inFlightEvent && inFlightEvent.anchorId === activePassageSession.command.anchorId
+          ? inFlightEvent.activeFragmentIndex
+          : undefined)
+        ?? activePassageSession.activeIndex
+      const nextIndex = (baseIndex + delta + total) % total
+      passageNavigationIdRef.current += 1
+      return {
+        id: passageNavigationIdRef.current,
+        command: {
+          ...activePassageSession.command,
+          mode: 'select',
+          activeFragmentIndex: nextIndex,
+        },
+        renderOverlay: activePassageSession.renderOverlay,
+      }
+    })
+  }, [activePassageSession])
+
+  const handlePreviousEvidencePassage = useCallback(() => {
+    handleStepEvidencePassage(-1)
+  }, [handleStepEvidencePassage])
+
+  const handleNextEvidencePassage = useCallback(() => {
+    handleStepEvidencePassage(1)
+  }, [handleStepEvidencePassage])
+
   const handleDismissNavigationResult = useCallback(() => {
+    setActivePassageSession(null)
+    setPassagePendingNavigation(null)
     commitNavigationResult(null)
   }, [commitNavigationResult])
 
   const navigationBannerMessage = navigationResult
     ? getNavigationBannerMessage(navigationResult, evidenceHighlight)
+    : null
+  const evidencePassageCount = activePassageSession && activePassageSession.fragments.length > 1
+    ? activePassageSession.fragments.length
+    : null
+  const evidencePassageIndex = evidencePassageCount !== null && activePassageSession
+    ? activePassageSession.activeIndex + 1
     : null
 
   return (
@@ -2253,6 +2650,10 @@ export function PdfViewer({
       iframeRef={iframeRef}
       navigationResult={navigationResult}
       navigationBannerMessage={navigationBannerMessage}
+      evidencePassageIndex={evidencePassageIndex}
+      evidencePassageCount={evidencePassageCount}
+      onPreviousEvidencePassage={handlePreviousEvidencePassage}
+      onNextEvidencePassage={handleNextEvidencePassage}
       dragActive={dragActive}
       uploadInFlight={uploadInFlight}
       dropError={dropError}

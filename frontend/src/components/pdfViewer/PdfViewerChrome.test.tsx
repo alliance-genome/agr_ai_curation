@@ -164,7 +164,55 @@ describe('PdfViewerChrome', () => {
     expect(screen.getByRole('button', { name: 'Automatic zoom' })).toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'Find in PDF' })).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'PDF drop zone' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('pdf-evidence-passage-controls')).not.toBeInTheDocument()
     expect(screen.getByTitle('PDF Viewer')).toHaveStyle({ pointerEvents: 'auto' })
+  })
+
+  it('renders passage cycling controls for multi-fragment evidence and wires previous/next callbacks', () => {
+    const onPreviousEvidencePassage = vi.fn()
+    const onNextEvidencePassage = vi.fn()
+    const navigationResult: PdfViewerNavigationResult = {
+      status: 'matched',
+      strategy: 'rapidfuzz-single-page',
+      locatorQuality: 'exact_quote',
+      degraded: false,
+      mode: 'select',
+      documentId: 'doc-1',
+      quote: 'frag 1\n\nfrag 2',
+      pageHints: [1],
+      sectionTitle: 'Abstract',
+      matchedQuery: 'frag 1',
+      matchedPage: 1,
+      matchesTotal: 1,
+      currentMatch: 1,
+      attemptedQueries: ['frag 1'],
+      note: 'Passage 1 of 5: Localized the quote with RapidFuzz.',
+      passageIndex: 1,
+      passageCount: 5,
+    }
+
+    renderChrome({
+      activeDocument: paperDocument,
+      activeFile: paperDocument.files[0]!,
+      status: 'ready',
+      navigationResult,
+      navigationBannerMessage: navigationResult.note,
+      evidencePassageIndex: 1,
+      evidencePassageCount: 5,
+      onPreviousEvidencePassage,
+      onNextEvidencePassage,
+    })
+
+    const passageGroup = screen.getByRole('group', { name: 'Evidence passages' })
+    expect(passageGroup).toBe(screen.getByTestId('pdf-evidence-passage-controls'))
+    expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 5')
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.1')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous evidence passage' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+
+    expect(onPreviousEvidencePassage).toHaveBeenCalledTimes(1)
+    expect(onNextEvidencePassage).toHaveBeenCalledTimes(1)
   })
 
   it('omits page suffix in the evidence status pill when matchedPage is null and keeps degraded alert', () => {

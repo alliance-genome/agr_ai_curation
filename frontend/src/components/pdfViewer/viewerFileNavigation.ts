@@ -49,6 +49,7 @@ export interface TextNavigationRequest {
   requestId: number
   fileId: string
   command: EvidenceNavigationCommand
+  sourceCommand?: EvidenceNavigationCommand
 }
 
 /** The quote of a command as the evidence copied it (never the PDF search text). */

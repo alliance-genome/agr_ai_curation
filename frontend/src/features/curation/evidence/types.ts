@@ -23,6 +23,24 @@ export interface TextEvidenceFragment {
 }
 
 /**
+ * One stored source passage of an evidence record, preserving per-fragment file,
+ * page, section, span, and PDF search text for multi-fragment navigation.
+ */
+export interface EvidenceNavigationFragment {
+  text: string
+  searchText: string
+  fileId: string | null
+  fileName: string | null
+  pageNumber: number | null
+  sectionTitle: string | null
+  subsectionTitle: string | null
+  spanId: string | null
+  chunkId: string | null
+  spanType: string | null
+  figureReference: string | null
+}
+
+/**
  * What a text file needs to locate the evidence exactly: its stored fragments (each
  * located on its own) and its section names, unchanged from the record (never split
  * or re-joined), for the exact section comparison.
@@ -43,6 +61,10 @@ export interface EvidenceNavigationCommand {
   fileId: string | null
   /** For a text file: the stored fragments and raw section names. */
   textEvidence: TextEvidenceTarget
+  /** Individual source passages when the evidence record carries `source_fragments`. */
+  sourceFragments?: EvidenceNavigationFragment[]
+  /** Optional 0-based index into `sourceFragments` when targeting a specific passage. */
+  activeFragmentIndex?: number
   anchor: EvidenceAnchor
   searchText: string | null
   pageNumber: number | null

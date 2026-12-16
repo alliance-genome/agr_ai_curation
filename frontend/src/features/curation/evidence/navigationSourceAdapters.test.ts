@@ -448,6 +448,188 @@ describe('navigation commands carry the stored fragments and raw section names (
     const command = buildNavigationCommandFromCurationEvidenceRecord(makeCurationEvidenceRecord({ file_id: FILE_ID }))
 
     expect(command?.textEvidence.fragments).toBeNull()
+    expect(command?.sourceFragments).toBeUndefined()
+  })
+
+  it('carries per-fragment page, section, file, and span metadata for composite multi-page prose evidence in both chat and review projections', () => {
+    const crbFragments = [
+      {
+        span_id: 'chunk-p1:s0002:c0132-c0409:b2a0af5c',
+        chunk_id: 'chunk-p1',
+        file_id: FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 1,
+        section: 'Abstract',
+        subsection: null,
+        span_type: 'sentence',
+        text: 'MS Western workflow is employed to determine molar abundances of proteins potentially critical for morphogenesis and phototransduction (PT) in eyes of Drosophila melanogaster.',
+      },
+      {
+        span_id: 'chunk-p1:s0004:c0621-c0862:290fb78a',
+        chunk_id: 'chunk-p1',
+        file_id: FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 1,
+        section: 'Abstract',
+        subsection: null,
+        span_type: 'sentence',
+        text: 'Here, the molar abundance of proteins of the PT machinery and of the rhabdomere is determined in crumbs (crb) mutant eyes.',
+      },
+      {
+        span_id: 'chunk-p6:s0000:c0000-c0182:8f2ec0e0',
+        chunk_id: 'chunk-p6',
+        file_id: FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 6,
+        section: '2. Results and Discussion',
+        subsection: '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+        span_type: 'sentence',
+        text: 'Molar abundance of Crb corroborated our expectations for the different genetic lesions: crb 11A22 is a protein null allele and, accordingly, the protein was not detected (Figure 5E).',
+      },
+    ]
+    const compositeQuote = crbFragments.map((fragment) => fragment.text).join('\n\n')
+
+    const chatCommand = buildNavigationCommandFromChatEvidenceRecord(makeChatEvidenceRecord({
+      entity: 'crumbs (crb)',
+      verified_quote: compositeQuote,
+      page: 1,
+      section: 'Abstract',
+      subsection: undefined,
+      chunk_id: 'chunk-p1',
+      file_id: FILE_ID,
+      file_name: 'sample_fly_publication.pdf',
+      source_fragments: crbFragments,
+    }))
+
+    const projectionCommand = buildNavigationCommandFromEnvelopeEvidenceProjection({
+      ...makeEnvelopeEvidenceProjection(),
+      file_id: FILE_ID,
+      quote: compositeQuote,
+      page_number: 1,
+      section_title: 'Abstract',
+      subsection_title: null,
+      anchor: {
+        ...makeEnvelopeEvidenceProjection().anchor,
+        sentence_text: compositeQuote,
+        snippet_text: compositeQuote,
+        page_number: 1,
+        section_title: 'Abstract',
+        subsection_title: null,
+      },
+      metadata: {
+        source_record: {
+          file_id: FILE_ID,
+          file_name: 'sample_fly_publication.pdf',
+          verified_quote: compositeQuote,
+          source_fragments: crbFragments,
+        },
+      },
+    })
+
+    expect(chatCommand.sourceFragments).toHaveLength(3)
+    expect(projectionCommand?.sourceFragments).toEqual(chatCommand.sourceFragments)
+    expect(chatCommand.sourceFragments?.[0]).toMatchObject({
+      pageNumber: 1,
+      sectionTitle: 'Abstract',
+      subsectionTitle: null,
+      fileId: FILE_ID,
+      fileName: 'sample_fly_publication.pdf',
+      spanId: 'chunk-p1:s0002:c0132-c0409:b2a0af5c',
+      chunkId: 'chunk-p1',
+      spanType: 'sentence',
+      text: crbFragments[0]!.text,
+      searchText: crbFragments[0]!.text,
+    })
+    expect(chatCommand.sourceFragments?.[2]).toMatchObject({
+      pageNumber: 6,
+      sectionTitle: '2. Results and Discussion',
+      subsectionTitle: '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+      fileId: FILE_ID,
+      spanId: 'chunk-p6:s0000:c0000-c0182:8f2ec0e0',
+      chunkId: 'chunk-p6',
+      text: crbFragments[2]!.text,
+      searchText: crbFragments[2]!.text,
+    })
+  })
+
+  it('uses per-fragment table-row search_text without altering prose fragments and avoids leaking parent subsection into different sections', () => {
+    const command = buildNavigationCommandFromChatEvidenceRecord(makeChatEvidenceRecord({
+      verified_quote: 'Prose intro.\n\n| XS1 | 3 | 5 |',
+      page: 2,
+      section: 'Results',
+      subsection: 'Parent Sub',
+      file_id: FILE_ID,
+      source_fragments: [
+        { text: 'Prose intro.', page: 1, section: 'Abstract', subsection: null, span_type: 'sentence' },
+        { text: '| XS1 | 3 | 5 |', page: 2, section: 'Results', subsection: 'Table 1', span_type: 'table_row', search_text: 'XS1 3 5' },
+      ],
+    }))
+
+    expect(command.sourceFragments).toEqual([
+      expect.objectContaining({
+        text: 'Prose intro.',
+        searchText: 'Prose intro.',
+        pageNumber: 1,
+        sectionTitle: 'Abstract',
+        subsectionTitle: null,
+      }),
+      expect.objectContaining({
+        text: '| XS1 | 3 | 5 |',
+        searchText: 'XS1 3 5',
+        pageNumber: 2,
+        sectionTitle: 'Results',
+        subsectionTitle: 'Table 1',
+      }),
+    ])
+  })
+
+  it('keeps missing fragment sections null instead of copying passage 1 record-level section', () => {
+    const command = buildNavigationCommandFromChatEvidenceRecord(makeChatEvidenceRecord({
+      verified_quote: 'Fragment one.\n\nFragment two without section.',
+      page: 1,
+      section: 'Abstract',
+      subsection: 'Summary',
+      file_id: FILE_ID,
+      source_fragments: [
+        { text: 'Fragment one.', page: 1, section: 'Abstract', subsection: 'Summary' },
+        { text: 'Fragment two without section.', page: 6, section: null, subsection: null },
+      ],
+    }))
+
+    expect(command.sourceFragments?.[0]).toMatchObject({
+      pageNumber: 1,
+      sectionTitle: 'Abstract',
+      subsectionTitle: 'Summary',
+    })
+    expect(command.sourceFragments?.[1]).toMatchObject({
+      pageNumber: 6,
+      sectionTitle: null,
+      subsectionTitle: null,
+    })
+  })
+
+  it('does not infer a missing record-level fileId from source_fragments', () => {
+    const chatCommand = buildNavigationCommandFromChatEvidenceRecord(makeChatEvidenceRecord({
+      file_id: undefined,
+      source_fragments: [
+        { text: 'Legacy record quote.', page: 2, section: 'Results', file_id: FILE_ID },
+      ],
+    }))
+    expect(chatCommand.fileId).toBeNull()
+
+    const projection = makeEnvelopeEvidenceProjection()
+    const projectionCommand = buildNavigationCommandFromEnvelopeEvidenceProjection({
+      ...projection,
+      file_id: undefined,
+      metadata: {
+        source_record: {
+          source_fragments: [
+            { text: 'Legacy projection quote.', page: 2, section: 'Results', file_id: FILE_ID },
+          ],
+        },
+      },
+    })
+    expect(projectionCommand?.fileId).toBeNull()
   })
 })
 

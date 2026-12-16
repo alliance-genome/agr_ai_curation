@@ -1,9 +1,9 @@
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
-import { Box, IconButton, Tooltip } from '@mui/material'
+import { Box, ButtonBase, IconButton, Tooltip } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 import type { MouseEvent, ReactNode } from 'react'
 
-import type { EvidenceNavigationCommand } from './types'
+import type { EvidenceNavigationCommand, EvidenceNavigationFragment } from './types'
 import {
   buildEvidenceLocationLabel,
   dispatchEvidenceNavigationCommand,
@@ -22,6 +22,52 @@ interface EvidenceNavigationQuoteCardProps {
   onCopy?: ((event: MouseEvent<HTMLButtonElement>) => void) | null
 }
 
+function buildPassageChipLabel(fragment: EvidenceNavigationFragment, index: number): string {
+  return fragment.pageNumber != null
+    ? `${index + 1} · p.${fragment.pageNumber}`
+    : `${index + 1}`
+}
+
+function buildPassageChipAriaLabel(
+  fragment: EvidenceNavigationFragment,
+  index: number,
+  total: number,
+): string {
+  const locationParts: string[] = []
+  if (fragment.pageNumber != null) {
+    locationParts.push(`page ${fragment.pageNumber}`)
+  }
+  if (fragment.sectionTitle) {
+    locationParts.push(fragment.sectionTitle)
+  }
+  const locationSuffix = locationParts.length > 0 ? ` (${locationParts.join(', ')})` : ''
+  return `Show passage ${index + 1} of ${total}${locationSuffix} in the paper`
+}
+
+function buildCardLocationLabel(command: EvidenceNavigationCommand | null): string | null {
+  if (!command) {
+    return 'This passage cannot be shown in the paper'
+  }
+  const fragments = command.sourceFragments
+  if (fragments && fragments.length > 1) {
+    const distinctPages = Array.from(
+      new Set(
+        fragments
+          .map((fragment) => fragment.pageNumber)
+          .filter((page): page is number => page != null),
+      ),
+    ).sort((left, right) => left - right)
+    if (distinctPages.length > 1) {
+      return `pp. ${distinctPages.join(', ')} · ${fragments.length} passages`
+    }
+  }
+  return buildEvidenceLocationLabel({
+    pageNumber: command.pageNumber ?? command.anchor.page_number ?? null,
+    sectionTitle: command.sectionTitle ?? command.anchor.section_title ?? null,
+    subsectionTitle: command.anchor.subsection_title ?? null,
+  })
+}
+
 export default function EvidenceNavigationQuoteCard({
   command,
   quote,
@@ -35,19 +81,18 @@ export default function EvidenceNavigationQuoteCard({
   onCopy = null,
 }: EvidenceNavigationQuoteCardProps) {
   const theme = useTheme()
-  const locationLabel = command
-    ? buildEvidenceLocationLabel({
-        pageNumber: command.pageNumber ?? command.anchor.page_number ?? null,
-        sectionTitle: command.sectionTitle ?? command.anchor.section_title ?? null,
-        subsectionTitle: command.anchor.subsection_title ?? null,
-      })
-    : 'This passage cannot be shown in the paper'
+  const locationLabel = buildCardLocationLabel(command)
+  const sourceFragments = command?.sourceFragments && command.sourceFragments.length > 1
+    ? command.sourceFragments
+    : null
   const isChatAppearance = appearance === 'chat'
   const chatSurfaceColor = theme.palette.secondary.main
   const chatSurfaceTextColor = theme.palette.getContrastText(chatSurfaceColor)
   const chatAccentColor = accentColor ?? alpha(theme.palette.info.main, 0.72)
   const workspaceAccentColor = accentColor ?? theme.palette.success.main
   const visibleAccentColor = isChatAppearance ? chatAccentColor : workspaceAccentColor
+  const hasCopyButton = Boolean(onCopy && copyButtonAriaLabel)
+  const hasActionRow = Boolean(sourceFragments || hasCopyButton)
 
   return (
     <Box sx={{
@@ -140,38 +185,102 @@ export default function EvidenceNavigationQuoteCard({
         ) : null}
       </Box>
 
-      {onCopy && copyButtonAriaLabel ? (
+      {hasActionRow ? (
         <Box
           role="group"
           aria-label="Evidence quote actions"
           tabIndex={0}
           sx={{
-            display: 'flex', justifyContent: 'flex-end', px: '8px', pb: '8px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: sourceFragments ? 'space-between' : 'flex-end',
+            flexWrap: 'wrap',
+            gap: '6px',
+            px: '8px',
+            pb: '8px',
             '&:focus-visible': { outline: `2px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
           }}
         >
-          <Tooltip title="Copy evidence quote">
-            <IconButton
-              className="evidence-quote-copy"
-              aria-label={copyButtonAriaLabel}
-              onClick={onCopy}
-              size="small"
+          {sourceFragments && command ? (
+            <Box
+              data-testid="evidence-quote-passage-chips"
               sx={{
-                backgroundColor: theme.palette.background.paper,
-                color: theme.palette.text.primary,
-                border: `1px solid ${theme.palette.divider}`,
-                borderRadius: '6px',
-                width: 40,
-                height: 40,
-                '&:hover': { backgroundColor: theme.palette.background.paper, color: theme.palette.primary.main },
-                '&:focus-visible': { outline: `2px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
-                '@media (hover: none)': { width: 44, height: 44 },
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: '4px',
+                pl: '4px',
               }}
-              type="button"
             >
-              <ContentCopyIcon fontSize="inherit" />
-            </IconButton>
-          </Tooltip>
+              {sourceFragments.map((fragment, index) => (
+                <ButtonBase
+                  key={`${fragment.spanId ?? fragment.chunkId ?? 'fragment'}-${index}`}
+                  type="button"
+                  aria-label={buildPassageChipAriaLabel(fragment, index, sourceFragments.length)}
+                  onClick={() => dispatchEvidenceNavigationCommand(
+                    { ...command, activeFragmentIndex: index },
+                    {
+                      ...debugContext,
+                      passageIndex: index + 1,
+                      passageCount: sourceFragments.length,
+                      fragmentPage: fragment.pageNumber,
+                    },
+                  )}
+                  sx={{
+                    px: '6px',
+                    py: '2px',
+                    borderRadius: '999px',
+                    border: `1px solid ${alpha(visibleAccentColor, 0.45)}`,
+                    backgroundColor: alpha(visibleAccentColor, theme.palette.mode === 'dark' ? 0.14 : 0.1),
+                    color: theme.palette.text.primary,
+                    fontSize: '11px',
+                    fontWeight: 500,
+                    fontVariantNumeric: 'tabular-nums',
+                    lineHeight: 1.4,
+                    '&:hover': {
+                      backgroundColor: alpha(visibleAccentColor, theme.palette.mode === 'dark' ? 0.24 : 0.18),
+                    },
+                    '&:focus-visible': {
+                      outline: `2px solid ${visibleAccentColor}`,
+                      outlineOffset: '1px',
+                    },
+                    '@media (hover: none)': {
+                      minWidth: 44,
+                      minHeight: 44,
+                      px: '10px',
+                    },
+                  }}
+                >
+                  {buildPassageChipLabel(fragment, index)}
+                </ButtonBase>
+              ))}
+            </Box>
+          ) : null}
+
+          {hasCopyButton && onCopy && copyButtonAriaLabel ? (
+            <Tooltip title="Copy evidence quote">
+              <IconButton
+                className="evidence-quote-copy"
+                aria-label={copyButtonAriaLabel}
+                onClick={onCopy}
+                size="small"
+                sx={{
+                  backgroundColor: theme.palette.background.paper,
+                  color: theme.palette.text.primary,
+                  border: `1px solid ${theme.palette.divider}`,
+                  borderRadius: '6px',
+                  width: 40,
+                  height: 40,
+                  '&:hover': { backgroundColor: theme.palette.background.paper, color: theme.palette.primary.main },
+                  '&:focus-visible': { outline: `2px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
+                  '@media (hover: none)': { width: 44, height: 44 },
+                }}
+                type="button"
+              >
+                <ContentCopyIcon fontSize="inherit" />
+              </IconButton>
+            </Tooltip>
+          ) : null}
         </Box>
       ) : null}
     </Box>

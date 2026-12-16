@@ -69,6 +69,10 @@ interface PdfViewerChromeProps {
   iframeRef: Ref<HTMLIFrameElement>
   navigationResult: PdfViewerNavigationResult | null
   navigationBannerMessage: string | null
+  evidencePassageIndex?: number | null
+  evidencePassageCount?: number | null
+  onPreviousEvidencePassage?: () => void
+  onNextEvidencePassage?: () => void
   dragActive: boolean
   uploadInFlight: boolean
   dropError: string | null
@@ -112,6 +116,10 @@ export function PdfViewerChrome({
   iframeRef,
   navigationResult,
   navigationBannerMessage,
+  evidencePassageIndex = null,
+  evidencePassageCount = null,
+  onPreviousEvidencePassage,
+  onNextEvidencePassage,
   dragActive,
   uploadInFlight,
   dropError,
@@ -204,6 +212,13 @@ export function PdfViewerChrome({
   const statusAriaLabel = statusTooltip && statusTooltip !== statusSummary
     ? `${statusSummary}. ${statusTooltip}`
     : statusSummary
+  const showPassageControls = (
+    evidencePassageCount !== null
+    && evidencePassageCount > 1
+    && evidencePassageIndex !== null
+    && Boolean(onPreviousEvidencePassage)
+    && Boolean(onNextEvidencePassage)
+  )
 
   return (
     <Paper
@@ -255,66 +270,151 @@ export function PdfViewerChrome({
                 onSelectFile={onSelectFile}
               />
               {navigationResult && statusPalette && statusLabel ? (
-                <Tooltip
-                  arrow
-                  describeChild
-                  placement="bottom-end"
-                  title={statusTooltip}
-                >
-                  <Box
-                    aria-label={statusAriaLabel}
-                    data-status-tone={statusTone ?? undefined}
-                    data-testid="pdf-evidence-status-pill"
-                    role="status"
-                    tabIndex={0}
-                    sx={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 0.5,
-                      height: 24,
-                      px: 1,
-                      borderRadius: 999,
-                      border: `1px solid ${alpha(statusPalette.main, 0.3)}`,
-                      backgroundColor: alpha(statusPalette.main, isDarkMode ? 0.14 : 0.1),
-                      color: isDarkMode ? statusPalette.light : statusPalette.dark,
-                      fontSize: '0.6875rem',
-                      fontWeight: 500,
-                      lineHeight: 1.2,
-                      whiteSpace: 'nowrap',
-                      cursor: 'default',
-                      flexShrink: 0,
-                      '&:focus-visible': {
-                        outline: `2px solid ${theme.palette.primary.main}`,
-                        outlineOffset: 2,
-                      },
-                    }}
-                  >
+                <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flexShrink: 0 }}>
+                  {showPassageControls ? (
                     <Box
-                      aria-hidden
-                      component="span"
+                      role="group"
+                      aria-label="Evidence passages"
+                      data-testid="pdf-evidence-passage-controls"
                       sx={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: '50%',
-                        backgroundColor: statusPalette.main,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 0.25,
+                        minHeight: 24,
+                        px: 0.375,
+                        borderRadius: 999,
+                        border: `1px solid ${theme.palette.divider}`,
+                        backgroundColor: isDarkMode
+                          ? alpha(theme.palette.common.white, 0.04)
+                          : theme.palette.background.paper,
                         flexShrink: 0,
                       }}
-                    />
-                    <span>{statusLabel}</span>
-                    {statusPageText ? (
-                      <>
-                        {' '}
-                        <Box aria-hidden component="span" sx={{ opacity: 0.55 }}>
-                          ·
-                        </Box>
-                        {' '}
-                        <Box component="span" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                          {statusPageText}
-                        </Box>
-                      </>
-                    ) : null}
-                  </Box>
-                </Tooltip>
+                    >
+                      <Tooltip title="Previous passage">
+                        <IconButton
+                          aria-label="Previous evidence passage"
+                          size="small"
+                          onClick={onPreviousEvidencePassage}
+                          sx={{
+                            width: 20,
+                            height: 20,
+                            p: 0,
+                            color: theme.palette.text.primary,
+                            '&:hover': { backgroundColor: theme.palette.action.hover },
+                            '&:focus-visible': {
+                              outline: `2px solid ${theme.palette.primary.main}`,
+                              outlineOffset: '1px',
+                            },
+                            '@media (hover: none)': {
+                              width: 44,
+                              height: 44,
+                            },
+                          }}
+                        >
+                          <ChevronLeftIcon sx={{ fontSize: 15 }} />
+                        </IconButton>
+                      </Tooltip>
+                      <Typography
+                        component="span"
+                        data-testid="pdf-evidence-passage-counter"
+                        sx={{
+                          fontSize: '0.6875rem',
+                          fontWeight: 600,
+                          fontVariantNumeric: 'tabular-nums',
+                          color: 'text.primary',
+                          px: 0.25,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {evidencePassageIndex} / {evidencePassageCount}
+                      </Typography>
+                      <Tooltip title="Next passage">
+                        <IconButton
+                          aria-label="Next evidence passage"
+                          size="small"
+                          onClick={onNextEvidencePassage}
+                          sx={{
+                            width: 20,
+                            height: 20,
+                            p: 0,
+                            color: theme.palette.text.primary,
+                            '&:hover': { backgroundColor: theme.palette.action.hover },
+                            '&:focus-visible': {
+                              outline: `2px solid ${theme.palette.primary.main}`,
+                              outlineOffset: '1px',
+                            },
+                            '@media (hover: none)': {
+                              width: 44,
+                              height: 44,
+                            },
+                          }}
+                        >
+                          <ChevronRightIcon sx={{ fontSize: 15 }} />
+                        </IconButton>
+                      </Tooltip>
+                    </Box>
+                  ) : null}
+                  <Tooltip
+                    arrow
+                    describeChild
+                    placement="bottom-end"
+                    title={statusTooltip}
+                  >
+                    <Box
+                      aria-label={statusAriaLabel}
+                      data-status-tone={statusTone ?? undefined}
+                      data-testid="pdf-evidence-status-pill"
+                      role="status"
+                      tabIndex={0}
+                      sx={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 0.5,
+                        height: 24,
+                        px: 1,
+                        borderRadius: 999,
+                        border: `1px solid ${alpha(statusPalette.main, 0.3)}`,
+                        backgroundColor: alpha(statusPalette.main, isDarkMode ? 0.14 : 0.1),
+                        color: isDarkMode ? statusPalette.light : statusPalette.dark,
+                        fontSize: '0.6875rem',
+                        fontWeight: 500,
+                        lineHeight: 1.2,
+                        whiteSpace: 'nowrap',
+                        cursor: 'default',
+                        flexShrink: 0,
+                        '&:focus-visible': {
+                          outline: `2px solid ${theme.palette.primary.main}`,
+                          outlineOffset: 2,
+                        },
+                      }}
+                    >
+                      <Box
+                        aria-hidden
+                        component="span"
+                        sx={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          backgroundColor: statusPalette.main,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>{statusLabel}</span>
+                      {statusPageText ? (
+                        <>
+                          {' '}
+                          <Box aria-hidden component="span" sx={{ opacity: 0.55 }}>
+                            ·
+                          </Box>
+                          {' '}
+                          <Box component="span" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                            {statusPageText}
+                          </Box>
+                        </>
+                      ) : null}
+                    </Box>
+                  </Tooltip>
+                </Stack>
               ) : null}
             </Box>
 

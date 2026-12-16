@@ -5,13 +5,21 @@ import type {
   EvidenceSourceFragment,
 } from '../types'
 import type { EvidenceAnchor } from '../contracts'
-import type { EvidenceNavigationCommand, TextEvidenceFragment, TextEvidenceTarget } from './types'
+import type {
+  EvidenceNavigationCommand,
+  EvidenceNavigationFragment,
+  TextEvidenceFragment,
+  TextEvidenceTarget,
+} from './types'
 import {
   buildQuoteCentricEvidenceNavigationCommand,
   normalizeEvidenceNavigationText,
 } from './navigationCommandBuilder'
 import { normalizeEvidenceSectionHierarchy } from './navigationPresentation'
-import { evidenceViewerSearchText } from './evidenceViewerSearchText'
+import {
+  evidenceViewerSearchText,
+  fragmentViewerSearchText,
+} from './evidenceViewerSearchText'
 
 function buildAnchorToken(value: string, fallback: string): string {
   const normalized = value
@@ -39,6 +47,10 @@ function rawName(value: string | null | undefined): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+function normalizePositivePageNumber(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : null
+}
+
 /** The stored fragments with text, unchanged; null when the record has none. */
 function textEvidenceFragments(
   fragments: readonly EvidenceSourceFragment[] | null | undefined,
@@ -56,6 +68,45 @@ function textEvidenceFragments(
     section: rawName(fragment.section),
     subsection: rawName(fragment.subsection),
   }))
+}
+
+function buildNavigationFragments(
+  fragments: readonly EvidenceSourceFragment[] | null | undefined,
+  fallback: {
+    fileId: string | null
+    fileName: string | null
+  },
+): EvidenceNavigationFragment[] | undefined {
+  const withText = (fragments ?? []).filter(
+    (fragment): fragment is EvidenceSourceFragment & { text: string } => (
+      typeof fragment.text === 'string' && fragment.text.trim().length > 0
+    ),
+  )
+  if (withText.length === 0) {
+    return undefined
+  }
+  return withText.map((fragment) => {
+    const text = fragment.text.trim()
+    const searchText = fragmentViewerSearchText(fragment)
+    const hierarchy = normalizeEvidenceSectionHierarchy(
+      fragment.section ?? null,
+      fragment.subsection ?? null,
+    )
+
+    return {
+      text,
+      searchText,
+      fileId: rawName(fragment.file_id) ?? fallback.fileId,
+      fileName: rawName(fragment.file_name) ?? fallback.fileName,
+      pageNumber: normalizePositivePageNumber(fragment.page),
+      sectionTitle: hierarchy.sectionTitle,
+      subsectionTitle: hierarchy.subsectionTitle,
+      spanId: rawName(fragment.span_id),
+      chunkId: rawName(fragment.chunk_id),
+      spanType: rawName(fragment.span_type),
+      figureReference: rawName(fragment.figure_reference),
+    }
+  })
 }
 
 function buildTextEvidence(
@@ -86,6 +137,7 @@ function buildAnchorContextNavigationCommand(args: {
   anchorId: string
   fileId: string | null
   textEvidence: TextEvidenceTarget
+  sourceFragments?: EvidenceNavigationFragment[]
   anchor: EvidenceAnchor
   mode: EvidenceNavigationCommand['mode']
 }): EvidenceNavigationCommand | null {
@@ -109,6 +161,9 @@ function buildAnchorContextNavigationCommand(args: {
     anchorId: args.anchorId,
     fileId: args.fileId,
     textEvidence: args.textEvidence,
+    ...(args.sourceFragments && args.sourceFragments.length > 0
+      ? { sourceFragments: args.sourceFragments }
+      : {}),
     anchor: {
       ...args.anchor,
       section_title: normalizedHierarchy.sectionTitle,
@@ -126,15 +181,21 @@ export function buildNavigationCommandFromChatEvidenceRecord(
   mode: EvidenceNavigationCommand['mode'] = 'select',
 ): EvidenceNavigationCommand {
   const quote = evidenceRecord.verified_quote.trim()
+  const fileId = evidenceRecord.file_id ?? null
+  const sourceFragments = buildNavigationFragments(evidenceRecord.source_fragments, {
+    fileId,
+    fileName: evidenceRecord.file_name ?? null,
+  })
 
   return buildQuoteCentricEvidenceNavigationCommand({
     anchorId: buildChatEvidenceAnchorId(evidenceRecord),
-    fileId: evidenceRecord.file_id ?? null,
+    fileId,
     textEvidence: buildTextEvidence(
       evidenceRecord.source_fragments,
       evidenceRecord.section,
       evidenceRecord.subsection,
     ),
+    sourceFragments,
     anchor: {
       anchor_kind: 'snippet',
       locator_quality: 'exact_quote',
@@ -200,6 +261,17 @@ function sourceRecordFragments(
   return Array.isArray(fragments) ? fragments as EvidenceSourceFragment[] : null
 }
 
+function sourceRecordFileName(
+  projection: DomainEnvelopeEvidenceAnchorProjection,
+): string | null {
+  const sourceRecord = projection.metadata?.source_record
+  if (!sourceRecord || typeof sourceRecord !== 'object') {
+    return null
+  }
+  const fileName = (sourceRecord as { file_name?: unknown }).file_name
+  return typeof fileName === 'string' && fileName.length > 0 ? fileName : null
+}
+
 export function deriveNavigationQuoteFromEnvelopeEvidenceProjection(
   projection: DomainEnvelopeEvidenceAnchorProjection,
 ): string | null {
@@ -225,8 +297,13 @@ export function buildNavigationCommandFromEnvelopeEvidenceProjection(
   }
   const quote = deriveNavigationQuoteFromEnvelopeEvidenceProjection(projection)
   const fileId = projection.file_id ?? null
+  const rawFragments = sourceRecordFragments(projection)
+  const sourceFragments = buildNavigationFragments(rawFragments, {
+    fileId,
+    fileName: sourceRecordFileName(projection),
+  })
   const textEvidence = buildTextEvidence(
-    sourceRecordFragments(projection),
+    rawFragments,
     projection.section_title ?? projection.anchor.section_title,
     projection.subsection_title ?? projection.anchor.subsection_title,
   )
@@ -236,6 +313,7 @@ export function buildNavigationCommandFromEnvelopeEvidenceProjection(
       anchorId: projection.anchor_id,
       fileId,
       textEvidence,
+      sourceFragments,
       anchor,
       mode,
     })
@@ -245,9 +323,10 @@ export function buildNavigationCommandFromEnvelopeEvidenceProjection(
     anchorId: projection.anchor_id,
     fileId,
     textEvidence,
+    sourceFragments,
     anchor,
     quote,
-    searchText: evidenceViewerSearchText(sourceRecordFragments(projection)),
+    searchText: evidenceViewerSearchText(rawFragments),
     pageNumber: anchor.page_number,
     sectionTitle: anchor.section_title,
     mode,
