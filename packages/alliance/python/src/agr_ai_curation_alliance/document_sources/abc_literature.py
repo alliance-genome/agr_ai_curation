@@ -39,6 +39,7 @@ from src.lib.document_sources.models import (
     SourceConversionResult,
     SourceConversionStatus,
     SourceReference,
+    SourceReferenceScopeWarning,
 )
 from src.lib.observability.runtime import (
     report_runtime_exception,
@@ -50,6 +51,13 @@ from agr_ai_curation_alliance.literature.client import (
     ABCLiteratureClientError,
     ABCLiteratureConfigError,
     ABCLiteratureHTTPError,
+)
+from agr_ai_curation_alliance.literature.corpus import (
+    MOD_CORPUS_ASSOCIATIONS_KEY,
+    canonical_alliance_mods,
+    format_mod_list,
+    in_corpus_mods_from_associations,
+    parse_mod_corpus_associations,
 )
 
 from agr_ai_curation_alliance.document_sources import ABC_LITERATURE_PROVIDER_ID
@@ -130,6 +138,10 @@ _CROSS_REFERENCE_PREFIX_KEYS = {
 # Source-PDF ranking reads it; the access policy records named MODs only when
 # they restrict the file.
 _MOD_ABBREVIATIONS_METADATA_KEY = "mod_abbreviations"
+
+# Reference metadata key holding parsed ``mod_corpus_associations`` states
+# (``mod_abbreviation -> True | False | None``) returned by ABC reference lookups.
+_MOD_CORPUS_ASSOCIATIONS_METADATA_KEY = MOD_CORPUS_ASSOCIATIONS_KEY
 
 _REFERENCE_NOT_FOUND_MESSAGE = (
     "No matching reference was found in ABC Literature. "
@@ -1208,13 +1220,160 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             message="ABC Literature search endpoint reachable",
         )
 
+    def reference_scope_warning(
+        self,
+        reference: SourceReference,
+        *,
+        authorized_group_ids: Sequence[str],
+    ) -> SourceReferenceScopeWarning | None:
+        """Warn when an ABC reference is not in any of the curator's MOD corpora.
+
+        Uses ``mod_corpus_associations`` already returned by ABC's reference
+        endpoint so Resolve makes zero extra HTTP calls. Returns ``None`` when:
+        - the caller has no canonical Alliance MOD group,
+        - corpus associations were absent or unreadable on the reference, or
+        - at least one of the caller's MODs has ``corpus is True``.
+        """
+
+        valid_mods = canonical_alliance_mods()
+        curator_mods = tuple(
+            sorted(
+                {
+                    normalized
+                    for group_id in authorized_group_ids
+                    if isinstance(group_id, str)
+                    and (normalized := group_id.strip().upper()) in valid_mods
+                }
+            )
+        )
+        if not curator_mods:
+            return None
+
+        raw_associations = reference.metadata.get(_MOD_CORPUS_ASSOCIATIONS_METADATA_KEY)
+        if not isinstance(raw_associations, Mapping):
+            return None
+
+        if any(raw_associations.get(mod) is True for mod in curator_mods):
+            return None
+
+        in_corpus_mods = in_corpus_mods_from_associations(raw_associations)
+        currently_in_text = (
+            f"currently in: {', '.join(in_corpus_mods)}" if in_corpus_mods else ""
+        )
+        currently_in_suffix = f" ({currently_in_text})" if currently_in_text else ""
+
+        if len(curator_mods) == 1:
+            mod = curator_mods[0]
+            if raw_associations.get(mod) is False:
+                return SourceReferenceScopeWarning(
+                    code="outside_corpus",
+                    label=f"Outside {mod} corpus",
+                    message=(
+                        f"This reference is marked outside the {mod} corpus"
+                        f"{currently_in_suffix}. Saving topic tags in ABC will "
+                        f"move it into the {mod} corpus."
+                    ),
+                    member_groups=in_corpus_mods,
+                )
+            if mod in raw_associations:
+                return SourceReferenceScopeWarning(
+                    code="unconfirmed_corpus",
+                    label=f"Not confirmed in {mod} corpus",
+                    message=(
+                        f"This reference is not yet confirmed in the {mod} corpus"
+                        f"{currently_in_suffix}. Saving topic tags in ABC will "
+                        f"add it to the {mod} corpus."
+                    ),
+                    member_groups=in_corpus_mods,
+                )
+            return SourceReferenceScopeWarning(
+                code="not_in_corpus",
+                label=f"Not in {mod} corpus",
+                message=(
+                    f"This reference is not in the {mod} corpus"
+                    f"{currently_in_suffix}. Saving topic tags in ABC will "
+                    f"add it to the {mod} corpus."
+                ),
+                member_groups=in_corpus_mods,
+            )
+
+        outside_mods = tuple(
+            mod for mod in curator_mods if raw_associations.get(mod) is False
+        )
+        unconfirmed_mods = tuple(
+            mod
+            for mod in curator_mods
+            if mod in raw_associations and raw_associations.get(mod) is None
+        )
+        mod_list_and = format_mod_list(curator_mods, conjunction="and")
+        mod_list_or = format_mod_list(curator_mods, conjunction="or")
+
+        if len(outside_mods) == len(curator_mods):
+            return SourceReferenceScopeWarning(
+                code="outside_corpus",
+                label="Outside your MOD corpus",
+                message=(
+                    f"This reference is marked outside the {mod_list_and} corpora"
+                    f"{currently_in_suffix}. Saving topic tags in ABC will move "
+                    "it into that MOD's corpus."
+                ),
+                member_groups=in_corpus_mods,
+            )
+        if len(unconfirmed_mods) == len(curator_mods):
+            return SourceReferenceScopeWarning(
+                code="unconfirmed_corpus",
+                label="Not confirmed in your MOD corpus",
+                message=(
+                    f"This reference is not yet confirmed in the {mod_list_or} corpus"
+                    f"{currently_in_suffix}. Saving topic tags in ABC will add it "
+                    "to that MOD's corpus."
+                ),
+                member_groups=in_corpus_mods,
+            )
+        if outside_mods:
+            detail_parts = [f"marked outside: {', '.join(outside_mods)}"]
+            if currently_in_text:
+                detail_parts.append(currently_in_text)
+            detail_suffix = f" ({'; '.join(detail_parts)})"
+            return SourceReferenceScopeWarning(
+                code="outside_corpus",
+                label="Outside your MOD corpus",
+                message=(
+                    f"This reference is not in the {mod_list_or} corpus"
+                    f"{detail_suffix}. Saving topic tags in ABC will add or move "
+                    "it into that MOD's corpus."
+                ),
+                member_groups=in_corpus_mods,
+            )
+        return SourceReferenceScopeWarning(
+            code="not_in_corpus",
+            label="Not in your MOD corpus",
+            message=(
+                f"This reference is not in the {mod_list_or} corpus"
+                f"{currently_in_suffix}. Saving topic tags in ABC will add it "
+                "to that MOD's corpus."
+            ),
+            member_groups=in_corpus_mods,
+        )
+
     def _map_reference(self, payload: Mapping[str, Any]) -> SourceReference:
         reference_id = _first_string(payload, "reference_id", "id")
         reference_curie = _first_string(payload, "reference_curie", "curie")
-        metadata = _compact_metadata(
-            payload,
-            exclude={"abstract", "full_text", "files", "referencefiles"},
+        metadata = dict(
+            _compact_metadata(
+                payload,
+                exclude={
+                    "abstract",
+                    "full_text",
+                    "files",
+                    "referencefiles",
+                    _MOD_CORPUS_ASSOCIATIONS_METADATA_KEY,
+                },
+            )
         )
+        mod_corpus_associations = parse_mod_corpus_associations(payload)
+        if mod_corpus_associations is not None:
+            metadata[_MOD_CORPUS_ASSOCIATIONS_METADATA_KEY] = mod_corpus_associations
         raw_open_access = metadata.get("copyright_license_open_access")
         open_access = raw_open_access if isinstance(raw_open_access, bool) else None
         return SourceReference(

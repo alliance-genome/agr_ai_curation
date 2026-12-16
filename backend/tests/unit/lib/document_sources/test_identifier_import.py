@@ -4123,3 +4123,288 @@ async def test_identifier_duplicate_non_bool_existence_preserves_row_and_reports
     report_mock.assert_called_once()
     assert report_mock.call_args.kwargs["context"] == {"exception_type": "TypeError"}
     assert report_mock.call_args.kwargs["include_request"] is False
+
+
+@pytest.mark.asyncio
+async def test_resolve_and_import_propagate_provider_scope_warning_and_omit_when_absent(tmp_path):
+    from fastapi import BackgroundTasks
+    from src.lib.document_sources.models import SourceReferenceScopeWarning
+
+    warning = SourceReferenceScopeWarning(
+        code="outside_group_scope",
+        label="Outside GROUP_A scope",
+        message="This reference is outside GROUP_A (currently in: GROUP_B).",
+        member_groups=("GROUP_B",),
+    )
+
+    class _ScopeWarningFakeProvider(_FakeProvider):
+        def __init__(self, *, emitted_warning: SourceReferenceScopeWarning | None):
+            source, converted = _ready_artifacts()
+            source = SourceArtifact(
+                provider=source.provider,
+                artifact_id=source.artifact_id,
+                role=source.role,
+                artifact_format=source.artifact_format,
+                status=source.status,
+                reference_id=source.reference_id,
+                reference_curie=source.reference_curie,
+                display_name=source.display_name,
+                md5sum=source.md5sum,
+                access_policy=SourceAccessPolicy(
+                    scope=SourceAccessScope.RESTRICTED,
+                    group_ids=("GROUP_A",),
+                ),
+            )
+            super().__init__(artifacts=(source, converted))
+            self._emitted_warning = emitted_warning
+            self.scope_warning_calls: list[tuple[str | None, tuple[str, ...]]] = []
+
+        def reference_scope_warning(self, reference, *, authorized_group_ids):
+            self.scope_warning_calls.append(
+                (reference.reference_curie, tuple(authorized_group_ids))
+            )
+            return self._emitted_warning
+
+    warning_provider = _ScopeWarningFakeProvider(emitted_warning=warning)
+    sessions = []
+    dispatch = _DispatchRecorder()
+    service = IdentifierImportService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: _FakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: warning_provider,
+        create_document_fn=AsyncMock(),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-warn-1"),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    context = DocumentSourceRequestContext(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider_groups=("group-a-curators",),
+        authorized_group_ids=("GROUP_A",),
+        curator_token="curator-token",
+    )
+
+    resolved = await service.resolve_identifiers(
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert resolved.results[0].status == "resolved"
+    assert resolved.results[0].scope_warning == warning
+    assert resolved.to_dict()["results"][0]["scope_warning"] == {
+        "code": "outside_group_scope",
+        "label": "Outside GROUP_A scope",
+        "message": "This reference is outside GROUP_A (currently in: GROUP_B).",
+        "member_groups": ["GROUP_B"],
+    }
+    assert warning_provider.scope_warning_calls == [("AGRKB:123", ("GROUP_A",))]
+
+    # Import remains non-blocking and still carries the warning.
+    imported = await service.import_identifiers(
+        background_tasks=BackgroundTasks(),
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert imported.imported_count == 1
+    assert imported.results[0].status == "imported"
+    assert imported.results[0].scope_warning == warning
+    assert imported.to_dict()["results"][0]["scope_warning"]["code"] == "outside_group_scope"
+
+    # When the provider emits no warning, to_dict() omits scope_warning cleanly.
+    no_warning_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(emitted_warning=None),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    resolved_clean = await no_warning_service.resolve_identifiers(
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert resolved_clean.results[0].scope_warning is None
+    assert "scope_warning" not in resolved_clean.to_dict()["results"][0]
+
+
+@pytest.mark.asyncio
+async def test_scope_warning_survives_duplicates_and_post_decision_errors(tmp_path):
+    from fastapi import BackgroundTasks
+    from src.lib.document_sources.models import (
+        DocumentSourceAccessDenied,
+        SourceReferenceScopeWarning,
+    )
+    from src.models.api_schemas import DocumentSourceSupplementChoice
+
+    warning = SourceReferenceScopeWarning(
+        code="outside_group_scope",
+        label="Outside GROUP_A scope",
+        message="This reference is outside GROUP_A (currently in: GROUP_B).",
+        member_groups=("GROUP_B",),
+    )
+
+    class _ScopeWarningFakeProvider(_FakeProvider):
+        def __init__(self, *, artifacts=None, download_error: Exception | None = None):
+            if artifacts is None:
+                source, converted = _ready_artifacts()
+                source = SourceArtifact(
+                    provider=source.provider,
+                    artifact_id=source.artifact_id,
+                    role=source.role,
+                    artifact_format=source.artifact_format,
+                    status=source.status,
+                    reference_id=source.reference_id,
+                    reference_curie=source.reference_curie,
+                    display_name=source.display_name,
+                    md5sum=source.md5sum,
+                    access_policy=SourceAccessPolicy(
+                        scope=SourceAccessScope.RESTRICTED,
+                        group_ids=("GROUP_A",),
+                    ),
+                )
+                artifacts = (source, converted)
+            super().__init__(artifacts=artifacts)
+            self.download_error = download_error
+
+        async def list_artifacts(self, reference, *, request_bearer_token=None):
+            self.list_artifact_calls.append(
+                {"reference": reference, "request_bearer_token": request_bearer_token}
+            )
+            return list(self.artifacts)
+
+        def reference_scope_warning(self, _reference, *, authorized_group_ids):
+            assert tuple(authorized_group_ids) == ("GROUP_A",)
+            return warning
+
+    context = DocumentSourceRequestContext(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider_groups=("group-a-curators",),
+        authorized_group_ids=("GROUP_A",),
+        curator_token="curator-token",
+    )
+
+    # 1) Source duplicate preserves scope_warning on resolve.
+    existing_doc = SimpleNamespace(id=uuid4(), filename="already-imported.pdf")
+    dup_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(),
+        document_exists_fn=AsyncMock(return_value=True),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: existing_doc,
+        import_batch_limit_provider=lambda: 10,
+    )
+    dup_resolved = await dup_service.resolve_identifiers(
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert dup_resolved.results[0].status == "duplicate"
+    assert dup_resolved.results[0].scope_warning == warning
+
+    # 2) Hash duplicate during import preserves scope_warning.
+    class _HashDupSession(_FakeSession):
+        def execute(self, *_args, **_kwargs):
+            return _ExecuteResult(row=existing_doc)
+
+    hash_dup_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _HashDupSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(),
+        document_exists_fn=AsyncMock(return_value=True),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    hash_dup = await hash_dup_service.import_identifiers(
+        background_tasks=BackgroundTasks(),
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert hash_dup.results[0].status == "duplicate"
+    assert hash_dup.results[0].scope_warning == warning
+
+    # 3) NO_SOURCE_ARTIFACT preserves scope_warning.
+    no_pdf_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(artifacts=()),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    no_pdf = await no_pdf_service.resolve_identifiers(
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert no_pdf.results[0].status == "error"
+    assert no_pdf.results[0].error_code == "document_source_no_source_artifact"
+    assert no_pdf.results[0].scope_warning == warning
+
+    # 4) Supplement refusal (file_not_tickable) preserves scope_warning.
+    source_only = (_ScopeWarningFakeProvider().artifacts[0],)
+    refusal_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(artifacts=source_only),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    refused = await refusal_service.import_identifiers(
+        background_tasks=BackgroundTasks(),
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+        supplements=[
+            DocumentSourceSupplementChoice(
+                identifier="123",
+                provider_file_id="supp-1",
+                md5="md5-supp-1",
+                converted_md5=None,
+            )
+        ],
+    )
+    assert refused.results[0].status == "error"
+    assert refused.results[0].error_code == "file_not_tickable"
+    assert refused.results[0].scope_warning == warning
+
+    # 5) Post-resolution download failure preserves scope_warning.
+    download_err_service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=7)),
+        provider_factory=lambda: _ScopeWarningFakeProvider(
+            download_error=DocumentSourceAccessDenied("denied")
+        ),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+    download_err = await download_err_service.import_identifiers(
+        background_tasks=BackgroundTasks(),
+        identifiers="123",
+        user={"sub": "user-1"},
+        document_source_context=context,
+    )
+    assert download_err.results[0].status == "error"
+    assert download_err.results[0].error_code == "document_source_access_denied"
+    assert download_err.results[0].scope_warning == warning

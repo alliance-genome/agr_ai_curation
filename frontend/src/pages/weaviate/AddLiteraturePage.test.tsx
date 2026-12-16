@@ -2242,6 +2242,174 @@ describe('AddLiteraturePage', () => {
       // Absent size renders nothing (no placeholder text or stray punctuation/separators).
       expect(rows[4]!.textContent).toBe('Made_up_S50Large data file. Files like this are not read.');
     });
+
+    it('shows non-blocking scope warnings on resolved rows and summary banner while allowing import', async () => {
+      const user = userEvent.setup();
+      const warningMessage = (
+        'This reference is marked outside the GROUP_A scope (currently in: GROUP_B). '
+        + 'Saving annotations upstream will move it into the GROUP_A scope.'
+      );
+      stubRoutedFetch([
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'PMID:23970418',
+              normalized_identifier: 'PMID:23970418',
+              status: 'resolved',
+              message: 'Ready to import.',
+              filename: 'FBrf0223182.pdf',
+              scope_warning: {
+                code: 'outside_corpus',
+                label: 'Outside GROUP_A scope',
+                message: warningMessage,
+                member_groups: ['GROUP_B'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '4040596',
+                converted_artifact_id: '4672234',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+        {
+          imported_count: 1,
+          results: [
+            {
+              identifier: 'PMID:23970418',
+              normalized_identifier: 'PMID:23970418',
+              status: 'imported',
+              message: 'Import queued for background processing.',
+              document_id: 'doc-api-1',
+              job_id: 'job-api-1',
+              filename: 'FBrf0223182.pdf',
+              scope_warning: {
+                code: 'outside_corpus',
+                label: 'Outside GROUP_A scope',
+                message: warningMessage,
+                member_groups: ['GROUP_B'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '4040596',
+                converted_artifact_id: '4672234',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+      ]);
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'PMID:23970418' },
+      });
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+
+      // Row shows both the crisp warning chip and the warning alert message.
+      expect(await screen.findByTestId('scope-warning-chip-0')).toHaveTextContent('Outside GROUP_A scope');
+      const warningRow = screen.getByTestId('scope-warning-row-0');
+      expect(within(warningRow).getByRole('alert')).toHaveTextContent(warningMessage);
+
+      // Resolve summary banner notes the out-of-scope count cleanly.
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Resolved 1 of 1 identifier. 1 result is outside your scope — review warnings in Identifier Results; no imports were started.',
+      );
+
+      // Import stays completely non-blocking.
+      const importButton = screen.getByRole('button', { name: 'Resolve and Import' });
+      expect(importButton).toBeEnabled();
+      await user.click(importButton);
+
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Started 1 import job. 1 result is outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+        );
+      });
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Outside GROUP_A scope');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(warningMessage);
+    });
+
+    it('keeps mixed-batch import summary wording accurate when imported and duplicate rows have scope warnings', async () => {
+      const user = userEvent.setup();
+      const warningMessage = (
+        'This reference is not in the GROUP_A scope (currently in: GROUP_B).'
+      );
+      stubRoutedFetch([
+        {
+          imported_count: 1,
+          results: [
+            {
+              identifier: 'PMID:1001',
+              normalized_identifier: 'PMID:1001',
+              status: 'imported',
+              message: 'Import queued for background processing.',
+              document_id: 'doc-in-scope',
+              job_id: 'job-in-scope',
+              filename: 'in-scope.pdf',
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '1001',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'PMID:1002',
+              normalized_identifier: 'PMID:1002',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-out',
+              filename: 'dup-out-of-scope.pdf',
+              scope_warning: {
+                code: 'not_in_corpus',
+                label: 'Not in GROUP_A scope',
+                message: warningMessage,
+                member_groups: ['GROUP_B'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '1002',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'PMID:1003',
+              normalized_identifier: 'PMID:1003',
+              status: 'error',
+              error_code: 'document_source_no_source_artifact',
+              message: 'No source PDF artifact is available for this reference',
+              scope_warning: {
+                code: 'not_in_corpus',
+                label: 'Not in GROUP_A scope',
+                message: warningMessage,
+                member_groups: ['GROUP_B'],
+              },
+            },
+          ],
+        },
+      ]);
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'PMID:1001\nPMID:1002\nPMID:1003' },
+      });
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Started 1 import job; 1 identifier is already in your library. 2 results are outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+        );
+      });
+      expect(screen.queryByTestId('scope-warning-chip-0')).not.toBeInTheDocument();
+      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Not in GROUP_A scope');
+      expect(screen.getByTestId('scope-warning-chip-2')).toHaveTextContent('Not in GROUP_A scope');
+    });
   });
 
   describe('reference deep-link query params', () => {

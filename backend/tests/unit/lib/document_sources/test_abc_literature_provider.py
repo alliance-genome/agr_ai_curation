@@ -4039,3 +4039,394 @@ async def test_find_artifacts_by_checksum_and_upload_preserve_abc_file_size_with
     )
     # No local len(content) fallback when ABC omits file_size.
     assert uploaded.artifact.size_bytes is None
+
+
+# --- KANBAN-2343: MOD corpus warning on ABC reference resolution ---
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_inside_curator_mod_corpus_emits_no_warning() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "Zebrafish paper",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "ZFIN", "corpus": True, "mod_corpus_sort_source": "manual_creation"},
+            {"mod_abbreviation": "FB", "corpus": False},
+        ],
+    }
+    client.show_referencefiles_payload = {
+        "referencefiles": [
+            {
+                "referencefile_id": 500,
+                "reference_id": 101,
+                "display_name": "paper.pdf",
+                "file_class": "main",
+                "file_extension": "pdf",
+                "file_publication_status": "final",
+                "pdf_type": "pdf",
+                "referencefile_mods": [{"mod_abbreviation": "ZFIN"}],
+            }
+        ]
+    }
+    provider = provider_from_fake(client)
+
+    decision = await select_reference_import_candidate(
+        provider=provider,
+        identifier="AGRKB:101",
+        authorized_group_ids=("ZFIN",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        request_bearer_token="curator-token",
+        allow_conversion_request=False,
+    )
+
+    assert decision.is_ready
+    assert decision.scope_warning is None
+    # Zero extra HTTP calls beyond show_reference + show_referencefiles.
+    assert [name for name, _ in client.calls] == ["show_reference", "show_referencefiles"]
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_explicitly_outside_curator_mod_corpus_warns() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "FlyBase paper",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "ZFIN", "corpus": False},
+            {"mod_abbreviation": "FB", "corpus": True},
+        ],
+    }
+    client.show_referencefiles_payload = {
+        "referencefiles": [
+            {
+                "referencefile_id": 500,
+                "reference_id": 101,
+                "display_name": "paper.pdf",
+                "file_class": "main",
+                "file_extension": "pdf",
+                "file_publication_status": "final",
+                "pdf_type": "pdf",
+                "open_access": True,
+                "referencefile_mods": [{"mod_abbreviation": None}],
+            }
+        ]
+    }
+    provider = provider_from_fake(client)
+
+    decision = await select_reference_import_candidate(
+        provider=provider,
+        identifier="AGRKB:101",
+        authorized_group_ids=("ZFIN",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        request_bearer_token="curator-token",
+        allow_conversion_request=False,
+    )
+
+    assert decision.is_ready
+    assert decision.scope_warning is not None
+    assert decision.scope_warning.code == "outside_corpus"
+    assert decision.scope_warning.label == "Outside ZFIN corpus"
+    assert decision.scope_warning.member_groups == ("FB",)
+    assert decision.scope_warning.message == (
+        "This reference is marked outside the ZFIN corpus (currently in: FB). "
+        "Saving topic tags in ABC will move it into the ZFIN corpus."
+    )
+    assert [name for name, _ in client.calls] == ["show_reference", "show_referencefiles"]
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_unreviewed_corpus_state_warns() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "Unreviewed paper",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "ZFIN", "corpus": None},
+            {"mod_abbreviation": "FB", "corpus": True},
+            {"mod_abbreviation": "SGD", "corpus": True},
+        ],
+    }
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:101", request_bearer_token="curator-token")
+
+    warning = provider.reference_scope_warning(reference, authorized_group_ids=("zfin",))
+
+    assert warning is not None
+    assert warning.code == "unconfirmed_corpus"
+    assert warning.label == "Not confirmed in ZFIN corpus"
+    assert warning.member_groups == ("FB", "SGD")
+    assert warning.message == (
+        "This reference is not yet confirmed in the ZFIN corpus (currently in: FB, SGD). "
+        "Saving topic tags in ABC will add it to the ZFIN corpus."
+    )
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_other_mod_only_or_empty_associations_warns() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "Other MOD paper",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": True},
+        ],
+    }
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:101", request_bearer_token="curator-token")
+
+    warning = provider.reference_scope_warning(reference, authorized_group_ids=("ZFIN",))
+    assert warning is not None
+    assert warning.code == "not_in_corpus"
+    assert warning.label == "Not in ZFIN corpus"
+    assert warning.member_groups == ("FB",)
+    assert warning.message == (
+        "This reference is not in the ZFIN corpus (currently in: FB). "
+        "Saving topic tags in ABC will add it to the ZFIN corpus."
+    )
+
+    # Empty mod_corpus_associations omits "(currently in: ...)".
+    client.show_reference_payload = {
+        "reference_id": 102,
+        "curie": "AGRKB:102",
+        "title": "Unassigned paper",
+        "mod_corpus_associations": [],
+    }
+    empty_ref = await provider.resolve_reference("AGRKB:102", request_bearer_token="curator-token")
+    empty_warning = provider.reference_scope_warning(empty_ref, authorized_group_ids=("ZFIN",))
+    assert empty_warning is not None
+    assert empty_warning.code == "not_in_corpus"
+    assert empty_warning.member_groups == ()
+    assert empty_warning.message == (
+        "This reference is not in the ZFIN corpus. "
+        "Saving topic tags in ABC will add it to the ZFIN corpus."
+    )
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_multi_mod_curator_corpus_warning_cases() -> None:
+    client = FakeABCLiteratureClient()
+    provider = provider_from_fake(client)
+
+    # Multi-MOD curator where 1 of 2 MODs is inside corpus -> no warning.
+    client.show_reference_payload = {
+        "reference_id": 201,
+        "curie": "AGRKB:201",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": True},
+            {"mod_abbreviation": "ZFIN", "corpus": False},
+        ],
+    }
+    ref_one_inside = await provider.resolve_reference("AGRKB:201", request_bearer_token="curator-token")
+    assert provider.reference_scope_warning(ref_one_inside, authorized_group_ids=("ZFIN", "FB")) is None
+
+    # Multi-MOD curator where 0 of 2 MODs are inside (both explicitly outside) -> warns.
+    client.show_reference_payload = {
+        "reference_id": 202,
+        "curie": "AGRKB:202",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": False},
+            {"mod_abbreviation": "ZFIN", "corpus": False},
+            {"mod_abbreviation": "SGD", "corpus": True},
+        ],
+    }
+    ref_all_outside = await provider.resolve_reference("AGRKB:202", request_bearer_token="curator-token")
+    warning_all_outside = provider.reference_scope_warning(
+        ref_all_outside,
+        authorized_group_ids=("ZFIN", "FB"),
+    )
+    assert warning_all_outside is not None
+    assert warning_all_outside.code == "outside_corpus"
+    assert warning_all_outside.label == "Outside your MOD corpus"
+    assert warning_all_outside.member_groups == ("SGD",)
+    assert "FB and ZFIN corpora (currently in: SGD)" in warning_all_outside.message
+
+    # Multi-MOD curator with mixed outside + absent -> warns with single parenthetical detail.
+    client.show_reference_payload = {
+        "reference_id": 203,
+        "curie": "AGRKB:203",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": False},
+            {"mod_abbreviation": "WB", "corpus": True},
+        ],
+    }
+    ref_mixed = await provider.resolve_reference("AGRKB:203", request_bearer_token="curator-token")
+    warning_mixed = provider.reference_scope_warning(
+        ref_mixed,
+        authorized_group_ids=("ZFIN", "FB"),
+    )
+    assert warning_mixed is not None
+    assert warning_mixed.code == "outside_corpus"
+    assert warning_mixed.member_groups == ("WB",)
+    assert "(marked outside: FB; currently in: WB)" in warning_mixed.message
+
+    # Multi-MOD curator where neither MOD is associated -> warns.
+    client.show_reference_payload = {
+        "reference_id": 204,
+        "curie": "AGRKB:204",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "XB", "corpus": True},
+        ],
+    }
+    ref_none_associated = await provider.resolve_reference("AGRKB:204", request_bearer_token="curator-token")
+    warning_none = provider.reference_scope_warning(
+        ref_none_associated,
+        authorized_group_ids=("ZFIN", "FB"),
+    )
+    assert warning_none is not None
+    assert warning_none.code == "not_in_corpus"
+    assert warning_none.label == "Not in your MOD corpus"
+    assert warning_none.member_groups == ("XB",)
+    assert "FB or ZFIN corpus (currently in: XB)" in warning_none.message
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_ungrouped_or_non_mod_user_emits_no_warning() -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = {
+        "reference_id": 301,
+        "curie": "AGRKB:301",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": True},
+        ],
+    }
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:301", request_bearer_token="curator-token")
+
+    assert provider.reference_scope_warning(reference, authorized_group_ids=()) is None
+    assert provider.reference_scope_warning(reference, authorized_group_ids=("ADMIN", "GUEST")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        {"reference_id": 401, "curie": "AGRKB:401"},
+        {"reference_id": 402, "curie": "AGRKB:402", "mod_corpus_associations": None},
+        {"reference_id": 403, "curie": "AGRKB:403", "mod_corpus_associations": "ZFIN"},
+        {"reference_id": 404, "curie": "AGRKB:404", "mod_corpus_associations": 123},
+        {"reference_id": 405, "curie": "AGRKB:405", "mod_corpus_associations": {"ZFIN": True}},
+        {
+            "reference_id": 406,
+            "curie": "AGRKB:406",
+            "mod_corpus_associations": ["bad", 123, {"mod_abbreviation": 99, "corpus": True}],
+        },
+    ],
+)
+async def test_abc_resolve_reference_missing_or_malformed_corpus_associations_never_crashes_or_false_warns(
+    raw_payload: dict[str, Any],
+) -> None:
+    client = FakeABCLiteratureClient()
+    client.show_reference_payload = raw_payload
+    provider = provider_from_fake(client)
+
+    reference = await provider.resolve_reference(
+        raw_payload["curie"],
+        request_bearer_token="curator-token",
+    )
+
+    assert provider.reference_scope_warning(reference, authorized_group_ids=("ZFIN",)) is None
+
+
+@pytest.mark.asyncio
+async def test_abc_resolve_reference_corpus_parser_rejects_malformed_and_skips_non_canonical_mods() -> None:
+    client = FakeABCLiteratureClient()
+    provider = provider_from_fake(client)
+
+    # Structurally malformed entries (non-mapping, blank/non-string MOD, missing corpus,
+    # non-bool/non-null corpus) invalidate the whole payload even alongside a valid row.
+    for ref_id, associations in (
+        (410, [{"mod_abbreviation": "ZFIN", "corpus": "true"}]),
+        (411, [{"mod_abbreviation": "ZFIN", "corpus": 1}]),
+        (412, [{"mod_abbreviation": "ZFIN", "corpus": []}]),
+        (413, [{"mod_abbreviation": "ZFIN"}]),
+        (414, [{"mod_abbreviation": "   ", "corpus": True}]),
+        (415, [{"mod_abbreviation": "ZFIN", "corpus": "true"}, {"mod_abbreviation": "FB", "corpus": True}]),
+        (416, ["bad-entry", {"mod_abbreviation": "FB", "corpus": True}]),
+    ):
+        client.show_reference_payload = {
+            "reference_id": ref_id,
+            "curie": f"AGRKB:{ref_id}",
+            "mod_corpus_associations": associations,
+        }
+        ref = await provider.resolve_reference(f"AGRKB:{ref_id}", request_bearer_token="curator-token")
+        assert provider.reference_scope_warning(ref, authorized_group_ids=("ZFIN",)) is None
+
+    # Well-formed non-canonical MOD entries (e.g. Alliance-level "AGR" or arbitrary label)
+    # are skipped cleanly without leaking into member_groups or warning copy.
+    client.show_reference_payload = {
+        "reference_id": 417,
+        "curie": "AGRKB:417",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "AGR", "corpus": True},
+        ],
+    }
+    ref_non_canonical_only = await provider.resolve_reference(
+        "AGRKB:417", request_bearer_token="curator-token"
+    )
+    warning_non_canonical_only = provider.reference_scope_warning(
+        ref_non_canonical_only, authorized_group_ids=("ZFIN",)
+    )
+    assert warning_non_canonical_only is not None
+    assert warning_non_canonical_only.code == "not_in_corpus"
+    assert warning_non_canonical_only.member_groups == ()
+    assert "AGR" not in warning_non_canonical_only.message
+
+    client.show_reference_payload = {
+        "reference_id": 418,
+        "curie": "AGRKB:418",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "curator@example.org", "corpus": True},
+            {"mod_abbreviation": "AGR", "corpus": True},
+            {"mod_abbreviation": "FB", "corpus": True},
+        ],
+    }
+    ref_mixed_mods = await provider.resolve_reference("AGRKB:418", request_bearer_token="curator-token")
+    warning_mixed = provider.reference_scope_warning(ref_mixed_mods, authorized_group_ids=("ZFIN",))
+    assert warning_mixed is not None
+    assert warning_mixed.code == "not_in_corpus"
+    assert warning_mixed.member_groups == ("FB",)
+    assert "curator@example.org" not in warning_mixed.message
+    assert "AGR" not in warning_mixed.message
+
+    # Duplicate entries for the same MOD prefer corpus=True.
+    client.show_reference_payload = {
+        "reference_id": 419,
+        "curie": "AGRKB:419",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "ZFIN", "corpus": False},
+            {"mod_abbreviation": "ZFIN", "corpus": True},
+        ],
+    }
+    ref_duplicate = await provider.resolve_reference("AGRKB:419", request_bearer_token="curator-token")
+    assert provider.reference_scope_warning(ref_duplicate, authorized_group_ids=("ZFIN",)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["FBrf0123456", "ZDB-PUB-200229-13"])
+async def test_abc_resolve_reference_cross_reference_path_evaluates_corpus_warning(
+    identifier: str,
+) -> None:
+    client = FakeABCLiteratureClient()
+    client.cross_reference_payload = {
+        "reference_id": 501,
+        "curie": "AGRKB:501",
+        "title": "Cross-reference resolved paper",
+        "mod_corpus_associations": [
+            {"mod_abbreviation": "FB", "corpus": True},
+        ],
+    }
+    provider = provider_from_fake(client)
+
+    reference = await provider.resolve_reference(identifier, request_bearer_token="curator-token")
+    warning = provider.reference_scope_warning(reference, authorized_group_ids=("ZFIN",))
+
+    assert warning is not None
+    assert warning.code == "not_in_corpus"
+    assert warning.label == "Not in ZFIN corpus"
+    assert warning.member_groups == ("FB",)
+    assert [name for name, _ in client.calls] == ["lookup_cross_reference"]
