@@ -14,11 +14,13 @@ import {
   dispatchEvidenceNavigationCommand,
 } from '@/features/curation/evidence'
 import RejectReasonDialog from '@/features/curation/editor/RejectReasonDialog'
+import type { FieldStateKind } from '@/features/curation/editor/fieldState'
 import type {
   CurationCandidate,
   CurationDraftField,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeReviewResolvedValue,
+  DomainEnvelopeValidationFindingProjection,
   RetirableRecord,
 } from '@/features/curation/types'
 import {
@@ -42,6 +44,7 @@ import {
 } from './HorizontalGridCells'
 import HorizontalGridEvidencePopover, {
   type HorizontalGridEvidencePopoverTarget,
+  type InspectorFieldOption,
   type InspectorTabKey,
 } from './HorizontalGridEvidencePopover'
 import HorizontalGridFieldEditorDialog from './HorizontalGridFieldEditorDialog'
@@ -90,9 +93,11 @@ interface CvPickerTarget {
   openedAt: number
 }
 
+const RECORD_INSPECTOR_CHIP_KEY = '__record__'
+
 interface InspectorState {
   candidateId: string
-  mode: 'field' | 'context'
+  mode: 'record' | 'field' | 'context'
   fieldPath: string | null
   contextProjection?: DomainEnvelopeEvidenceAnchorProjection
   anchorEl?: HTMLElement | null
@@ -186,6 +191,154 @@ function firstNavigableProjectionForRow(
     }
   }
   return null
+}
+
+interface RecordEvidenceGroup {
+  key: string
+  representative: DomainEnvelopeEvidenceAnchorProjection
+  projections: DomainEnvelopeEvidenceAnchorProjection[]
+}
+
+function groupedEvidenceForRow(row: HorizontalGridRow): RecordEvidenceGroup[] {
+  const seenAnchors = new Set<string>()
+  const groupsByKey = new Map<string, RecordEvidenceGroup>()
+  const groups: RecordEvidenceGroup[] = []
+
+  const append = (projections: readonly DomainEnvelopeEvidenceAnchorProjection[]) => {
+    for (const projection of projections) {
+      if (seenAnchors.has(projection.anchor_id)) {
+        continue
+      }
+      seenAnchors.add(projection.anchor_id)
+      const recordId = projection.evidence_record_id?.trim()
+      const groupKey = recordId ? `record:${recordId}` : `anchor:${projection.anchor_id}`
+      const existing = groupsByKey.get(groupKey)
+      if (existing) {
+        existing.projections.push(projection)
+        if (
+          !buildNavigationCommandFromEnvelopeEvidenceProjection(existing.representative)
+          && buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
+        ) {
+          existing.representative = projection
+        }
+      } else {
+        const group: RecordEvidenceGroup = {
+          key: groupKey,
+          representative: projection,
+          projections: [projection],
+        }
+        groupsByKey.set(groupKey, group)
+        groups.push(group)
+      }
+    }
+  }
+
+  append(row.evidence)
+  append(row.contextCell.evidence)
+  for (const cell of row.cells) {
+    append(cell.evidence)
+  }
+  return groups
+}
+
+function findingAllowsCuratorOverride(
+  finding: DomainEnvelopeValidationFindingProjection,
+): boolean {
+  const validationMetadata = finding.details.validation_metadata
+  if (
+    validationMetadata === null
+    || typeof validationMetadata !== 'object'
+    || Array.isArray(validationMetadata)
+  ) {
+    return false
+  }
+  const curatorOverride = (validationMetadata as Record<string, unknown>).curator_override
+  return (
+    curatorOverride !== null
+    && typeof curatorOverride === 'object'
+    && !Array.isArray(curatorOverride)
+    && (curatorOverride as Record<string, unknown>).allowed === true
+  )
+}
+
+function envelopeFindingRequiresAttention(
+  finding: DomainEnvelopeValidationFindingProjection,
+): boolean {
+  return finding.finding_status === 'open'
+    || (
+      finding.finding_status === 'waived'
+      && !findingAllowsCuratorOverride(finding)
+    )
+}
+
+function candidateHasBlockingValidation(
+  candidate: CurationCandidate | null,
+): boolean {
+  if (!candidate) {
+    return false
+  }
+  const validation = candidate.validation
+  if (validation) {
+    const blocking =
+      validation.counts.ambiguous
+      + validation.counts.not_found
+      + validation.counts.invalid_format
+      + validation.counts.conflict
+      + validation.counts.unresolved
+    if (blocking > 0 || validation.stale_field_keys.length > 0) {
+      return true
+    }
+  }
+  return (candidate.validation_summary_projections ?? []).some(
+    (summary) => summary.open_finding_count > 0,
+  )
+}
+
+function recordStateForRow(
+  row: HorizontalGridRow,
+  candidate: CurationCandidate | null,
+): FieldStateKind | null {
+  const presentCells = row.cells.filter((cell) => cell.hasField)
+  const summaries = row.validation.summaries
+
+  if (
+    presentCells.some((cell) => (
+      cell.state === 'needs-review'
+      || Boolean(cell.staleValidation)
+      || cell.extractorComparison?.outcome === 'unresolved'
+      || cell.overrideDisagreements.length > 0
+      || (cell.resolution?.values.some((value) => value.resolution_state === 'unresolved') ?? false)
+    ))
+    || row.validation.openFindingCount > 0
+    || summaries.some((summary) => (
+      summary.status === 'unresolved'
+      || summary.status === 'blocked'
+      || summary.findings.some(envelopeFindingRequiresAttention)
+    ))
+    || candidateHasBlockingValidation(candidate)
+  ) {
+    return 'needs-review'
+  }
+
+  if (presentCells.length === 0 && summaries.length === 0) {
+    return null
+  }
+
+  if (
+    presentCells.some((cell) => cell.state === 'ai-unconfirmed')
+    || summaries.some((summary) => summary.status !== 'resolved' && summary.status !== 'waived')
+  ) {
+    return 'ai-unconfirmed'
+  }
+
+  if (
+    summaries.length > 0
+    || (presentCells.length > 0 && presentCells.every((cell) => cell.state === 'resolved'))
+  ) {
+    return 'resolved'
+  }
+
+  return 'ai-unconfirmed'
 }
 
 export default function InteractiveHorizontalCurationGrid({
@@ -304,14 +457,10 @@ export default function InteractiveHorizontalCurationGrid({
     if (row.candidateId !== activeCandidateId) {
       setActiveCandidate(row.candidateId)
     }
-    const preferredCell =
-      row.cells.find((cell) => cell.hasField && (cell.state === 'needs-review' || cell.state === 'ai-unconfirmed'))
-      ?? row.cells.find((cell) => cell.hasField)
-      ?? null
     setInspectorState({
       candidateId: row.candidateId,
-      mode: 'field',
-      fieldPath: preferredCell?.fieldPath ?? null,
+      mode: 'record',
+      fieldPath: null,
       initialTab: 'evidence',
       tabRequestId: nextTabRequestId(),
     })
@@ -373,17 +522,33 @@ export default function InteractiveHorizontalCurationGrid({
       setInspectorState(null)
       return
     }
-    const matchingCell = inspectorState.fieldPath
-      ? nextRow.cells.find((cell) => cell.hasField && cell.fieldPath === inspectorState.fieldPath)
-      : null
-    const fallbackCell = nextRow.cells.find((cell) => cell.hasField) ?? null
-    setInspectorState((current) => current ? {
-      ...current,
-      candidateId: nextRow.candidateId,
-      mode: 'field',
-      fieldPath: (matchingCell ?? fallbackCell)?.fieldPath ?? null,
-      contextProjection: undefined,
-    } : null)
+    setInspectorState((current) => {
+      if (!current) {
+        return null
+      }
+      if (current.mode === 'record' || current.mode === 'context') {
+        return {
+          ...current,
+          candidateId: nextRow.candidateId,
+          mode: 'record',
+          fieldPath: null,
+          anchorEl: null,
+          contextProjection: undefined,
+        }
+      }
+      const matchingCell = current.fieldPath
+        ? nextRow.cells.find((cell) => cell.hasField && cell.fieldPath === current.fieldPath)
+        : null
+      const fallbackCell = nextRow.cells.find((cell) => cell.hasField) ?? null
+      return {
+        ...current,
+        candidateId: nextRow.candidateId,
+        mode: fallbackCell ? 'field' : 'record',
+        fieldPath: (matchingCell ?? fallbackCell)?.fieldPath ?? null,
+        anchorEl: null,
+        contextProjection: undefined,
+      }
+    })
   }, [activeCandidateId, inspectorState, visibleRows])
 
   const selectCandidate = useCallback((candidateId: string) => {
@@ -715,13 +880,13 @@ export default function InteractiveHorizontalCurationGrid({
       focusEvidence?: boolean
     },
   ) => {
-    const targetCell = (fieldPath
-      ? row.cells.find((item) => item.fieldPath === fieldPath)
-      : row.cells.find((item) => item.hasField)) ?? null
+    const targetCell = fieldPath
+      ? (row.cells.find((item) => item.hasField && item.fieldPath === fieldPath) ?? null)
+      : null
 
     setInspectorState({
       candidateId: row.candidateId,
-      mode: 'field',
+      mode: targetCell ? 'field' : 'record',
       fieldPath: targetCell?.fieldPath ?? null,
       anchorEl: options?.anchorEl ?? null,
       initialTab: options?.initialTab ?? 'evidence',
@@ -798,26 +963,50 @@ export default function InteractiveHorizontalCurationGrid({
     const fieldColumnsByKey = new Map(
       model.columns.filter((col) => col.kind === 'field').map((col) => [col.key, col]),
     )
-    const fieldOptions = row.cells
-      .filter((cell) => cell.hasField)
-      .map((cell) => {
-        const col = fieldColumnsByKey.get(cell.columnKey)
-        const draftField = candidate?.draft.fields.find((item) => item.field_key === cell.fieldKey) ?? null
-        return {
-          key: cell.fieldPath,
-          label: draftField?.label ?? col?.label ?? cell.fieldPath,
-          state: cell.state,
-          active: inspectorState.mode === 'field' && inspectorState.fieldPath === cell.fieldPath,
-          onSelect: () => {
-            setInspectorState((current) => current ? {
-              ...current,
-              mode: 'field',
-              fieldPath: cell.fieldPath,
-              contextProjection: undefined,
-            } : null)
-          },
-        }
-      })
+    const isContextScope = inspectorState.mode === 'context' && Boolean(inspectorState.contextProjection)
+    const activeCell = inspectorState.mode === 'field'
+      ? (inspectorState.fieldPath
+          ? row.cells.find((item) => item.hasField && item.fieldPath === inspectorState.fieldPath)
+          : null) ?? row.cells.find((item) => item.hasField) ?? null
+      : null
+    const isRecordScope = !isContextScope && (inspectorState.mode === 'record' || !activeCell)
+
+    const fieldOptions: InspectorFieldOption[] = [
+      {
+        key: RECORD_INSPECTOR_CHIP_KEY,
+        label: 'Record',
+        state: null,
+        active: isRecordScope,
+        onSelect: () => {
+          setInspectorState((current) => current ? {
+            ...current,
+            mode: 'record',
+            fieldPath: null,
+            contextProjection: undefined,
+          } : null)
+        },
+      },
+      ...row.cells
+        .filter((cell) => cell.hasField)
+        .map((cell) => {
+          const col = fieldColumnsByKey.get(cell.columnKey)
+          const draftField = candidate?.draft.fields.find((item) => item.field_key === cell.fieldKey) ?? null
+          return {
+            key: cell.fieldPath,
+            label: draftField?.label ?? col?.label ?? cell.fieldPath,
+            state: cell.state,
+            active: !isContextScope && !isRecordScope && activeCell?.fieldPath === cell.fieldPath,
+            onSelect: () => {
+              setInspectorState((current) => current ? {
+                ...current,
+                mode: 'field',
+                fieldPath: cell.fieldPath,
+                contextProjection: undefined,
+              } : null)
+            },
+          }
+        }),
+    ]
 
     const sharedHeaderProps = {
       sessionId: candidate?.session_id,
@@ -843,10 +1032,11 @@ export default function InteractiveHorizontalCurationGrid({
       isSaving: autosave.isSaving,
     }
 
-    if (inspectorState.mode === 'context' && inspectorState.contextProjection) {
+    if (isContextScope && inspectorState.contextProjection) {
       const projection = inspectorState.contextProjection
       return {
         ...sharedHeaderProps,
+        scope: 'context',
         canonicalFieldValue: null,
         extractorComparison: null,
         fieldLabel: contextEvidenceLabel(projection),
@@ -873,16 +1063,34 @@ export default function InteractiveHorizontalCurationGrid({
       }
     }
 
-    const activeCell =
-      (inspectorState.fieldPath
-        ? row.cells.find((item) => item.fieldPath === inspectorState.fieldPath)
-        : null)
-      ?? row.cells.find((item) => item.hasField)
-      ?? null
+    if (isRecordScope || !activeCell) {
+      const evidenceGroups = groupedEvidenceForRow(row)
+      const groupsByRepresentativeAnchorId = new Map(
+        evidenceGroups.map((group) => [group.representative.anchor_id, group]),
+      )
+      const projectionLabels: Record<string, string> = {}
+      for (const group of evidenceGroups) {
+        const labels = new Set<string>()
+        for (const projection of group.projections) {
+          const matchingCells = row.cells.filter((cell) => (
+            cell.hasField && cell.evidence.some((item) => item.anchor_id === projection.anchor_id)
+          ))
+          if (matchingCells.length > 0) {
+            for (const cell of matchingCells) {
+              const col = fieldColumnsByKey.get(cell.columnKey)
+              const draftField = candidate?.draft.fields.find((item) => item.field_key === cell.fieldKey) ?? null
+              labels.add(draftField?.label ?? col?.label ?? cell.fieldPath)
+            }
+          } else {
+            labels.add(contextEvidenceLabel(projection))
+          }
+        }
+        projectionLabels[group.representative.anchor_id] = [...labels].join(', ')
+      }
 
-    if (!activeCell) {
       return {
         ...sharedHeaderProps,
+        scope: 'record',
         canonicalFieldValue: null,
         extractorComparison: null,
         fieldLabel: 'Record',
@@ -892,20 +1100,30 @@ export default function InteractiveHorizontalCurationGrid({
           if (!selectedCommand) {
             return
           }
+          const groupProjections = groupsByRepresentativeAnchorId.get(selectedProjection.anchor_id)?.projections
+            ?? [selectedProjection]
+          const matchingCell = groupProjections.reduce<HorizontalGridRow['cells'][number] | null>(
+            (found, projection) => found ?? (row.cells.find((cell) => (
+              cell.hasField && cell.evidence.some((item) => item.anchor_id === projection.anchor_id)
+            )) ?? null),
+            null,
+          )
           onEnsurePdfVisible?.()
           dispatchEvidenceNavigationCommand(selectedCommand, {
-            source: 'horizontal-curation-grid-context',
+            source: matchingCell ? 'horizontal-curation-grid' : 'horizontal-curation-grid-context',
             candidateId: row.candidateId,
             objectId: selectedProjection.object_id,
-            fieldPath: contextEvidenceFieldPath(selectedProjection),
+            ...(matchingCell ? { fieldKey: matchingCell.fieldKey } : {}),
+            fieldPath: matchingCell?.fieldPath ?? contextEvidenceFieldPath(selectedProjection),
           })
         },
-        projections: row.contextCell.evidence,
+        projections: evidenceGroups.map((group) => group.representative),
+        projectionLabels,
         resolutionValues: [],
         sourceMention: row.contextCell.value.identityLabel,
-        state: null,
+        state: recordStateForRow(row, candidate),
         validatorResolved: false,
-        validationMessages: [],
+        validationMessages: row.validation.summaries.flatMap((summary) => summary.messages),
       }
     }
 
@@ -919,6 +1137,7 @@ export default function InteractiveHorizontalCurationGrid({
 
     return {
       ...sharedHeaderProps,
+      scope: 'field',
       canonicalFieldValue: field
         && activeCell.extractorComparison?.outcome !== 'unresolved'
         && activeCell.displayText !== HORIZONTAL_GRID_UNRESOLVED_TEXT
@@ -1062,9 +1281,15 @@ export default function InteractiveHorizontalCurationGrid({
           })
         }
       }}
+      onInspect={(anchorEl) => {
+        openFieldInspector(row, null, {
+          anchorEl,
+          initialTab: 'evidence',
+        })
+      }}
       onSelect={() => selectCandidate(row.candidateId)}
     />
-  ), [activeCandidateId, nextTabRequestId, onEnsurePdfVisible, selectCandidate])
+  ), [activeCandidateId, nextTabRequestId, onEnsurePdfVisible, openFieldInspector, selectCandidate])
 
   const renderRowActions = useCallback((row: HorizontalGridRow) => {
     const { candidateStatus, envelopeId, identityLabel, objectId } = row.contextCell.value

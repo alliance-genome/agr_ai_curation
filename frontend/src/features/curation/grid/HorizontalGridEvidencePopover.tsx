@@ -31,6 +31,10 @@ import {
   formatHorizontalGridValue,
   horizontalGridValidationDetails,
 } from './horizontalGridFormatting'
+import {
+  ScientificMarkupText,
+  stripScientificMarkup,
+} from '@/features/curation/scientificMarkup'
 import type { HorizontalGridExtractorComparison } from './horizontalGridModel'
 import RevalidationControls from './RevalidationControls'
 import ValidationHistoryPanel from './ValidationHistoryPanel'
@@ -46,6 +50,7 @@ export interface InspectorFieldOption {
 }
 
 export interface HorizontalGridEvidencePopoverTarget {
+  scope?: 'record' | 'field' | 'context'
   sessionId?: string
   candidateId?: string
   anchorEl?: HTMLElement | null
@@ -55,6 +60,7 @@ export interface HorizontalGridEvidencePopoverTarget {
   fieldValue: string
   onEvidence: (projection: DomainEnvelopeEvidenceAnchorProjection) => void
   projections: readonly DomainEnvelopeEvidenceAnchorProjection[]
+  projectionLabels?: Readonly<Record<string, string>>
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
   sourceMention: string | null
   state: FieldStateKind | null
@@ -277,7 +283,7 @@ function EvidenceLocationFooter({
   )
 }
 
-function statePresentation(state: FieldStateKind | null) {
+function statePresentation(state: FieldStateKind | null, isRecordScope = false) {
   if (state === 'resolved') {
     return { color: 'success.main', icon: <CheckRoundedIcon />, label: 'Curator validated' }
   }
@@ -286,6 +292,9 @@ function statePresentation(state: FieldStateKind | null) {
   }
   if (state === 'ai-unconfirmed') {
     return { color: 'error.main', icon: <ErrorOutlineRoundedIcon />, label: 'Not validated' }
+  }
+  if (isRecordScope) {
+    return { color: 'text.secondary', icon: <InfoOutlinedIcon />, label: 'Not validated' }
   }
   return { color: 'text.secondary', icon: <InfoOutlinedIcon />, label: 'Context evidence' }
 }
@@ -390,9 +399,49 @@ export default function HorizontalGridEvidencePopover({
     return null
   }
 
-  const presentation = statePresentation(target.state ?? null)
+  const isRecordScope = target.scope === 'record'
+  const recordTitleRaw = target.recordTitle ?? target.fieldValue
+  const headerTitlePlain = isRecordScope
+    ? stripScientificMarkup(recordTitleRaw)
+    : `${target.fieldLabel}: ${stripScientificMarkup(target.fieldValue)}`
+  const headerEyebrow = isRecordScope
+    ? (target.recordSubtitle ? `Record · ${target.recordSubtitle}` : 'Record')
+    : (target.recordTitle
+        ? `${target.recordTitle}${target.recordSubtitle ? ` · ${target.recordSubtitle}` : ''}`
+        : null)
+  const headerEyebrowPlain = headerEyebrow ? stripScientificMarkup(headerEyebrow) : null
+  const presentation = statePresentation(target.state ?? null, isRecordScope)
   const decisionMeta = candidateDecisionLabel(target.candidateStatus)
   const showHistoryTab = Boolean(target.candidateId)
+
+  const rationaleSection = target.recordRationale ? (
+    <Box
+      data-testid="inspector-record-rationale"
+      sx={(theme) => ({
+        p: 1.25,
+        border: `1px solid ${theme.palette.divider}`,
+        borderRadius: '6px',
+        backgroundColor: theme.palette.mode === 'light'
+          ? '#f8fafd'
+          : alpha(theme.palette.common.white, 0.03),
+      })}
+    >
+      <Typography sx={{ fontSize: '0.6875rem', fontWeight: 600, color: 'text.secondary', mb: 0.5 }}>
+        Extractor rationale
+      </Typography>
+      <Typography
+        sx={{
+          fontSize: '0.8125rem',
+          lineHeight: 1.5,
+          color: 'text.primary',
+          overflowWrap: 'anywhere',
+          whiteSpace: 'pre-wrap',
+        }}
+      >
+        {target.recordRationale}
+      </Typography>
+    </Box>
+  ) : null
 
   return (
     <Paper
@@ -434,23 +483,22 @@ export default function HorizontalGridEvidencePopover({
       >
         <Stack direction="row" spacing={1} sx={{ alignItems: 'flex-start', justifyContent: 'space-between' }}>
           <Stack spacing={0.25} sx={{ minWidth: 0, flex: 1 }}>
-            {target.recordTitle ? (
+            {headerEyebrow ? (
               <Typography
                 noWrap
-                title={target.recordTitle}
+                title={headerEyebrowPlain ?? undefined}
                 sx={{
                   fontSize: '0.6875rem',
                   fontWeight: 500,
                   color: 'text.secondary',
                 }}
               >
-                {target.recordTitle}
-                {target.recordSubtitle ? ` · ${target.recordSubtitle}` : ''}
+                <ScientificMarkupText text={headerEyebrow} />
               </Typography>
             ) : null}
             <Typography
               id={titleId}
-              title={`${target.fieldLabel}: ${target.fieldValue}`}
+              title={headerTitlePlain}
               sx={{
                 fontSize: '0.9375rem',
                 fontWeight: 600,
@@ -463,7 +511,13 @@ export default function HorizontalGridEvidencePopover({
                 WebkitLineClamp: 2,
               }}
             >
-              {target.fieldLabel}: {target.fieldValue}
+              {isRecordScope ? (
+                <ScientificMarkupText text={recordTitleRaw} />
+              ) : (
+                <>
+                  {target.fieldLabel}: <ScientificMarkupText text={target.fieldValue} />
+                </>
+              )}
             </Typography>
           </Stack>
 
@@ -666,6 +720,8 @@ export default function HorizontalGridEvidencePopover({
         {/* TAB 1: EVIDENCE */}
         {activeTab === 'evidence' ? (
           <>
+            {isRecordScope ? rationaleSection : null}
+
             <Stack spacing={1}>
               <Typography
                 sx={{
@@ -675,51 +731,67 @@ export default function HorizontalGridEvidencePopover({
                 }}
               >
                 {target.projections.length > 0
-                  ? 'Highlighted passage from the paper'
-                  : 'Field-specific evidence'}
+                  ? (isRecordScope ? 'Record evidence from the paper' : 'Highlighted passage from the paper')
+                  : (isRecordScope ? 'Record evidence' : 'Field-specific evidence')}
               </Typography>
               {target.projections.length > 0 ? (
                 <Stack spacing={1}>
-                  {target.projections.map((projection, index) => (
-                    <Box
-                      component="blockquote"
-                      key={projection.anchor_id}
-                      sx={(theme) => ({
-                        m: 0,
-                        minWidth: 0,
-                        p: 1.25,
-                        borderLeft: `3px solid ${theme.palette.warning.main}`,
-                        borderRadius: '0 6px 6px 0',
-                        backgroundColor: theme.palette.mode === 'light'
-                          ? '#fff8e1'
-                          : alpha(theme.palette.warning.main, 0.12),
-                        color: 'text.primary',
-                        fontSize: '0.8125rem',
-                        lineHeight: 1.5,
-                      })}
-                    >
-                      {evidenceQuote(projection)}
-                      <EvidenceLocationFooter filesById={filesById} projection={projection} />
-                      {buildNavigationCommandFromEnvelopeEvidenceProjection(projection) ? (
-                        <Button
-                          aria-label={`Focus evidence ${index + 1} for ${target.fieldLabel} in paper`}
-                          onClick={() => target.onEvidence(projection)}
-                          size="small"
-                          sx={{
-                            fontSize: '0.6875rem',
-                            fontWeight: 500,
-                            minHeight: 24,
-                            mt: 0.75,
-                            px: 1,
-                            textTransform: 'none',
-                          }}
-                          variant="outlined"
-                        >
-                          Focus in paper
-                        </Button>
-                      ) : null}
-                    </Box>
-                  ))}
+                  {target.projections.map((projection, index) => {
+                    const projectionLabel = target.projectionLabels?.[projection.anchor_id] ?? null
+                    return (
+                      <Box
+                        component="blockquote"
+                        key={projection.anchor_id}
+                        sx={(theme) => ({
+                          m: 0,
+                          minWidth: 0,
+                          p: 1.25,
+                          borderLeft: `3px solid ${theme.palette.warning.main}`,
+                          borderRadius: '0 6px 6px 0',
+                          backgroundColor: theme.palette.mode === 'light'
+                            ? '#fff8e1'
+                            : alpha(theme.palette.warning.main, 0.12),
+                          color: 'text.primary',
+                          fontSize: '0.8125rem',
+                          lineHeight: 1.5,
+                        })}
+                      >
+                        {projectionLabel ? (
+                          <Typography
+                            data-testid="evidence-projection-source"
+                            sx={{
+                              color: 'text.secondary',
+                              fontSize: '0.6875rem',
+                              fontWeight: 600,
+                              mb: 0.5,
+                            }}
+                          >
+                            {projectionLabel}
+                          </Typography>
+                        ) : null}
+                        {evidenceQuote(projection)}
+                        <EvidenceLocationFooter filesById={filesById} projection={projection} />
+                        {buildNavigationCommandFromEnvelopeEvidenceProjection(projection) ? (
+                          <Button
+                            aria-label={`Focus evidence ${index + 1} for ${projectionLabel ?? target.fieldLabel} in paper`}
+                            onClick={() => target.onEvidence(projection)}
+                            size="small"
+                            sx={{
+                              fontSize: '0.6875rem',
+                              fontWeight: 500,
+                              minHeight: 24,
+                              mt: 0.75,
+                              px: 1,
+                              textTransform: 'none',
+                            }}
+                            variant="outlined"
+                          >
+                            Focus in paper
+                          </Button>
+                        ) : null}
+                      </Box>
+                    )
+                  })}
                 </Stack>
               ) : (
                 <Box
@@ -733,31 +805,15 @@ export default function HorizontalGridEvidencePopover({
                   })}
                 >
                   <Typography sx={{ color: 'text.secondary', fontSize: '0.75rem' }}>
-                    No field-specific evidence was recorded for this field.
+                    {isRecordScope
+                      ? 'No evidence passages were recorded for this record.'
+                      : 'No field-specific evidence was recorded for this field.'}
                   </Typography>
                 </Box>
               )}
             </Stack>
 
-            {target.recordRationale ? (
-              <Box
-                sx={(theme) => ({
-                  p: 1.25,
-                  border: `1px solid ${theme.palette.divider}`,
-                  borderRadius: '6px',
-                  backgroundColor: theme.palette.mode === 'light'
-                    ? '#f8fafd'
-                    : alpha(theme.palette.common.white, 0.03),
-                })}
-              >
-                <Typography sx={{ fontSize: '0.6875rem', fontWeight: 600, color: 'text.secondary', mb: 0.5 }}>
-                  Extractor rationale
-                </Typography>
-                <Typography sx={{ fontSize: '0.8125rem', lineHeight: 1.5, color: 'text.primary' }}>
-                  {target.recordRationale}
-                </Typography>
-              </Box>
-            ) : null}
+            {!isRecordScope ? rationaleSection : null}
           </>
         ) : null}
 

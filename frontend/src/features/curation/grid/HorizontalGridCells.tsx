@@ -307,6 +307,7 @@ export function HorizontalGridContextCellContent({
   active,
   cell,
   onEvidence,
+  onInspect,
   onSelect,
 }: {
   active: boolean
@@ -316,6 +317,7 @@ export function HorizontalGridContextCellContent({
     command: EvidenceNavigationCommand | null,
     anchorEl: HTMLElement,
   ) => void
+  onInspect: (anchorEl: HTMLElement) => void
   onSelect: () => void
 }) {
   return (
@@ -324,14 +326,15 @@ export function HorizontalGridContextCellContent({
       sx={{ minWidth: 0, px: '10px', py: '8px', position: 'relative' }}
     >
       <ButtonBase
-        aria-label={`Select ${stripScientificMarkup(cell.value.identityLabel)}`}
+        aria-label={`Select and inspect ${stripScientificMarkup(cell.value.identityLabel)}`}
         aria-pressed={active}
         data-testid={`horizontal-grid-context-${cell.value.candidateId}`}
         onClick={(event) => {
           event.stopPropagation()
           onSelect()
+          onInspect(event.currentTarget)
         }}
-        sx={{
+        sx={(theme) => ({
           alignItems: 'stretch',
           borderRadius: '4px',
           display: 'flex',
@@ -339,7 +342,11 @@ export function HorizontalGridContextCellContent({
           minWidth: 0,
           textAlign: 'left',
           width: '100%',
-        }}
+          '&:focus-visible': {
+            outline: `2px solid ${theme.palette.primary.main}`,
+            outlineOffset: '2px',
+          },
+        })}
       >
         <Stack
           spacing={0.25}

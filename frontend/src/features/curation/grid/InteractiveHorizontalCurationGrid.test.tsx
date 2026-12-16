@@ -565,8 +565,9 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
     expect(setActiveCandidate).toHaveBeenCalledWith('candidate-1')
 
-    await user.click(screen.getByRole('button', { name: 'Select Reference one' }))
+    await user.click(screen.getByRole('button', { name: 'Select and inspect Reference one' }))
     expect(setActiveCandidate).toHaveBeenCalledWith('candidate-1')
+    expect(screen.getByRole('dialog', { name: 'Reference one' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', {
       name: /^Show evidence and validation details for Authors:/,
@@ -591,6 +592,367 @@ describe('InteractiveHorizontalCurationGrid', () => {
       },
     }))
     unsubscribe()
+  })
+
+  it('opens the record inspector with full rationale and all row-level evidence on Object/Rationale click, row menu Inspect record, and keyboard e', async () => {
+    const user = userEvent.setup()
+    const navigateEvidence = vi.fn()
+    const unsubscribe = onPDFViewerNavigateEvidence(navigateEvidence)
+    const fullRationale = [
+      'Extracted from Figure 3 and Table 2: this reference reports the primary rescue experiment.',
+      'Second sentence confirming why the curator should verify the identifier and associated mention.',
+    ].join(' ')
+    const lockedEvidence = evidenceProjection('locked-field-evidence', 'identifiers.pmid')
+    const objectEvidence = evidenceProjection('object-anchor-evidence', null)
+
+    const model = buildModel({
+      authorsEvidence: [],
+      objectEvidence: [objectEvidence],
+    })
+    model.rows[0]!.contextCell.value.rationale = { value: fullRationale }
+    model.rows[0]!.cells[1]!.evidence = [lockedEvidence]
+    model.rows[0]!.evidence = [objectEvidence, lockedEvidence]
+
+    const setActiveCandidateSpy = vi.fn()
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const initialWorkspace = buildWorkspace()
+    const autosave = createAutosave()
+
+    function ToggleHarness() {
+      const [workspace, setWorkspace] = useState(initialWorkspace)
+      const [activeCandidateId, setActiveCandidateId] = useState<string | null>(null)
+      const [toggleInspectorSignal, setToggleInspectorSignal] = useState(0)
+      const contextValue: CurationWorkspaceContextValue = {
+        workspace,
+        setWorkspace,
+        session: workspace.session,
+        candidates: workspace.candidates,
+        activeCandidateId,
+        activeCandidate: workspace.candidates.find((c) => c.candidate_id === activeCandidateId) ?? null,
+        setActiveCandidate: (candidateId) => {
+          setActiveCandidateSpy(candidateId)
+          setActiveCandidateId(candidateId)
+        },
+        autosave,
+      }
+      return (
+        <CurationWorkspaceProvider value={contextValue}>
+          <button
+            type="button"
+            onClick={() => setToggleInspectorSignal((current) => current + 1)}
+          >
+            Trigger e shortcut
+          </button>
+          <InteractiveHorizontalCurationGrid
+            model={model}
+            toggleInspectorSignal={toggleInspectorSignal}
+          />
+        </CurationWorkspaceProvider>
+      )
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider theme={theme}>
+          <ToggleHarness />
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    try {
+      // 1. Clicking Object / Rationale selects the row and opens record-level inspect
+      const contextButton = screen.getByRole('button', { name: 'Select and inspect Reference one' })
+      await user.click(contextButton)
+      expect(setActiveCandidateSpy).toHaveBeenCalledWith('candidate-1')
+      expect(navigateEvidence).not.toHaveBeenCalled()
+
+      const recordDialog = screen.getByRole('dialog', { name: 'Reference one' })
+      expect(within(recordDialog).getByTestId('inspector-record-rationale')).toHaveTextContent(fullRationale)
+      expect(within(recordDialog).getByText('Evidence for object')).toBeInTheDocument()
+      expect(within(recordDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+      expect(within(recordDialog).getByRole('button', { name: 'Record' })).toHaveAttribute('aria-pressed', 'true')
+
+      // Focus in paper works for non-first-column evidence exposed at record level
+      await user.click(
+        within(recordDialog).getByRole('button', { name: 'Focus evidence 2 for Locked identifier in paper' }),
+      )
+      expect(navigateEvidence).toHaveBeenLastCalledWith(expect.objectContaining({
+        detail: {
+          command: expect.objectContaining({
+            anchorId: 'locked-field-evidence',
+            searchText: 'Evidence for identifiers.pmid',
+          }),
+        },
+      }))
+
+      // Switching to first field chip focuses only that field (no evidence on Authors)
+      await user.click(within(recordDialog).getByRole('button', { name: 'Authors' }))
+      const authorsDialog = screen.getByRole('dialog', { name: /Authors:/ })
+      expect(within(authorsDialog).getByText('No field-specific evidence was recorded for this field.')).toBeInTheDocument()
+      expect(within(authorsDialog).queryByText('Evidence for identifiers.pmid')).not.toBeInTheDocument()
+
+      // Switching to Locked identifier chip focuses only its evidence
+      await user.click(within(authorsDialog).getByRole('button', { name: 'Locked identifier' }))
+      const lockedDialog = screen.getByRole('dialog', { name: /Locked identifier:/ })
+      expect(within(lockedDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+      expect(within(lockedDialog).queryByText('Evidence for object')).not.toBeInTheDocument()
+
+      // Clicking Record chip returns to all row-level evidence
+      await user.click(within(lockedDialog).getByRole('button', { name: 'Record' }))
+      const restoredRecordDialog = screen.getByRole('dialog', { name: 'Reference one' })
+      expect(within(restoredRecordDialog).getByText('Evidence for object')).toBeInTheDocument()
+      expect(within(restoredRecordDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+
+      // Escape closes the inspector and restores focus to the Object / Rationale button
+      await user.keyboard('{Escape}')
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(contextButton).toHaveFocus()
+
+      // 2. Row menu ... -> Inspect record opens the same record-level view
+      await user.click(screen.getByRole('button', { name: 'Row actions' }))
+      await user.click(screen.getByRole('menuitem', { name: 'Inspect record' }))
+      const menuRecordDialog = screen.getByRole('dialog', { name: 'Reference one' })
+      expect(within(menuRecordDialog).getByTestId('inspector-record-rationale')).toHaveTextContent(fullRationale)
+      expect(within(menuRecordDialog).getByText('Evidence for object')).toBeInTheDocument()
+      expect(within(menuRecordDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+
+      // Inline field edit still closes the inspector and opens the field editor cleanly
+      await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+      expect(screen.queryByTestId('horizontal-grid-evidence-popover')).not.toBeInTheDocument()
+      expect(screen.getByRole('dialog', { name: 'Edit Authors' })).toBeInTheDocument()
+      await user.click(within(screen.getByRole('dialog', { name: 'Edit Authors' })).getByRole('button', { name: 'Cancel' }))
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Edit Authors' })).not.toBeInTheDocument()
+      })
+
+      // 3. Keyboard shortcut `e` opens record-level inspect and toggles it closed
+      await user.click(await screen.findByRole('button', { name: 'Trigger e shortcut' }))
+      const shortcutDialog = screen.getByRole('dialog', { name: 'Reference one' })
+      expect(within(shortcutDialog).getByTestId('inspector-record-rationale')).toHaveTextContent(fullRationale)
+      expect(within(shortcutDialog).getByText('Evidence for object')).toBeInTheDocument()
+      expect(within(shortcutDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: 'Trigger e shortcut' }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('keeps record-level inspection synced when activeCandidateId changes across rows', async () => {
+    const user = userEvent.setup()
+    const firstCandidate = buildCandidate({ candidate_id: 'candidate-1', display_label: 'Reference one' })
+    const secondCandidate = buildCandidate({ candidate_id: 'candidate-2', display_label: 'Reference two' })
+    const baseModel = buildModel()
+    const firstRow = baseModel.rows[0]!
+    firstRow.contextCell.value.rationale = { value: 'Rationale for first record.' }
+    const secondEvidence = evidenceProjection('second-row-pmid', 'identifiers.pmid')
+    const secondRow: typeof firstRow = {
+      ...firstRow,
+      candidateId: 'candidate-2',
+      contextCell: {
+        ...firstRow.contextCell,
+        value: {
+          ...firstRow.contextCell.value,
+          candidateId: 'candidate-2',
+          identityLabel: 'Reference two',
+          rationale: { value: 'Rationale for second record.' },
+        },
+        evidence: [],
+      },
+      cells: [
+        { ...firstRow.cells[0]!, evidence: [] },
+        { ...firstRow.cells[1]!, evidence: [secondEvidence] },
+        firstRow.cells[2]!,
+      ],
+      evidence: [secondEvidence],
+    }
+    const twoRowModel: HorizontalGridModel = {
+      columns: baseModel.columns,
+      rows: [firstRow, secondRow],
+    }
+    const initialWorkspace: CurationWorkspace = {
+      ...buildWorkspace(firstCandidate),
+      candidates: [firstCandidate, secondCandidate],
+    }
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const autosave = createAutosave()
+
+    function NavHarness() {
+      const [workspace, setWorkspace] = useState(initialWorkspace)
+      const [activeCandidateId, setActiveCandidateId] = useState<string | null>('candidate-1')
+      const contextValue: CurationWorkspaceContextValue = {
+        workspace,
+        setWorkspace,
+        session: workspace.session,
+        candidates: workspace.candidates,
+        activeCandidateId,
+        activeCandidate: workspace.candidates.find((c) => c.candidate_id === activeCandidateId) ?? null,
+        setActiveCandidate: setActiveCandidateId,
+        autosave,
+      }
+      return (
+        <CurationWorkspaceProvider value={contextValue}>
+          <button type="button" onClick={() => setActiveCandidateId('candidate-2')}>
+            Select second row via keyboard
+          </button>
+          <InteractiveHorizontalCurationGrid model={twoRowModel} />
+        </CurationWorkspaceProvider>
+      )
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider theme={theme}>
+          <NavHarness />
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    const firstContextButton = screen.getByRole('button', { name: 'Select and inspect Reference one' })
+    await user.click(firstContextButton)
+    expect(screen.getByRole('dialog', { name: 'Reference one' })).toHaveTextContent('Rationale for first record.')
+
+    await user.click(screen.getByRole('button', { name: 'Select second row via keyboard' }))
+    const nextDialog = screen.getByRole('dialog', { name: 'Reference two' })
+    expect(within(nextDialog).getByTestId('inspector-record-rationale')).toHaveTextContent(
+      'Rationale for second record.',
+    )
+    expect(within(nextDialog).getByText('Evidence for identifiers.pmid')).toBeInTheDocument()
+
+    // Clearing stale anchorEl across rows ensures Escape does not jump focus back to Row 1
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(firstContextButton).not.toHaveFocus()
+  })
+
+  it('deduplicates multi-field evidence_record_id projections in Record scope and preserves field metadata on Focus in paper', async () => {
+    const user = userEvent.setup()
+    const navigateEvidence = vi.fn()
+    const consoleInfo = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    window.__pdfViewerEvidenceDebug = {
+      enabled: true,
+      storageKey: 'test-evidence-debug',
+      setEnabled: vi.fn((enabled: boolean) => enabled),
+      getEntries: vi.fn(() => []),
+      clearEntries: vi.fn(),
+      getLastResult: vi.fn(() => null),
+    }
+    const unsubscribe = onPDFViewerNavigateEvidence(navigateEvidence)
+
+    const sharedQuote = 'Shared passage supporting both Authors and Locked identifier.'
+    const authorsShared: DomainEnvelopeEvidenceAnchorProjection = {
+      ...evidenceProjection('shared-anchor-authors', 'citation.authors'),
+      evidence_record_id: 'shared-evidence-record-1',
+      quote: sharedQuote,
+      anchor: {
+        ...evidenceProjection('shared-anchor-authors', 'citation.authors').anchor,
+        snippet_text: sharedQuote,
+        sentence_text: sharedQuote,
+        viewer_search_text: sharedQuote,
+      },
+    }
+    const lockedShared: DomainEnvelopeEvidenceAnchorProjection = {
+      ...evidenceProjection('shared-anchor-locked', 'identifiers.pmid'),
+      evidence_record_id: 'shared-evidence-record-1',
+      quote: sharedQuote,
+      anchor: {
+        ...evidenceProjection('shared-anchor-locked', 'identifiers.pmid').anchor,
+        snippet_text: sharedQuote,
+        sentence_text: sharedQuote,
+        viewer_search_text: sharedQuote,
+      },
+    }
+
+    const model = buildModel({
+      authorsEvidence: [authorsShared],
+      objectEvidence: [],
+    })
+    model.rows[0]!.cells[1]!.evidence = [lockedShared]
+    model.rows[0]!.evidence = [authorsShared, lockedShared]
+
+    renderGrid({ model })
+
+    try {
+      await user.click(screen.getByRole('button', { name: 'Select and inspect Reference one' }))
+      const dialog = screen.getByRole('dialog', { name: 'Reference one' })
+
+      expect(within(dialog).getAllByText(sharedQuote)).toHaveLength(1)
+      expect(within(dialog).getAllByTestId('evidence-projection-source').map((el) => el.textContent)).toEqual([
+        'Authors, Locked identifier',
+      ])
+
+      await user.click(
+        within(dialog).getByRole('button', {
+          name: 'Focus evidence 1 for Authors, Locked identifier in paper',
+        }),
+      )
+      expect(navigateEvidence).toHaveBeenCalledTimes(1)
+      expect(consoleInfo).toHaveBeenCalledWith(
+        '[PDF EVIDENCE DEBUG] Dispatching shared evidence navigation',
+        expect.objectContaining({
+          source: 'horizontal-curation-grid',
+          candidateId: 'candidate-1',
+          objectId: 'object-1',
+          fieldKey: 'authors',
+          fieldPath: 'citation.authors',
+        }),
+      )
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('does not falsely report Curator validated at record level for mixed resolved and ai-unconfirmed fields', async () => {
+    const user = userEvent.setup()
+    const mixedModel = buildModel({
+      authorsValidation: validationProjection([resolvedSummary()]),
+    })
+    renderGrid({ model: mixedModel })
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Revalidate record' }))
+    const mixedDialog = screen.getByRole('dialog', { name: 'Reference one' })
+    expect(within(mixedDialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Not validated',
+    )
+  })
+
+  it('reports Needs review at record level for waived summaries with disallowed findings', async () => {
+    const user = userEvent.setup()
+    const waivedSummary: DomainEnvelopeValidationSummaryProjection = {
+      ...resolvedSummary(),
+      status: 'waived',
+      findings: [
+        {
+          finding_id: 'finding-waived',
+          envelope_id: 'envelope-1',
+          object_id: 'object-1',
+          object_type: 'Reference',
+          field_path: 'citation.authors',
+          envelope_revision: 3,
+          code: 'validation_review.assessment_unresolved',
+          severity: 'warning',
+          finding_status: 'waived',
+          summary_status: 'waived',
+          message: 'Waived without curator override permission.',
+          details: {},
+        },
+      ],
+    }
+    const waivedModel = buildModel({
+      authorsValidation: validationProjection([waivedSummary]),
+    })
+    waivedModel.rows[0]!.cells[0]!.state = 'resolved'
+    waivedModel.rows[0]!.cells[1]!.state = 'resolved'
+    renderGrid({ model: waivedModel })
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Revalidate record' }))
+    const waivedDialog = screen.getByRole('dialog', { name: 'Reference one' })
+    expect(within(waivedDialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Needs review',
+    )
   })
 
   it('opens the slide-over inspector drawer with Evidence and Validation & Edit tabs while focusing the PDF', async () => {
@@ -1630,16 +1992,16 @@ describe('InteractiveHorizontalCurationGrid', () => {
 
   it('opens the Inspector Drawer on Validation & Edit when Revalidate record is clicked from Row actions', async () => {
     const user = userEvent.setup()
-    renderGrid({
-      model: buildModel({
-        authorsValidation: validationProjection([resolvedSummary()]),
-      }),
+    const model = buildModel({
+      authorsValidation: validationProjection([resolvedSummary()]),
     })
+    model.rows[0]!.cells[1]!.state = 'resolved'
+    renderGrid({ model })
 
     await user.click(screen.getByRole('button', { name: 'Row actions' }))
     await user.click(screen.getByRole('menuitem', { name: 'Revalidate record' }))
 
-    const details = screen.getByRole('dialog', { name: /Authors:/ })
+    const details = screen.getByRole('dialog', { name: 'Reference one' })
     expect(within(details).getByRole('tab', { name: 'Validation & Edit' })).toHaveAttribute(
       'aria-selected',
       'true',

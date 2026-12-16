@@ -489,6 +489,111 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     await user.keyboard('{Escape}')
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('renders record-level scope with full rationale above labeled row evidence and handles empty record evidence', async () => {
+    const user = userEvent.setup()
+    const onEvidence = vi.fn()
+    const objectProjection = makeProjection({
+      anchor_id: 'anchor-obj',
+      field_path: null,
+      file_id: MAIN_FILE_ID,
+      page_number: 2,
+      quote: 'Object-level mention from introduction.',
+    })
+    const secondFieldProjection = makeProjection({
+      anchor_id: 'anchor-second',
+      field_path: 'phenotype.term',
+      file_id: TEXT_SUPPLEMENT_FILE_ID,
+      section_title: 'Sheet 1',
+      quote: 'Phenotype evidence from supplementary table.',
+    })
+    const fullRationale = 'Detailed multi-sentence rationale explaining the extraction decision and supporting evidence across fields.'
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{
+            scope: 'record',
+            candidateId: 'cand-1',
+            sessionId: 'session-1',
+            canonicalFieldValue: null,
+            extractorComparison: null,
+            fieldLabel: 'Record',
+            fieldValue: 'XS0401',
+            recordTitle: 'XS0401',
+            recordSubtitle: 'Allele',
+            recordRationale: fullRationale,
+            onEvidence,
+            projections: [objectProjection, secondFieldProjection],
+            projectionLabels: {
+              'anchor-obj': 'Object evidence',
+              'anchor-second': 'Phenotype',
+            },
+            resolutionValues: [],
+            sourceMention: 'XS0401',
+            state: 'resolved',
+            validatorResolved: false,
+            validationMessages: [],
+          }}
+        />
+      </ThemeProvider>,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'XS0401' })
+    expect(within(dialog).getByText('Record · Allele')).toBeInTheDocument()
+    const rationale = within(dialog).getByTestId('inspector-record-rationale')
+    expect(rationale).toHaveTextContent(fullRationale)
+    const evidenceHeading = within(dialog).getByText('Record evidence from the paper')
+    expect(rationale.compareDocumentPosition(evidenceHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    const sourceLabels = within(dialog).getAllByTestId('evidence-projection-source')
+    expect(sourceLabels.map((el) => el.textContent)).toEqual(['Object evidence', 'Phenotype'])
+    expect(within(dialog).getByText('Object-level mention from introduction.')).toBeInTheDocument()
+    expect(within(dialog).getByText('Phenotype evidence from supplementary table.')).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Focus evidence 2 for Phenotype in paper' }))
+    expect(onEvidence).toHaveBeenCalledWith(secondFieldProjection)
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{
+            scope: 'record',
+            candidateId: 'cand-1',
+            sessionId: 'session-1',
+            canonicalFieldValue: null,
+            extractorComparison: null,
+            fieldLabel: 'Record',
+            fieldValue: '<i>crb</i><sup>4</sup>',
+            recordTitle: '<i>crb</i><sup>4</sup>',
+            recordRationale: fullRationale,
+            onEvidence,
+            projections: [],
+            resolutionValues: [],
+            sourceMention: '<i>crb</i><sup>4</sup>',
+            state: null,
+            validatorResolved: false,
+            validationMessages: [],
+          }}
+        />
+      </ThemeProvider>,
+    )
+
+    const formattedDialog = screen.getByRole('dialog', { name: 'crb4' })
+    expect(formattedDialog.querySelector('i')?.textContent).toBe('crb')
+    expect(formattedDialog.querySelector('sup')?.textContent).toBe('4')
+    expect(formattedDialog.textContent).not.toContain('<i>')
+    expect(within(formattedDialog).getByText('No evidence passages were recorded for this record.')).toBeInTheDocument()
+
+    await user.click(within(formattedDialog).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(formattedDialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Not validated',
+    )
+  })
 })
 
 describe('InteractiveHorizontalCurationGrid evidence popover file wiring', () => {
