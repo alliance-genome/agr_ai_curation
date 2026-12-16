@@ -1283,7 +1283,7 @@ describe('AppBar global Feedback button', () => {
     sessionStorage.clear();
     localStorage.setItem('changelog:last-seen:user-1', POPUP_CHANGELOG_ENTRY!.id);
     mockUseAuth.mockReturnValue({
-      user: { uid: 'user-1', name: 'Ceri Curator', email: 'ceri@alliancegenome.org' },
+      user: { uid: 'user-1', name: 'Test Curator', email: 'curator@example.org' },
       logout: vi.fn().mockResolvedValue(undefined),
       isAuthenticated: true,
     });
@@ -1343,7 +1343,7 @@ describe('AppBar global Feedback button', () => {
           method: 'POST',
           body: JSON.stringify({
             session_id: 'ui-feedback:/weaviate/add-literature',
-            curator_id: 'ceri@alliancegenome.org',
+            curator_id: 'curator@example.org',
             feedback_text: 'Duplicate message on Add Literature was unclear.',
             trace_ids: [],
           }),
@@ -1374,7 +1374,7 @@ describe('AppBar global Feedback button', () => {
           method: 'POST',
           body: JSON.stringify({
             session_id: 'active-chat-session-99',
-            curator_id: 'ceri@alliancegenome.org',
+            curator_id: 'curator@example.org',
             feedback_text: 'Reporting a chat issue from Home.',
             trace_ids: [],
           }),
