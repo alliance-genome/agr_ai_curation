@@ -24,6 +24,7 @@ import {
   uploadDocumentSupplement,
   fetchDocumentSourceFiles,
   fetchDocumentSourceProviderConfiguration,
+  lookupDocumentByReference,
   fetchPdfJob,
   fetchPdfJobs,
   importSourceIdentifiers,
@@ -2096,6 +2097,59 @@ describe('weaviate service', () => {
       await expect(
         uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'GROUP_A' }),
       ).rejects.toBeInstanceOf(UploadDocumentSupplementError);
+    });
+  });
+
+  describe('lookupDocumentByReference and import_batch_limit', () => {
+    it('parses import_batch_limit from source-provider configuration when provided', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          provider: 'abc_literature',
+          import_enabled: true,
+          import_batch_limit: 12,
+          presentation: { display_label: 'ABC Literature' },
+        }),
+      });
+
+      await expect(fetchDocumentSourceProviderConfiguration()).resolves.toEqual({
+        provider: 'abc_literature',
+        importEnabled: true,
+        importBatchLimit: 12,
+        presentation: {
+          displayLabel: 'ABC Literature',
+          referenceLabelPriority: null,
+        },
+      });
+    });
+
+    it('fetches DB-first reference lookup via lookupDocumentByReference', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          found: true,
+          reference: 'AGRKB:101000001310396',
+          normalized_reference: 'AGRKB:101000001310396',
+          document_id: 'doc-123',
+          filename: 'paper.pdf',
+          title: 'Paper Title',
+          status: 'completed',
+        }),
+      });
+
+      await expect(lookupDocumentByReference('AGRKB:101000001310396')).resolves.toEqual({
+        found: true,
+        reference: 'AGRKB:101000001310396',
+        normalizedReference: 'AGRKB:101000001310396',
+        documentId: 'doc-123',
+        filename: 'paper.pdf',
+        title: 'Paper Title',
+        status: 'completed',
+      });
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/weaviate/documents/lookup-by-reference?reference=AGRKB%3A101000001310396',
+        expect.objectContaining({ credentials: 'include' }),
+      );
     });
   });
 

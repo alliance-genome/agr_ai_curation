@@ -8,7 +8,8 @@ import secrets
 import threading
 
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+import posixpath
+from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -114,6 +115,51 @@ def _capture_auth_failure(operation: str, failure_type: str, *, include_request:
         pass  # Reporting cannot change the authentication response.
 
 
+_MAX_RETURN_PATH_LENGTH = 2048
+_OAUTH_RETURN_TO_COOKIE_NAME = "oauth_return_to"
+
+
+def sanitize_return_path(raw: Optional[str]) -> Optional[str]:
+    """Validate a same-origin relative post-login return path.
+
+    Rejects absolute URLs, protocol-relative URLs, non-ASCII/control characters,
+    backslashes, dot-segments, double slashes, and `/api/auth` loops. Returns
+    the validated relative path or ``None`` when invalid.
+    """
+    if not isinstance(raw, str) or not raw or len(raw) > _MAX_RETURN_PATH_LENGTH:
+        return None
+    if raw != raw.strip():
+        return None
+    if "\\" in raw or any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in raw):
+        return None
+    if not raw.startswith("/") or raw.startswith("//"):
+        return None
+
+    parsed = urlparse(raw)
+    if parsed.scheme or parsed.netloc:
+        return None
+    if not parsed.path.startswith("/") or "//" in parsed.path:
+        return None
+    if any(segment in (".", "..") for segment in parsed.path.split("/")):
+        return None
+
+    decoded_path = unquote(parsed.path)
+    if "\\" in decoded_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path):
+        return None
+    if not decoded_path.startswith("/") or "//" in decoded_path:
+        return None
+    if any(segment in (".", "..") for segment in decoded_path.split("/")):
+        return None
+
+    normalized_path = posixpath.normpath(decoded_path).lower()
+    raw_lower_path = parsed.path.lower()
+    for candidate_path in (raw_lower_path, normalized_path):
+        if candidate_path == "/api/auth" or candidate_path.startswith("/api/auth/"):
+            return None
+
+    return raw
+
+
 @router.get("/login")
 async def login(request: Request) -> RedirectResponse:
     """Initiate OAuth2 authorization code flow with PKCE."""
@@ -134,12 +180,33 @@ async def login(request: Request) -> RedirectResponse:
         raise HTTPException(status_code=503, detail="Authentication provider unavailable")
 
     redirect_response = RedirectResponse(url=authorize_url, status_code=302)
-    # Fixed destination allowlist, never an arbitrary return URL/open redirect.
     oauth_cookie_max_age = get_auth_oauth_cookie_max_age_seconds()
+    is_cost_destination = request.query_params.get("destination") == "cost"
     redirect_response.set_cookie(
-        key="oauth_destination", value="cost" if request.query_params.get("destination") == "cost" else "home",
+        key="oauth_destination", value="cost" if is_cost_destination else "home",
         httponly=True, secure=get_secure_cookies(), samesite="lax", max_age=oauth_cookie_max_age,
     )
+    sanitized_return_to = (
+        None
+        if is_cost_destination
+        else sanitize_return_path(request.query_params.get("return_to"))
+    )
+    if sanitized_return_to and sanitized_return_to != "/":
+        redirect_response.set_cookie(
+            key=_OAUTH_RETURN_TO_COOKIE_NAME,
+            value=sanitized_return_to,
+            httponly=True,
+            secure=get_secure_cookies(),
+            samesite="lax",
+            max_age=oauth_cookie_max_age,
+        )
+    elif request.cookies.get(_OAUTH_RETURN_TO_COOKIE_NAME):
+        redirect_response.delete_cookie(
+            key=_OAUTH_RETURN_TO_COOKIE_NAME,
+            httponly=True,
+            secure=get_secure_cookies(),
+            samesite="lax",
+        )
     set_oauth_cookies(
         redirect_response, state, code_verifier,
         secure=get_secure_cookies(), max_age=oauth_cookie_max_age,
@@ -189,8 +256,19 @@ async def callback(
     db_user = await provision_user_async(principal)
     logger.info("User authenticated and provisioned: %s", db_user.auth_sub)
 
-    redirect_response = RedirectResponse(url="/cost/" if request.cookies.get("oauth_destination") == "cost" else "/", status_code=302)
+    if request.cookies.get("oauth_destination") == "cost":
+        redirect_target = "/cost/"
+    else:
+        redirect_target = sanitize_return_path(request.cookies.get(_OAUTH_RETURN_TO_COOKIE_NAME)) or "/"
+
+    redirect_response = RedirectResponse(url=redirect_target, status_code=302)
     redirect_response.delete_cookie(key="oauth_destination")
+    redirect_response.delete_cookie(
+        key=_OAUTH_RETURN_TO_COOKIE_NAME,
+        httponly=True,
+        secure=get_secure_cookies(),
+        samesite="lax",
+    )
     set_session_cookie(
         redirect_response,
         tokens.id_token,

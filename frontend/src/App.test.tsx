@@ -63,6 +63,12 @@ vi.mock('./pages/HomePage', () => ({
     return <div data-testid="home-page">Home{location.search}</div>;
   },
 }));
+vi.mock('./pages/OpenReferencePage', () => ({
+  default: function MockOpenReferencePage() {
+    const location = useLocation();
+    return <div data-testid="open-reference-page">Open{location.search}</div>;
+  },
+}));
 vi.mock('./pages/AgentStudioPage', () => ({ default: () => <div>Agent Studio</div> }));
 vi.mock('./contexts/AgentMetadataContext', () => ({
   AgentMetadataProvider: ({ children }: { children: React.ReactNode }) => (
@@ -1034,6 +1040,144 @@ describe('ProtectedRoutes logout suppression', () => {
     });
     expect(sessionStorage.getItem('intendedPath')).toBe('/curation?view=mine');
   });
+
+  it('restores a validated intendedPath once after authentication and clears sessionStorage', async () => {
+    sessionStorage.setItem('intendedPath', '/open?reference=AGRKB:101000001310396');
+    mockUseAuth.mockReturnValue({
+      isAuthenticated: true,
+      isLoading: false,
+      login: vi.fn(),
+      logout: vi.fn().mockResolvedValue(undefined),
+      user: { uid: 'user-1', name: 'Test User' },
+    });
+
+    function LocationEcho() {
+      const location = useLocation();
+      return <div data-testid="restored-location">{location.pathname + location.search}</div>;
+    }
+
+    render(
+      <ThemeModeProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <ProtectedRoutes>
+            <LocationEcho />
+          </ProtectedRoutes>
+        </MemoryRouter>
+      </ThemeModeProvider>,
+    );
+
+    expect(await screen.findByTestId('restored-location')).toHaveTextContent(
+      '/open?reference=AGRKB:101000001310396',
+    );
+    expect(sessionStorage.getItem('intendedPath')).toBeNull();
+  });
+
+  it.each([
+    '//evil.example/phish',
+    'https://evil.example/phish',
+    '/\\evil.example',
+    '/api/auth/login',
+    '/api/auth/callback?code=1&state=2',
+  ])('rejects unsafe intendedPath %s and keeps the user on / while clearing storage', async (unsafePath) => {
+    sessionStorage.setItem('intendedPath', unsafePath);
+    mockUseAuth.mockReturnValue({
+      isAuthenticated: true,
+      isLoading: false,
+      login: vi.fn(),
+      logout: vi.fn().mockResolvedValue(undefined),
+      user: { uid: 'user-1', name: 'Test User' },
+    });
+
+    function LocationEcho() {
+      const location = useLocation();
+      return <div data-testid="restored-location">{location.pathname + location.search}</div>;
+    }
+
+    render(
+      <ThemeModeProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <ProtectedRoutes>
+            <LocationEcho />
+          </ProtectedRoutes>
+        </MemoryRouter>
+      </ThemeModeProvider>,
+    );
+
+    expect(await screen.findByTestId('restored-location')).toHaveTextContent('/');
+    await waitFor(() => {
+      expect(sessionStorage.getItem('intendedPath')).toBeNull();
+    });
+  });
+
+  it('passes validated return path to login when unauthenticated on a deep link', async () => {
+    const login = vi.fn();
+    mockUseAuth.mockReturnValue({
+      isAuthenticated: false,
+      isLoading: false,
+      login,
+      logout: vi.fn().mockResolvedValue(undefined),
+      user: null,
+    });
+
+    renderProtectedRoutes('/open?reference=AGRKB:101000001310396');
+
+    await waitFor(() => {
+      expect(login).toHaveBeenCalledWith('/open?reference=AGRKB:101000001310396');
+    });
+    expect(sessionStorage.getItem('intendedPath')).toBe('/open?reference=AGRKB:101000001310396');
+    sessionStorage.clear();
+  });
+
+  it('preserves and restores a >2048-char reference deep link across login via sessionStorage', async () => {
+    const longDeepLink = `/open?${Array.from(
+      { length: 75 },
+      (_, index) => `reference=AGRKB:${101000001310000 + index}`,
+    ).join('&')}`;
+    expect(longDeepLink.length).toBeGreaterThan(2048);
+
+    const login = vi.fn();
+    mockUseAuth.mockReturnValue({
+      isAuthenticated: false,
+      isLoading: false,
+      login,
+      logout: vi.fn().mockResolvedValue(undefined),
+      user: null,
+    });
+
+    const unauthView = renderProtectedRoutes(longDeepLink);
+    await waitFor(() => {
+      expect(login).toHaveBeenCalledWith(longDeepLink);
+    });
+    expect(sessionStorage.getItem('intendedPath')).toBe(longDeepLink);
+    unauthView.unmount();
+
+    // After Cognito redirects back to '/', ProtectedRoutes restores the full long deep link.
+    mockUseAuth.mockReturnValue({
+      isAuthenticated: true,
+      isLoading: false,
+      login: vi.fn(),
+      logout: vi.fn().mockResolvedValue(undefined),
+      user: { uid: 'user-1', name: 'Test User' },
+    });
+
+    function LocationEcho() {
+      const location = useLocation();
+      return <div data-testid="restored-location">{location.pathname + location.search}</div>;
+    }
+
+    render(
+      <ThemeModeProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <ProtectedRoutes>
+            <LocationEcho />
+          </ProtectedRoutes>
+        </MemoryRouter>
+      </ThemeModeProvider>,
+    );
+
+    expect(await screen.findByTestId('restored-location')).toHaveTextContent(longDeepLink);
+    expect(sessionStorage.getItem('intendedPath')).toBeNull();
+  });
 });
 
 
@@ -1083,6 +1227,14 @@ describe('AppContent page weight and finished-run tab title', () => {
     renderAppContent('/agent-studio');
     const provider = await screen.findByTestId('agent-metadata-provider');
     expect(provider).toHaveTextContent('Agent Studio');
+  });
+
+  it('routes /open deep links to OpenReferencePage without showing the changelog dialog', async () => {
+    localStorage.clear();
+    renderAppContent('/open?reference=AGRKB:101000001310396');
+    const openPage = await screen.findByTestId('open-reference-page');
+    expect(openPage).toHaveTextContent('Open?reference=AGRKB:101000001310396');
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   const finishRun = (status: string) => {

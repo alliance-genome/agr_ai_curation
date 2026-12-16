@@ -711,3 +711,165 @@ def test_logout_reports_provider_failures_without_leaking_tokens_and_clears_cook
     assert operations == ["auth_logout_revoke", "auth_logout"]
     for call in report.call_args_list:
         assert "sensitive-" not in str(call)
+
+
+@pytest.mark.parametrize(
+    "valid_path",
+    [
+        "/",
+        "/open?reference=AGRKB:101000001310396",
+        "/open?reference=AGRKB%3A1&reference=PMID%3A2",
+        "/weaviate/add-literature?reference=PMID:12345678",
+        "/curation?view=mine#section",
+        "/paper/%CE%B1",
+    ],
+)
+def test_sanitize_return_path_accepts_same_origin_relative_paths(valid_path):
+    assert auth_api.sanitize_return_path(valid_path) == valid_path
+
+
+@pytest.mark.parametrize(
+    "invalid_path",
+    [
+        None,
+        "",
+        "   ",
+        " /open?reference=AGRKB:1",
+        "https://evil.example/open",
+        "http://evil.example/open",
+        "//evil.example/open",
+        "///evil.example/open",
+        "/\\evil.example",
+        "\\/evil.example",
+        "/%5cevil.example",
+        "/%2f/evil.example",
+        "/.//evil.example",
+        "/foo/..//evil.example",
+        "/open?reference=α",
+        "/open#section—1",
+        "javascript:alert(1)",
+        "/open\r\nSet-Cookie: evil=1",
+        "/open\x00?reference=AGRKB:1",
+        "/api/auth",
+        "/api/auth/login",
+        "/api/auth/callback?code=abc&state=xyz",
+        "/API/AUTH/login",
+        "/api/auth%2flogin",
+        "/foo/../api/auth/login",
+        "/" + ("a" * 2100),
+    ],
+)
+def test_sanitize_return_path_rejects_open_redirects_and_auth_loops(invalid_path):
+    assert auth_api.sanitize_return_path(invalid_path) is None
+
+
+@pytest.mark.asyncio
+async def test_login_sets_and_clears_oauth_return_to_cookie(monkeypatch):
+    class _Provider:
+        def get_login_url(self, _state, _code_challenge, _method):
+            return "https://issuer.example.org/authorize"
+
+    async def _direct_threadpool(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(auth_api, "is_auth_configured", lambda: True)
+    monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
+    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
+    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
+    monkeypatch.setattr(auth_api, "get_auth_oauth_cookie_max_age_seconds", lambda: 321)
+
+    valid_response = await auth_api.login(
+        _request(query_params={"return_to": "/open?reference=AGRKB:101000001310396"})
+    )
+    valid_cookies = valid_response.headers.getlist("set-cookie")
+    assert any(
+        header.startswith('oauth_return_to="/open?reference=AGRKB:101000001310396"')
+        or header.startswith("oauth_return_to=/open?reference=AGRKB:101000001310396")
+        for header in valid_cookies
+    )
+
+    rejected_response = await auth_api.login(
+        _request(
+            query_params={"return_to": "//evil.example"},
+            cookies={"oauth_return_to": "/open?reference=OLD"},
+        )
+    )
+    rejected_cookies = rejected_response.headers.getlist("set-cookie")
+    assert any(
+        header.startswith("oauth_return_to=") and "Max-Age=0" in header
+        for header in rejected_cookies
+    )
+
+    cost_response = await auth_api.login(
+        _request(
+            query_params={"destination": "cost", "return_to": "/open?reference=AGRKB:1"},
+            cookies={"oauth_return_to": "/open?reference=OLD"},
+        )
+    )
+    cost_cookies = cost_response.headers.getlist("set-cookie")
+    assert any(
+        header.startswith("oauth_return_to=") and "Max-Age=0" in header
+        for header in cost_cookies
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("destination", "return_to_cookie", "expected_location"),
+    [
+        ("home", "/open?reference=AGRKB:101000001310396", "/open?reference=AGRKB:101000001310396"),
+        ("home", "//evil.example/phish", "/"),
+        ("home", "https://evil.example/phish", "/"),
+        ("home", "/api/auth/login", "/"),
+        ("cost", "/open?reference=AGRKB:101000001310396", "/cost/"),
+    ],
+)
+async def test_callback_honors_validated_oauth_return_to_and_clears_cookie(
+    monkeypatch,
+    destination,
+    return_to_cookie,
+    expected_location,
+):
+    class _Provider:
+        async def handle_callback(self, _code, _verifier):
+            return TokenSet(id_token="jwt-token")
+
+        async def validate_token(self, _token):
+            return {"sub": "user-123"}
+
+        def extract_principal(self, _claims):
+            return SimpleNamespace(subject="user-123", email="u@example.org", display_name="User", groups=[])
+
+    monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
+    monkeypatch.setattr(
+        auth_api,
+        "provision_user_async",
+        AsyncMock(side_effect=lambda principal: SimpleNamespace(auth_sub=principal.subject)),
+    )
+    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
+    monkeypatch.setattr(auth_api, "get_auth_session_cookie_max_age_seconds", lambda: 654)
+
+    response = await auth_api.callback(
+        request=_request(
+            cookies={
+                "oauth_state": "state",
+                "oauth_code_verifier": "verifier",
+                "oauth_destination": destination,
+                "oauth_return_to": return_to_cookie,
+            }
+        ),
+        response=Response(),
+        code="code",
+        state="state",
+    )
+
+    assert response.status_code == 302
+    assert str(response.headers["location"]) == expected_location
+    set_cookie_headers = response.headers.getlist("set-cookie")
+    assert any(
+        header.startswith("oauth_return_to=")
+        and "Max-Age=0" in header
+        and "HttpOnly" in header
+        and "SameSite=lax" in header
+        for header in set_cookie_headers
+    )

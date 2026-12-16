@@ -143,6 +143,7 @@ describe('AddLiteraturePage', () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.mocked(uploadPdfDocument).mockResolvedValue('mock-doc-uploaded');
     vi.stubGlobal('EventSource', MockEventSource);
+    window.history.pushState({}, '', '/weaviate/add-literature');
     stubRoutedFetch();
   });
 
@@ -2240,6 +2241,242 @@ describe('AddLiteraturePage', () => {
 
       // Absent size renders nothing (no placeholder text or stray punctuation/separators).
       expect(rows[4]!.textContent).toBe('Made_up_S50Large data file. Files like this are not read.');
+    });
+  });
+
+  describe('reference deep-link query params', () => {
+    it('pre-populates repeated and comma-separated ?reference= params and auto-triggers Resolve once', async () => {
+      window.history.pushState(
+        {},
+        '',
+        '/weaviate/add-literature?reference=AGRKB:1,AGRKB:2&reference=PMID:3&reference=agrkb:1',
+      );
+      stubRoutedFetch(
+        [
+          {
+            imported_count: 0,
+            results: [
+              {
+                identifier: 'AGRKB:1',
+                normalized_identifier: 'AGRKB:1',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-1.pdf',
+              },
+              {
+                identifier: 'AGRKB:2',
+                normalized_identifier: 'AGRKB:2',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-2.pdf',
+              },
+              {
+                identifier: 'PMID:3',
+                normalized_identifier: 'PMID:3',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-3.pdf',
+              },
+            ],
+          },
+        ],
+        {
+          ...defaultProviderConfiguration,
+          import_batch_limit: 10,
+        },
+      );
+
+      const { rerender } = render(<AddLiteraturePage />);
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Source identifiers')).toHaveValue(
+          'AGRKB:1\nAGRKB:2\nPMID:3',
+        );
+      });
+      expect(await screen.findByText('paper-1.pdf')).toBeInTheDocument();
+      expect(screen.getByText('paper-2.pdf')).toBeInTheDocument();
+      expect(screen.getByText('paper-3.pdf')).toBeInTheDocument();
+
+      // Re-rendering must not trigger a second resolve request.
+      rerender(<AddLiteraturePage />);
+      await act(async () => undefined);
+
+      const resolveCalls = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
+      expect(resolveCalls).toHaveLength(1);
+      expect(JSON.parse(String(resolveCalls[0]?.[1]?.body))).toEqual({
+        identifiers: 'AGRKB:1\nAGRKB:2\nPMID:3',
+      });
+    });
+
+    it('enforces the backend-configured import_batch_limit with a clear warning when exceeded', async () => {
+      window.history.pushState(
+        {},
+        '',
+        '/weaviate/add-literature?reference=AGRKB:1,AGRKB:2,AGRKB:3,AGRKB:4',
+      );
+      stubRoutedFetch(
+        [
+          {
+            imported_count: 0,
+            results: [
+              {
+                identifier: 'AGRKB:1',
+                normalized_identifier: 'AGRKB:1',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-1.pdf',
+              },
+              {
+                identifier: 'AGRKB:2',
+                normalized_identifier: 'AGRKB:2',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-2.pdf',
+              },
+            ],
+          },
+        ],
+        {
+          ...defaultProviderConfiguration,
+          import_batch_limit: 2,
+        },
+      );
+
+      render(<AddLiteraturePage />);
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Source identifiers')).toHaveValue('AGRKB:1\nAGRKB:2');
+      });
+      expect(
+        await screen.findByText(/exceeds the batch limit of 2.*skipped 2: AGRKB:3, AGRKB:4/i),
+      ).toBeInTheDocument();
+      expect(await screen.findByText('paper-2.pdf')).toBeInTheDocument();
+
+      const resolveCalls = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
+      expect(resolveCalls).toHaveLength(1);
+      expect(JSON.parse(String(resolveCalls[0]?.[1]?.body))).toEqual({
+        identifiers: 'AGRKB:1\nAGRKB:2',
+      });
+    });
+
+    it('surfaces a retryable config error and skips auto-resolve when source-provider fails, then resolves after Try again', async () => {
+      const user = userEvent.setup();
+      window.history.pushState(
+        {},
+        '',
+        '/weaviate/add-literature?reference=AGRKB:1,AGRKB:2,AGRKB:3',
+      );
+      let configAttempt = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          configAttempt += 1;
+          if (configAttempt === 1) {
+            return new Response(null, { status: 500 });
+          }
+          return okJson({
+            ...defaultProviderConfiguration,
+            import_batch_limit: 2,
+          });
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return okJson(emptyPdfJobsResponse);
+        }
+        if (url.endsWith('/api/weaviate/documents/resolve/source-identifiers')) {
+          return okJson({
+            imported_count: 0,
+            results: [
+              {
+                identifier: 'AGRKB:1',
+                normalized_identifier: 'AGRKB:1',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-retry-1.pdf',
+              },
+              {
+                identifier: 'AGRKB:2',
+                normalized_identifier: 'AGRKB:2',
+                status: 'resolved',
+                message: 'Ready to import.',
+                filename: 'paper-retry-2.pdf',
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }));
+
+      render(<AddLiteraturePage />);
+
+      expect(
+        await screen.findByText(/Could not load document-source settings to resolve the linked references/i),
+      ).toBeInTheDocument();
+      const resolveCallsBeforeRetry = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
+      expect(resolveCallsBeforeRetry).toHaveLength(0);
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Source identifiers')).toHaveValue('AGRKB:1\nAGRKB:2');
+      });
+      expect(
+        await screen.findByText(/exceeds the batch limit of 2.*skipped 1: AGRKB:3/i),
+      ).toBeInTheDocument();
+      expect(await screen.findByText('paper-retry-1.pdf')).toBeInTheDocument();
+
+      const resolveCallsAfterRetry = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
+      expect(resolveCallsAfterRetry).toHaveLength(1);
+    });
+
+    it('does not overwrite manual curator input when a delayed source-provider response completes on a deep-link URL', async () => {
+      window.history.pushState({}, '', '/weaviate/add-literature?reference=AGRKB:1');
+
+      let resolveProviderConfig!: (response: Response) => void;
+      const deferredProviderConfig = new Promise<Response>((resolve) => {
+        resolveProviderConfig = resolve;
+      });
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return deferredProviderConfig;
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return okJson(emptyPdfJobsResponse);
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }));
+
+      render(<AddLiteraturePage />);
+
+      // Curator types their own identifier before /source-provider returns.
+      const input = screen.getByLabelText('Source identifiers');
+      fireEvent.change(input, { target: { value: 'PMID:99999999' } });
+      expect(input).toHaveValue('PMID:99999999');
+
+      await act(async () => {
+        resolveProviderConfig(
+          okJson({
+            ...defaultProviderConfiguration,
+            import_batch_limit: 10,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(screen.getByLabelText('Source identifiers')).toHaveValue('PMID:99999999');
+      const resolveCalls = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
+      expect(resolveCalls).toHaveLength(0);
     });
   });
 });

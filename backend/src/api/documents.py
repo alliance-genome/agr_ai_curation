@@ -58,8 +58,14 @@ from ..lib.document_sources.identifier_import import (
     SupplementSelectionError,
 )
 from ..lib.document_sources.models import ProviderBearerKind
-from ..lib.document_sources.provenance import build_document_source_provenance
-from ..lib.document_sources.registry import get_document_source_provider_metadata
+from ..lib.document_sources.provenance import (
+    build_document_source_provenance,
+    find_owned_document_by_reference,
+)
+from ..lib.document_sources.registry import (
+    get_configured_document_source_provider,
+    get_document_source_provider_metadata,
+)
 from ..lib.http_errors import log_exception, raise_sanitized_http_exception
 from ..lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from ..lib.observability.sentry import hash_sentry_identifier
@@ -77,7 +83,11 @@ from ..lib.pdf_jobs.upload_intake_service import (
     UploadIntakeValidationError,
     external_document_source_import_enabled,
 )
-from ..lib.openai_agents.config import get_document_source_provider, get_pdf_extraction_queue_timeout_seconds
+from ..lib.openai_agents.config import (
+    get_document_source_import_batch_limit,
+    get_document_source_provider,
+    get_pdf_extraction_queue_timeout_seconds,
+)
 from ..lib.pipeline.tracker import PipelineTracker
 from ..lib.weaviate_client.documents import (
     async_list_documents as list_documents,
@@ -95,6 +105,7 @@ from ..models.api_schemas import (
     DocumentFilter,
     DocumentListResponse,
     DocumentReferenceLinkSummary,
+    DocumentReferenceLookupResponse,
     DocumentResponse,
     DocumentSourceIdentifierImportRequest,
     DocumentSourceIdentifierResolveRequest,
@@ -1056,11 +1067,13 @@ async def get_document_source_provider_configuration(
     """Expose configured non-secret identifier guidance through the provider registry."""
 
     del user
+    import_batch_limit = get_document_source_import_batch_limit()
     if not external_document_source_import_enabled():
         return DocumentSourceProviderConfiguration(
             provider=None,
             import_enabled=False,
             presentation=None,
+            import_batch_limit=import_batch_limit,
         )
 
     provider = get_document_source_provider().strip().lower()
@@ -1068,6 +1081,116 @@ async def get_document_source_provider_configuration(
         provider=provider,
         import_enabled=True,
         presentation=get_document_source_provider_metadata(provider),
+        import_batch_limit=import_batch_limit,
+    )
+
+
+async def _normalize_reference_locally(reference: str) -> str | None:
+    """Normalize a reference identifier in memory via the configured provider without network calls."""
+    trimmed = reference.strip()
+    if not trimmed or not external_document_source_import_enabled():
+        return None
+
+    provider = None
+    try:
+        provider = get_configured_document_source_provider()
+        normalized = provider.normalize_identifier(trimmed)
+        return normalized.normalized if normalized and normalized.normalized else None
+    finally:
+        if provider is not None:
+            try:
+                await provider.aclose()
+            except Exception as cleanup_error:
+                message = "Document-source reference lookup provider cleanup failed"
+                logger.warning(message, extra={"sentry_skip_event": True})
+                try:
+                    report_runtime_exception(
+                        sanitized_runtime_error(message),
+                        component="document_reference_lookup",
+                        operation="provider_cleanup_failed",
+                        level="warning",
+                        context={"exception_type": type(cleanup_error).__name__},
+                        include_request=False,
+                    )
+                except Exception:
+                    pass
+
+
+def _lookup_owned_document_snapshot(
+    user_id: int,
+    reference: str,
+    normalized_reference: str | None,
+) -> dict[str, Any] | None:
+    db = SessionLocal()
+    try:
+        document = find_owned_document_by_reference(
+            db,
+            user_id=user_id,
+            reference=reference,
+            normalized_reference=normalized_reference,
+        )
+        if document is None:
+            return None
+        return {
+            "document_id": str(document.id),
+            "filename": document.filename,
+            "title": document.title,
+            "status": document.status,
+        }
+    finally:
+        db.close()
+
+
+@router.get(
+    "/documents/lookup-by-reference",
+    response_model=DocumentReferenceLookupResponse,
+)
+async def lookup_document_by_reference(
+    reference: str = Query(..., min_length=1, max_length=200),
+    user: dict[str, Any] = get_auth_dependency(),
+):
+    """DB-first lookup for a ready library paper owned by the authenticated curator.
+
+    Never contacts the upstream literature provider; returns ``found=False``
+    when the paper is not yet imported or ready in the current curator's library.
+    """
+    trimmed_reference = reference.strip()
+    if not trimmed_reference:
+        raise HTTPException(status_code=400, detail="Reference identifier is required")
+
+    try:
+        normalized_reference = await _normalize_reference_locally(trimmed_reference)
+    except Exception as exc:
+        raise_sanitized_http_exception(
+            logger,
+            status_code=503,
+            detail="Document source reference lookup is unavailable",
+            log_message="Document-source reference normalization failed",
+            exc=exc,
+        )
+
+    db_user = await provision_user_async(principal_from_claims(user))
+    matched = await asyncio.to_thread(
+        _lookup_owned_document_snapshot,
+        db_user.id,
+        trimmed_reference,
+        normalized_reference,
+    )
+    if matched is None:
+        return DocumentReferenceLookupResponse(
+            found=False,
+            reference=trimmed_reference,
+            normalized_reference=normalized_reference,
+        )
+
+    return DocumentReferenceLookupResponse(
+        found=True,
+        reference=trimmed_reference,
+        normalized_reference=normalized_reference,
+        document_id=matched["document_id"],
+        filename=matched["filename"],
+        title=matched["title"],
+        status=matched["status"],
     )
 
 

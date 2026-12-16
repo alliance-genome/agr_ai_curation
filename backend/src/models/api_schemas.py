@@ -163,6 +163,19 @@ class DocumentSourceProviderConfiguration(BaseModel):
     provider: Optional[str] = None
     import_enabled: bool
     presentation: Optional[Dict[str, str | List[str]]] = None
+    import_batch_limit: Optional[int] = Field(default=None, ge=1)
+
+
+class DocumentReferenceLookupResponse(BaseModel):
+    """DB-first lookup result for a curator-owned document matching a reference."""
+
+    found: bool
+    reference: str
+    normalized_reference: Optional[str] = None
+    document_id: Optional[str] = None
+    filename: Optional[str] = None
+    title: Optional[str] = None
+    status: Optional[str] = None
 
 
 class DocumentSourceIdentifierImportResult(BaseModel):
