@@ -12,7 +12,7 @@
   {
     "phrase": "Pass `search_mode=\"lexical\"` for exact gene symbols, IDs, strains, alleles, probes",
     "synonyms": [
-      "Exact-word matching is best for specific gene symbols, strains, alleles, probes, or identifiers"
+      "exact-word matching (lexical) is best for specific symbols, names, identifiers, or literal strings"
     ],
     "category": "relocated",
     "reason": "GE-15. The lexical-mode-for-controlled-tokens fact is a search_document tool capability already documented in its tool description; relocate (do not duplicate) per the Phase C extractor skeleton.",

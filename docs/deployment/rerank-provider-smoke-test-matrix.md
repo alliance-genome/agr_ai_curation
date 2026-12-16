@@ -20,7 +20,8 @@ Current runtime sources of truth:
 
 | `RERANK_PROVIDER` | Backend behavior | Required env keys | Local reranker service required? |
 |---|---|---|---|
-| `bedrock_cohere` | Rerank retrieved chunks with Amazon Bedrock Cohere Rerank. This remains the standalone default path. | `RERANK_PROVIDER`, `BEDROCK_RERANK_MODEL_ARN` | No |
+| `gemini_decisions` | Rerank and relevance-filter retrieved chunks in parallel using Google Gemini Decision 2 (`document-retrieval-v1`). | `RERANK_PROVIDER`, `GEMINI_API_KEY` | No |
+| `bedrock_cohere` | Rerank retrieved chunks with Amazon Bedrock Cohere Rerank. This remains the standalone template default path. | `RERANK_PROVIDER`, `BEDROCK_RERANK_MODEL_ARN` | No |
 | `local_transformers` | Rerank retrieved chunks with the local `reranker-transformers` service. | `RERANK_PROVIDER`, `RERANKER_URL` | Yes |
 | `none` | Skip post-retrieval reranking and preserve retrieval order. | `RERANK_PROVIDER` | No |
 

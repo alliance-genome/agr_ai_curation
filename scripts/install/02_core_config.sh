@@ -64,10 +64,13 @@ prompt_rerank_provider() {
     none)
       default_choice="3"
       ;;
+    gemini_decisions)
+      default_choice="4"
+      ;;
   esac
 
   while true; do
-    read -r -p "Rerank provider [1 = bedrock_cohere, 2 = local_transformers, 3 = none] (default ${default_choice}): " response
+    read -r -p "Rerank provider [1 = bedrock_cohere, 2 = local_transformers, 3 = none, 4 = gemini_decisions] (default ${default_choice}): " response
     response="${response:-$default_choice}"
 
     case "$response" in
@@ -83,8 +86,12 @@ prompt_rerank_provider() {
         printf 'none\n'
         return 0
         ;;
+      4|gemini_decisions)
+        printf 'gemini_decisions\n'
+        return 0
+        ;;
       *)
-        log_warn "Please choose bedrock_cohere, local_transformers, or none." >&2
+        log_warn "Please choose bedrock_cohere, local_transformers, none, or gemini_decisions." >&2
         ;;
     esac
   done
@@ -520,6 +527,12 @@ main() {
     local_transformers)
       log_warn "local_transformers reranking uses a memory-intensive local model; plan for at least 8 GiB RAM and run the reranker container or point RERANKER_URL at a reachable compatible service." >&2
       reranker_url="$(resolve_reranker_url "$default_reranker_url")"
+      ;;
+    gemini_decisions)
+      log_info "gemini_decisions reranking uses Google Gemini Decision 2 via direct REST API and requires GEMINI_API_KEY." >&2
+      if [[ -z "$gemini_api_key" ]]; then
+        gemini_api_key="$(prompt_required_value "Gemini API key (required for gemini_decisions)")"
+      fi
       ;;
     none)
       ;;

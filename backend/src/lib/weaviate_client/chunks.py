@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import time
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Sequence
 from uuid import uuid4
 
 from grpc import StatusCode
@@ -15,6 +15,7 @@ from weaviate.classes.query import Filter, HybridFusion, MetadataQuery
 from weaviate.exceptions import WeaviateQueryError
 
 from ..bedrock_reranker import get_effective_rerank_provider, rerank_chunks
+from ..gemini_reranker import GEMINI_RERANK_PROVIDER, rerank_chunks_with_gemini_async
 from ..document_files.readable import ReadableFiles
 from ..openai_agents.config import (
     get_weaviate_chunk_fetch_page_size,
@@ -63,6 +64,19 @@ def _retrieval_ranking_snapshot(chunks: List[Dict[str, Any]]) -> List[Dict[str, 
             }
         )
     return snapshot
+
+
+class SearchChunkList(list):
+    """List of returned chunks carrying search and reranking metadata."""
+
+    def __init__(
+        self,
+        items: Sequence[Dict[str, Any]] = (),
+        *,
+        search_metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(items)
+        self.search_metadata: Dict[str, Any] = dict(search_metadata or {})
 
 
 def _weaviate_object_uuid(obj: Any) -> str | None:
@@ -640,6 +654,7 @@ async def hybrid_search_chunks(
     use_bm25_boost: bool = False,   # V5: Boost exact matches/acronyms
     section_keywords: Optional[List[str]] = None,  # Section filtering
     strategy: str = "hybrid",       # NEW: hybrid | lexical | hybrid_lexical_first
+    intent: Optional[str] = None,   # Relevance intent for Gemini Decisions reranking
     *,
     readable: ReadableFiles,
 ) -> List[Dict[str, Any]]:
@@ -674,7 +689,7 @@ async def hybrid_search_chunks(
         raise ValueError("user_id is required for tenant-scoped chunk search (FR-011, FR-014)")
     readable_filter = readable_pieces_filter(document_id, readable)
     if readable_filter is None:
-        return []
+        return SearchChunkList([], search_metadata={"candidate_count": 0, "filtered_out_count": 0})
 
     initial_limit = (
         get_weaviate_search_initial_limit()
@@ -714,17 +729,31 @@ async def hybrid_search_chunks(
     # weaviate-client, and other errors are not retried.
     transient_retry_count = get_weaviate_search_transient_retry_count()
     transient_retries_remaining = transient_retry_count
+    effective_rerank_provider = get_effective_rerank_provider()
+    query_fingerprint = hashlib.sha256(norm_query.encode("utf-8")).hexdigest()[:16]
+    last_retrieval: Dict[str, Any] = {
+        "search_start": time.monotonic(),
+        "search_id": uuid4().hex,
+        "effective_alpha": alpha,
+        "should_rerank": apply_reranking,
+        "effective_mmr": apply_mmr,
+        "weaviate_duration_ms": 0.0,
+        "validated_section_keywords": [],
+    }
 
-    def _search(alpha_override: Optional[float] = None,
-                rerank_override: Optional[bool] = None,
-                mmr_override: Optional[bool] = None) -> List[Dict[str, Any]]:
+    def _retrieve_candidates(alpha_override: Optional[float] = None,
+                             rerank_override: Optional[bool] = None,
+                             mmr_override: Optional[bool] = None) -> List[Dict[str, Any]]:
         nonlocal transient_retries_remaining
         try:
             search_start = time.monotonic()
             search_id = uuid4().hex
-            query_fingerprint = hashlib.sha256(norm_query.encode("utf-8")).hexdigest()[:16]
             effective_alpha = _effective_search_alpha(alpha, alpha_override)
+            should_rerank = (
+                rerank_override if rerank_override is not None else apply_reranking
+            )
             effective_mmr = mmr_override if mmr_override is not None else apply_mmr
+            validated_keywords: List[str] = []
             # V5: Log search parameters
             logger.info(
                 "V5 Hybrid Search Starting - document_id=%s query_fingerprint=%s alpha=%s initial_limit=%s final_limit=%s reranking=%s MMR=%s MMR_lambda=%s",
@@ -733,7 +762,7 @@ async def hybrid_search_chunks(
                 effective_alpha,
                 initial_limit,
                 limit,
-                rerank_override if rerank_override is not None else apply_reranking,
+                should_rerank,
                 effective_mmr,
                 mmr_lambda,
                 extra={"retrieval_search_id": search_id},
@@ -752,17 +781,16 @@ async def hybrid_search_chunks(
                 # Add section filtering if keywords provided (Option A: active filtering)
                 if section_keywords:
                     # Input validation: handle string input (LLM might pass "method" instead of ["method"])
-                    # Use new local variable to avoid UnboundLocalError
-                    validated_keywords = section_keywords
-                    if isinstance(validated_keywords, str):
+                    raw_keywords = section_keywords
+                    if isinstance(raw_keywords, str):
                         logger.warning(
                             "section_keywords received as string, converting to list: %s",
-                            validated_keywords,
+                            raw_keywords,
                         )
-                        validated_keywords = [validated_keywords]
+                        raw_keywords = [raw_keywords]
 
                     # Filter out empty strings and strip whitespace
-                    validated_keywords = [kw.strip() for kw in validated_keywords if kw and kw.strip()]
+                    validated_keywords = [kw.strip() for kw in raw_keywords if kw and kw.strip()]
 
                     if not validated_keywords:
                         logger.warning("section_keywords was empty after validation, skipping section filtering")
@@ -835,11 +863,6 @@ async def hybrid_search_chunks(
                     except Exception as e:
                         logger.debug("BM25 boost not available (v%s): %s", weaviate_version, e)
 
-                # Add reranking if available
-                should_rerank = (
-                    rerank_override if rerank_override is not None else apply_reranking
-                )
-                effective_rerank_provider = get_effective_rerank_provider()
                 if should_rerank and effective_rerank_provider != "none":
                     logger.info(
                         "V5: Post-search reranking enabled via provider=%s",
@@ -847,15 +870,6 @@ async def hybrid_search_chunks(
                     )
                 else:
                     logger.info("V5: Reranking disabled")
-
-                # Group by page (COMMENTED OUT - materials/methods often same page)
-                # if os.getenv("ENABLE_GROUPING", "false").lower() == "true":
-                #     from weaviate.classes.query import GroupBy
-                #     query_params["group_by"] = GroupBy(
-                #         prop="pageNumber",
-                #         objects_per_group=2,
-                #         max_groups=25
-                #     )
 
                 # Execute query
                 weaviate_start = time.monotonic()
@@ -961,126 +975,15 @@ async def hybrid_search_chunks(
 
                     chunks.append(chunk)
 
-                retrieval_candidates = _retrieval_ranking_snapshot(chunks)
-                rerank_duration_ms = None
-
-                if should_rerank and effective_rerank_provider != "none":
-                    logger.info(
-                        "V5: Applying post-search reranking via provider=%s to %s chunks",
-                        effective_rerank_provider,
-                        len(chunks),
-                    )
-                    rerank_start = time.monotonic()
-                    pre_rerank_count = len(chunks)
-                    chunks = rerank_chunks(query, chunks, top_n=len(chunks))
-                    rerank_duration_ms = (time.monotonic() - rerank_start) * 1000
-                    logger.info(
-                        "V5: Rerank stage complete provider=%s candidates=%s returned=%s duration_ms=%.1f",
-                        effective_rerank_provider,
-                        pre_rerank_count,
-                        len(chunks),
-                        rerank_duration_ms,
-                    )
-                else:
-                    for chunk in chunks:
-                        chunk.pop("_rerank_text", None)
-
-                reranked_candidates = _retrieval_ranking_snapshot(chunks)
-                mmr_duration_ms = None
-
-                # Apply MMR if enabled and we have enough results
-                if effective_mmr and len(chunks) > limit:
-                    logger.info(
-                        "V5: Applying MMR diversification (lambda=%s, candidates=%s, target=%s)",
-                        mmr_lambda,
-                        len(chunks),
-                        limit,
-                    )
-                    from .mmr_diversifier import mmr_diversify
-                    pre_mmr_count = len(chunks)
-                    mmr_start = time.monotonic()
-                    chunks = mmr_diversify(
-                        chunks,
-                        lambda_param=mmr_lambda,
-                        top_k=limit,
-                        vector_field="_vector"  # Tell MMR where vectors are
-                    )
-                    mmr_duration_ms = (time.monotonic() - mmr_start) * 1000
-                    logger.info(
-                        "V5: MMR reduced %s chunks to %s diverse results",
-                        pre_mmr_count,
-                        len(chunks),
-                    )
-                    # Clean up vectors after MMR
-                    for chunk in chunks:
-                        chunk.pop("_vector", None)
-                else:
-                    if not effective_mmr:
-                        logger.info("V5: MMR disabled, returning top %s chunks", limit)
-                    else:
-                        logger.info("V5: Not enough chunks for MMR (%s <= %s)", len(chunks), limit)
-                    chunks = chunks[:limit]
-
-                for chunk in chunks:
-                    chunk.pop("_rerank_text", None)
-
-                search_duration_ms = (time.monotonic() - search_start) * 1000
-                final_results = _retrieval_ranking_snapshot(chunks)
-                logger.info(
-                    "Retrieval ranking audit search_id=%s candidates=%s final_results=%s",
-                    search_id,
-                    len(retrieval_candidates),
-                    len(final_results),
-                    extra={
-                        "operation": "weaviate_retrieval_ranking_audit",
-                        "duration_ms": round(search_duration_ms, 1),
-                        "retrieval_search_id": search_id,
-                        "retrieval_query_fingerprint": query_fingerprint,
-                        "retrieval_strategy": strategy,
-                        "retrieval_alpha": effective_alpha,
-                        "retrieval_query_properties": ["content"],
-                        "retrieval_initial_limit": initial_limit,
-                        "retrieval_final_limit": limit,
-                        "retrieval_rerank_provider": effective_rerank_provider,
-                        "retrieval_rerank_enabled": (
-                            should_rerank
-                            and effective_rerank_provider != "none"
-                        ),
-                        "retrieval_rerank_scored_count": sum(
-                            row["rerank_score"] is not None
-                            for row in reranked_candidates
-                        ),
-                        "retrieval_mmr_enabled": effective_mmr,
-                        "retrieval_mmr_applied": mmr_duration_ms is not None,
-                        "retrieval_mmr_lambda": mmr_lambda,
-                        "weaviate_duration_ms": round(weaviate_duration_ms, 1),
-                        "rerank_duration_ms": (
-                            round(rerank_duration_ms, 1)
-                            if rerank_duration_ms is not None
-                            else None
-                        ),
-                        "mmr_duration_ms": (
-                            round(mmr_duration_ms, 1)
-                            if mmr_duration_ms is not None
-                            else None
-                        ),
-                        "retrieval_candidates": retrieval_candidates,
-                        "reranked_candidates": reranked_candidates,
-                        "final_results": final_results,
-                    },
-                )
-                logger.info(
-                    "V5 Search Complete: Final %s results (alpha=%s, rerank=%s, mmr=%s)",
-                    len(chunks),
-                    effective_alpha,
-                    should_rerank,
-                    effective_mmr,
-                    extra={
-                        "duration_ms": round(search_duration_ms, 1),
-                        "operation": "weaviate_hybrid_search",
-                    },
-                )
-
+                last_retrieval.update({
+                    "search_start": search_start,
+                    "search_id": search_id,
+                    "effective_alpha": effective_alpha,
+                    "should_rerank": should_rerank,
+                    "effective_mmr": effective_mmr,
+                    "weaviate_duration_ms": weaviate_duration_ms,
+                    "validated_section_keywords": validated_keywords,
+                })
                 return chunks
 
         except Exception as e:
@@ -1094,9 +997,215 @@ async def hybrid_search_chunks(
             )
             raise
 
-    # Retry strategy: lexical-first fallbacks for short/symbol queries or explicit strategy
-    results = await hybrid_search_chunks_retry_adapter(_search, strategy=strategy, short_token=short_token)
-    return results
+    # Retry strategy: lexical-first fallbacks apply ONLY when Weaviate returns
+    # zero candidate passages; post-retrieval reranking/filtering runs once on
+    # the retrieved candidate pool so an intentional 0-hit relevance filter
+    # never triggers redundant retrieval + reranker retries.
+    candidates = await hybrid_search_chunks_retry_adapter(
+        _retrieve_candidates, strategy=strategy, short_token=short_token
+    )
+
+    search_start = last_retrieval["search_start"]
+    search_id = last_retrieval["search_id"]
+    effective_alpha = last_retrieval["effective_alpha"]
+    should_rerank = last_retrieval["should_rerank"]
+    effective_mmr = last_retrieval["effective_mmr"]
+    weaviate_duration_ms = last_retrieval["weaviate_duration_ms"]
+    validated_section_keywords = last_retrieval["validated_section_keywords"]
+
+    chunks = list(candidates)
+    retrieval_candidates = _retrieval_ranking_snapshot(chunks)
+    rerank_duration_ms = None
+    search_metadata: Dict[str, Any] = {
+        "candidate_count": len(chunks),
+        "scored_count": 0,
+        "filtered_out_count": 0,
+        "min_relevance": None,
+        "screened_top": [],
+        "rerank_provider": effective_rerank_provider if should_rerank else "none",
+        "rerank_usage": None,
+        "rerank_rubric_version": None,
+        "rerank_request_id": None,
+        "section_keywords_applied": validated_section_keywords,
+    }
+
+    try:
+        if should_rerank and effective_rerank_provider != "none":
+            logger.info(
+                "V5: Applying post-search reranking via provider=%s to %s chunks",
+                effective_rerank_provider,
+                len(chunks),
+            )
+            rerank_start = time.monotonic()
+            pre_rerank_count = len(chunks)
+            if effective_rerank_provider == GEMINI_RERANK_PROVIDER:
+                # Always invoke the Gemini reranker so ALL-822 config/credential
+                # validation runs even when Weaviate returned 0 candidates (no HTTP
+                # call is issued when chunks is empty).
+                apply_relevance_filter = strategy != "lexical"
+                outcome = await rerank_chunks_with_gemini_async(
+                    norm_query,
+                    chunks,
+                    intent=intent,
+                    top_n=len(chunks),
+                    apply_relevance_filter=apply_relevance_filter,
+                )
+                chunks = outcome.chunks
+                search_metadata.update({
+                    "candidate_count": outcome.candidate_count,
+                    "scored_count": outcome.scored_count,
+                    "filtered_out_count": outcome.filtered_out_count,
+                    "min_relevance": outcome.min_relevance,
+                    "screened_top": [
+                        {
+                            "chunk_index": item.chunk_index,
+                            "section_title": item.section_title,
+                            "score": item.score,
+                        }
+                        for item in outcome.screened_top
+                    ],
+                    "rerank_usage": outcome.usage,
+                    "rerank_rubric_version": outcome.rubric_version,
+                    "rerank_request_id": outcome.request_id,
+                })
+            else:
+                chunks = await asyncio.to_thread(
+                    rerank_chunks,
+                    query,
+                    chunks,
+                    top_n=len(chunks),
+                )
+            rerank_duration_ms = (time.monotonic() - rerank_start) * 1000
+            logger.info(
+                "V5: Rerank stage complete provider=%s candidates=%s returned=%s duration_ms=%.1f",
+                effective_rerank_provider,
+                pre_rerank_count,
+                len(chunks),
+                rerank_duration_ms,
+            )
+        else:
+            for chunk in chunks:
+                chunk.pop("_rerank_text", None)
+
+        reranked_candidates = _retrieval_ranking_snapshot(chunks)
+        mmr_duration_ms = None
+
+        # Apply MMR if enabled and we have enough results
+        if effective_mmr and len(chunks) > limit:
+            logger.info(
+                "V5: Applying MMR diversification (lambda=%s, candidates=%s, target=%s)",
+                mmr_lambda,
+                len(chunks),
+                limit,
+            )
+            from .mmr_diversifier import mmr_diversify
+            pre_mmr_count = len(chunks)
+            mmr_start = time.monotonic()
+            chunks = mmr_diversify(
+                chunks,
+                lambda_param=mmr_lambda,
+                top_k=limit,
+                vector_field="_vector"  # Tell MMR where vectors are
+            )
+            mmr_duration_ms = (time.monotonic() - mmr_start) * 1000
+            logger.info(
+                "V5: MMR reduced %s chunks to %s diverse results",
+                pre_mmr_count,
+                len(chunks),
+            )
+            # Clean up vectors after MMR
+            for chunk in chunks:
+                chunk.pop("_vector", None)
+        else:
+            if not effective_mmr:
+                logger.info("V5: MMR disabled, returning top %s chunks", limit)
+            else:
+                logger.info("V5: Not enough chunks for MMR (%s <= %s)", len(chunks), limit)
+            chunks = chunks[:limit]
+
+        for chunk in chunks:
+            chunk.pop("_rerank_text", None)
+            chunk.pop("_vector", None)
+
+        search_duration_ms = (time.monotonic() - search_start) * 1000
+        final_results = _retrieval_ranking_snapshot(chunks)
+        rerank_usage = search_metadata.get("rerank_usage") or {}
+        logger.info(
+            "Retrieval ranking audit search_id=%s candidates=%s final_results=%s",
+            search_id,
+            len(retrieval_candidates),
+            len(final_results),
+            extra={
+                "operation": "weaviate_retrieval_ranking_audit",
+                "duration_ms": round(search_duration_ms, 1),
+                "retrieval_search_id": search_id,
+                "retrieval_query_fingerprint": query_fingerprint,
+                "retrieval_strategy": strategy,
+                "retrieval_alpha": effective_alpha,
+                "retrieval_query_properties": ["content"],
+                "retrieval_initial_limit": initial_limit,
+                "retrieval_final_limit": limit,
+                "retrieval_rerank_provider": effective_rerank_provider,
+                "retrieval_rerank_enabled": (
+                    should_rerank
+                    and effective_rerank_provider != "none"
+                ),
+                "retrieval_rerank_scored_count": (
+                    search_metadata["scored_count"]
+                    if effective_rerank_provider == GEMINI_RERANK_PROVIDER and should_rerank
+                    else sum(
+                        row["rerank_score"] is not None
+                        for row in reranked_candidates
+                    )
+                ),
+                "retrieval_rerank_candidate_count": search_metadata["candidate_count"],
+                "retrieval_rerank_filtered_out_count": search_metadata["filtered_out_count"],
+                "retrieval_rerank_min_relevance": search_metadata["min_relevance"],
+                "retrieval_rerank_rubric_version": search_metadata["rerank_rubric_version"],
+                "retrieval_rerank_request_id": search_metadata["rerank_request_id"],
+                "retrieval_rerank_input_tokens": rerank_usage.get("input"),
+                "retrieval_rerank_cached_input_tokens": rerank_usage.get("cached_input"),
+                "retrieval_rerank_output_tokens": rerank_usage.get("output"),
+                "retrieval_mmr_enabled": effective_mmr,
+                "retrieval_mmr_applied": mmr_duration_ms is not None,
+                "retrieval_mmr_lambda": mmr_lambda,
+                "weaviate_duration_ms": round(weaviate_duration_ms, 1),
+                "rerank_duration_ms": (
+                    round(rerank_duration_ms, 1)
+                    if rerank_duration_ms is not None
+                    else None
+                ),
+                "mmr_duration_ms": (
+                    round(mmr_duration_ms, 1)
+                    if mmr_duration_ms is not None
+                    else None
+                ),
+                "retrieval_candidates": retrieval_candidates,
+                "reranked_candidates": reranked_candidates,
+                "final_results": final_results,
+            },
+        )
+        logger.info(
+            "V5 Search Complete: Final %s results (alpha=%s, rerank=%s, mmr=%s)",
+            len(chunks),
+            effective_alpha,
+            should_rerank,
+            effective_mmr,
+            extra={
+                "duration_ms": round(search_duration_ms, 1),
+                "operation": "weaviate_hybrid_search",
+            },
+        )
+        return SearchChunkList(chunks, search_metadata=search_metadata)
+
+    except Exception as e:
+        logger.error(
+            "Search failed: %s",
+            e,
+            exc_info=True,
+            extra={"sentry_skip_event": True},
+        )
+        raise
 
 
 async def hybrid_search_chunks_retry_adapter(

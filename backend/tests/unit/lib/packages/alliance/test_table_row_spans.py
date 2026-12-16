@@ -321,7 +321,10 @@ async def test_search_hit_lists_table_labels_beside_its_unchanged_content(monkey
     monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", _search)
     tool = weaviate_search.create_search_tool("doc-table", "user-1")
 
-    canonical = await _invoke(tool, {"query": "XS0050"})
+    canonical = await _invoke(
+        tool,
+        {"query": "XS0050", "intent": "The passage mentions XS0050."},
+    )
     view, _events = document_result_view("search_document", canonical)
 
     (hit,) = view["hits"]

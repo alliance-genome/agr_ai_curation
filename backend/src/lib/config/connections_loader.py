@@ -662,6 +662,9 @@ async def _check_connection_health(conn: ConnectionDefinition) -> Optional[bool]
         elif health.method == "BEDROCK_RERANKER":
             # Bedrock reranker provider config and credential readiness check
             is_healthy, error_message = await _check_bedrock_reranker_health(conn)
+        elif health.method == "GEMINI_RERANKER":
+            # Gemini Decisions reranker provider config and credential readiness check
+            is_healthy, error_message = await _check_gemini_reranker_health(conn)
         elif health.endpoint:
             # HTTP endpoint check
             is_healthy, error_message = await _check_http_health(conn)
@@ -828,7 +831,26 @@ async def _check_bedrock_reranker_health(
 
     status = get_bedrock_reranker_status(check_credentials=True)
     provider = str(status["provider"]).strip().lower()
-    if provider in {"none", "local_transformers"}:
+    if provider in {"none", "local_transformers", "gemini_decisions"}:
+        return None, None
+
+    if status.get("is_healthy") is True:
+        return True, None
+
+    reason = status["reason"]
+    assert isinstance(reason, str)
+    return False, reason
+
+
+async def _check_gemini_reranker_health(
+    _conn: ConnectionDefinition,
+) -> tuple[Optional[bool], Optional[str]]:
+    """Check Gemini Decisions reranker provider configuration readiness."""
+    from src.lib.gemini_reranker import get_gemini_reranker_status
+
+    status = get_gemini_reranker_status(check_credentials=True)
+    provider = str(status["provider"]).strip().lower()
+    if provider in {"none", "local_transformers", "bedrock_cohere"}:
         return None, None
 
     if status.get("is_healthy") is True:

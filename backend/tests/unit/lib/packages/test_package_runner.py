@@ -674,7 +674,12 @@ def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(
 
     search_result = runner.execute_tool(
         "search_document",
-        kwargs={"query": "wg", "limit": 5, "section_keywords": ["Results"]},
+        kwargs={
+            "query": "wg",
+            "intent": "The passage mentions wg.",
+            "limit": 5,
+            "section_keywords": ["Results"],
+        },
         context={"document_id": "doc-42", "user_id": "user-9"},
     )
 
@@ -729,7 +734,11 @@ def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(
 
     lexical_result = runner.execute_tool(
         "search_document",
-        kwargs={"query": "strategy-check", "search_mode": "lexical"},
+        kwargs={
+            "query": "strategy-check",
+            "intent": "The passage mentions strategy-check.",
+            "search_mode": "lexical",
+        },
         context={"document_id": "doc-42", "user_id": "user-9"},
     )
 
@@ -739,7 +748,11 @@ def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(
 
     auto_result = runner.execute_tool(
         "search_document",
-        kwargs={"query": "strategy-check", "search_mode": "auto"},
+        kwargs={
+            "query": "strategy-check",
+            "intent": "The passage mentions strategy-check.",
+            "search_mode": "auto",
+        },
         context={"document_id": "doc-42", "user_id": "user-9"},
     )
 
@@ -753,7 +766,7 @@ def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(
     monkeypatch.setenv("WEAVIATE_SEARCH_MMR_LAMBDA", "0.9")
     config_result = runner.execute_tool(
         "search_document",
-        kwargs={"query": "config-check"},
+        kwargs={"query": "config-check", "intent": "The passage mentions config-check."},
         context={"document_id": "doc-42", "user_id": "user-9"},
     )
 

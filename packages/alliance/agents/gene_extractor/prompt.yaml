@@ -121,7 +121,10 @@ content: |
   <examples>
   Example 1: retain a focal gene and record more than one verified quote.
 
-  search_document(query="crumb epithelial polarity")
+  search_document(
+    query="crumb epithelial polarity",
+    intent="The passage describes the role or phenotype of crumb in epithelial polarity."
+  )
   -> [
        {
          "chunk_index": 0,

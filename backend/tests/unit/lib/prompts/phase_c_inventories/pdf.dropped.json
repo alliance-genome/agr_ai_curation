@@ -29,7 +29,7 @@
     "reason": "PDF-27. The per-tool capability prose for search_document (blended/auto default for concepts; lexical for exact controlled tokens; section restriction) lives in the search_document bindings.yaml description/summary on the production path. The Phase C skeleton relocates the descriptive tool prose to the tool description; the base <retrieval_strategy> keeps only the curation-relevant 'prefer lexical-heavy search modes for exact controlled tokens' hint.",
     "old_source": "packages/alliance/agents/pdf/prompt.yaml:<tools>",
     "new_home": "bindings:search_document",
-    "synonyms": ["The default blended search combines meaning-based and exact-word matching", "Exact-word matching is best for specific gene symbols, strains, alleles, probes, or identifiers"]
+    "synonyms": ["The default blended search combines meaning-based and exact-word matching", "exact-word matching (lexical) is best for specific symbols, names, identifiers, or literal strings"]
   },
   {
     "phrase": "read_section: read a full top-level section such as Methods or Results; read_subsection: read a targeted subsection when you know where the answer should be",

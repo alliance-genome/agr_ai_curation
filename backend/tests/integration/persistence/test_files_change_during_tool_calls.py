@@ -193,7 +193,16 @@ def _during(monkeypatch, method, change, ids):
 READ = ("read_chunk", {"chunk_index": 0}, "retain")
 SECTION = ("read_section", {"section_name": "Results"}, "retain")
 SUBSECTION = ("read_subsection", {"parent_section": "Results", "subsection": "Fly strains"}, "retain")
-SEARCH = ("search_document", {"query": "wing disc growth Dpp", "limit": 1, "search_mode": "lexical"}, "search")
+SEARCH = (
+    "search_document",
+    {
+        "query": "wing disc growth Dpp",
+        "intent": "The passage mentions wing disc growth or Dpp.",
+        "limit": 1,
+        "search_mode": "lexical",
+    },
+    "search",
+)
 RECORD = ("record_evidence", {"entity": "dpp", "selections": [{"chunk_index": 0, "span_index": 0}]}, "resolve")
 
 
@@ -281,7 +290,16 @@ async def test_a_file_the_call_did_not_show_removed_during_it_asks_the_model_to_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timing", [
     ("read_chunk", {"chunk_index": 3}, "retain"),
-    ("search_document", {"query": "table row", "limit": 1, "search_mode": "lexical"}, "search"),
+    (
+        "search_document",
+        {
+            "query": "table row",
+            "intent": "The passage mentions a table row.",
+            "limit": 1,
+            "search_mode": "lexical",
+        },
+        "search",
+    ),
     ("record_evidence", {"entity": "row", "selections": [{"chunk_index": 3, "span_index": 0}]}, "resolve"),
 ], ids=["read", "search", "record_evidence"])
 async def test_the_file_the_call_was_showing_removed_during_it_stays_a_failed_read(paper, monkeypatch, timing):
@@ -313,7 +331,16 @@ async def test_a_file_that_became_ready_between_calls_is_read_and_searched_from_
 
     added = await _call("read_chunk", paper, {"chunk_index": 5})
     assert added["chunk"]["chunk_index"] == 5 and TEXT[5] in json.dumps(added)
-    found = await _call("search_document", paper, {"query": "added methods text", "limit": 5, "search_mode": "lexical"})
+    found = await _call(
+        "search_document",
+        paper,
+        {
+            "query": "added methods text",
+            "intent": "The passage contains added methods text.",
+            "limit": 5,
+            "search_mode": "lexical",
+        },
+    )
     assert 5 in {hit["chunk_index"] for hit in found["hits"]}
 
 

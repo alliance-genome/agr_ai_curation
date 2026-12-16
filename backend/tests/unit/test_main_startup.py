@@ -509,6 +509,26 @@ class TestLifespan:
         mock_subsystems["check_required_health"].assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_provider", ["", "   ", "unknown_provider"])
+    @patch("main.WeaviateConnection")
+    @patch("main.initialize_weaviate_collections")
+    async def test_rejects_blank_or_unsupported_rerank_provider_in_strict_mode(
+        self, mock_init, mock_conn_cls, mock_subsystems, monkeypatch, bad_provider
+    ):
+        connection, _ = make_connection()
+        mock_conn_cls.return_value = connection
+        monkeypatch.setenv("RERANK_PROVIDER", bad_provider)
+        mock_subsystems["load_connections"].return_value = {}
+        mock_subsystems["get_required_connections"].return_value = []
+        mock_subsystems["get_optional_connections"].return_value = []
+
+        app = FastAPI()
+
+        with pytest.raises(RuntimeError, match="Unsupported RERANK_PROVIDER"):
+            async with _main_module().lifespan(app):
+                pass
+
+    @pytest.mark.asyncio
     @patch("main.WeaviateConnection")
     @patch("main.initialize_weaviate_collections")
     async def test_successful_startup(self, mock_init, mock_conn_cls):

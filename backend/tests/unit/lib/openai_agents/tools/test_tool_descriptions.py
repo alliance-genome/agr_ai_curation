@@ -48,7 +48,7 @@ def test_document_reading_tools_describe_one_numbered_sentence_contract(monkeypa
         "read_subsection": _tool_doc(document_tools.create_read_subsection_tool(context)),
     }
 
-    assert "Discovery tool" in docs["search_document"]
+    assert "Discover passages" in docs["search_document"]
     assert "read_chunk" in docs["search_document"]
     # All three reading tools describe the same numbered-sentence evidence contract.
     for read_tool in ("read_chunk", "read_section", "read_subsection"):
@@ -61,22 +61,16 @@ def test_document_reading_tools_describe_one_numbered_sentence_contract(monkeypa
         assert "no need to read the passage again with read_chunk" in doc
         assert "max_chunks" not in doc and "offset" not in doc
 
-    # Document-search guidance relocated from the gene_expression prompt's
-    # <search_infrastructure> block must now live in the tool docstrings so a
-    # later task can delete that prompt block without losing the guidance.
-    # These tokens are UNIQUE to the relocated prose (not the base docstring's
-    # pre-existing search_mode/section_keywords mentions), so they genuinely
-    # guard the enrichment: reverting it would drop them and fail this test.
+    # Document-search guidance must describe query vs required intent,
+    # single-pass yes/no per-passage scoring, and lexical ranking without
+    # threshold pruning, while remaining strictly domain-neutral.
     search_doc = docs["search_document"]
-    assert "BM25" in search_doc, (
-        "search_document must explain hybrid search blends semantic + BM25 keyword matching"
+    assert "intent" in search_doc and "only\n        query is sent to the retrieval engine" in search_doc.lower() or (
+        "intent" in search_doc and "intent is never searched on" in search_doc
     )
-    assert "cross-encoder" in search_doc, (
-        "search_document must explain cross-encoder reranking"
-    )
-    assert "MMR" in search_doc and "disabled by default" in search_doc, (
-        "search_document must describe MMR as optional and disabled by default"
-    )
+    assert "yes/no model scores each candidate" in search_doc
+    assert "explicit lexical mode, which ranks candidates without threshold" in search_doc
+    assert "cross-encoder" not in search_doc.lower()
 
     # read_section / read_subsection must convey that they return the WHOLE
     # named section from the paper's outline, however long it is.

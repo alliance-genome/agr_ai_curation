@@ -108,7 +108,11 @@ content: |
 
   Compact worked shape (retain one focal allele with verified evidence):
 
-  search_document(query="unc-54 paralysis allele", search_mode="lexical")
+  search_document(
+    query="unc-54 paralysis allele",
+    intent="The passage mentions the unc-54 allele or describes a paralysis phenotype associated with it.",
+    search_mode="lexical"
+  )
   read_chunk(chunk_index=0)  # returns the passage as numbered sentences, e.g. [0], [1], [2]
   record_evidence(entity="unc-54(e190)", selections=[{"chunk_index": 0, "span_index": 1}])
   # -> {"status": "verified", "evidence_record_id": "evidence-unc54-1", "...": "backend-owned source quote/provenance omitted"}

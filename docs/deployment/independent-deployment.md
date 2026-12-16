@@ -308,8 +308,12 @@ Current modes:
 `RERANK_PROVIDER` must be set to one of the modes below. Blank values are
 invalid and cause reranked searches plus the reranker health check to fail.
 
+- `RERANK_PROVIDER=gemini_decisions`
+  Reranks and relevance-filters retrieved passages using Google Gemini Decision 2
+  via the direct REST API (`GEMINI_API_KEY` required; optional `GEMINI_RERANK_*`
+  tuning limits under `.env.example`).
 - `RERANK_PROVIDER=bedrock_cohere`
-  This remains the standalone default because `env.standalone` already sets it.
+  This remains the standalone template default because `env.standalone` sets it.
   Existing Bedrock-backed installs do not need to re-opt in.
 - `RERANK_PROVIDER=local_transformers`
   Use this only when you will also run the optional `local-reranker` Compose
@@ -322,7 +326,8 @@ Important behavior:
 - Reranking happens in the backend after retrieval. This is not a primary
   Weaviate query-time rerank workflow.
 - The local reranker service is required only for `local_transformers`. The
-  `reranker` connection stays optional for `bedrock_cohere` and `none`.
+  `reranker` connection stays optional for `gemini_decisions`, `bedrock_cohere`,
+  and `none`.
 - `RERANKER_URL` may stay on its default internal Compose hostname unless you
   intentionally point the backend at a different local reranker service.
 

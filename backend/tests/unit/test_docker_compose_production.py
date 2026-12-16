@@ -1700,13 +1700,20 @@ def test_production_compose_mounts_modular_runtime_contract_and_keeps_diagnostic
     assert backend_env["MAINTENANCE_MESSAGE_FILE"] == (
         "${MAINTENANCE_MESSAGE_FILE:-/runtime/config/maintenance_message.txt}"
     )
-    assert backend_env["RERANK_PROVIDER"] == "${RERANK_PROVIDER:-none}"
+    assert backend_env["RERANK_PROVIDER"] == "${RERANK_PROVIDER-none}"
     assert backend_env["BEDROCK_RERANK_MODEL_ARN"] == (
         "${BEDROCK_RERANK_MODEL_ARN:-arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0}"
     )
     assert backend_env["BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS"] == "${BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS-5}"
     assert backend_env["BEDROCK_RERANK_READ_TIMEOUT_SECONDS"] == "${BEDROCK_RERANK_READ_TIMEOUT_SECONDS-10}"
     assert backend_env["BEDROCK_RERANK_MAX_ATTEMPTS"] == "${BEDROCK_RERANK_MAX_ATTEMPTS-3}"
+    assert backend_env["GEMINI_RERANK_MIN_RELEVANCE"] == "${GEMINI_RERANK_MIN_RELEVANCE-0.15}"
+    assert backend_env["GEMINI_RERANK_MAX_SOURCES"] == "${GEMINI_RERANK_MAX_SOURCES-100}"
+    assert backend_env["GEMINI_RERANK_TIMEOUT_SECONDS"] == "${GEMINI_RERANK_TIMEOUT_SECONDS-10}"
+    assert backend_env["GEMINI_RERANK_MAX_RETRIES"] == "${GEMINI_RERANK_MAX_RETRIES-1}"
+    assert backend_env["GEMINI_RERANK_EMPTY_PREVIEW_COUNT"] == "${GEMINI_RERANK_EMPTY_PREVIEW_COUNT-3}"
+    assert backend_env["GEMINI_RERANK_MAX_SECTION_TITLE_CHARS"] == "${GEMINI_RERANK_MAX_SECTION_TITLE_CHARS-120}"
+    assert backend_env["WEAVIATE_SEARCH_INTENT_MAX_CHARS"] == "${WEAVIATE_SEARCH_INTENT_MAX_CHARS-500}"
     assert backend_env["RERANKER_URL"] == (
         "${RERANKER_URL:-http://reranker-transformers:8080}"
     )

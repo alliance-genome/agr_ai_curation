@@ -132,7 +132,7 @@ services:
     required_when:
       env: RERANK_PROVIDER
       equals: local_transformers
-      default: bedrock_cohere
+      default: gemini_decisions
     timeout_seconds: 10
 
   bedrock_reranker:
@@ -147,7 +147,22 @@ services:
     required_when:
       env: RERANK_PROVIDER
       equals: bedrock_cohere
-      default: bedrock_cohere
+      default: gemini_decisions
+    timeout_seconds: 10
+
+  gemini_reranker:
+    description: "Google Gemini Decisions reranking provider"
+    public_label: "Cloud search reranking service"
+    url: "https://generativelanguage.googleapis.com/v1beta/decisions"
+    health_check:
+      endpoint: null
+      method: GEMINI_RERANKER
+      expected_status: null
+    required: false
+    required_when:
+      env: RERANK_PROVIDER
+      equals: gemini_decisions
+      default: gemini_decisions
     timeout_seconds: 10
 
   # ---------------------------------------------------------------------------
