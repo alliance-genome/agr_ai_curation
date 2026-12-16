@@ -166,6 +166,8 @@ def _stub_stream_turn_persistence(monkeypatch):
         document_id: str | None = None,
         flow_terminal_events=None,
         validation_review=None,
+        evidence_records=None,
+        evidence_curation_metadata=None,
         pending_supplements=None,
         failure_message=None,
         failure_state="turn_failed",
@@ -3477,3 +3479,479 @@ def test_visible_partial_text_survives_failed_turn_and_replay(monkeypatch, caplo
     assert len(executions) == 1
     if setup_failure:
         assert len(captures) == 1
+
+
+def test_chat_stream_persists_reconciled_evidence_and_restores_on_replay_and_history(monkeypatch):
+    surviving_record = _expected_evidence_record()
+    retired_record = {
+        "entity": "w*",
+        "verified_quote": "w* served as the genetic control.",
+        "page": 7,
+        "section": "Methods",
+        "chunk_id": "chunk-w-star",
+        "evidence_record_id": "evidence-w-star",
+    }
+    review_status = {
+        "document_id": "doc-1",
+        "results": [{"result_ref": "extraction-result:res-1", "ready": True, "state": "complete", "episode_id": "ep-1"}],
+        "pending_count": 0,
+    }
+    saved_assistant_rows = []
+    completion_db = SimpleNamespace(commit=lambda: None, rollback=lambda: None, close=lambda: None)
+
+    def append_message(**kwargs):
+        record = _assistant_record(
+            session_id=kwargs["session_id"],
+            turn_id=kwargs["turn_id"],
+            content=kwargs["content"],
+            trace_id=kwargs["trace_id"],
+            payload_json=kwargs["payload_json"],
+        )
+        saved_assistant_rows.append(record)
+        return SimpleNamespace(message=record, created=True)
+
+    repository = SimpleNamespace(
+        get_session=lambda **_: SimpleNamespace(session_id="session-persist-ev"),
+        get_message_by_turn_id=lambda **_: saved_assistant_rows[0] if saved_assistant_rows else None,
+        append_message=append_message,
+    )
+
+    chat._LOCAL_CANCEL_EVENTS.clear()
+    chat._LOCAL_SESSION_OWNERS.clear()
+    monkeypatch.setattr("src.lib.validation_review.chat.refresh_saved_status", lambda **_: review_status)
+    monkeypatch.setattr(
+        chat_common,
+        "get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": True} if agent_key == "allele_extractor" else None,
+    )
+    _patch_chat_impl(monkeypatch, "set_current_session_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "set_current_user_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _: [])
+    _patch_chat_impl(
+        monkeypatch,
+        "get_supervisor_tool_agent_map",
+        lambda _active_groups=None: {"ask_allele_extractor_specialist": "allele_extractor"},
+    )
+    _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _: repository)
+    _patch_chat_impl(monkeypatch, "SessionLocal", lambda: completion_db)
+    _patch_chat_impl(monkeypatch, "_persist_completed_chat_stream_turn", _persist_completed_chat_stream_turn)
+    _patch_chat_impl(monkeypatch, "_persist_extraction_candidates", lambda **_: None)
+    _patch_chat_impl(monkeypatch, "_link_persisted_extraction_results_to_chat_turn", lambda **_: None)
+    _patch_chat_impl(monkeypatch, "register_active_stream", AsyncMock(return_value=True))
+    _patch_chat_impl(monkeypatch, "unregister_active_stream", AsyncMock())
+    _patch_chat_impl(monkeypatch, "clear_cancel_signal", AsyncMock())
+    _patch_chat_impl(monkeypatch, "check_cancel_signal", AsyncMock(return_value=False))
+    _patch_chat_impl(
+        monkeypatch,
+        "_prepare_chat_stream_turn",
+        lambda **_: chat.PreparedChatStreamTurn(
+            turn_id="turn-persist-ev",
+            effective_user_message="What alleles were examined?",
+            user_turn_created=not saved_assistant_rows,
+            route=chat.ResolvedChatRoute(mode="automatic") if not saved_assistant_rows else None,
+            replay_assistant_turn=saved_assistant_rows[0] if saved_assistant_rows else None,
+        ),
+    )
+
+    async def _run_agent_streamed(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-persist-ev"}}
+        # Provisional record_evidence tool outputs arrive before review retires w*.
+        yield {
+            "type": "TOOL_COMPLETE",
+            "details": {"toolName": "record_evidence"},
+            "internal": {
+                "tool_input": {"entity": retired_record["entity"], "chunk_id": retired_record["chunk_id"]},
+                "tool_output": {"status": "verified", **retired_record},
+            },
+        }
+        yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": "Surviving allele answer."}}
+        # Final post-review reconciled evidence_summary excludes w*.
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "tool_names": ["ask_allele_extractor_specialist"],
+            "evidence_records": [surviving_record],
+        }
+        yield {
+            "type": "RUN_FINISHED",
+            "data": {"response": "Surviving allele answer.", "validation_review": review_status},
+        }
+
+    _patch_chat_impl(monkeypatch, "run_agent_streamed", _run_agent_streamed)
+
+    live_response = asyncio.run(
+        chat.chat_stream_endpoint(
+            chat_message=chat.ChatMessage(
+                message="What alleles were examined?",
+                session_id="session-persist-ev",
+                turn_id="turn-persist-ev",
+            ),
+            user={"sub": "auth-sub", "cognito:groups": []},
+        )
+    )
+    live_events = asyncio.run(_consume_stream(live_response))
+
+    live_summaries = [e for e in live_events if e["type"] == "evidence_summary"]
+    assert len(live_summaries) == 1
+    assert live_summaries[0]["evidence_records"] == [surviving_record]
+    assert live_summaries[0]["curation_supported"] is True
+    assert live_summaries[0]["curation_adapter_key"] == "allele"
+
+    # Durable DB payload preserves reconciled evidence + curation metadata + validation_review.
+    assert len(saved_assistant_rows) == 1
+    saved_payload = saved_assistant_rows[0].payload_json
+    assert saved_payload["evidence_records"] == [surviving_record]
+    assert saved_payload["curation_supported"] is True
+    assert saved_payload["curation_agent_key"] == "allele_extractor"
+    assert saved_payload["curation_adapter_key"] == "allele"
+    assert saved_payload["validation_review"] == review_status
+
+    # History serialization returns evidence_records and curation metadata cleanly.
+    serialized = chat_common._serialize_message(saved_assistant_rows[0])
+    assert serialized.payload_json["evidence_records"] == [surviving_record]
+    assert serialized.payload_json["curation_supported"] is True
+    assert serialized.payload_json["curation_adapter_key"] == "allele"
+
+    # Completed-turn reconnect replay emits evidence_summary from persisted payload.
+    replay_response = asyncio.run(
+        chat.chat_stream_endpoint(
+            chat_message=chat.ChatMessage(
+                message="What alleles were examined?",
+                session_id="session-persist-ev",
+                turn_id="turn-persist-ev",
+            ),
+            user={"sub": "auth-sub", "cognito:groups": []},
+            observer_recovery=True,
+        )
+    )
+    replay_events = asyncio.run(_consume_stream(replay_response))
+    replay_summaries = [e for e in replay_events if e["type"] == "evidence_summary"]
+    assert len(replay_summaries) == 1
+    assert replay_summaries[0]["evidence_records"] == [surviving_record]
+    assert replay_summaries[0]["curation_supported"] is True
+    assert replay_summaries[0]["curation_adapter_key"] == "allele"
+
+
+@pytest.mark.parametrize("launchable", [True, False])
+def test_chat_stream_all_retired_empty_evidence_summary_clears_provisional_tool_evidence(monkeypatch, launchable):
+    retired_record = {
+        "entity": "w*",
+        "verified_quote": "w* served as the genetic control.",
+        "page": 7,
+        "section": "Methods",
+        "chunk_id": "chunk-w-star",
+        "evidence_record_id": "evidence-w-star",
+    }
+    captured_persist = []
+    saved_rows = []
+
+    def _capture_persist(**kwargs):
+        captured_persist.append(kwargs)
+        record = _assistant_record(
+            session_id=kwargs["session_id"],
+            turn_id=kwargs["turn_id"],
+            content=kwargs["assistant_message"],
+            trace_id=kwargs["trace_id"],
+            payload_json=chat_common._build_assistant_turn_payload(
+                evidence_records=kwargs.get("evidence_records"),
+                evidence_curation_metadata=kwargs.get("evidence_curation_metadata"),
+            ),
+        )
+        saved_rows.append(record)
+        return record
+
+    chat._LOCAL_CANCEL_EVENTS.clear()
+    chat._LOCAL_SESSION_OWNERS.clear()
+    monkeypatch.setattr(
+        chat_common,
+        "get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": launchable} if agent_key == "allele_extractor" else None,
+    )
+    _patch_chat_impl(monkeypatch, "set_current_session_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "set_current_user_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _: [])
+    _patch_chat_impl(
+        monkeypatch,
+        "get_supervisor_tool_agent_map",
+        lambda _active_groups=None: {"ask_allele_extractor_specialist": "allele_extractor"},
+    )
+    _patch_chat_impl(monkeypatch, "_persist_completed_chat_stream_turn", _capture_persist)
+    _patch_chat_impl(
+        monkeypatch,
+        "_get_chat_history_repository",
+        lambda _: SimpleNamespace(
+            get_message_by_turn_id=lambda **_: saved_rows[0] if saved_rows else None
+        ),
+    )
+    _patch_chat_impl(monkeypatch, "register_active_stream", AsyncMock(return_value=True))
+    _patch_chat_impl(monkeypatch, "unregister_active_stream", AsyncMock())
+    _patch_chat_impl(monkeypatch, "clear_cancel_signal", AsyncMock())
+    _patch_chat_impl(monkeypatch, "check_cancel_signal", AsyncMock(return_value=False))
+    _patch_chat_impl(
+        monkeypatch,
+        "_prepare_chat_stream_turn",
+        lambda **_: chat.PreparedChatStreamTurn(
+            turn_id="turn-all-retired",
+            effective_user_message="Extract alleles",
+            user_turn_created=not saved_rows,
+            route=chat.ResolvedChatRoute(mode="automatic") if not saved_rows else None,
+            replay_assistant_turn=saved_rows[0] if saved_rows else None,
+        ),
+    )
+
+    async def _run_agent_streamed(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-all-retired"}}
+        yield {
+            "type": "TOOL_COMPLETE",
+            "details": {"toolName": "record_evidence"},
+            "internal": {
+                "tool_input": {"entity": retired_record["entity"], "chunk_id": retired_record["chunk_id"]},
+                "tool_output": {"status": "verified", **retired_record},
+            },
+        }
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "evidence_records": [],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "All candidate alleles were retired."}}
+
+    _patch_chat_impl(monkeypatch, "run_agent_streamed", _run_agent_streamed)
+
+    response = asyncio.run(
+        chat.chat_stream_endpoint(
+            chat_message=chat.ChatMessage(
+                message="Extract alleles",
+                session_id="session-all-retired",
+                turn_id="turn-all-retired",
+            ),
+            user={"sub": "auth-sub", "cognito:groups": []},
+        )
+    )
+    events = asyncio.run(_consume_stream(response))
+
+    summaries = [e for e in events if e["type"] == "evidence_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["evidence_records"] == []
+    assert captured_persist[0]["evidence_records"] == []
+    assert captured_persist[0]["evidence_curation_metadata"]["curation_supported"] is launchable
+    assert saved_rows[0].payload_json["evidence_records"] == []
+    assert saved_rows[0].payload_json["curation_supported"] is launchable
+
+    # Reconnect replay also preserves explicit empty evidence_records=[] for both launchable states.
+    replay_response = asyncio.run(
+        chat.chat_stream_endpoint(
+            chat_message=chat.ChatMessage(
+                message="Extract alleles",
+                session_id="session-all-retired",
+                turn_id="turn-all-retired",
+            ),
+            user={"sub": "auth-sub", "cognito:groups": []},
+            observer_recovery=True,
+        )
+    )
+    replay_events = asyncio.run(_consume_stream(replay_response))
+    replay_summaries = [e for e in replay_events if e["type"] == "evidence_summary"]
+    assert len(replay_summaries) == 1
+    assert replay_summaries[0]["evidence_records"] == []
+    assert replay_summaries[0]["curation_supported"] is launchable
+
+
+def test_non_streaming_chat_persists_reconciled_evidence_and_curation_metadata(monkeypatch):
+    surviving_record = _expected_evidence_record()
+    review_status = {"document_id": "doc-1", "results": [], "pending_count": 0}
+    appended = []
+
+    def append_message(**kwargs):
+        record = _assistant_record(
+            session_id=kwargs["session_id"],
+            turn_id=kwargs["turn_id"],
+            content=kwargs["content"],
+            trace_id=kwargs["trace_id"],
+            payload_json=kwargs["payload_json"],
+        )
+        appended.append(record)
+        return SimpleNamespace(message=record, created=True)
+
+    repository = SimpleNamespace(
+        list_recent_messages=lambda **_: [],
+        append_message=append_message,
+    )
+    db = SimpleNamespace(commit=lambda: None, rollback=lambda: None)
+    monkeypatch.setattr(
+        chat_common,
+        "get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": True} if agent_key == "allele_extractor" else None,
+    )
+    _patch_chat_impl(monkeypatch, "set_current_session_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "set_current_user_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _: [])
+    _patch_chat_impl(
+        monkeypatch,
+        "get_supervisor_tool_agent_map",
+        lambda _active_groups=None: {"ask_allele_extractor_specialist": "allele_extractor"},
+    )
+    _patch_chat_impl(monkeypatch, "provision_user_async", AsyncMock(return_value=SimpleNamespace(id=1)))
+    _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _: repository)
+    _patch_chat_impl(monkeypatch, "_persist_extraction_candidates", lambda **_: None)
+    _patch_chat_impl(monkeypatch, "_link_persisted_extraction_results_to_chat_turn", lambda **_: None)
+    _patch_chat_impl(monkeypatch, "_queue_chat_title_backfill", lambda *_args, **_kwargs: None)
+    _patch_chat_impl(monkeypatch, "register_active_stream", AsyncMock(return_value=True))
+    _patch_chat_impl(monkeypatch, "unregister_active_stream", AsyncMock())
+    _patch_chat_impl(
+        monkeypatch,
+        "_prepare_chat_stream_turn",
+        lambda **_: chat.PreparedChatStreamTurn(
+            turn_id="turn-nonstream-ev",
+            effective_user_message="Extract alleles",
+            user_turn_created=True,
+            route=chat.ResolvedChatRoute(mode="automatic"),
+        ),
+    )
+
+    async def _run_agent_streamed(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-nonstream-ev"}}
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "evidence_records": [surviving_record],
+        }
+        yield {
+            "type": "RUN_FINISHED",
+            "data": {"response": "Non-stream allele answer.", "validation_review": review_status},
+        }
+
+    _patch_chat_impl(monkeypatch, "run_agent_streamed", _run_agent_streamed)
+
+    response = asyncio.run(
+        chat.chat_endpoint(
+            chat_message=chat.ChatMessage(
+                message="Extract alleles",
+                session_id="session-nonstream-ev",
+                turn_id="turn-nonstream-ev",
+            ),
+            background_tasks=SimpleNamespace(add_task=lambda *a, **kw: None),
+            user={"sub": "auth-sub", "cognito:groups": []},
+            db=db,
+        )
+    )
+
+    assert response.response == "Non-stream allele answer."
+    assert len(appended) == 1
+    saved_payload = appended[0].payload_json
+    assert saved_payload["evidence_records"] == [surviving_record]
+    assert saved_payload["curation_supported"] is True
+    assert saved_payload["curation_agent_key"] == "allele_extractor"
+    assert saved_payload["curation_adapter_key"] == "allele"
+    assert saved_payload["validation_review"] == review_status
+
+
+def test_completed_direct_replay_refreshes_evidence_after_subsequent_retirement(monkeypatch):
+    surviving_record = _expected_evidence_record()
+    stale_retired_record = {
+        "entity": "w*",
+        "verified_quote": "w* served as the genetic control.",
+        "page": 7,
+        "section": "Methods",
+        "chunk_id": "chunk-w-star",
+        "evidence_record_id": "evidence-w-star",
+    }
+    refreshed_status = {
+        "document_id": "00000000-0000-0000-0000-000000000001",
+        "results": [
+            {
+                "result_ref": "extraction-result:res-direct-1",
+                "ready": True,
+                "state": "complete",
+                "episode_id": "ep-1",
+            }
+        ],
+        "pending_count": 0,
+        "presentation": "selected_values",
+    }
+    durable_assistant = _assistant_record(
+        session_id="session-direct-replay",
+        turn_id="turn-direct-replay",
+        content="Old response with w*",
+        trace_id="trace-direct-replay",
+        payload_json={
+            "validation_review": refreshed_status,
+            "evidence_records": [surviving_record, stale_retired_record],
+            "curation_supported": True,
+            "curation_agent_key": "allele_extractor",
+            "curation_adapter_key": "allele",
+        },
+    )
+    evidence_refresh_calls = []
+
+    def _fake_refresh_evidence(**kwargs):
+        evidence_refresh_calls.append(kwargs)
+        return {
+            "evidence_records": [surviving_record],
+            "audit_evidence_ids": {surviving_record["evidence_record_id"], "evidence-w-star"},
+            "curation_metadata": {
+                "curation_supported": True,
+                "curation_agent_key": "allele_extractor",
+                "curation_adapter_key": "allele",
+            },
+        }
+
+    chat._LOCAL_CANCEL_EVENTS.clear()
+    chat._LOCAL_SESSION_OWNERS.clear()
+    monkeypatch.setattr("src.lib.validation_review.chat.refresh_saved_status", lambda **_: refreshed_status)
+    monkeypatch.setattr(
+        "src.lib.validation_review.chat.refresh_saved_response",
+        lambda **_: "Refreshed response without w*",
+    )
+    monkeypatch.setattr("src.lib.validation_review.chat.refresh_saved_evidence", _fake_refresh_evidence)
+    _patch_chat_impl(monkeypatch, "set_current_session_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "set_current_user_id", lambda *_: None)
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _: [])
+    _patch_chat_impl(monkeypatch, "get_supervisor_tool_agent_map", lambda _active_groups=None: {})
+    _patch_chat_impl(
+        monkeypatch,
+        "_get_chat_history_repository",
+        lambda _: SimpleNamespace(get_message_by_turn_id=lambda **_: durable_assistant),
+    )
+    _patch_chat_impl(monkeypatch, "register_active_stream", AsyncMock(return_value=True))
+    _patch_chat_impl(monkeypatch, "unregister_active_stream", AsyncMock())
+    _patch_chat_impl(monkeypatch, "clear_cancel_signal", AsyncMock())
+    _patch_chat_impl(monkeypatch, "check_cancel_signal", AsyncMock(return_value=False))
+    _patch_chat_impl(
+        monkeypatch,
+        "_prepare_chat_stream_turn",
+        lambda **_: chat.PreparedChatStreamTurn(
+            turn_id="turn-direct-replay",
+            effective_user_message="Extract alleles",
+            user_turn_created=False,
+            route=None,
+            replay_assistant_turn=durable_assistant,
+        ),
+    )
+
+    response = asyncio.run(
+        chat.chat_stream_endpoint(
+            chat_message=chat.ChatMessage(
+                message="Extract alleles",
+                session_id="session-direct-replay",
+                turn_id="turn-direct-replay",
+            ),
+            user={"sub": "auth-sub", "cognito:groups": []},
+            observer_recovery=True,
+        )
+    )
+    events = asyncio.run(_consume_stream(response))
+
+    assert len(evidence_refresh_calls) == 1
+    assert evidence_refresh_calls[0]["status"] == refreshed_status
+    text_event = next(e for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+    assert text_event["content"] == "Refreshed response without w*"
+    summaries = [e for e in events if e["type"] == "evidence_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["evidence_records"] == [surviving_record]
+    assert summaries[0]["curation_supported"] is True
+    assert summaries[0]["curation_adapter_key"] == "allele"

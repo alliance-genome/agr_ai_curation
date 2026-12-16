@@ -122,6 +122,7 @@ async def test_pending_terminal_is_authoritative_even_if_model_claims_complete(
         status=lambda: {"pending_count": 1, "results": []},
         supervisor_handoff=lambda: {"review_outcomes": []},
         render_review_notes=lambda **kwargs: "",
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     events = [
         event
@@ -177,6 +178,7 @@ async def test_direct_terminal_uses_current_selection_not_original_response(
             "Accepted ECO:selected",
             {"pending_count": 0, "results": []},
         ),
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     agent = Agent(name="extractor")
     attach_agent_cost_identity(agent, {"agent_id": "extractor"})
@@ -239,6 +241,7 @@ async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
                 ],
             },
         ),
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     events = [
         event
@@ -314,6 +317,7 @@ async def test_direct_lookup_preserves_own_answer_and_never_claims_extraction(
         status=lambda: {"pending_count": 0, "results": []},
         supervisor_handoff=lambda: {"review_outcomes": []},
         render_review_notes=lambda **kwargs: "",
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     events = [
         event
@@ -383,6 +387,7 @@ async def test_named_resume_without_extractor_delivers_actual_review_notes(monke
         turn_id="current-turn",
         supervisor_handoff=lambda: {"review_outcomes": [{"turn_id": "current-turn", "outcome": {"output": note}}]},
         render_review_notes=lambda **kwargs: "\n\nReviewer's notes:\n" + note,
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     events = [
         event
@@ -409,6 +414,7 @@ async def test_later_unrelated_turn_does_not_repeat_previous_review_notes(monkey
         review_notes=lambda **kwargs: [] if kwargs.get("current_turn_only") else [
             {"turn_id": "first-turn", "outcome": {"output": note}}
         ],
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     context.render_review_notes = lambda **kwargs: ChatReview.render_review_notes(context, **kwargs)
 
@@ -783,6 +789,7 @@ async def test_final_answer_gets_the_review_facts_and_is_followed_by_the_removal
         review_request=lambda record: "What transgenic flies are used?" if record is result else None,
         noted_records=lambda **kwargs: [(result, note)],
         review_notes=lambda **kwargs: [note],
+        selected_evidence_delivery=lambda **kwargs: None,
     )
     context.supervisor_handoff = lambda: ChatReview.supervisor_handoff(context)
     context.render_review_notes = lambda **kwargs: ChatReview.render_review_notes(context, **kwargs)
@@ -803,3 +810,691 @@ async def test_final_answer_gets_the_review_facts_and_is_followed_by_the_removal
     assert response.startswith("The publication uses 41 transgenic fly stocks.\n\nReviewer's notes:")
     assert response.endswith(line)
     assert any(line in event.get("data", {}).get("delta", "") for event in events)
+
+
+def _evidence_entry(evidence_id: str, entity: str, quote: str, page: int = 6) -> dict:
+    return {
+        "evidence_record_id": evidence_id,
+        "entity": entity,
+        "verified_quote": quote,
+        "page": page,
+        "section": "Results",
+        "chunk_id": f"chunk-{evidence_id}",
+    }
+
+
+def _envelope_with_objects(envelope_id: str, objects: list[dict], audit_evidence: list[dict]):
+    from src.schemas.domain_envelope import DomainEnvelope
+
+    return DomainEnvelope.model_validate(
+        {
+            "envelope_id": envelope_id,
+            "domain_pack_id": "example.allele",
+            "extracted_objects": objects,
+            "metadata": {
+                "extraction_metadata": {
+                    "evidence_records": audit_evidence,
+                }
+            },
+        }
+    )
+
+
+def _saved_review_record(
+    result_id: str,
+    turn_id: str,
+    artifact_id: str,
+    *,
+    agent_key: str = "",
+    tool_name: str | None = None,
+    payload_json: dict | None = None,
+):
+    metadata = {
+        "chat_review": {
+            "artifact_id": artifact_id,
+            "episode_id": f"ep-{result_id}",
+            "history_scope_id": f"scope-{result_id}",
+            "operation_turn_id": turn_id,
+        }
+    }
+    if tool_name:
+        metadata["tool_name"] = tool_name
+    return SimpleNamespace(
+        extraction_result_id=result_id,
+        agent_key=agent_key,
+        payload_json=payload_json or {},
+        metadata=metadata,
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_review_selected_evidence_excludes_retired_keeps_shared_and_preserves_audit(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_crb = _evidence_entry("ev-crb", "crb 11A22", "crb 11A22 caused severe rhabdomere defects.", page=6)
+    ev_shared = _evidence_entry("ev-shared", "crb 8F105", "crb 8F105 was compared directly with w*.", page=6)
+    ev_retired = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+    audit_evidence = [dict(ev_crb), dict(ev_shared), dict(ev_retired)]
+
+    # Surviving projection after supervisor review retired w* (which referenced ev-w-star and ev-shared).
+    surviving_envelope = _envelope_with_objects(
+        "env-allele-turn-2",
+        objects=[
+            {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "allele-assoc-1",
+                "payload": {"evidence_record_ids": ["ev-crb", "ev-shared"]},
+                "evidence_record_ids": ["ev-crb", "ev-shared"],
+            }
+        ],
+        audit_evidence=audit_evidence,
+    )
+
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record("res-turn-2", "turn-2", "art-turn-2")
+    context = ChatReview("owner", doc_id, "session-1", "turn-2", None, (), "What alleles?")
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [{"result_ref": "extraction-result:res-turn-2", "ready": True, "state": "complete", "episode_id": "ep-res-turn-2"}],
+        "pending_count": 0,
+    }
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(projection, "read_published_projection", lambda scope, pub, current=False: (surviving_envelope, {}))
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "tool_names": ["ask_allele_extractor_specialist"],
+            "evidence_records": [dict(ev_crb), dict(ev_shared), dict(ev_retired)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "Found crb alleles."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-turn-2",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-crb", "ev-shared"]
+    assert summaries[0]["tool_name"] == "ask_allele_extractor_specialist"
+    # Audit history retains retired evidence untouched.
+    assert [
+        r["evidence_record_id"]
+        for r in surviving_envelope.metadata["extraction_metadata"]["evidence_records"]
+    ] == ["ev-crb", "ev-shared", "ev-w-star"]
+
+
+@pytest.mark.asyncio
+async def test_chat_review_selected_evidence_does_not_leak_earlier_turn_in_multiturn_session(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_gene_t1 = _evidence_entry("ev-gene-t1", "crumbs (crb)", "crumbs is the focal gene.", page=1)
+    ev_allele_t2 = _evidence_entry("ev-allele-t2", "crb 11A22", "crb 11A22 is a null allele.", page=6)
+
+    env_t1 = _envelope_with_objects(
+        "env-gene-t1",
+        objects=[
+            {
+                "object_type": "gene_mention_evidence",
+                "object_role": "validated_reference",
+                "pending_ref_id": "gene-crb-1",
+                "payload": {"evidence_record_id": "ev-gene-t1"},
+                "evidence_record_ids": ["ev-gene-t1"],
+            }
+        ],
+        audit_evidence=[dict(ev_gene_t1)],
+    )
+    env_t2 = _envelope_with_objects(
+        "env-allele-t2",
+        objects=[
+            {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "allele-assoc-1",
+                "payload": {"evidence_record_ids": ["ev-allele-t2"]},
+                "evidence_record_ids": ["ev-allele-t2"],
+            }
+        ],
+        audit_evidence=[dict(ev_allele_t2)],
+    )
+
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    rec_t1 = _saved_review_record("res-t1", "turn-1", "art-t1")
+    rec_t2 = _saved_review_record("res-t2", "turn-2", "art-t2")
+    context = ChatReview("owner", doc_id, "session-1", "turn-2", None, (), "What alleles?")
+    context.records = lambda **_: [rec_t1, rec_t2]
+    context.resume = AsyncMock()
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {"result_ref": "extraction-result:res-t1", "ready": True, "state": "complete", "episode_id": "ep-res-t1"},
+            {"result_ref": "extraction-result:res-t2", "ready": True, "state": "complete", "episode_id": "ep-res-t2"},
+        ],
+        "pending_count": 0,
+    }
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    envelopes_by_artifact = {"art-t1": env_t1, "art-t2": env_t2}
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (envelopes_by_artifact[pub["artifact_id"]], {}),
+    )
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "evidence_records": [dict(ev_allele_t2)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "Turn 2 allele answer."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-turn-2",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-allele-t2"]
+
+
+@pytest.mark.asyncio
+async def test_chat_review_all_retired_explicitly_emits_empty_evidence_summary(monkeypatch):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_retired = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+    all_retired_envelope = _envelope_with_objects(
+        "env-all-retired",
+        objects=[
+            {
+                "object_type": "Reference",
+                "object_role": "validated_reference",
+                "pending_ref_id": "paper-reference-1",
+                "payload": {"title": "Study title"},
+                "evidence_record_ids": [],
+            }
+        ],
+        audit_evidence=[dict(ev_retired)],
+    )
+
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record("res-all-retired", "turn-1", "art-all-retired")
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "What alleles?")
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [{"result_ref": "extraction-result:res-all-retired", "ready": True, "state": "complete", "episode_id": "ep-res-all-retired"}],
+        "pending_count": 0,
+    }
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(projection, "read_published_projection", lambda scope, pub, current=False: (all_retired_envelope, {}))
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "evidence_records": [dict(ev_retired)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "All candidate alleles were retired."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-all-retired",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["evidence_records"] == []
+    assert summaries[0]["tool_name"] == "ask_allele_extractor_specialist"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["unpublished", "selection_not_ready"])
+async def test_chat_review_unpublished_or_selection_not_ready_preserves_held_evidence(
+    monkeypatch,
+    failure_mode,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection, store
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_crb = _evidence_entry("ev-crb", "crb 11A22", "crb 11A22 caused severe rhabdomere defects.", page=6)
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record("res-unpub", "turn-1", "art-unpub")
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "What alleles?")
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    context.status = lambda: {"document_id": doc_id, "results": [], "pending_count": 1}
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    if failure_mode == "unpublished":
+        monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: None)
+    else:
+        monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+
+        def _raise_not_ready(*_args, **_kwargs):
+            raise store.SelectionNotReady("Stale selection")
+
+        monkeypatch.setattr(projection, "read_published_projection", _raise_not_ready)
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_name": "ask_allele_extractor_specialist",
+            "evidence_records": [dict(ev_crb)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "Review paused before publication."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-unpub",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-crb"]
+
+
+@pytest.mark.asyncio
+async def test_chat_review_mixed_turn_retires_reviewed_object_while_preserving_non_reviewed_and_unpublished_evidence(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_crb = _evidence_entry("ev-crb", "crb 11A22", "crb 11A22 is a null allele.", page=6)
+    ev_retired = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+    ev_unpub = _evidence_entry("ev-unpub", "ninaE", "ninaE was checked in a second unpublished extraction.", page=8)
+    ev_pdf = _evidence_entry("ev-pdf", "Figure 5E", "Crb protein was measured by mass spectrometry.", page=5)
+
+    surviving_envelope = _envelope_with_objects(
+        "env-allele-mixed",
+        objects=[
+            {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "allele-assoc-1",
+                "payload": {"evidence_record_ids": ["ev-crb"]},
+                "evidence_record_ids": ["ev-crb"],
+            }
+        ],
+        audit_evidence=[dict(ev_crb), dict(ev_retired)],
+    )
+
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    rec_published = _saved_review_record("res-pub", "turn-1", "art-pub")
+    rec_unpublished = _saved_review_record("res-unpub", "turn-1", "art-unpub")
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "Extract and summarize")
+    context.records = lambda **_: [rec_published, rec_unpublished]
+    context.resume = AsyncMock()
+    context.status = lambda: {"document_id": doc_id, "results": [], "pending_count": 0}
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    monkeypatch.setattr(
+        projection,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id} if artifact_id == "art-pub" else None,
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (surviving_envelope, {}),
+    )
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_names": ["ask_allele_extractor_specialist", "ask_pdf_specialist"],
+            "evidence_records": [dict(ev_crb), dict(ev_retired), dict(ev_unpub), dict(ev_pdf)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "Combined answer."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-mixed",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == [
+        "ev-crb",
+        "ev-unpub",
+        "ev-pdf",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["continue_review", "direct_reconnect"])
+async def test_chat_review_continue_review_and_direct_reconnect_include_curation_metadata(
+    monkeypatch,
+    mode,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review import chat_dispatch
+    from src.lib.validation_review.chat import ChatReview, DirectChatAction
+
+    ev_crb = _evidence_entry("ev-crb", "crb 11A22", "crb 11A22 is a null allele.", page=6)
+    surviving_envelope = _envelope_with_objects(
+        "env-direct-1",
+        objects=[
+            {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "allele-assoc-1",
+                "payload": {"evidence_record_ids": ["ev-crb"]},
+                "evidence_record_ids": ["ev-crb"],
+            }
+        ],
+        audit_evidence=[dict(ev_crb)],
+    )
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record(
+        "res-direct",
+        "turn-1",
+        "art-direct",
+        agent_key="allele_extractor",
+        tool_name="ask_allele_extractor_specialist",
+    )
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "Continue")
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    delivery_status = {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-direct",
+                "ready": True,
+                "state": "complete",
+                "episode_id": "ep-res-direct",
+            }
+        ],
+        "pending_count": 0,
+        "presentation": "selected_values",
+    }
+    context.direct_delivery = lambda **kwargs: ("Selected values", delivery_status)
+    context.direct_action = AsyncMock(
+        return_value=DirectChatAction(
+            action="continue_review" if mode == "continue_review" else "new_extraction",
+            explanation="Continuing saved review.",
+        )
+    )
+
+    monkeypatch.setattr(runner, "is_builder_materializer_agent", lambda agent: True)
+    monkeypatch.setattr(
+        chat_dispatch,
+        "claim",
+        lambda *args: {
+            "claimed": False,
+            "state": "completed",
+            "result": {"type": "RUN_FINISHED", "data": {"response": "orig", "trace_id": "trace-direct"}},
+        },
+    )
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.extraction_results.get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": True} if agent_key == "allele_extractor" else None,
+    )
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(projection, "read_published_projection", lambda scope, pub, current=False: (surviving_envelope, {}))
+
+    agent = Agent(name="extractor")
+    attach_agent_cost_identity(agent, {"agent_id": "allele_extractor"})
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            direct_chat_context=object(),
+            agent=agent,
+            user_message="Continue",
+            trace_id="trace-direct",
+            input_items=[],
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-crb"]
+    assert summaries[0]["curation_supported"] is True
+    assert summaries[0]["curation_agent_key"] == "allele_extractor"
+    assert summaries[0]["curation_adapter_key"] == "allele"
+
+
+@pytest.mark.asyncio
+async def test_chat_review_all_retired_without_held_event_still_emits_empty_evidence_summary(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_retired = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+    all_retired_envelope = _envelope_with_objects(
+        "env-all-retired-no-held",
+        objects=[],
+        audit_evidence=[dict(ev_retired)],
+    )
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record("res-all-retired", "turn-1", "art-all-retired", agent_key="allele_extractor")
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "What alleles?")
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    context.status = lambda: {"document_id": doc_id, "results": [], "pending_count": 0}
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.extraction_results.get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": True} if agent_key == "allele_extractor" else None,
+    )
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(projection, "read_published_projection", lambda scope, pub, current=False: (all_retired_envelope, {}))
+
+    async def stream(**kwargs):
+        # No evidence_summary event emitted before RUN_FINISHED (held_event is None).
+        yield {"type": "RUN_FINISHED", "data": {"response": "All candidates retired."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-no-held",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["evidence_records"] == []
+    assert summaries[0]["curation_supported"] is True
+    assert summaries[0]["curation_adapter_key"] == "allele"
+
+
+def test_refresh_saved_evidence_reloads_selected_projection_for_direct_replay(monkeypatch):
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview, refresh_saved_evidence
+
+    ev_crb = _evidence_entry("ev-crb", "crb 11A22", "crb 11A22 is a null allele.", page=6)
+    ev_retired = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+    surviving_envelope = _envelope_with_objects(
+        "env-refresh",
+        objects=[
+            {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "allele-assoc-1",
+                "payload": {"evidence_record_ids": ["ev-crb"]},
+                "evidence_record_ids": ["ev-crb"],
+            }
+        ],
+        audit_evidence=[dict(ev_crb), dict(ev_retired)],
+    )
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    record = _saved_review_record("res-1", "turn-1", "art-1", agent_key="allele_extractor")
+    other_record = _saved_review_record("res-2", "turn-2", "art-2", agent_key="gene_extractor")
+
+    monkeypatch.setattr(ChatReview, "records", lambda self, **_: [record, other_record])
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.extraction_results.get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "allele", "launchable": True} if agent_key == "allele_extractor" else None,
+    )
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: {"artifact_id": artifact_id})
+    monkeypatch.setattr(projection, "read_published_projection", lambda scope, pub, current=False: (surviving_envelope, {}))
+
+    # Non-selected-values status returns None without touching projections.
+    assert refresh_saved_evidence(
+        owner_id="owner",
+        session_id="session-1",
+        status={"document_id": doc_id, "results": [{"result_ref": "extraction-result:res-1"}]},
+    ) is None
+
+    # Selected-values status refreshes strictly for the authorized result_refs.
+    refreshed = refresh_saved_evidence(
+        owner_id="owner",
+        session_id="session-1",
+        status={
+            "document_id": doc_id,
+            "presentation": "selected_values",
+            "results": [{"result_ref": "extraction-result:res-1"}],
+        },
+    )
+    assert refreshed is not None
+    assert [r["evidence_record_id"] for r in refreshed["evidence_records"]] == ["ev-crb"]
+    assert refreshed["curation_metadata"]["curation_supported"] is True
+    assert refreshed["curation_metadata"]["curation_adapter_key"] == "allele"
+
+
+@pytest.mark.asyncio
+async def test_chat_review_mixed_turn_protects_shared_evidence_referenced_by_unpublished_record(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview
+
+    ev_shared = _evidence_entry("ev-shared", "crb 11A22", "Shared sentence cited by both extractions.", page=6)
+    ev_retired_only = _evidence_entry("ev-w-star", "w*", "w* served as the genetic control.", page=7)
+
+    # Published Extraction A retired both ev-w-star and ev-shared.
+    published_all_retired = _envelope_with_objects(
+        "env-pub-retired",
+        objects=[],
+        audit_evidence=[dict(ev_shared), dict(ev_retired_only)],
+    )
+    # Unpublished Extraction B in the same turn still references deterministic ev-shared.
+    unpublished_payload = {
+        "envelope_id": "env-unpub-still-uses-shared",
+        "domain_pack_id": "example.gene",
+        "extracted_objects": [
+            {
+                "object_type": "gene_mention_evidence",
+                "pending_ref_id": "gene-1",
+                "payload": {"evidence_record_id": "ev-shared"},
+                "evidence_record_ids": ["ev-shared"],
+            }
+        ],
+        "metadata": {
+            "extraction_metadata": {"evidence_records": [dict(ev_shared)]},
+        },
+    }
+
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    rec_pub = _saved_review_record("res-pub", "turn-1", "art-pub")
+    rec_unpub = _saved_review_record(
+        "res-unpub",
+        "turn-1",
+        "art-unpub",
+        payload_json=unpublished_payload,
+    )
+    context = ChatReview("owner", doc_id, "session-1", "turn-1", None, (), "Extract both")
+    context.records = lambda **_: [rec_pub, rec_unpub]
+    context.resume = AsyncMock()
+    context.status = lambda: {"document_id": doc_id, "results": [], "pending_count": 1}
+    context.supervisor_handoff = lambda: {"review_outcomes": []}
+    context.render_review_notes = lambda **_: ""
+
+    monkeypatch.setattr(
+        projection,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id} if artifact_id == "art-pub" else None,
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (published_all_retired, {}),
+    )
+
+    async def stream(**kwargs):
+        yield {
+            "type": "evidence_summary",
+            "tool_names": ["ask_allele_extractor_specialist", "ask_gene_extractor_specialist"],
+            "evidence_records": [dict(ev_shared), dict(ev_retired_only)],
+        }
+        yield {"type": "RUN_FINISHED", "data": {"response": "Combined answer."}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            input_items=[],
+            trace_id="trace-shared-unpub",
+        )
+    ]
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-shared"]

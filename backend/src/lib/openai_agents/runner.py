@@ -1133,6 +1133,62 @@ async def _stream_chat_review(review_context):
             set_live_event_list(previous)
 
 
+async def _reconcile_chat_review_evidence_summary(
+    *,
+    review_context: Any,
+    held_event: Dict[str, Any] | None,
+    trace_id: str | None,
+    current_turn_only: bool = True,
+    result_refs: set[str] | None = None,
+) -> Dict[str, Any] | None:
+    """Reconcile visible chat evidence against surviving reviewed objects."""
+    delivery = await asyncio.to_thread(
+        review_context.selected_evidence_delivery,
+        result_refs=result_refs,
+        current_turn_only=current_turn_only,
+    )
+    if delivery is None:
+        if held_event is not None:
+            write_stream_event(held_event, trace_id=trace_id)
+        return held_event
+
+    surviving_records = list(delivery["evidence_records"])
+    audit_ids = set(delivery.get("audit_evidence_ids") or ())
+    protected_ids = set(delivery.get("protected_evidence_ids") or ())
+    surviving_ids = {
+        str(record.get("evidence_record_id") or "")
+        for record in surviving_records
+        if str(record.get("evidence_record_id") or "")
+    }
+    retired_ids = audit_ids - surviving_ids - protected_ids
+
+    if held_event is not None:
+        held_records = [
+            record
+            for record in (held_event.get("evidence_records") or [])
+            if isinstance(record, dict)
+            and str(record.get("evidence_record_id") or "") not in retired_ids
+        ]
+        merged_records = _merge_evidence_records(held_records, surviving_records)
+    else:
+        merged_records = surviving_records
+
+    curation_metadata = dict(delivery.get("curation_metadata") or {})
+    reconciled: Dict[str, Any] = {
+        **(held_event or {"type": "evidence_summary"}),
+        "timestamp": _now_iso(),
+        "evidence_records": merged_records,
+    }
+    if (
+        "curation_supported" not in reconciled
+        and "tool_name" not in reconciled
+        and "tool_names" not in reconciled
+    ):
+        reconciled.update(curation_metadata)
+    write_stream_event(reconciled, trace_id=trace_id)
+    return reconciled
+
+
 async def _run_agent_with_chat_review(*, review_context, **kwargs):
     """Keep chat-only capability out of flow, benchmark and Studio execution."""
     from src.lib.validation_review.stops import ReviewInterrupted
@@ -1155,6 +1211,15 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                 terminal, _ = _chat_review_terminal(
                     {"type": "RUN_FINISHED", "data": {"response": response, "trace_id": kwargs["trace_id"]}}, status)
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"], "observer_reconcile": True}}
+                reconciled_evidence = await _reconcile_chat_review_evidence_summary(
+                    review_context=review_context,
+                    held_event=None,
+                    trace_id=kwargs.get("trace_id"),
+                    current_turn_only=False,
+                    result_refs={item["result_ref"] for item in status["results"]},
+                )
+                if reconciled_evidence is not None:
+                    yield reconciled_evidence
                 yield terminal
                 return
         elif review_context is not None:
@@ -1192,8 +1257,17 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                 terminal = {**terminal, "data": {**terminal["data"], "response": response}}
                 terminal, _ = _chat_review_terminal(terminal, status)
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"]}}
+                reconciled_evidence = await _reconcile_chat_review_evidence_summary(
+                    review_context=review_context,
+                    held_event=None,
+                    trace_id=kwargs.get("trace_id"),
+                    current_turn_only=True,
+                )
+                if reconciled_evidence is not None:
+                    yield reconciled_evidence
                 yield terminal
                 return
+        held_evidence_summary = None
         stream = _run_agent_with_groq_retry(**kwargs)
         try:
             async for event in stream:
@@ -1202,6 +1276,9 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                 # Direct extraction text is provisional. Only the selected result
                 # is delivered as the final answer after the review continuation.
                 if direct_dispatch is not None and event.get("type") in {"TEXT_MESSAGE_CONTENT", "STRUCTURED_RESULT"}:
+                    continue
+                if review_context is not None and event.get("type") == "evidence_summary":
+                    held_evidence_summary = event
                     continue
                 if review_context is not None and event.get("type") == "RUN_FINISHED":
                     # Retain the raw result once. Current readiness is regenerated
@@ -1225,6 +1302,14 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                         yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": event["data"]["response"], "observer_reconcile": True}}
                     elif note:
                         yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": note}}
+                    reconciled_evidence = await _reconcile_chat_review_evidence_summary(
+                        review_context=review_context,
+                        held_event=held_evidence_summary,
+                        trace_id=kwargs.get("trace_id"),
+                        current_turn_only=True,
+                    )
+                    if reconciled_evidence is not None:
+                        yield reconciled_evidence
                 yield event
             # The SDK treats CancelledError from a tool task as a cancelled task
             # and can finish its event iterator without propagating the subtype.
@@ -2928,6 +3013,8 @@ async def _run_agent_with_owned_resources(
 
     # Emit consolidated evidence summary for verified extraction records.
     if evidence_records:
+        from src.lib.validation_review.chat import ACTIVE_CHAT_REVIEW
+
         evidence_summary_event = {
             "type": "evidence_summary",
             "timestamp": _now_iso(),
@@ -2937,7 +3024,8 @@ async def _run_agent_with_owned_resources(
             evidence_summary_event["tool_names"] = evidence_summary_tool_names
             if len(evidence_summary_tool_names) == 1:
                 evidence_summary_event["tool_name"] = evidence_summary_tool_names[0]
-        write_stream_event(evidence_summary_event, trace_id=trace_id)
+        if ACTIVE_CHAT_REVIEW.get() is None:
+            write_stream_event(evidence_summary_event, trace_id=trace_id)
         yield evidence_summary_event
 
     # Emit completion event with summary for updating the span

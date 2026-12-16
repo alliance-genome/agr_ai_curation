@@ -429,6 +429,101 @@ def _reviewable_extraction_curation_metadata(event: Dict[str, Any]) -> Dict[str,
     }
 
 
+def _resolve_fallback_evidence_curation_metadata(
+    extraction_candidates: List[ExtractionEnvelopeCandidate],
+    reviewable_extractions: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Derive launchability metadata when an evidence summary lacks tool context."""
+
+    metadata = _build_candidate_evidence_curation_metadata(extraction_candidates)
+    if metadata:
+        return metadata
+
+    reviewable_adapter_keys = {
+        str(item.get("curation_adapter_key") or "").strip()
+        for item in reviewable_extractions
+        if str(item.get("curation_adapter_key") or "").strip()
+    }
+    if len(reviewable_adapter_keys) == 1:
+        return dict(reviewable_extractions[0])
+    return {}
+
+
+def _resolve_post_run_evidence_summary(
+    *,
+    evidence_records: List[Dict[str, Any]],
+    evidence_curation_metadata: Dict[str, Any],
+    evidence_summary_event_received: bool,
+    extraction_candidates: List[ExtractionEnvelopeCandidate],
+    reviewable_extractions: Sequence[Dict[str, Any]],
+) -> tuple[List[Dict[str, Any]] | None, Dict[str, Any], bool]:
+    """Resolve final (persisted_records, curation_metadata, should_emit_sse) at run_finished."""
+
+    if evidence_summary_event_received:
+        return list(evidence_records), dict(evidence_curation_metadata), False
+    if evidence_records:
+        curation_metadata = _resolve_fallback_evidence_curation_metadata(
+            extraction_candidates,
+            reviewable_extractions,
+        )
+        return list(evidence_records), curation_metadata, True
+    reviewable_adapter_keys = {
+        str(item.get("curation_adapter_key") or "").strip()
+        for item in reviewable_extractions
+        if str(item.get("curation_adapter_key") or "").strip()
+    }
+    if len(reviewable_adapter_keys) == 1:
+        return [], dict(reviewable_extractions[0]), True
+    return None, {}, False
+
+
+def _build_assistant_turn_payload(
+    *,
+    flow_terminal_events: Sequence[Dict[str, Any]] | None = None,
+    validation_review: Dict[str, Any] | None = None,
+    evidence_records: Sequence[Dict[str, Any]] | None = None,
+    evidence_curation_metadata: Dict[str, Any] | None = None,
+    failure_message: str | None = None,
+    failure_state: str | None = None,
+) -> Dict[str, Any] | None:
+    """Build the durable assistant payload_json for history and reconnect replay."""
+
+    payload: Dict[str, Any] = {}
+    if validation_review:
+        payload["validation_review"] = validation_review
+    if failure_message:
+        payload["terminal_state"] = failure_state
+        payload["terminal_message"] = failure_message
+    if flow_terminal_events:
+        payload.update(_flow_transcript_payload(flow_terminal_events))
+
+    has_explicit_evidence_list = evidence_records is not None
+    normalized_evidence = (
+        _extract_evidence_records(list(evidence_records))
+        if has_explicit_evidence_list
+        else []
+    )
+    curation_metadata = dict(evidence_curation_metadata or {})
+    curation_supported = curation_metadata.get("curation_supported") is True
+    if has_explicit_evidence_list:
+        payload["evidence_records"] = normalized_evidence
+    elif curation_supported:
+        payload["evidence_records"] = []
+
+    if has_explicit_evidence_list or curation_supported:
+        for key in (
+            "curation_supported",
+            "curation_agent_key",
+            "curation_adapter_key",
+            "tool_name",
+            "tool_names",
+        ):
+            if key in curation_metadata:
+                payload[key] = curation_metadata[key]
+
+    return payload or None
+
+
 def _persist_extraction_candidates(
     *,
     candidates: List[ExtractionEnvelopeCandidate],
@@ -1812,6 +1907,8 @@ def _persist_completed_chat_stream_turn(
     document_id: Optional[str],
     flow_terminal_events: Sequence[Dict[str, Any]] | None = None,
     validation_review: Dict[str, Any] | None = None,
+    evidence_records: Sequence[Dict[str, Any]] | None = None,
+    evidence_curation_metadata: Dict[str, Any] | None = None,
     pending_supplements: Sequence[Any] | None = None,
     failure_message: str | None = None,
     failure_state: str = "turn_failed",
@@ -1893,12 +1990,13 @@ def _persist_completed_chat_stream_turn(
                 content=assistant_message,
                 turn_id=turn_id,
                 trace_id=trace_id,
-                payload_json=(
-                    {
-                        **({"validation_review": validation_review} if validation_review else {}),
-                        **({"terminal_state": failure_state, "terminal_message": failure_message} if failure_message else {}),
-                        **(_flow_transcript_payload(flow_terminal_events) if flow_terminal_events else {}),
-                    } if failure_message or flow_terminal_events or validation_review else None
+                payload_json=_build_assistant_turn_payload(
+                    flow_terminal_events=flow_terminal_events,
+                    validation_review=validation_review,
+                    evidence_records=evidence_records,
+                    evidence_curation_metadata=evidence_curation_metadata,
+                    failure_message=failure_message,
+                    failure_state=failure_state,
                 ),
             )
             _link_persisted_extraction_results_to_chat_turn(

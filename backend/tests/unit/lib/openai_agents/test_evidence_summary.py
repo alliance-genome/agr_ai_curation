@@ -1679,3 +1679,92 @@ def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_l
         reported_drop_ids=reported_drop_ids,
     )
     assert len(reports) == 2
+
+
+def test_canonicalize_prunes_all_evidence_when_all_extracted_objects_retired():
+    retired_record = {
+        **_record(
+            entity="w*",
+            quote="w* served as the genetic background control.",
+            page=7,
+            section="Methods",
+            chunk_id="chunk-w",
+        ),
+        "evidence_record_id": "evidence-w-star",
+    }
+    all_empty_envelope = {
+        "envelope_id": "allele-envelope-empty",
+        "domain_pack_id": "example.allele",
+        "extracted_objects": [],
+        "metadata": {
+            "evidence_records": [retired_record],
+            "extraction_metadata": {"evidence_records": [retired_record]},
+        },
+    }
+    reference_only_envelope = {
+        "envelope_id": "allele-envelope-ref-only",
+        "domain_pack_id": "example.allele",
+        "extracted_objects": [
+            {
+                "object_type": "Reference",
+                "object_role": "validated_reference",
+                "pending_ref_id": "paper-reference-1",
+                "payload": {"title": "Crumbs alleles"},
+                "evidence_record_ids": [],
+            }
+        ],
+        "metadata": {
+            "extraction_metadata": {"evidence_records": [retired_record]},
+        },
+    }
+
+    for envelope in (all_empty_envelope, reference_only_envelope):
+        canonical = canonicalize_structured_result_payload(
+            envelope,
+            payload_evidence="persisted",
+        )
+        assert canonical["metadata"]["extraction_metadata"]["evidence_records"] == []
+        if "evidence_records" in canonical["metadata"]:
+            assert canonical["metadata"]["evidence_records"] == []
+        assert extract_evidence_records_from_structured_result(
+            envelope,
+            payload_evidence="persisted",
+        ) == []
+
+
+def test_canonicalize_preserves_evidence_for_legacy_items_without_evidence_record_ids():
+    evidence_record = {
+        **_record(
+            entity="TP53",
+            quote="TP53 expression increased.",
+            page=4,
+            section="Results",
+            chunk_id="chunk-tp53",
+        ),
+        "evidence_record_id": "evidence-tp53",
+    }
+    legacy_payload = {
+        "items": [{"label": "TP53"}],
+        "evidence_records": [dict(evidence_record)],
+        "run_summary": {"kept_count": 1},
+    }
+
+    canonical = canonicalize_structured_result_payload(
+        legacy_payload,
+        payload_evidence="persisted",
+    )
+    assert canonical["evidence_records"] == [evidence_record]
+    assert extract_evidence_records_from_structured_result(
+        legacy_payload,
+        payload_evidence="persisted",
+    ) == [evidence_record]
+
+    empty_items_payload = {
+        "items": [],
+        "evidence_records": [dict(evidence_record)],
+        "run_summary": {"kept_count": 0},
+    }
+    assert canonicalize_structured_result_payload(
+        empty_items_payload,
+        payload_evidence="persisted",
+    )["evidence_records"] == []

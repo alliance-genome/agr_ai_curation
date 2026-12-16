@@ -1298,11 +1298,39 @@ def _retained_evidence_record_ids(payload: Dict[str, Any]) -> List[str]:
     return evidence_record_ids
 
 
-def _prune_unreferenced_evidence_records(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _should_prune_empty_retained_evidence(payload: Dict[str, Any]) -> bool:
+    """Whether an empty retained evidence ID set should explicitly prune live evidence."""
+
+    if isinstance(payload.get("extracted_objects"), list) or isinstance(
+        payload.get("curatable_objects"), list
+    ):
+        return True
+
+    items = payload.get("items")
+    if isinstance(items, list):
+        if not items:
+            return True
+        return any(
+            isinstance(item, dict) and "evidence_record_ids" in item
+            for item in items
+        )
+    return False
+
+
+def _prune_unreferenced_evidence_records(
+    payload: Dict[str, Any],
+    *,
+    prune_when_empty: bool | None = None,
+) -> Dict[str, Any]:
     """Drop live evidence records that are not referenced by retained findings."""
 
     retained_ids = set(_retained_evidence_record_ids(payload))
-    if not retained_ids:
+    should_prune_empty = (
+        _should_prune_empty_retained_evidence(payload)
+        if prune_when_empty is None
+        else prune_when_empty
+    )
+    if not retained_ids and not should_prune_empty:
         return payload
 
     def _filtered(records_value: Any) -> Any:
@@ -1450,7 +1478,10 @@ def canonicalize_structured_result_payload(
         metadata["evidence_records"] = registry.records()
         canonical_payload["metadata"] = metadata
 
-    return _prune_unreferenced_evidence_records(canonical_payload)
+    return _prune_unreferenced_evidence_records(
+        canonical_payload,
+        prune_when_empty=_should_prune_empty_retained_evidence(payload),
+    )
 
 
 def _extract_object_payload_evidence_records(payload: Dict[str, Any]) -> List[Dict[str, Any]]:

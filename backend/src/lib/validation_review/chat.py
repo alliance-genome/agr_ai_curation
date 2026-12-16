@@ -828,19 +828,23 @@ class ChatReview:
         }
         return self.selected_presentation(result_refs=refs), status
 
-    def selected_presentation(self, *, result_refs=None):
-        """Render current selections, never relabel immutable extraction as reviewed."""
+    def _selected_projections(self, *, result_refs=None, current_turn_only=False):
+        """Load current published projections for matching saved results."""
         from src.lib.validation_history import projection
 
-        results = []
+        matched = []
+        projections = []
         for record in self.records():
+            ref = self.reference(record)
+            if current_turn_only and ref.get("operation_turn_id") != self.turn_id:
+                continue
             if (
                 result_refs is not None
                 and "extraction-result:" + record.extraction_result_id
                 not in result_refs
             ):
                 continue
-            ref = self.reference(record)
+            matched.append(record)
             scope = store.HistoryScope(
                 self.owner_id, self.document_id, ref["history_scope_id"]
             )
@@ -855,14 +859,144 @@ class ChatReview:
                 )
             except store.SelectionNotReady:
                 continue
-            results.append(
-                {
-                    "objects": [
-                        {"type": obj.object_type, "values": obj.payload}
-                        for obj in selected.extracted_objects
-                    ]
-                }
+            projections.append((record, selected))
+        return matched, projections
+
+    def selected_evidence_delivery(self, *, result_refs=None, current_turn_only=False):
+        """Derive visible chat evidence and curation metadata from published projections.
+
+        Returns ``None`` when no matching record has a current published
+        projection (including zero-obligation or unpublished/paused reviews),
+        so callers keep any held evidence unchanged. When at least one matching
+        record has a published projection, returns its surviving active
+        evidence records, the audit evidence IDs owned by those published
+        projections (so mixed-turn non-reviewed evidence is preserved), and
+        curation launch metadata derived from the published records.
+        """
+        import logging
+        from src.lib.domain_packs.evidence_snapshot import (
+            EvidenceSnapshot,
+            evidence_records as snapshot_evidence_records,
+        )
+        from src.lib.openai_agents.evidence_summary import (
+            _candidate_entity_fallback,
+            _merge_unique_reference_ids,
+            _normalize_evidence_record,
+            _payload_evidence_record_ids,
+        )
+
+        matched, projections = self._selected_projections(
+            result_refs=result_refs,
+            current_turn_only=current_turn_only,
+        )
+        if not projections:
+            return None
+
+        def _payload_audit_evidence_ids(payload: Any) -> set[str]:
+            if not isinstance(payload, dict):
+                return set()
+            ids: set[str] = set()
+            for entry in snapshot_evidence_records(payload):
+                eid = str(entry.get("evidence_record_id") or "").strip()
+                if eid:
+                    ids.add(eid)
+            for obj_dict in payload.get("extracted_objects") or ():
+                if not isinstance(obj_dict, dict):
+                    continue
+                for entry in snapshot_evidence_records(obj_dict):
+                    eid = str(entry.get("evidence_record_id") or "").strip()
+                    if eid:
+                        ids.add(eid)
+                ids.update(
+                    _merge_unique_reference_ids(
+                        obj_dict.get("evidence_record_ids"),
+                        _payload_evidence_record_ids(obj_dict),
+                    )
+                )
+            return ids
+
+        logger = logging.getLogger(__name__)
+        resolved_records = []
+        seen_ids: set[str] = set()
+        audit_ids: set[str] = set()
+        published_records = []
+        for record, selected in projections:
+            published_records.append(record)
+            selected_payload = selected.model_dump(mode="json")
+            extracted_objects = selected_payload.get("extracted_objects") or ()
+            audit_ids.update(_payload_audit_evidence_ids(selected_payload))
+            audit_ids.update(_payload_audit_evidence_ids(getattr(record, "payload_json", None)))
+            snapshot = EvidenceSnapshot.from_payload(
+                selected_payload,
+                items=extracted_objects,
             )
+            surviving_ids: list[str] = []
+            entity_fallbacks: dict[str, str] = {}
+            for obj_dict in extracted_objects:
+                if not isinstance(obj_dict, dict):
+                    continue
+                obj_ids = _merge_unique_reference_ids(
+                    obj_dict.get("evidence_record_ids"),
+                    _payload_evidence_record_ids(obj_dict),
+                )
+                fallback = _candidate_entity_fallback(obj_dict)
+                for evidence_id in obj_ids:
+                    if evidence_id not in surviving_ids:
+                        surviving_ids.append(evidence_id)
+                    if fallback and evidence_id not in entity_fallbacks:
+                        entity_fallbacks[evidence_id] = fallback
+
+            for evidence_id in surviving_ids:
+                if evidence_id in seen_ids:
+                    continue
+                resolved, error = snapshot.resolve(evidence_id)
+                if resolved is None:
+                    logger.warning(
+                        "Skipping unresolved surviving evidence reference during chat review delivery",
+                        extra={
+                            "evidence_record_id": evidence_id,
+                            "resolution_error": error,
+                        },
+                    )
+                    continue
+                normalized = _normalize_evidence_record(
+                    resolved,
+                    entity_fallback=entity_fallbacks.get(evidence_id),
+                )
+                if normalized is None:
+                    continue
+                normalized_id = str(normalized.get("evidence_record_id") or evidence_id)
+                if normalized_id in seen_ids:
+                    continue
+                seen_ids.add(evidence_id)
+                seen_ids.add(normalized_id)
+                resolved_records.append(normalized)
+        published_result_ids = {record.extraction_result_id for record in published_records}
+        protected_ids: set[str] = set()
+        for record in matched:
+            if record.extraction_result_id not in published_result_ids:
+                protected_ids.update(
+                    _payload_audit_evidence_ids(getattr(record, "payload_json", None))
+                )
+        return {
+            "evidence_records": resolved_records,
+            "audit_evidence_ids": audit_ids,
+            "protected_evidence_ids": protected_ids,
+            "curation_metadata": _curation_metadata_for_review_records(published_records),
+        }
+
+    def selected_presentation(self, *, result_refs=None):
+        """Render current selections, never relabel immutable extraction as reviewed."""
+        _, projections = self._selected_projections(result_refs=result_refs)
+        results = [
+            {
+                "objects": [
+                    {"type": obj.object_type, "values": obj.payload}
+                    for obj in selected.extracted_objects
+                ]
+            }
+            for _, selected in projections
+        ]
         notes = self.render_review_notes(result_refs=result_refs)
         if not results:
             return (
@@ -965,6 +1099,61 @@ def refresh_saved_status(*, owner_id, session_id, saved_status):
     }
 
 
+def _curation_metadata_for_review_records(records) -> dict[str, Any]:
+    """Derive launchability metadata from saved reviewed extraction records."""
+    from src.lib.curation_workspace.extraction_results import get_agent_curation_metadata
+
+    resolved: list[tuple[str, str | None, bool]] = []
+    tool_names: list[str] = []
+    seen_tools: set[str] = set()
+    for record in records:
+        agent_key = str(getattr(record, "agent_key", "") or "").strip()
+        if not agent_key:
+            return {}
+        tool_name = str((getattr(record, "metadata", None) or {}).get("tool_name") or "").strip()
+        if tool_name and tool_name not in seen_tools:
+            seen_tools.add(tool_name)
+            tool_names.append(tool_name)
+        curation = get_agent_curation_metadata(agent_key)
+        adapter_key = str((curation or {}).get("adapter_key") or "").strip() or None
+        launchable = bool((curation or {}).get("launchable")) and adapter_key is not None
+        resolved.append((agent_key, adapter_key, launchable))
+
+    if not resolved:
+        return {}
+
+    launchable_entries = [
+        (agent_key, adapter_key)
+        for agent_key, adapter_key, launchable in resolved
+        if launchable and adapter_key is not None
+    ]
+    if len(launchable_entries) == len(resolved):
+        agent_keys = {agent_key for agent_key, _ in launchable_entries}
+        adapter_keys = {adapter_key for _, adapter_key in launchable_entries}
+        if len(agent_keys) == 1 and len(adapter_keys) == 1:
+            payload: dict[str, Any] = {
+                "curation_supported": True,
+                "curation_agent_key": next(iter(agent_keys)),
+                "curation_adapter_key": next(iter(adapter_keys)),
+            }
+            if len(tool_names) == 1:
+                payload["tool_name"] = tool_names[0]
+            if tool_names:
+                payload["tool_names"] = tool_names
+            return payload
+
+    payload = {
+        "curation_supported": False,
+        "curation_agent_key": None,
+        "curation_adapter_key": None,
+    }
+    if len(tool_names) == 1:
+        payload["tool_name"] = tool_names[0]
+    if tool_names:
+        payload["tool_names"] = tool_names
+    return payload
+
+
 def refresh_saved_response(*, owner_id, session_id, status, original):
     """Replay current selected values without mutating the historical transcript."""
     if not status or status.get("presentation") != "selected_values":
@@ -973,5 +1162,17 @@ def refresh_saved_response(*, owner_id, session_id, status, original):
         owner_id, status["document_id"], session_id, "read-only", None, (), ""
     )
     return context.selected_presentation(
+        result_refs={item["result_ref"] for item in status["results"]}
+    )
+
+
+def refresh_saved_evidence(*, owner_id, session_id, status):
+    """Refresh visible evidence for a selected-values replay from current projections."""
+    if not status or status.get("presentation") != "selected_values":
+        return None
+    context = ChatReview(
+        owner_id, status["document_id"], session_id, "read-only", None, (), ""
+    )
+    return context.selected_evidence_delivery(
         result_refs={item["result_ref"] for item in status["results"]}
     )
