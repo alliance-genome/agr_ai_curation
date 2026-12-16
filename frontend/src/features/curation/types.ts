@@ -635,6 +635,8 @@ export interface CurationHiddenRecord {
   layout_hidden_by: CurationLayoutHiddenBy | null
   envelope_id: string | null
   envelope_revision: number | null
+  validation_state?: string | null
+  validation_summary?: string | null
 }
 
 export interface CurationReviewSession extends CurationSessionSummary {

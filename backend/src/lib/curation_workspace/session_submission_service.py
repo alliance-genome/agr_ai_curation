@@ -1355,16 +1355,25 @@ def _candidate_submission_readiness(
             detail=f"Curation candidate {candidate.id} is missing its draft payload",
         )
 
-    from src.lib.curation_workspace.workspace_layout import is_layout_hidden
+    from src.lib.curation_workspace.workspace_layout import (
+        is_layout_hidden,
+        is_supporting_layout_hidden,
+    )
 
     blocking_reasons: list[str] = []
     warnings: list[str] = []
     if candidate.candidate_metadata.get("record_retired", False):
         blocking_reasons.append("Record is retired and excluded from current results.")
     if is_layout_hidden(candidate):
-        blocking_reasons.append(
-            "Record is hidden by this flow's Curation window layout and excluded from submission."
-        )
+        if is_supporting_layout_hidden(candidate):
+            blocking_reasons.append(
+                "Supporting reference record is excluded from direct submission; "
+                "it remains linked when visible primary records are submitted."
+            )
+        else:
+            blocking_reasons.append(
+                "Record is hidden by this flow's Curation window layout and excluded from submission."
+            )
 
     receipt = candidate.execution_receipt
     if (receipt is not None

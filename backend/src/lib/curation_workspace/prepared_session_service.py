@@ -188,15 +188,25 @@ def upsert_prepared_session(
             for existing_candidate in session_row.candidates:
                 meta = existing_candidate.candidate_metadata or {}
                 if (
-                    meta.get("layout_hidden", False)
-                    and existing_candidate.envelope_id is not None
+                    existing_candidate.envelope_id is not None
                     and existing_candidate.object_id is not None
+                    and (
+                        meta.get("layout_hidden", False)
+                        or meta.get("layout_supporting_managed", False)
+                    )
                 ):
-                    preserved_entry: dict[str, Any] = {"layout_hidden": True}
-                    if "layout_hidden_by" in meta:
-                        preserved_entry["layout_hidden_by"] = copy.deepcopy(
-                            meta["layout_hidden_by"]
-                        )
+                    preserved_entry: dict[str, Any] = {}
+                    if meta.get("layout_hidden", False):
+                        preserved_entry["layout_hidden"] = True
+                    for layout_key in (
+                        "layout_hidden_reason",
+                        "layout_hidden_by",
+                        "layout_supporting_managed",
+                        "layout_supporting_display_name",
+                        "layout_supporting_validation_summary",
+                    ):
+                        if layout_key in meta:
+                            preserved_entry[layout_key] = copy.deepcopy(meta[layout_key])
                     preserved_hidden_by_object[
                         (existing_candidate.envelope_id, existing_candidate.object_id)
                     ] = preserved_entry

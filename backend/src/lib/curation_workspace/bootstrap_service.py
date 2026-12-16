@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
 from src.lib.curation_workspace.curation_prep_invocation import (
+    _build_prep_completion_summary,
     run_chat_curation_prep,
     validate_chat_curation_prep_request,
 )
@@ -132,6 +133,7 @@ async def prepare_chat_curation_sessions(
             db=db,
         )
         prepared_sessions: list[CurationPrepPreparedSession] = []
+        visible_candidate_count = 0
 
         for adapter_key in prep_response.adapter_keys:
             bootstrap_response = await bootstrap_document_session(
@@ -145,6 +147,7 @@ async def prepare_chat_curation_sessions(
                 db=db,
                 manage_transaction=False,
             )
+            visible_candidate_count += bootstrap_response.session.progress.total_candidates
             prepared_sessions.append(
                 CurationPrepPreparedSession(
                     session_id=bootstrap_response.session.session_id,
@@ -154,11 +157,16 @@ async def prepare_chat_curation_sessions(
             )
 
         db.commit()
-        return prep_response.model_copy(
-            update={
-                "prepared_sessions": prepared_sessions,
-            }
-        )
+        updates: dict[str, Any] = {
+            "prepared_sessions": prepared_sessions,
+        }
+        if visible_candidate_count != prep_response.candidate_count:
+            updates["candidate_count"] = visible_candidate_count
+            updates["summary_text"] = _build_prep_completion_summary(
+                candidate_count=visible_candidate_count,
+                adapter_keys=prep_response.adapter_keys,
+            )
+        return prep_response.model_copy(update=updates)
     except Exception:
         if db.in_transaction():
             db.rollback()
@@ -958,6 +966,19 @@ async def bootstrap_document_session(
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Bootstrap pipeline did not return a review session identifier",
+            )
+
+        if (
+            extraction_result.source_kind == CurationExtractionSourceKind.CHAT
+            and extraction_result.flow_run_id is None
+        ):
+            from src.lib.curation_workspace.workspace_layout import (
+                apply_default_supporting_row_layout_to_session,
+            )
+
+            apply_default_supporting_row_layout_to_session(
+                db,
+                session_id=pipeline_result.session_id,
             )
 
         response = CurationDocumentBootstrapResponse(

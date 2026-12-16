@@ -2776,3 +2776,806 @@ class TestCuratorOnly409GuardsAndNavigation:
         assert not workspace_layout.is_layout_hidden(c_null_handoff)
         assert workspace_layout.is_supporting_layout_managed(c_null_handoff)
         assert len(reported) == 4
+
+
+class TestDefaultSupportingRowLayoutForChatSessions:
+    def test_allele_chat_session_with_real_structural_checks_separates_supporting_rows_and_preserves_submit_blocker(
+        self, monkeypatch
+    ):
+        from dataclasses import dataclass
+
+        from agr_ai_curation_alliance.domain_packs.allele.submit import (
+            build_allele_association_submission_plan,
+        )
+        from src.lib.curation_workspace.adapter_registry import (
+            resolve_curation_domain_pack_by_id,
+        )
+        from src.lib.domain_packs.structural_checks import (
+            run_domain_envelope_structural_checks,
+        )
+        from src.schemas.domain_envelope import (
+            CuratableObjectEnvelope,
+            DomainEnvelope,
+            ObjectRef,
+        )
+
+        sid = uuid4()
+        env_id = "env-allele-chat-1"
+
+        c_assoc_1 = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-1",
+            display_label="crb[11A22]",
+        )
+        c_assoc_1.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_assoc_2 = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-2",
+            display_label="crb[p13A9]",
+        )
+        c_assoc_2.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_assoc_3 = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-3",
+            display_label="crb[8F105]",
+        )
+        c_assoc_3.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_ref = _make_candidate(
+            session_id=sid,
+            order=3,
+            envelope_id=env_id,
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        c_ref.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+        c_allele_1 = _make_candidate(
+            session_id=sid,
+            order=4,
+            envelope_id=env_id,
+            object_id="validated-reference:Allele:7c2ec9fa4af0a295f2c4cb7a",
+            display_label="crb[11A22]",
+        )
+        c_allele_1.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+        }
+        c_allele_2 = _make_candidate(
+            session_id=sid,
+            order=5,
+            envelope_id=env_id,
+            object_id="validated-reference:Allele:893a4f62e3739db6b0f11904",
+            display_label="crb[8F105]",
+        )
+        c_allele_2.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+        }
+
+        raw_envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    pending_ref_id="paper-reference-1",
+                    object_type="Reference",
+                    object_role="validated_reference",
+                    payload={},
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="evidence-quote-1",
+                    object_type="EvidenceQuote",
+                    object_role="metadata_only",
+                    payload={"verified_quote": "crb[11A22] is a null allele."},
+                ),
+                CuratableObjectEnvelope(
+                    object_id="validated-reference:Allele:7c2ec9fa4af0a295f2c4cb7a",
+                    object_type="Allele",
+                    object_role="validated_reference",
+                    payload={
+                        "allele_symbol": "crb<sup>11A22</sup>",
+                        "primary_external_id": "FB:FBal0001817",
+                        "taxon": "NCBITaxon:7227",
+                    },
+                ),
+                CuratableObjectEnvelope(
+                    object_id="validated-reference:Allele:893a4f62e3739db6b0f11904",
+                    object_type="Allele",
+                    object_role="validated_reference",
+                    payload={
+                        "allele_symbol": "crb<sup>8F105</sup>",
+                        "primary_external_id": "FB:FBal0001816",
+                        "taxon": "NCBITaxon:7227",
+                    },
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-1",
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={
+                        "association_kind": "allele_paper_evidence",
+                        "mention": "crb 11A22",
+                        "allele_identifier": "FB:FBal0001817",
+                    },
+                    object_refs=[
+                        ObjectRef(pending_ref_id="paper-reference-1", object_type="Reference"),
+                        ObjectRef(
+                            object_id="validated-reference:Allele:7c2ec9fa4af0a295f2c4cb7a",
+                            object_type="Allele",
+                        ),
+                        ObjectRef(pending_ref_id="evidence-quote-1", object_type="EvidenceQuote"),
+                    ],
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-2",
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={
+                        "association_kind": "allele_paper_evidence",
+                        "mention": "crb p13A9",
+                    },
+                    object_refs=[
+                        ObjectRef(pending_ref_id="paper-reference-1", object_type="Reference"),
+                        ObjectRef(pending_ref_id="evidence-quote-1", object_type="EvidenceQuote"),
+                    ],
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-3",
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={
+                        "association_kind": "allele_paper_evidence",
+                        "mention": "crb 8F105",
+                        "allele_identifier": "FB:FBal0001816",
+                    },
+                    object_refs=[
+                        ObjectRef(pending_ref_id="paper-reference-1", object_type="Reference"),
+                        ObjectRef(
+                            object_id="validated-reference:Allele:893a4f62e3739db6b0f11904",
+                            object_type="Allele",
+                        ),
+                        ObjectRef(pending_ref_id="evidence-quote-1", object_type="EvidenceQuote"),
+                    ],
+                ),
+            ],
+        )
+
+        # Run real allele structural checks so paper-reference-1 carries the real
+        # Reference.reference_id domain_pack.required_field_missing error finding.
+        allele_pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
+        assert allele_pack is not None
+        envelope = run_domain_envelope_structural_checks(raw_envelope, allele_pack).envelope
+        assert any(
+            f.code == "domain_pack.required_field_missing"
+            and f.field_ref is not None
+            and f.field_ref.object_ref.pending_ref_id == "paper-reference-1"
+            and f.field_ref.field_path == "reference_id"
+            for f in envelope.validation_findings
+        )
+
+        all_candidates = [c_assoc_1, c_assoc_2, c_assoc_3, c_ref, c_allele_1, c_allele_2]
+        session = _make_session(all_candidates, adapter_key="allele")
+        session.flow_run_id = None
+        # Point starting candidate at a supporting row to confirm it shifts to a visible primary row
+        session.current_candidate_id = c_ref.id
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "agr.alliance.allele", envelope.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(
+            db,
+            session_id=sid,
+        )
+
+        assert changed is True
+        assert session.workspace_layout is None
+        # 3 primary AllelePaperEvidenceAssociation rows stay visible
+        for primary in (c_assoc_1, c_assoc_2, c_assoc_3):
+            assert workspace_layout.is_visible_candidate(primary)
+            assert not workspace_layout.is_supporting_layout_managed(primary)
+        # All 3 supporting records (including paper-reference-1 with its Reference.reference_id
+        # structural error) stay separated from the primary grid!
+        for supporting, expected_type in (
+            (c_ref, "Reference"),
+            (c_allele_1, "Allele"),
+            (c_allele_2, "Allele"),
+        ):
+            assert workspace_layout.is_layout_hidden(supporting)
+            assert workspace_layout.is_supporting_layout_hidden(supporting)
+            assert workspace_layout.is_supporting_layout_managed(supporting)
+            assert supporting.candidate_metadata["layout_hidden_by"] == {
+                "field_label": "Supporting reference",
+                "value": expected_type,
+            }
+
+        assert session.total_candidates == 3
+        assert session.pending_candidates == 3
+        assert session.hidden_candidates == 3
+        assert session.current_candidate_id == c_assoc_1.id
+
+        # Second call is idempotent and returns False
+        assert (
+            workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+            is False
+        )
+
+        # Hidden supporting records surface validation state & open finding summary on paper-reference-1
+        hidden_records = workspace_layout.hidden_records_payload(session.candidates)
+        assert [rec.display_label for rec in hidden_records] == [
+            "paper-reference-1",
+            "crb[11A22]",
+            "crb[8F105]",
+        ]
+        assert hidden_records[0].validation_state == "error"
+        assert hidden_records[0].validation_summary is not None
+        assert "Reference.reference_id" in hidden_records[0].validation_summary
+        assert hidden_records[1].validation_state == "clear"
+        assert hidden_records[1].validation_summary is None
+
+        # Revalidation on a chat session refreshes supporting validation state/summary
+        # without ever popping paper-reference-1 back into the primary grid.
+        env_row = SimpleNamespace(
+            envelope_id=env_id,
+            revision=4,
+            document_id=session.document_id,
+            envelope_json=envelope.model_dump(mode="json"),
+            schema_provider="alliance_linkml",
+            schema_ref_json={},
+            object_model_ref_json={},
+            model_field_ref_json={},
+        )
+        for cand in (c_ref, c_allele_1, c_allele_2):
+            cand.domain_envelope = env_row
+        reval_changed = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session, write_session_snapshot=False
+        )
+        assert reval_changed is False
+        assert workspace_layout.is_supporting_layout_hidden(c_ref)
+        assert session.total_candidates == 3
+        assert session.hidden_candidates == 3
+
+        # Curator write guard & submission readiness use supporting-reference wording (not flow layout)
+        with pytest.raises(HTTPException) as write_exc:
+            workspace_layout.require_visible_candidate_for_curator_write(c_ref)
+        assert write_exc.value.status_code == 409
+        assert write_exc.value.detail == workspace_layout.SUPPORTING_HIDDEN_WRITE_ERROR_DETAIL
+        assert "Curation Handoff" not in write_exc.value.detail
+
+        readiness = session_submission_service._candidate_submission_readiness(c_ref, None)
+        assert readiness.ready is False
+        assert any("Supporting reference record" in r for r in readiness.blocking_reasons)
+        assert all("Curation window layout" not in r for r in readiness.blocking_reasons)
+
+        # Real session_submission_service context pulls hidden supporting Reference & Allele objects
+        # via reference links so allele/submit.py still enforces alliance.allele.reference_id_unresolved!
+        for cand in all_candidates:
+            cand.envelope_revision = 4
+
+        @dataclass(frozen=True)
+        class _StubObjCtx:
+            candidate_id: str
+            envelope_id: str
+            object_id: str
+            status: str = "ready"
+            blockers: tuple = ()
+            warnings: tuple = ()
+
+        monkeypatch.setattr(
+            session_submission_service,
+            "_build_domain_envelope_object_context",
+            lambda **kwargs: _StubObjCtx(
+                candidate_id=str(kwargs["candidate"].id),
+                envelope_id=env_id,
+                object_id=kwargs["candidate"].object_id,
+            ),
+        )
+        submit_db = Mock()
+        submit_db.scalars.side_effect = [
+            SimpleNamespace(all=lambda: [env_row]),
+            SimpleNamespace(all=lambda: []),
+        ]
+        candidates_map = {str(cand.id): cand for cand in all_candidates}
+        ctx = session_submission_service._build_domain_envelope_submission_context(
+            db=submit_db,
+            candidates=candidates_map,
+            target_candidate_ids=[str(c_assoc_1.id), str(c_assoc_2.id), str(c_assoc_3.id)],
+            user_id="curator-1",
+        )
+        snapshot = ctx.envelope_snapshots[env_id]
+        assert sorted(snapshot["selected_object_ids"]) == [
+            "allele-paper-evidence-association-1",
+            "allele-paper-evidence-association-2",
+            "allele-paper-evidence-association-3",
+        ]
+        pulled_types = {obj["object_type"] for obj in snapshot["extracted_objects"]}
+        assert "Reference" in pulled_types
+        assert "Allele" in pulled_types
+
+        snapshot_envelope = DomainEnvelope.model_validate(
+            {
+                "envelope_id": snapshot["envelope_id"],
+                "domain_pack_id": snapshot["domain_pack_id"],
+                "domain_pack_version": snapshot["domain_pack_version"],
+                "extracted_objects": snapshot["extracted_objects"],
+            }
+        )
+        plan = build_allele_association_submission_plan(
+            snapshot_envelope,
+            selected_object_ids=snapshot["selected_object_ids"],
+        )
+        blocker_codes = {blocker["code"] for blocker in plan["blockers"]}
+        assert "alliance.allele.reference_id_unresolved" in blocker_codes
+
+    def test_chat_revalidation_refreshes_supporting_validation_summary_without_unhiding(self):
+        from src.schemas.domain_envelope import (
+            CuratableObjectEnvelope,
+            DomainEnvelope,
+            ObjectRef,
+            ValidationFinding,
+            ValidationFindingSeverity,
+            ValidationFindingStatus,
+        )
+
+        sid = uuid4()
+        env_id = "env-allele-reval-summary"
+        c_assoc = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-1",
+            display_label="crb[11A22]",
+        )
+        c_assoc.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_ref = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id=env_id,
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        c_ref.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+
+        blocking_env = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-1",
+                    object_type="AllelePaperEvidenceAssociation",
+                    payload={},
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="paper-reference-1",
+                    object_type="Reference",
+                    payload={},
+                ),
+            ],
+            validation_findings=[
+                ValidationFinding(
+                    finding_id="f-ref-blocker",
+                    code="reference_unresolved",
+                    severity=ValidationFindingSeverity.BLOCKER,
+                    status=ValidationFindingStatus.OPEN,
+                    message="Reference identity could not be resolved.",
+                    object_ref=ObjectRef(pending_ref_id="paper-reference-1", object_type="Reference"),
+                )
+            ],
+        )
+        session = _make_session([c_assoc, c_ref], adapter_key="allele")
+        session.flow_run_id = None
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "agr.alliance.allele", blocking_env.model_dump(mode="json"))
+        ]
+
+        workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+
+        assert workspace_layout.is_supporting_layout_hidden(c_ref)
+        hidden_before = workspace_layout.hidden_records_payload(session.candidates)
+        assert len(hidden_before) == 1
+        assert hidden_before[0].validation_state == "blocked"
+        assert hidden_before[0].validation_summary == "Reference identity could not be resolved."
+
+        # Once the finding clears, sync refreshes metadata to clear while keeping it separated
+        clean_env = blocking_env.model_copy(update={"validation_findings": []})
+        c_ref.domain_envelope = SimpleNamespace(
+            envelope_id=env_id,
+            document_id=session.document_id,
+            envelope_json=clean_env.model_dump(mode="json"),
+        )
+        reval_changed = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session, write_session_snapshot=False
+        )
+        assert reval_changed is False
+        assert workspace_layout.is_supporting_layout_hidden(c_ref)
+        hidden_after = workspace_layout.hidden_records_payload(session.candidates)
+        assert hidden_after[0].validation_state == "clear"
+        assert hidden_after[0].validation_summary is None
+
+    @pytest.mark.parametrize(
+        ("adapter_key", "pack_id", "primary_type", "supporting_types"),
+        [
+            (
+                "phenotype",
+                "agr.alliance.phenotype",
+                "PhenotypeAnnotation",
+                ("Reference", "PhenotypeTerm"),
+            ),
+            (
+                "disease",
+                "agr.alliance.disease",
+                "GeneDiseaseAnnotation",
+                ("Reference", "DOTerm"),
+            ),
+        ],
+    )
+    def test_separates_phenotype_and_disease_supporting_rows(
+        self, adapter_key, pack_id, primary_type, supporting_types
+    ):
+        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+        sid = uuid4()
+        env_id = f"env-{adapter_key}-chat"
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="primary-1",
+            display_label="Primary annotation",
+        )
+        c_primary.candidate_metadata = {
+            "object_type": primary_type,
+            "object_role": "curatable_unit",
+        }
+        supporting_candidates = []
+        extracted_objects = [
+            CuratableObjectEnvelope(object_id="primary-1", object_type=primary_type, payload={})
+        ]
+        for idx, supp_type in enumerate(supporting_types, start=1):
+            cand = _make_candidate(
+                session_id=sid,
+                order=idx,
+                envelope_id=env_id,
+                object_id=f"supp-{idx}",
+                display_label=f"Supporting {supp_type}",
+            )
+            cand.candidate_metadata = {
+                "object_type": supp_type,
+                "object_role": "validated_reference",
+            }
+            supporting_candidates.append(cand)
+            extracted_objects.append(
+                CuratableObjectEnvelope(object_id=f"supp-{idx}", object_type=supp_type, payload={})
+            )
+
+        envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id=pack_id,
+            domain_pack_version="1.0.0",
+            extracted_objects=extracted_objects,
+        )
+        session = _make_session([c_primary, *supporting_candidates], adapter_key=adapter_key)
+        session.flow_run_id = None
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, pack_id, envelope.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+
+        assert changed is True
+        assert workspace_layout.is_visible_candidate(c_primary)
+        for cand in supporting_candidates:
+            assert workspace_layout.is_supporting_layout_hidden(cand)
+            assert workspace_layout.is_supporting_layout_managed(cand)
+        assert session.total_candidates == 1
+        assert session.hidden_candidates == len(supporting_candidates)
+
+    def test_keeps_gene_validated_reference_rows_visible(self):
+        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+        sid = uuid4()
+        env_id = "env-gene-chat"
+        c_gene = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="gene-mention-evidence-crb-1",
+            display_label="crb",
+        )
+        c_gene.candidate_metadata = {
+            "object_type": "gene_mention_evidence",
+            "object_role": "validated_reference",
+        }
+        envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="gene",
+            domain_pack_version="0.1.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    pending_ref_id="gene-mention-evidence-crb-1",
+                    object_type="gene_mention_evidence",
+                    object_role="validated_reference",
+                    payload={},
+                )
+            ],
+        )
+        session = _make_session([c_gene], adapter_key="gene")
+        session.flow_run_id = None
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "gene", envelope.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+
+        assert changed is False
+        assert workspace_layout.is_visible_candidate(c_gene)
+        assert not workspace_layout.is_layout_hidden(c_gene)
+        assert not workspace_layout.is_supporting_layout_managed(c_gene)
+        assert session.total_candidates == 1
+        assert session.hidden_candidates == 0
+
+    @pytest.mark.parametrize(
+        ("adapter_key", "flow_run_id"),
+        [
+            ("allele", "flow-run-123"),
+            ("generic", None),
+        ],
+    )
+    def test_skips_flow_and_generic_sessions(self, adapter_key, flow_run_id):
+        sid = uuid4()
+        c_supp = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-skip-1",
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        c_supp.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+        session = _make_session([c_supp], adapter_key=adapter_key)
+        session.flow_run_id = flow_run_id
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+
+        assert changed is False
+        assert workspace_layout.is_visible_candidate(c_supp)
+        assert not workspace_layout.is_supporting_layout_managed(c_supp)
+        db.execute.assert_not_called()
+
+    def test_upsert_prepared_session_preserves_supporting_layout_metadata_on_refresh(self, monkeypatch):
+        import src.lib.curation_workspace.prepared_session_service as prep_svc
+
+        sid = uuid4()
+        existing_supp = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-allele-1",
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        existing_supp.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Reference"},
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Reference",
+            "layout_supporting_validation_summary": "Reference.reference_id is required.",
+        }
+        existing_blocking = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-allele-1",
+            object_id="validated-reference:Allele:1",
+            display_label="crb[11A22]",
+        )
+        existing_blocking.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Allele",
+        }
+        session = _make_session([existing_supp, existing_blocking], adapter_key="allele")
+        session.id = sid
+        session.session_version = 1
+
+        recreated_supp = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-allele-1",
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        recreated_supp.candidate_metadata = {"object_type": "Reference"}
+        recreated_blocking = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-allele-1",
+            object_id="validated-reference:Allele:1",
+            display_label="crb[11A22]",
+        )
+        recreated_blocking.candidate_metadata = {"object_type": "Allele"}
+
+        monkeypatch.setattr(prep_svc, "_load_or_initialize_prepared_session", lambda _db, _req: (session, False))
+        monkeypatch.setattr(prep_svc, "_apply_prepared_session_metadata", lambda _s, _req: None)
+        monkeypatch.setattr(prep_svc, "_clear_prepared_session_children", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            prep_svc,
+            "_persist_prepared_candidates",
+            lambda *_a, **_kw: [str(recreated_supp.id), str(recreated_blocking.id)],
+        )
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(all=lambda: [recreated_supp, recreated_blocking])
+        req = SimpleNamespace(
+            review_session_id=str(sid),
+            replace_existing_candidates=True,
+            candidates=[
+                SimpleNamespace(envelope_id="env-allele-1", object_id="paper-reference-1"),
+                SimpleNamespace(envelope_id="env-allele-1", object_id="validated-reference:Allele:1"),
+            ],
+            prepared_at=_now(),
+            session_validation_snapshot=None,
+        )
+
+        prep_svc.upsert_prepared_session(db, req, manage_transaction=False)
+
+        assert workspace_layout.is_supporting_layout_hidden(recreated_supp)
+        assert workspace_layout.is_supporting_layout_managed(recreated_supp)
+        assert recreated_supp.candidate_metadata["layout_supporting_display_name"] == "Reference"
+        assert (
+            recreated_supp.candidate_metadata["layout_supporting_validation_summary"]
+            == "Reference.reference_id is required."
+        )
+        assert not workspace_layout.is_layout_hidden(recreated_blocking)
+        assert workspace_layout.is_supporting_layout_managed(recreated_blocking)
+        assert recreated_blocking.candidate_metadata["layout_supporting_display_name"] == "Allele"
+
+    def test_selected_projection_preserves_persisted_structural_findings_on_bootstrap_and_sync(
+        self, monkeypatch
+    ):
+        import src.lib.validation_history.projection as projection_mod
+        from src.lib.curation_workspace.adapter_registry import (
+            resolve_curation_domain_pack_by_id,
+        )
+        from src.lib.domain_packs.structural_checks import (
+            run_domain_envelope_structural_checks,
+        )
+        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+        sid = uuid4()
+        env_id = "env-allele-selected-proj"
+        c_assoc = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-1",
+            display_label="crb[11A22]",
+        )
+        c_assoc.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_ref = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id=env_id,
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        c_ref.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+
+        published_clean_envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-1",
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={"association_kind": "allele_paper_evidence", "mention": "crb 11A22"},
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="paper-reference-1",
+                    object_type="Reference",
+                    object_role="validated_reference",
+                    payload={},
+                ),
+            ],
+            metadata={
+                "selected_projection": {"artifact_id": "art-1", "revision": 1},
+                "validation_history": {"session_id": "hist-1"},
+            },
+        )
+        allele_pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
+        assert allele_pack is not None
+        persisted_with_structural = run_domain_envelope_structural_checks(
+            published_clean_envelope, allele_pack
+        ).envelope
+
+        monkeypatch.setattr(
+            projection_mod,
+            "read_published_projection_in_transaction",
+            lambda _db, _scope, _ref, *, current=True: (published_clean_envelope, {"ready": True}),
+        )
+
+        session = _make_session([c_assoc, c_ref], adapter_key="allele")
+        session.flow_run_id = None
+        session.created_by_id = "curator-1"
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "agr.alliance.allele", persisted_with_structural.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+        assert changed is True
+        assert workspace_layout.is_supporting_layout_hidden(c_ref)
+        hidden = workspace_layout.hidden_records_payload(session.candidates)
+        assert len(hidden) == 1
+        assert hidden[0].validation_state == "error"
+        assert hidden[0].validation_summary is not None
+        assert "Reference.reference_id" in hidden[0].validation_summary
+
+        # Revalidation sync also preserves persisted structural findings when loading published_envelope
+        c_ref.domain_envelope = SimpleNamespace(
+            envelope_id=env_id,
+            document_id=session.document_id,
+            envelope_json=persisted_with_structural.model_dump(mode="json"),
+        )
+        reval_changed = workspace_layout.sync_supporting_row_layout_visibility(
+            Mock(), session, write_session_snapshot=False, user_id="curator-1"
+        )
+        assert reval_changed is False
+        assert workspace_layout.is_supporting_layout_hidden(c_ref)
+        hidden_after = workspace_layout.hidden_records_payload(session.candidates)
+        assert hidden_after[0].validation_state == "error"
+        assert hidden_after[0].validation_summary is not None
+        assert "Reference.reference_id" in hidden_after[0].validation_summary
