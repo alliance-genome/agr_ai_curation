@@ -68,9 +68,9 @@ class MockEventSource {
 
 vi.stubGlobal('EventSource', MockEventSource)
 
-function jsonResponse(payload: unknown): Response {
+function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
-    status: 200,
+    status,
     headers: {
       'Content-Type': 'application/json',
     },
@@ -1971,6 +1971,154 @@ describe('BatchPage', () => {
       expect(screen.getByLabelText('Flow validation warning')).toBeInTheDocument()
       expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Setup · 2 papers')
       expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+    })
+
+    it('surfaces HTTP 422 contract findings, HTTP 403 string details, and HTTP 500 fallback errors from validate-batch', async () => {
+      mockFetch.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [
+              {
+                id: 'flow-direct-export', user_id: 7, name: 'Direct Export Flow', description: 'Selected fields TSV',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+              {
+                id: 'flow-forbidden', user_id: 7, name: 'Restricted Flow', description: 'Unavailable agent',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+              {
+                id: 'flow-server-error', user_id: 7, name: 'Broken Server Flow', description: 'Triggers 500',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+            ],
+            total: 3, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-direct-export/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            detail: {
+              code: 'flow_execution_contract_invalid',
+              findings: [
+                {
+                  code: 'direct_export_unavailable',
+                  severity: 'error',
+                  node_id: 'task_output',
+                  path: 'flow_definition.nodes.task_output.data.projection_plan',
+                  message: 'Direct export is not enabled on this server.',
+                  fix_hint: 'Ask an administrator to enable direct export on this server, or switch the output step to an agent-formatted export.',
+                },
+              ],
+            },
+          }, 422))
+        }
+        if (url === '/api/flows/flow-forbidden/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            detail: 'Flow contains unavailable agents',
+          }, 403))
+        }
+        if (url === '/api/flows/flow-server-error/validate-batch') {
+          return Promise.resolve(new Response('Internal Server Error', {
+            status: 500,
+            headers: { 'Content-Type': 'text/plain' },
+          }))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+
+      const flowSelect = screen.getByRole('combobox', { name: 'Curation flow' })
+      await waitFor(() => expect(flowSelect).not.toHaveAttribute('aria-disabled', 'true'))
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Direct Export Flow' }))
+      expect(
+        await screen.findByText(
+          'Direct export is not enabled on this server. Ask an administrator to enable direct export on this server, or switch the output step to an agent-formatted export.',
+        ),
+      ).toBeInTheDocument()
+      expect(screen.getByLabelText('Flow validation warning')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Restricted Flow' }))
+      expect(await screen.findByText('Flow contains unavailable agents')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Broken Server Flow' }))
+      expect(await screen.findByText('Failed to validate flow (HTTP 500)')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+    })
+
+    it('surfaces HTTP 422 contract findings when POST /api/batches fails', async () => {
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [{
+              id: 'flow-1', user_id: 7, name: 'Direct Export Flow', description: 'Selected fields TSV',
+              step_count: 2, execution_count: 0, last_executed_at: null,
+              created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+            }],
+            total: 1, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-1/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            valid: true,
+            errors: [],
+            has_file_output: true,
+            has_curation_handoff: false,
+          }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          return Promise.resolve(jsonResponse({
+            detail: {
+              code: 'flow_execution_contract_invalid',
+              findings: [
+                {
+                  code: 'direct_export_unavailable',
+                  severity: 'error',
+                  message: 'Direct export is not enabled on this server.',
+                },
+              ],
+            },
+          }, 422))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+
+      const flowSelect = screen.getByRole('combobox', { name: 'Curation flow' })
+      await waitFor(() => expect(flowSelect).not.toHaveAttribute('aria-disabled', 'true'))
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Direct Export Flow' }))
+
+      const runButton = screen.getByRole('button', { name: 'Run batch' })
+      await waitFor(() => expect(runButton).toBeEnabled())
+      fireEvent.click(runButton)
+
+      expect(await screen.findByText('Direct export is not enabled on this server.')).toBeInTheDocument()
     })
 
     it('opens Audit Log automatically while Running, respects manual close across live SSE updates, auto-collapses on BATCH_COMPLETE, and supports Cancel batch', async () => {

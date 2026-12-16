@@ -59,12 +59,19 @@ def profile_projection_findings(
     findings: list[AuthoringValidationFinding] = []
     resolved_profiles: dict[str, Any] = {}
 
-    def finding(output_id: str, code: str, message: str, severity: FindingSeverity = "error") -> None:
+    def finding(
+        output_id: str,
+        code: str,
+        message: str,
+        severity: FindingSeverity = "error",
+        *,
+        fix_hint: str = "Inspect the saved source field catalog and verify the formatter projection before saving.",
+    ) -> None:
         findings.append(AuthoringValidationFinding(
             code=code, severity=severity, node_id=output_id,
             path=f"flow_definition.nodes.{output_id}.data.projection_plan",
             message=message,
-            fix_hint="Inspect the saved source field catalog and verify the formatter projection before saving.",
+            fix_hint=fix_hint,
         ))
 
     for attachment in graph.output_attachments:
@@ -146,7 +153,12 @@ def profile_projection_findings(
         if output.data.export_execution_mode == "direct":
             from src.lib.openai_agents.config import get_flow_selected_fields_direct_export
             if not get_flow_selected_fields_direct_export():
-                finding(output.id, "direct_export_unavailable", "Direct export is not enabled on this server.")
+                finding(
+                    output.id,
+                    "direct_export_unavailable",
+                    "Direct export is not enabled on this server.",
+                    fix_hint="Ask an administrator to enable direct export on this server, or switch the output step to an agent-formatted export.",
+                )
             if not output.data.projection_plan or output.data.projection_plan.get("selection_mode") != "selected_fields":
                 finding(output.id, "direct_export_requires_fields", "Choose structured output fields before using direct export.")
         if output.data.projection_plan is None:

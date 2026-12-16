@@ -15,6 +15,8 @@ from src.lib.openai_agents.config import (
     get_abc_topic_tag_submission_enabled,
     get_abc_topic_tag_submission_timeout_seconds,
     get_agent_context_capacity_headroom_tokens,
+    get_agent_studio_openai_model,
+    get_agent_studio_reasoning_effort,
     get_batch_cancel_poll_interval_seconds,
     get_batch_max_parallel_papers,
     get_batch_zip_metadata_chunk_size,
@@ -46,6 +48,7 @@ from src.lib.openai_agents.config import (
     get_document_table_header_max_rows,
     get_document_table_header_min_filled_fraction,
     get_feedback_trace_preview_chars,
+    get_flow_selected_fields_direct_export,
     get_langfuse_otel_max_batch_size_bytes,
     get_langfuse_timeout,
     get_main_loop_lag_check_interval_seconds,
@@ -58,6 +61,7 @@ from src.lib.openai_agents.config import (
     get_paper_run_max_wall_seconds,
     get_pdf_max_file_size_bytes,
     get_pdf_upload_max_page_count,
+    get_sentry_content_redaction_enabled,
     get_stable_prompts_layout_u_enabled,
     get_tool_page_default_limit,
     get_tool_page_max_limit,
@@ -1181,6 +1185,68 @@ def test_stable_prompts_layout_u_control_reaches_backend_and_benchmark_worker(mo
     assert get_stable_prompts_layout_u_enabled() is True
     monkeypatch.setenv(key, "false")
     assert get_stable_prompts_layout_u_enabled() is False
+
+
+def test_flow_selected_fields_direct_export_reaches_backend_and_benchmark_worker(monkeypatch):
+    key = "FLOW_SELECTED_FIELDS_DIRECT_EXPORT"
+    expected = "${FLOW_SELECTED_FIELDS_DIRECT_EXPORT:-false}"
+    for compose in (_load_dev_compose(), _load_compose()):
+        for service in ("backend", "benchmark_worker"):
+            environment = compose["services"][service]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == expected
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "false"
+    monkeypatch.delenv(key, raising=False)
+    assert get_flow_selected_fields_direct_export() is False
+    monkeypatch.setenv(key, "true")
+    assert get_flow_selected_fields_direct_export() is True
+
+
+def test_agent_studio_and_sentry_redaction_controls_reach_backend_and_benchmark_worker(monkeypatch):
+    cases = (
+        (
+            "AGENT_STUDIO_OPENAI_MODEL",
+            "gpt-6-astra",
+            "gpt-6.3-astra",
+            get_agent_studio_openai_model,
+            "gpt-6-astra",
+            "gpt-6.3-astra",
+            (_load_dev_compose(), _load_compose()),
+        ),
+        (
+            "AGENT_STUDIO_REASONING_EFFORT",
+            "medium",
+            "high",
+            get_agent_studio_reasoning_effort,
+            "medium",
+            "high",
+            (_load_dev_compose(), _load_compose()),
+        ),
+        (
+            "SENTRY_CONTENT_REDACTION_ENABLED",
+            "false",
+            "true",
+            get_sentry_content_redaction_enabled,
+            False,
+            True,
+            (_load_compose(),),
+        ),
+    )
+    env_example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    for key, default_str, override_str, getter, expected_default, expected_override, composes in cases:
+        expected = f"${{{key}:-{default_str}}}"
+        for compose in composes:
+            for service in ("backend", "benchmark_worker"):
+                environment = compose["services"][service]["environment"]
+                if isinstance(environment, list):
+                    environment = _list_environment(environment)
+                assert environment[key] == expected
+        assert env_example[key] == default_str
+        monkeypatch.delenv(key, raising=False)
+        assert getter() == expected_default
+        monkeypatch.setenv(key, override_str)
+        assert getter() == expected_override
 
 
 def test_workspace_typeahead_kill_switch_reaches_backend(monkeypatch):
@@ -2670,3 +2736,347 @@ def test_effective_production_contract_rejects_untagged_or_floating_postgres_and
     errors = production_preflight.validate_config(config)
 
     assert any(expected_error in error for error in errors)
+
+
+# Frozen baseline of pre-existing backend/src/lib/openai_agents/config.py env keys
+# not yet forwarded in docker-compose.production.yml. This ratchet guarantees that
+# no NEW config.py env var can be introduced without wiring production Compose, and
+# shrinks monotonically as legacy keys are forwarded.
+_LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS = frozenset({
+    "AGENT_HISTORY_ENABLED",
+    "AGENT_HISTORY_SEARCH_MAX_RESULTS",
+    "AGENT_STUDIO_CAPABILITY_CATALOG_MAX_RECORDS",
+    "AGENT_STUDIO_FLOW_PROPOSAL_MAX_OPERATIONS",
+    "AGENT_STUDIO_FLOW_RUN_FAILURE_REASON_MAX_CHARS",
+    "AGENT_STUDIO_FLOW_RUN_LOOKUP_MAX_RECORDS",
+    "AGENT_STUDIO_OPENAI_MAX_OUTPUT_TOKENS",
+    "AGENT_STUDIO_RECENT_FLOW_RUN_WINDOW_DAYS",
+    "AGENT_STUDIO_SUGGESTION_MAX_OUTPUT_TOKENS",
+    "AGENT_STUDIO_TOOL_SEARCH_MAX_CANDIDATES",
+    "AGENT_STUDIO_WORKSHOP_PROPOSAL_MAX_OPERATIONS",
+    "AGR_ALLELE_ANNOTATION_LIMIT",
+    "AGR_ALLELE_DISCOVERY_LIMIT",
+    "AGR_ALLELE_DISCOVERY_MAX",
+    "AGR_ALLELE_QUERY_TIMEOUT_MS",
+    "ASYNC_CANDIDATE_THRESHOLD",
+    "BACKGROUND_TASK_OBSERVABILITY_VALUE_MAX_CHARS",
+    "BATCHING_NUDGE_THRESHOLD",
+    "BATCH_EVENT_QUEUE_MAXSIZE",
+    "BATCH_METADATA_CHUNK_SIZE",
+    "BATCH_PAGE_DEFAULT",
+    "BATCH_PAGE_MAX",
+    "BATCH_RECOVERY_MAX_CONCURRENCY",
+    "BATCH_TERMINAL_WINDOW_SECONDS",
+    "BATCH_WORKER_HEARTBEAT_SECONDS",
+    "BATCH_WORKER_LEASE_SECONDS",
+    "BENCHMARK_ASSISTANT_MAX_TOOL_CALLS",
+    "BENCHMARK_ASSISTANT_TOOL_RESULT_MAX_BYTES",
+    "BENCHMARK_ASSISTANT_TOOL_TIMEOUT_SECONDS",
+    "BENCHMARK_CLI_EVENT_RECONNECT_ATTEMPTS",
+    "BENCHMARK_CLI_MAX_RESPONSE_BYTES",
+    "BENCHMARK_CLI_POLL_INTERVAL_SECONDS",
+    "BENCHMARK_CLI_POLL_TIMEOUT_SECONDS",
+    "BENCHMARK_CLI_REQUEST_TIMEOUT_SECONDS",
+    "BENCHMARK_CURATOR_AUTH_MAX_ATTEMPTS",
+    "BENCHMARK_CURATOR_AUTH_TIMEOUT_SECONDS",
+    "BENCHMARK_DEFAULT_PAGE_SIZE",
+    "BENCHMARK_DOCUMENT_CONVERSION_STALE_SECONDS",
+    "BENCHMARK_ENABLED",
+    "BENCHMARK_HANDOFF_MAX_IDENTITY_BYTES",
+    "BENCHMARK_MAX_CASES",
+    "BENCHMARK_MAX_CELLS",
+    "BENCHMARK_MAX_CONFIGURATIONS",
+    "BENCHMARK_MAX_ENVELOPE_BYTES",
+    "BENCHMARK_MAX_FAILURE_DETAIL_CHARS",
+    "BENCHMARK_MAX_INPUT_BYTES",
+    "BENCHMARK_MAX_INVOCATIONS_PER_CELL",
+    "BENCHMARK_MAX_PAGE_SIZE",
+    "BENCHMARK_MAX_REPETITIONS",
+    "BENCHMARK_MAX_RESULT_ARTIFACT_BYTES",
+    "BENCHMARK_MAX_STAGES_PER_CELL",
+    "BENCHMARK_MAX_TOOL_CALL_LINKS_PER_CELL",
+    "BENCHMARK_ROOT",
+    "BENCHMARK_SOURCE_DISCOVERY_MAX_CHOICES",
+    "BENCHMARK_SOURCE_SELECTION_MAX_BYTES",
+    "BENCHMARK_SOURCE_TIMEOUT_SECONDS",
+    "BUILDER_LIST_MAX_LIMIT",
+    "CHAT_CURATION_CONFIRMATION_TTL_SECONDS",
+    "CHAT_MESSAGE_PAGE_SIZE_MAX",
+    "CHAT_RECENT_MESSAGE_SCAN_SIZE_MAX",
+    "CHAT_SESSION_PAGE_SIZE_MAX",
+    "CHAT_SSE_KEEPALIVE_INTERVAL_SECONDS",
+    "COST_LEDGER_BENCHMARK_SOURCE_NAMESPACE",
+    "COST_MIGRATION_AUDIT_PAGE_SIZE",
+    "COST_MIGRATION_LOCK_TIMEOUT_MS",
+    "DEFAULT_AGENT_TEMPERATURE",
+    "DOCUMENT_CONTEXT_CACHE_TTL_SECONDS",
+    "DOCUMENT_CONTEXT_STAGE_TIMEOUT_SECONDS",
+    "DOCUMENT_SOURCE_DEV_READER_REFRESH_SKEW_SECONDS",
+    "EVIDENCE_LIST_MAX_LIMIT",
+    "EVIDENCE_PAGE_ONLY_DEGRADED_RATIO_THRESHOLD",
+    "EXECUTABLE_RUN_EVENT_REPLAY_LIMIT",
+    "EXECUTABLE_RUN_RETENTION_SECONDS",
+    "FEEDBACK_TRACE_SNAPSHOT_ITEMS",
+    "FEEDBACK_TRACE_SNAPSHOT_TRACES",
+    "FIGURE_LOCATOR_RESOLUTION_CONTRACT_RETRIES",
+    "FILE_OUTPUT_MAX_SIZE_BYTES",
+    "FLOW_CHAT_MAX_ROWS",
+    "FLOW_LIST_PAGE_SIZE_DEFAULT",
+    "FLOW_MEMORY_MAX_VISIBLE_OUTPUT_CHARS",
+    "FLOW_OUTPUT_BRANCH_DESCRIPTOR_PREFIX_CHARS",
+    "FLOW_OUTPUT_BRANCH_IDENTITY_HASH_CHARS",
+    "FLOW_OUTPUT_BRANCH_NODE_SUFFIX_CHARS",
+    "FLOW_OUTPUT_BRANCH_STORAGE_DESCRIPTOR_CHARS",
+    "FLOW_OUTPUT_CHAT_MAX_CHARS",
+    "FLOW_OUTPUT_CHAT_MAX_SECTIONS",
+    "FLOW_OUTPUT_CHAT_NOTES_MAX_CHARS",
+    "FLOW_OUTPUT_PROJECTION_PREVIEW_LIMIT",
+    "FLOW_OUTPUT_PROJECTION_PREVIEW_MAX_DEPTH",
+    "FLOW_OUTPUT_SPLIT_LIST_MAX_COLUMNS",
+    "FLOW_PROJECTION_MAX_FIELD_EXAMPLES",
+    "FLOW_PROJECTION_MAX_LIST_ITEMS",
+    "FLOW_PROJECTION_MAX_OBJECT_ITEMS",
+    "FLOW_PROJECTION_MAX_ROWS",
+    "FLOW_PROJECTION_MAX_ROW_CHARS",
+    "FLOW_PROJECTION_MAX_TEXT_CHARS",
+    "FLOW_STEP_EVIDENCE_PREVIEW_LIMIT",
+    "FLOW_STEP_OUTPUT_PREVIEW_CHARS",
+    "FLOW_SUPERVISOR_PARALLEL_TOOL_CALLS_ENABLED",
+    "FLOW_TRANSFER_BUNDLE_MAX_BYTES",
+    "FLOW_TRANSFER_EXPORT_PAGE_SIZE",
+    "FLOW_TRANSFER_IMPORT_LIST_MAX_FLOWS",
+    "FLOW_TRANSFER_MAX_AGENTS",
+    "FLOW_TRANSFER_MAX_OUTPUT_STRUCTURE_REVISIONS",
+    "FLOW_TRANSFER_MAX_REVISIONS_PER_AGENT",
+    "FLOW_TRANSFER_SIGNATURE_LEEWAY_SECONDS",
+    "FLOW_TRANSFER_SIGNATURE_LIFETIME_SECONDS",
+    "FORMATTER_PREVIEW_MAX_DEPTH",
+    "GENERIC_PROFILE_LIST_PAGE_SIZE",
+    "GENERIC_PROFILE_MAX_CONTRACT_BYTES",
+    "GENERIC_PROFILE_MAX_DEPTH",
+    "GENERIC_PROFILE_MAX_FIELDS",
+    "GENERIC_PROFILE_MAX_ISSUES",
+    "GENERIC_PROFILE_MAX_RECORD_BYTES",
+    "GENERIC_PROFILE_MAX_RECORD_VALUES",
+    "GROQ_PARALLEL_TOOL_CALLS_ENABLED",
+    "GROQ_TOOL_CALL_MAX_RETRIES",
+    "GROQ_TOOL_CALL_RETRY_DELAY_SECONDS",
+    "GROQ_TOOL_TEMPERATURE_MAX",
+    "HIERARCHY_RESOLUTION_CONTRACT_RETRIES",
+    "HIERARCHY_RESOLUTION_MAX_TURNS",
+    "HIERARCHY_RESOLUTION_PREVIEW_MAX_CHARS",
+    "INSPECT_RESULTS_EVIDENCE_PAGE_SIZE",
+    "INSPECT_RESULTS_EVIDENCE_TEXT_LIMIT",
+    "INSPECT_RESULTS_LIST_PAGE_SIZE",
+    "INSPECT_RESULTS_OBJECT_MAX_PAGE_SIZE",
+    "INSPECT_RESULTS_OBJECT_PAGE_SIZE",
+    "INSPECT_RESULTS_VALIDATION_PAGE_SIZE",
+    "LAYER2_FORCE_TOOL_FINALIZATION_ENABLED",
+    "LIST_RECORDED_EVIDENCE_LIMIT",
+    "LOKI_QUERY_LIMIT",
+    "LOKI_QUERY_TIMEOUT_SECONDS",
+    "OUTPUT_TOOL_CATALOG_PAGE_SIZE",
+    "PDF_DOCUMENT_ERROR_MESSAGE_MAX_CHARS",
+    "PDF_EXTRACTION_RECEIPT_TOKEN_MAX_CHARS",
+    "PDF_JOB_ERROR_MESSAGE_MAX_CHARS",
+    "PDF_NO_JOB_ORPHAN_BATCH_SIZE",
+    "PDF_NO_JOB_ORPHAN_REPAIR_APPLY",
+    "PDF_NO_JOB_ORPHAN_REPAIR_RETRY_COUNT",
+    "PDF_NO_JOB_ORPHAN_REPAIR_TIMEOUT_SECONDS",
+    "PDF_NO_JOB_ORPHAN_THRESHOLD_SECONDS",
+    "PDF_STITCHED_CONTEXT_MAX_CHARS",
+    "PDF_STITCHED_CONTEXT_MIN_CHARS",
+    "RECORD_EVIDENCE_PREVIEW_CHARS",
+    "RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS",
+    "RUNTIME_OBSERVABILITY_TAG_VALUE_MAX_CHARS",
+    "SENTRY_STRUCTURED_ERROR_MAX_CHARS",
+    "SENTRY_STRUCTURED_ERROR_MAX_ENTRIES",
+    "STRUCTURED_FINALIZATION_HARD_MAX_ATTEMPTS",
+    "STRUCTURED_FINALIZATION_MAX_ATTEMPTS",
+    "SUBMISSION_ATTEMPT_CLEANUP_INTERVAL_SECONDS",
+    "SUBMISSION_ATTEMPT_RETENTION_DAYS",
+    "SUPERVISOR_FIELD_TEXT_LIMIT",
+    "SUPERVISOR_INSPECT_CHAT_TRACES_DEFAULT_LIMIT",
+    "SUPERVISOR_MANIFEST_PAGE_SIZE",
+    "SUPERVISOR_MAX_LIST_LIMIT",
+    "SUPERVISOR_RECALL_CHAT_HISTORY_DEFAULT_LIMIT",
+    "SUPERVISOR_TEXT_PREVIEW_LIMIT",
+    "TITLE_BACKFILL_MESSAGE_LIMIT",
+    "TOOL_SURFACE_NAMESPACE_MAX_FUNCTIONS",
+    "TRACE_REVIEW_EXPORT_TIMEOUT_SECONDS",
+    "TRANSCRIPT_EXCERPT_EDGE_TURNS",
+    "TRANSCRIPT_PAGE_SIZE",
+    "USER_ACTIVITY_WRITE_INTERVAL_SECONDS",
+    "USER_TENANT_CACHE_MAX_ENTRIES",
+    "USER_TENANT_CACHE_TTL_SECONDS",
+    "VALIDATION_DETAIL_LIST_LIMIT",
+    "VALIDATION_DETAIL_MAPPING_LIMIT",
+    "VALIDATION_DETAIL_STRING_LIMIT",
+    "VALIDATOR_BATCH_MAX_SIZE",
+    "WEAVIATE_SEARCH_HYBRID_ALPHA",
+    "WEAVIATE_SEARCH_INITIAL_LIMIT",
+    "WEAVIATE_SEARCH_MMR_ENABLED",
+    "WEAVIATE_SEARCH_MMR_LAMBDA",
+    "WEAVIATE_SEARCH_TRANSIENT_RETRY_COUNT",
+})
+
+
+def test_no_new_unforwarded_backend_config_env_keys_in_production_compose():
+    config_keys = production_preflight.load_backend_config_env_keys(WORKSPACE_ROOT)
+    assert config_keys, "failed to extract env keys from backend/src/lib/openai_agents/config.py"
+    # Verify transitive AST helper discovery catches all established getter styles.
+    for representative_key in (
+        "FLOW_SELECTED_FIELDS_DIRECT_EXPORT",
+        "WEAVIATE_SEARCH_INITIAL_LIMIT",
+        "WEAVIATE_SEARCH_HYBRID_ALPHA",
+        "WEAVIATE_SEARCH_MMR_LAMBDA",
+        "WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS",
+        "HIERARCHY_RESOLUTION_MAX_TURNS",
+        "VALIDATION_REVIEW_PACKET_BYTES",
+        "VALIDATION_REVIEW_SOURCE_GROUP_RECORDS",
+        "VALIDATION_REVIEW_DEADLINE_SECONDS",
+    ):
+        assert representative_key in config_keys, f"AST extractor missed {representative_key}"
+
+    prod_compose = _load_compose()
+    service_envs: dict[str, set[str]] = {}
+    for svc_name, service in prod_compose["services"].items():
+        environment = service.get("environment", {})
+        if isinstance(environment, list):
+            environment = _list_environment(environment)
+        service_envs[svc_name] = set(environment.keys())
+
+    missing: set[str] = set()
+    for key in config_keys:
+        owner = production_preflight.NON_BACKEND_CONFIG_SERVICE_OWNERS.get(key, "backend")
+        if key not in service_envs.get(owner, set()):
+            missing.add(key)
+
+    newly_unforwarded = sorted(missing - _LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS)
+    assert not newly_unforwarded, (
+        "New backend config.py env vars must be forwarded to their target service in "
+        f"docker-compose.production.yml: {newly_unforwarded}"
+    )
+
+    stale_allowlist_entries = sorted(_LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS - missing)
+    assert not stale_allowlist_entries, (
+        "Remove newly forwarded/retired env vars from _LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS: "
+        f"{stale_allowlist_entries}"
+    )
+
+
+def test_production_preflight_rejects_unforwarded_env_file_config_key(tmp_path):
+    env_file = tmp_path / "production.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "BACKEND_IMAGE_TAG=v0.15.1",
+                "FLOW_SELECTED_FIELDS_DIRECT_EXPORT=true",
+                "FLOW_CHAT_MAX_ROWS=50",
+                "WEAVIATE_SEARCH_HYBRID_ALPHA=0.5",
+                "LEGACY_UNUSED_SETTING=1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"]["backend"]["environment"]["FLOW_SELECTED_FIELDS_DIRECT_EXPORT"] = "true"
+
+    errors = production_preflight.validate_env_file_forwarding(
+        env_file,
+        config,
+        compose_file=COMPOSE_PATH,
+        repo_root=WORKSPACE_ROOT,
+    )
+
+    assert len(errors) == 2
+    assert any("FLOW_CHAT_MAX_ROWS" in err for err in errors)
+    assert any("WEAVIATE_SEARCH_HYBRID_ALPHA" in err for err in errors)
+    assert all("FLOW_SELECTED_FIELDS_DIRECT_EXPORT" not in err for err in errors)
+    assert all("LEGACY_UNUSED_SETTING" not in err for err in errors)
+
+
+def test_production_preflight_rejects_backend_key_forwarded_only_to_worker(tmp_path):
+    env_file = tmp_path / "production.env"
+    env_file.write_text("AGENT_STUDIO_OPENAI_MODEL=gpt-6.3-astra\n", encoding="utf-8")
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"]["backend"]["environment"].pop("AGENT_STUDIO_OPENAI_MODEL", None)
+    config["services"]["benchmark_worker"] = {
+        "image": config["services"]["backend"]["image"],
+        "environment": {
+            "AGENT_STUDIO_OPENAI_MODEL": "gpt-6.3-astra",
+        },
+    }
+
+    errors = production_preflight.validate_env_file_forwarding(
+        env_file,
+        config,
+        compose_file=COMPOSE_PATH,
+        repo_root=WORKSPACE_ROOT,
+    )
+
+    assert len(errors) == 1
+    assert "AGENT_STUDIO_OPENAI_MODEL" in errors[0]
+    assert "backend" in errors[0]
+
+
+def test_production_preflight_fails_closed_when_backend_config_source_missing(tmp_path):
+    env_file = tmp_path / "production.env"
+    env_file.write_text("FLOW_CHAT_MAX_ROWS=50\n", encoding="utf-8")
+    config = _safe_rendered_config(include_local_s3=False)
+
+    errors = production_preflight.validate_env_file_forwarding(
+        env_file,
+        config,
+        compose_file=COMPOSE_PATH,
+        repo_root=tmp_path,
+    )
+
+    assert len(errors) == 1
+    assert "config.py" in errors[0]
+
+
+def test_production_preflight_accepts_shipped_standalone_env_template():
+    errors = production_preflight.validate_env_file_forwarding(
+        ENV_TEMPLATE_PATH,
+        _load_compose(),
+        compose_file=COMPOSE_PATH,
+        repo_root=WORKSPACE_ROOT,
+    )
+
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("key", "backend_val", "worker_val"),
+    [
+        ("FLOW_SELECTED_FIELDS_DIRECT_EXPORT", "true", "false"),
+        ("BENCHMARK_ENVIRONMENT_ID", "prod-a", None),
+        ("BENCHMARK_WORKER_CONCURRENCY", None, "3"),
+        ("VALIDATION_REVIEW_PACKET_BYTES", "65536", "32768"),
+    ],
+)
+def test_production_preflight_rejects_benchmark_worker_execution_setting_drift(
+    key, backend_val, worker_val
+):
+    config = _safe_rendered_config(include_local_s3=False)
+    if backend_val is not None:
+        config["services"]["backend"]["environment"][key] = backend_val
+    worker_env = {
+        "AGR_PACKAGE_ENV_BOOTSTRAP_MODE": "prebuilt",
+        "WEAVIATE_EXPECTED_VERSION": WEAVIATE_VERSION,
+    }
+    if worker_val is not None:
+        worker_env[key] = worker_val
+    config["services"]["benchmark_worker"] = {
+        "image": config["services"]["backend"]["image"],
+        "environment": worker_env,
+    }
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(
+        f"backend.{key}" in error and f"benchmark_worker.{key}" in error
+        for error in errors
+    )
