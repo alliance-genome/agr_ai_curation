@@ -510,8 +510,18 @@ def execute_prefetch_for_requests(
     max_workers: int | None = None,
     timeout_seconds: float | None = None,
     tool_policy_checker: Callable[[Collection[str]], None] | None = None,
+    allowed_tool_names: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Synchronously plan, coalesce, and execute prefetch calls for a set of requests."""
+    allowed_set = set(allowed_tool_names) if allowed_tool_names is not None else None
+    if allowed_set is not None and not allowed_set:
+        return {
+            "planned_items": 0,
+            "coalesced_calls": 0,
+            "prefetch_wall_ms": 0.0,
+            "store_stats": store.snapshot_stats(),
+        }
+
     by_package: dict[str, list[PrefetchPlanItem]] = defaultdict(list)
     for req in requests:
         pkg_id = req.validator_agent.package_id
@@ -519,6 +529,8 @@ def execute_prefetch_for_requests(
         if planner is None:
             continue
         for item in planner.plan_request(req):
+            if allowed_set is not None and item.tool_id not in allowed_set:
+                continue
             by_package[pkg_id].append(item)
 
     calls: list[PrefetchCall] = []
@@ -530,7 +542,10 @@ def execute_prefetch_for_requests(
         uncached = [item for item in items if not store.has_cached_match(item, planner)]
         planned_count += len(uncached)
         if uncached:
-            calls.extend(planner.coalesce(uncached))
+            coalesced = planner.coalesce(uncached)
+            if allowed_set is not None:
+                coalesced = [call for call in coalesced if call.tool_id in allowed_set]
+            calls.extend(coalesced)
 
     store.record_bulk_coalesced(max(0, planned_count - len(calls)))
     effective_workers = max(1, max_workers or get_validation_prefetch_max_concurrency())
@@ -565,6 +580,37 @@ def execute_prefetch_for_requests(
         "prefetch_wall_ms": round((time.monotonic() - wall_start) * 1000.0, 1),
         "store_stats": store.snapshot_stats(),
     }
+
+
+def _allowed_tools_for_prefetch_request(
+    req: DomainValidationRequest,
+    *,
+    authenticated_groups: Sequence[str] | None,
+) -> frozenset[str] | None:
+    """Resolve package-defined group tool policy for a planned prefetch request.
+
+    Returns ``None`` only when no package agent definition exists (synthetic test
+    fixtures); otherwise returns the exact resolved tool set for ``authenticated_groups``.
+    """
+    from src.lib.config.agent_loader import get_agent_definition_for_package
+    from src.lib.group_tool_policy import resolve_group_tool_policy
+
+    agent_def = get_agent_definition_for_package(
+        req.validator_agent.package_id,
+        req.validator_agent.agent_id,
+    )
+    if agent_def is None:
+        return None
+    resolution = resolve_group_tool_policy(
+        list(getattr(agent_def, "tools", ()) or ()),
+        getattr(agent_def, "group_tool_policy", None),
+        list(authenticated_groups or ()),
+    )
+    return frozenset(
+        str(tool_id).strip()
+        for tool_id in resolution.tool_ids
+        if isinstance(tool_id, str) and tool_id.strip()
+    )
 
 
 def _extract_domain_envelope_from_materialized_payload(
@@ -942,12 +988,24 @@ class ValidationPrefetchCoordinator:
                 return
 
             by_package: dict[str, list[PrefetchPlanItem]] = defaultdict(list)
+            allowed_by_agent: dict[tuple[str, str], frozenset[str] | None] = {}
+            allowed_by_request: dict[str, frozenset[str] | None] = {}
             for req, owner_rev in planned_requests:
                 pkg_id = req.validator_agent.package_id
                 planner = _resolve_planner(pkg_id, registry=registry)
                 if planner is None:
                     continue
+                agent_pair = (pkg_id, req.validator_agent.agent_id)
+                if agent_pair not in allowed_by_agent:
+                    allowed_by_agent[agent_pair] = _allowed_tools_for_prefetch_request(
+                        req,
+                        authenticated_groups=self._authenticated_groups,
+                    )
+                allowed_tools = allowed_by_agent[agent_pair]
+                allowed_by_request[req.request_id] = allowed_tools
                 for item in planner.plan_request(req):
+                    if allowed_tools is not None and item.tool_id not in allowed_tools:
+                        continue
                     by_package[pkg_id].append(replace(item, owner_revision=owner_rev))
 
             calls: list[PrefetchCall] = []
@@ -959,7 +1017,14 @@ class ValidationPrefetchCoordinator:
                 uncached = [item for item in items if not self.store.has_cached_match(item, planner)]
                 planned += len(uncached)
                 if uncached:
-                    calls.extend(planner.coalesce(uncached))
+                    coalesced = planner.coalesce(uncached)
+                    for call in coalesced:
+                        if all(
+                            allowed_by_request.get(si.request_id) is None
+                            or call.tool_id in (allowed_by_request.get(si.request_id) or ())
+                            for si in call.source_items
+                        ):
+                            calls.append(call)
 
             if not calls:
                 return
@@ -967,8 +1032,8 @@ class ValidationPrefetchCoordinator:
 
             runner = self._runner_provider() if self._runner_provider is not None else None
             if runner is None:
-                from src.lib.agent_studio.catalog_service import _get_package_tool_runner
-                runner = _get_package_tool_runner()
+                from src.lib.agent_studio.catalog_service import get_package_tool_runner
+                runner = get_package_tool_runner()
 
             submitted: list[Future[Any]] = []
             with self._lock:

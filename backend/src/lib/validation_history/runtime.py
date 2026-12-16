@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
 
 from src.lib.persistence_sanitization import sanitize_persisted_json_value
 
@@ -970,13 +971,41 @@ def capture_curator_objects(binding: CapturedArtifact, envelope, *, actor_id: st
 ACTIVE_VALIDATION_EXECUTION: ContextVar[tuple[CapturedArtifact, dict] | None] = ContextVar("active_validation_execution", default=None)
 
 
+def _append_runner_receipt(binding: CapturedArtifact, invocation: dict, receipt: dict) -> None:
+    from pydantic_core import to_jsonable_python
+
+    normalized = to_jsonable_python(receipt)
+    try:
+        with store.SessionLocal.begin() as db:
+            store._artifact(db, binding.artifact_id, binding.scope)
+            store._fact(
+                db, binding.artifact_id, invocation["execution_id"], kind="execution"
+            )
+            store._append(
+                db,
+                binding.artifact_id,
+                operation_id="runner-receipt:" + invocation["execution_id"] + ":" + store.canonical(normalized)[0],
+                kind="runner_receipt",
+                parent_id=invocation["execution_id"],
+                body=normalized,
+            )
+    except Exception:
+        try:
+            raise store.HistoryRecordingError(
+                "Validation execution receipt could not be recorded"
+            ) from None
+        except store.HistoryRecordingError as sanitized:
+            sanitized.__context__ = None
+            sanitized.__cause__ = None
+            raise
+
+
 def record_runner_receipt(agent, *, model: str, input_payload: dict) -> None:
     active = ACTIVE_VALIDATION_EXECUTION.get()
     if active is None:
         return
     from dataclasses import asdict
     from src.lib.openai_agents.model_settings_contract import model_settings_contract
-    from pydantic_core import to_jsonable_python
     from src.lib.context import get_current_trace_id
     from src.lib.openai_agents.run_history import ACTIVE_HISTORY
 
@@ -1005,27 +1034,51 @@ def record_runner_receipt(agent, *, model: str, input_payload: dict) -> None:
         if run_history is not None
         else None,
     }
-    receipt = to_jsonable_python(receipt)
-    try:
-        with store.SessionLocal.begin() as db:
-            store._artifact(db, binding.artifact_id, binding.scope)
-            store._fact(
-                db, binding.artifact_id, invocation["execution_id"], kind="execution"
-            )
-            store._append(
-                db,
-                binding.artifact_id,
-                operation_id="runner-receipt:" + invocation["execution_id"] + ":" + store.canonical(receipt)[0],
-                kind="runner_receipt",
-                parent_id=invocation["execution_id"],
-                body=receipt,
-            )
-    except Exception:
-        try:
-            raise store.HistoryRecordingError(
-                "Validation execution receipt could not be recorded"
-            ) from None
-        except store.HistoryRecordingError as sanitized:
-            sanitized.__context__ = None
-            sanitized.__cause__ = None
-            raise
+    _append_runner_receipt(binding, invocation, receipt)
+
+
+def record_fast_path_runner_receipt(
+    *,
+    provider: str,
+    model: str,
+    mode: str,
+    rubric_id: str,
+    rubric_version: str,
+    rubric_fingerprint: str,
+    request_ids: list[str],
+    provider_request_ids: list[str],
+    usage: dict[str, int] | None,
+    latency_ms: int,
+    thresholds: dict[str, Any],
+    outcomes: list[dict[str, Any]],
+) -> None:
+    """Persist a genuine Decisions fast-path runner_receipt under the enclosing execution."""
+    active = ACTIVE_VALIDATION_EXECUTION.get()
+    if active is None:
+        return
+    from dataclasses import asdict
+    from src.lib.context import get_current_trace_id
+    from src.lib.openai_agents.run_history import ACTIVE_HISTORY
+
+    binding, invocation = active
+    run_history = ACTIVE_HISTORY.get()
+    receipt = {
+        "granularity": "decisions_fast_path",
+        "provider": provider,
+        "model": model,
+        "mode": mode,
+        "rubric_id": rubric_id,
+        "rubric_version": rubric_version,
+        "rubric_fingerprint": rubric_fingerprint,
+        "request_ids": list(request_ids),
+        "provider_request_ids": list(provider_request_ids),
+        "usage": dict(usage) if isinstance(usage, dict) else None,
+        "latency_ms": latency_ms,
+        "thresholds": dict(thresholds),
+        "outcomes": list(outcomes),
+        "trace_id": get_current_trace_id(),
+        "parent_runtime_history": asdict(run_history.scope)
+        if run_history is not None
+        else None,
+    }
+    _append_runner_receipt(binding, invocation, receipt)

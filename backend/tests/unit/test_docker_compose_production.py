@@ -61,6 +61,22 @@ from src.lib.openai_agents.config import (
     get_stable_prompts_layout_u_enabled,
     get_tool_page_default_limit,
     get_tool_page_max_limit,
+    get_agr_vocabulary_subset_scan_limit,
+    get_validation_fast_path_dual_order_enabled,
+    get_validation_fast_path_max_candidates,
+    get_validation_fast_path_max_concurrency,
+    get_validation_fast_path_max_input_chars,
+    get_validation_fast_path_max_retries,
+    get_validation_fast_path_max_risk,
+    get_validation_fast_path_max_runner_up_match,
+    get_validation_fast_path_min_corroboration,
+    get_validation_fast_path_min_reason_choice,
+    get_validation_fast_path_min_runner_up_margin,
+    get_validation_fast_path_min_winner_choice,
+    get_validation_fast_path_min_winner_match,
+    get_validation_fast_path_mode,
+    get_validation_fast_path_on_demand_prefetch_enabled,
+    get_validation_fast_path_timeout_seconds,
     get_validation_prefetch_coalesce_ms,
     get_validation_prefetch_drain_wait_seconds,
     get_validation_prefetch_enabled,
@@ -231,19 +247,56 @@ def test_compose_forwards_operational_settings_to_consumers(
     assert getter() == override
 
 
-def test_compose_forwards_validation_prefetch_enabled_dark_launch_default(monkeypatch):
+def test_compose_forwards_validation_prefetch_enabled_default(monkeypatch):
     key = "VALIDATION_PREFETCH_ENABLED"
     for compose in (_load_dev_compose(), _load_compose()):
         for service in ("backend", "benchmark_worker"):
             environment = compose["services"][service]["environment"]
             if isinstance(environment, list):
                 environment = _list_environment(environment)
-            assert environment[key] == f"${{{key}:-false}}"
-    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "false"
+            assert environment[key] == f"${{{key}:-true}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "true"
     monkeypatch.delenv(key, raising=False)
-    assert get_validation_prefetch_enabled() is False
-    monkeypatch.setenv(key, "true")
     assert get_validation_prefetch_enabled() is True
+    monkeypatch.setenv(key, "false")
+    assert get_validation_prefetch_enabled() is False
+
+
+@pytest.mark.parametrize(
+    "key,default_str,override_str,getter,expected_default,expected_override",
+    [
+        ("VALIDATION_FAST_PATH_MODE", "enforce", "shadow", get_validation_fast_path_mode, "enforce", "shadow"),
+        ("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "true", "false", get_validation_fast_path_on_demand_prefetch_enabled, True, False),
+        ("VALIDATION_FAST_PATH_DUAL_ORDER_ENABLED", "true", "false", get_validation_fast_path_dual_order_enabled, True, False),
+        ("VALIDATION_FAST_PATH_MAX_CANDIDATES", "5", "3", get_validation_fast_path_max_candidates, 5, 3),
+        ("VALIDATION_FAST_PATH_MIN_WINNER_MATCH", "0.95", "0.98", get_validation_fast_path_min_winner_match, 0.95, 0.98),
+        ("VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN", "0.50", "0.60", get_validation_fast_path_min_runner_up_margin, 0.50, 0.60),
+        ("VALIDATION_FAST_PATH_MAX_RUNNER_UP_MATCH", "0.30", "0.20", get_validation_fast_path_max_runner_up_match, 0.30, 0.20),
+        ("VALIDATION_FAST_PATH_MIN_WINNER_CHOICE", "0.90", "0.95", get_validation_fast_path_min_winner_choice, 0.90, 0.95),
+        ("VALIDATION_FAST_PATH_MAX_RISK", "0.05", "0.02", get_validation_fast_path_max_risk, 0.05, 0.02),
+        ("VALIDATION_FAST_PATH_MIN_CORROBORATION", "0.90", "0.95", get_validation_fast_path_min_corroboration, 0.90, 0.95),
+        ("VALIDATION_FAST_PATH_MIN_REASON_CHOICE", "0.70", "0.85", get_validation_fast_path_min_reason_choice, 0.70, 0.85),
+        ("VALIDATION_FAST_PATH_TIMEOUT_SECONDS", "10.0", "4.5", get_validation_fast_path_timeout_seconds, 10.0, 4.5),
+        ("VALIDATION_FAST_PATH_MAX_RETRIES", "1", "0", get_validation_fast_path_max_retries, 1, 0),
+        ("VALIDATION_FAST_PATH_MAX_CONCURRENCY", "8", "4", get_validation_fast_path_max_concurrency, 8, 4),
+        ("VALIDATION_FAST_PATH_MAX_INPUT_CHARS", "24000", "12000", get_validation_fast_path_max_input_chars, 24000, 12000),
+        ("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", "500", "250", get_agr_vocabulary_subset_scan_limit, 500, 250),
+    ],
+)
+def test_compose_forwards_validation_fast_path_settings_to_consumers(
+    monkeypatch, key, default_str, override_str, getter, expected_default, expected_override
+):
+    for compose in (_load_dev_compose(), _load_compose()):
+        for service in ("backend", "benchmark_worker"):
+            environment = compose["services"][service]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == f"${{{key}:-{default_str}}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == default_str
+    monkeypatch.delenv(key, raising=False)
+    assert getter() == expected_default
+    monkeypatch.setenv(key, override_str)
+    assert getter() == expected_override
 
 
 @pytest.mark.parametrize(
@@ -253,6 +306,7 @@ def test_compose_forwards_validation_prefetch_enabled_dark_launch_default(monkey
         ("AGR_ALLELE_DISPLAY_LIMIT", "20"),
         ("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "3"),
         ("AGR_ONTOLOGY_SEARCH_MIN_LIMIT", "25"),
+        ("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", "500"),
     ],
 )
 def test_compose_forwards_alliance_lookup_cap_settings_to_consumers(key, default):

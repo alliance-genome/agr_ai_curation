@@ -494,3 +494,96 @@ def test_vocabulary_subset_unknown_name_yields_empty(monkeypatch):
     assert result.status == "ok"
     assert result.count == 0
     assert "subset_not_found_or_empty:Nonexistent Subset" in (result.warnings or [])
+    assert result.coverage["subset_resolution_failed"] is True
+    assert result.coverage["complete"] is False
+
+
+def test_vocabulary_subset_scans_beyond_limit_before_filtering(monkeypatch):
+    """LIMIT must not drop valid subset members when non-subset terms appear first."""
+    recorded_limits = []
+
+    class _LargeSubsetDb(_SubsetDb):
+        def search_vocabulary_terms(self, **kwargs):
+            recorded_limits.append(kwargs.get("limit"))
+            # Put non-subset terms first; target subset member is at index 5.
+            ordered = [
+                _term(internal_id=10 + i, name=f"other_term_{i}")
+                for i in range(5)
+            ] + [_term(internal_id=99, name="is_model_of")]
+            return ordered[: kwargs.get("limit", len(ordered))]
+
+    db = _LargeSubsetDb(
+        terms=[],
+        members_by_subset={"AGM Disease Relation": ["is_model_of"]},
+    )
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: _Resolver(db))
+
+    result = _query_fn()(
+        method="search_vocabulary_terms",
+        vocabulary="Disease Relation",
+        subset="AGM Disease Relation",
+        limit=2,
+    )
+    assert result.status == "ok"
+    assert result.count == 1
+    assert result.data[0]["term_name"] == "is_model_of"
+    # Scan limit expanded beyond requested limit=2 so index 5 was not dropped.
+    assert recorded_limits == [500]
+    assert result.coverage["subset_applied"] is True
+    assert result.coverage["subset_scan_truncated"] is False
+    assert result.coverage["result_capped"] is False
+    assert result.coverage["complete"] is True
+
+
+def test_vocabulary_subset_scan_truncation_marks_incomplete(monkeypatch):
+    monkeypatch.setenv("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", "3")
+
+    class _CappedSubsetDb(_SubsetDb):
+        def search_vocabulary_terms(self, **kwargs):
+            return [_term(internal_id=1, name="is_model_of"), _term(internal_id=2, name="other_1"), _term(internal_id=3, name="other_2")][: kwargs["limit"]]
+
+    db = _CappedSubsetDb(
+        terms=[],
+        members_by_subset={"AGM Disease Relation": ["is_model_of"]},
+    )
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: _Resolver(db))
+
+    result = _query_fn()(
+        method="get_vocabulary_term",
+        vocabulary="Disease Relation",
+        subset="AGM Disease Relation",
+        term_name="is_model_of",
+        limit=2,
+    )
+    assert result.status == "ok"
+    assert result.count == 1
+    assert result.coverage["subset_scan_truncated"] is True
+    assert result.coverage["result_capped"] is True
+    assert result.coverage["complete"] is False
+
+
+def test_vocabulary_subset_db_error_returns_transient_source_failure(monkeypatch):
+    """A DB/session outage during subset resolution must fail as transient, not not_found."""
+    class _BrokenSessionDb:
+        def search_vocabulary_terms(self, **kwargs):
+            raise AssertionError("Should not query terms after subset resolution DB failure")
+
+        def create_session(self):
+            return None
+
+    monkeypatch.setattr(
+        agr_curation,
+        "get_curation_resolver",
+        lambda: _Resolver(_BrokenSessionDb()),
+    )
+
+    result = _query_fn()(
+        method="get_vocabulary_term",
+        vocabulary="Disease Relation",
+        subset="AGM Disease Relation",
+        term_name="is_model_of",
+    )
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert result.coverage["subset_resolution_failed"] is True
+    assert result.coverage["complete"] is False

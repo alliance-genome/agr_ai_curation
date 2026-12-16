@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from .document_read_results import SECTION_ANSWER_CODES, SECTION_READ_RESULT_KEYS, section_read_display
 from .domain_envelopes import DomainEnvelopeTraceAnalyzer
-from .compact_validators import annotate_compact_validator_calls
+from .compact_validators import annotate_compact_validator_calls, extract_fast_path_decisions
 
 
 def _load_rollup_config():
@@ -1496,6 +1496,7 @@ class ToolCallAnalyzer:
         from .review_assessments import annotate_review_assessments
         annotate_review_assessments(tool_calls)
         annotate_compact_validator_calls(tool_calls, observations=observations)
+        fast_path_decisions = extract_fast_path_decisions(observations, tool_calls=tool_calls)
 
         # Detect duplicates
         duplicates_info = ToolCallAnalyzer._detect_duplicates(tool_calls)
@@ -1516,6 +1517,7 @@ class ToolCallAnalyzer:
             "duplicates": duplicates_info,
             "section_answers": section_answers,
             "rollup": rollup,
+            **({"fast_path_decisions": fast_path_decisions} if fast_path_decisions else {}),
         }
 
     @staticmethod

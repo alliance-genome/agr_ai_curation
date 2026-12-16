@@ -210,21 +210,21 @@ def test_validation_prefetch_config_defaults_and_env_overrides(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert get_validation_prefetch_enabled() is False
+    assert get_validation_prefetch_enabled() is True
     assert get_validation_prefetch_max_concurrency() == 2
     assert get_validation_prefetch_coalesce_ms() == 200
     assert get_validation_prefetch_timeout_seconds() == 15.0
     assert get_validation_prefetch_drain_wait_seconds() == 2.0
     assert get_validation_prefetch_search_limit() == 20
 
-    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "true")
+    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "false")
     monkeypatch.setenv("VALIDATION_PREFETCH_MAX_CONCURRENCY", "4")
     monkeypatch.setenv("VALIDATION_PREFETCH_COALESCE_MS", "0")
     monkeypatch.setenv("VALIDATION_PREFETCH_TIMEOUT_SECONDS", "nan")
     monkeypatch.setenv("VALIDATION_PREFETCH_DRAIN_WAIT_SECONDS", "-5")
     monkeypatch.setenv("VALIDATION_PREFETCH_SEARCH_LIMIT", "12")
 
-    assert get_validation_prefetch_enabled() is True
+    assert get_validation_prefetch_enabled() is False
     assert get_validation_prefetch_max_concurrency() == 4
     assert get_validation_prefetch_coalesce_ms() == 0
     assert get_validation_prefetch_timeout_seconds() == 15.0
@@ -233,7 +233,7 @@ def test_validation_prefetch_config_defaults_and_env_overrides(monkeypatch):
 
 
 def test_attach_validation_prefetch_coordinator_respects_kill_switch(monkeypatch):
-    monkeypatch.delenv("VALIDATION_PREFETCH_ENABLED", raising=False)
+    monkeypatch.setenv("VALIDATION_PREFETCH_ENABLED", "false")
     ws = ExtractionBuilderWorkspace(run_id="run-disabled")
     assert attach_validation_prefetch_coordinator(ws, evidence_records_provider=lambda: []) is None
 
@@ -923,3 +923,58 @@ def test_unexpected_materializer_and_policy_db_exceptions_report_sanitized_to_se
         assert entry["cause"] is None
         assert secret_text not in entry["exc_message"]
         assert secret_text not in str(entry["context"])
+
+
+def test_execute_prefetch_for_requests_filters_by_allowed_tool_names():
+    registry = _registry_with_fixture_planner()
+    reqs = [
+        _req("r1", "entity_lookup", {"symbol": "Alpha", "scope": "ORG_A"}),
+        _req("r2", "entity_lookup", {"symbol": "Beta", "scope": "ORG_A"}),
+    ]
+
+    # 1. Allowed tool set executes cleanly (including bulk coalescing, no AttributeError!).
+    store_ok = PrefetchStore()
+    calls_ok: list[dict[str, Any]] = []
+    runner_ok = _fake_runner_factory(
+        {"search_entity_bulk": {"status": "ok", "data": []}},
+        calls_ok,
+    )
+    summary_ok = execute_prefetch_for_requests(
+        reqs,
+        store=store_ok,
+        runner=runner_ok,
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+        allowed_tool_names=frozenset({"fixture_lookup_tool"}),
+    )
+    assert summary_ok["coalesced_calls"] == 1
+    assert len(calls_ok) == 1
+    assert calls_ok[0]["tool_id"] == "fixture_lookup_tool"
+
+    # 2. Denied tool set skips execution completely (0 calls).
+    store_denied = PrefetchStore()
+    calls_denied: list[dict[str, Any]] = []
+    summary_denied = execute_prefetch_for_requests(
+        reqs,
+        store=store_denied,
+        runner=_fake_runner_factory({}, calls_denied),
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+        allowed_tool_names=frozenset({"some_other_tool"}),
+    )
+    assert summary_denied["coalesced_calls"] == 0
+    assert calls_denied == []
+
+    # 3. Empty allowed tool set short-circuits cleanly (0 calls).
+    store_empty = PrefetchStore()
+    calls_empty: list[dict[str, Any]] = []
+    summary_empty = execute_prefetch_for_requests(
+        reqs,
+        store=store_empty,
+        runner=_fake_runner_factory({}, calls_empty),
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+        allowed_tool_names=frozenset(),
+    )
+    assert summary_empty["coalesced_calls"] == 0
+    assert calls_empty == []

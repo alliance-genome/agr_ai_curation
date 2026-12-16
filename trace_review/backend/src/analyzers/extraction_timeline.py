@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from .compact_validators import unwrap_mirrored_extraction_trace_event
 from .tool_calls import ToolCallAnalyzer
 from .extraction_followup import FACTS as FOLLOWUP_FACTS
 
@@ -697,10 +698,9 @@ def _langfuse_extraction_event_from_observation(observation: Mapping[str, Any]) 
     if observation.get("name") != "extraction_trace_event":
         return None
 
-    for key in ("input", "output", "metadata"):
-        event = _coerce_mapping(observation.get(key))
-        if event and event.get("schema_version") == EVENT_SCHEMA_VERSION:
-            return dict(event)
+    unwrapped = unwrap_mirrored_extraction_trace_event(dict(observation))
+    if unwrapped and unwrapped.get("schema_version") == EVENT_SCHEMA_VERSION:
+        return unwrapped
     return None
 
 
@@ -1046,6 +1046,136 @@ class ExtractionTimelineAnalyzer:
         ]
         quick_check_events = [item for item in timeline
                               if str(item.get("event_type", "")).startswith("review_quick_check.")]
+        fast_path_raw_events = [
+            event for event in filtered
+            if str(event.get("event_type", "")) == "validation_fast_path.decision"
+        ]
+        fast_path_timeline_events = [
+            item for item in timeline
+            if str(item.get("event_type", "")) == "validation_fast_path.decision"
+        ]
+        fast_path_summary: Dict[str, Any] | None = None
+        if fast_path_raw_events:
+            seen_fp_keys: set[tuple[Any, ...]] = set()
+            eligible_count = 0
+            ineligible_count = 0
+            accepted_count = 0
+            shadow_would_accept_count = 0
+            escalated_count = 0
+            order_disagreement_count = 0
+            latency_ms_total = 0
+            shadow_agreement_count = 0
+            shadow_disagreement_count = 0
+            escalation_reason_counts: Dict[str, int] = {}
+            candidate_count_dist: Dict[str, int] = {}
+            usage_totals = {"input": 0, "cached_input": 0, "cache_write_input": 0, "output": 0}
+            has_usage = False
+            exec_decisions: Dict[str, set[str]] = {}
+            deduped_fp_timeline: List[Dict[str, Any]] = []
+
+            for raw_event, tl_event in zip(fast_path_raw_events, fast_path_timeline_events, strict=True):
+                out = raw_event.get("output_summary")
+                payload = (
+                    out.get("preview")
+                    if isinstance(out, Mapping) and isinstance(out.get("preview"), Mapping)
+                    else out
+                )
+                if not isinstance(payload, Mapping):
+                    continue
+                fp_key = (
+                    raw_event.get("event_id")
+                    or (
+                        payload.get("execution_id"),
+                        payload.get("request_id"),
+                        payload.get("mode"),
+                        payload.get("decision"),
+                    )
+                )
+                if fp_key in seen_fp_keys:
+                    continue
+                seen_fp_keys.add(fp_key)
+                deduped_fp_timeline.append(tl_event)
+
+                decision_val = str(payload.get("decision") or "")
+                if decision_val == "ineligible":
+                    ineligible_count += 1
+                else:
+                    eligible_count += 1
+                if decision_val == "accepted":
+                    accepted_count += 1
+                elif decision_val == "shadow_would_accept":
+                    shadow_would_accept_count += 1
+                elif decision_val == "escalated":
+                    escalated_count += 1
+
+                for code in payload.get("escalation_codes") or ():
+                    code_str = str(code)
+                    escalation_reason_counts[code_str] = escalation_reason_counts.get(code_str, 0) + 1
+
+                cand_cnt = payload.get("candidate_count")
+                if isinstance(cand_cnt, int) and not isinstance(cand_cnt, bool):
+                    cand_key = str(cand_cnt)
+                    candidate_count_dist[cand_key] = candidate_count_dist.get(cand_key, 0) + 1
+
+                if payload.get("order_disagreement") is True:
+                    order_disagreement_count += 1
+
+                lat = payload.get("latency_ms")
+                if isinstance(lat, (int, float)) and not isinstance(lat, bool):
+                    latency_ms_total += int(lat)
+
+                usage = payload.get("usage")
+                if isinstance(usage, Mapping):
+                    has_usage = True
+                    for ukey in usage_totals:
+                        uval = usage.get(ukey)
+                        if isinstance(uval, int) and not isinstance(uval, bool):
+                            usage_totals[ukey] += uval
+
+                exec_id = payload.get("execution_id")
+                if isinstance(exec_id, str) and exec_id:
+                    exec_decisions.setdefault(exec_id, set()).add(decision_val)
+
+                agreed = payload.get("shadow_agreed_with_validator_agent")
+                if agreed is True:
+                    shadow_agreement_count += 1
+                elif agreed is False:
+                    shadow_disagreement_count += 1
+
+            mixed_batch_execution_count = sum(
+                1
+                for decisions_set in exec_decisions.values()
+                if "accepted" in decisions_set and len(decisions_set) > 1
+            )
+            fast_path_summary = {
+                "event_count": len(deduped_fp_timeline),
+                "eligible_count": eligible_count,
+                "ineligible_count": ineligible_count,
+                "accepted_count": accepted_count,
+                "shadow_would_accept_count": shadow_would_accept_count,
+                "escalated_count": escalated_count,
+                "escalation_reason_counts": escalation_reason_counts,
+                "candidate_count_distribution": candidate_count_dist,
+                "order_disagreement_count": order_disagreement_count,
+                "latency_ms_total": latency_ms_total,
+                "usage": usage_totals if has_usage else None,
+                "mixed_batch_execution_count": mixed_batch_execution_count,
+                **(
+                    {
+                        "shadow_agreement_count": shadow_agreement_count,
+                        "shadow_disagreement_count": shadow_disagreement_count,
+                    }
+                    if (shadow_agreement_count or shadow_disagreement_count or shadow_would_accept_count)
+                    else {}
+                ),
+                "events": deduped_fp_timeline,
+                "note": (
+                    "Gemini Decisions validation fast-path screening across eligible single-entity "
+                    "validator requests. Accepted requests assembled canonical results directly; "
+                    "escalated or ineligible requests ran through the full validator agent. "
+                    "Payloads are content-free (opaque request/record references and scores only)."
+                ),
+            }
         quick_check_types = {str(item.get("event_type", "")) for item in quick_check_events}
         if "review_quick_check.strict_skip" in quick_check_types and "review_quick_check.shadow" in quick_check_types:
             quick_check_note = (
@@ -1118,6 +1248,7 @@ class ExtractionTimelineAnalyzer:
                 "events": quick_check_events,
                 "note": quick_check_note,
             }} if quick_check_events else {}),
+            **({"validation_fast_path": fast_path_summary} if fast_path_summary else {}),
             "workspace_validation_review": {
                 "events": [item for item in timeline if str(item.get("event_type", "")) in {
                     "validation_review.workspace_operation", "validation_review.workspace_revalidation_request",
@@ -1172,6 +1303,8 @@ class ExtractionTimelineAnalyzer:
             "validation_failures": validation_failures,
             **({"review_quick_check": timeline["review_quick_check"]}
                if "review_quick_check" in timeline else {}),
+            **({"validation_fast_path": timeline["validation_fast_path"]}
+               if "validation_fast_path" in timeline else {}),
             "timeline": timeline.get("timeline", []),
         }
 

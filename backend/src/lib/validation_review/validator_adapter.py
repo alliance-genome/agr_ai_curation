@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from functools import partial
 from dataclasses import asdict
+from typing import Any
 from pydantic_core import to_jsonable_python
 
 from pydantic import TypeAdapter, ValidationError
@@ -924,6 +925,7 @@ class ValidatorAdapter:
                         runtime_context=self.context,
                     ),
                     event_emitter=self.emit,
+                    runtime_context=self.context,
                 )
                 answers = {
                     job.request.request_id: answer
@@ -1332,6 +1334,85 @@ def pin_validator_agent(agent, binding_id, *, route_value=None):
                    and request.get("route_value") == route_value for request in requests):
             raise store.HistoryAccessError("Agent is outside the admitted invocation")
         operation = "chat-validator-config:" + budget.episode_id + ":" + binding_id
+        if route_value is not None:
+            operation += ":route:" + store.canonical({"route_value": route_value})[0]
+        from sqlalchemy import select
+        from src.models.sql.validation_history import ValidationFact
+
+        existing = db.scalar(
+            select(ValidationFact).where(
+                ValidationFact.artifact_id == binding.artifact_id,
+                ValidationFact.operation_id == operation,
+            )
+        )
+        if existing is not None and store._content(db, existing) != contract:
+            raise ReviewStopped("configured_validator_changed")
+        append_fact(
+            db,
+            binding.artifact_id,
+            operation_id=operation,
+            kind="review_validator_config",
+            body=contract,
+        )
+
+
+def pin_fast_path_validator(
+    *,
+    binding_id: str,
+    route_value: str | None = None,
+    provider: str,
+    model: str,
+    rubric_id: str,
+    rubric_version: str,
+    rubric_fingerprint: str,
+    thresholds: dict[str, Any],
+) -> None:
+    """Verify admitted invocation and pin the Decisions fast-path contract during review."""
+    active = runtime.ACTIVE_VALIDATION_EXECUTION.get()
+    from .provider import ACTIVE_BUDGET
+
+    budget = ACTIVE_BUDGET.get()
+    if active is None or budget is None:
+        return
+    binding, invocation = active
+    from .admission import ReviewStopped
+
+    contract = to_jsonable_python(
+        {
+            "granularity": "decisions_fast_path",
+            "provider": provider,
+            "model": model,
+            "rubric_id": rubric_id,
+            "rubric_version": rubric_version,
+            "rubric_fingerprint": rubric_fingerprint,
+            "thresholds": thresholds,
+        }
+    )
+    with store.SessionLocal.begin() as db:
+        store._artifact(db, binding.artifact_id, binding.scope)
+        store._fact(
+            db, binding.artifact_id, invocation["execution_id"], kind="execution"
+        )
+        requests = [
+            store._content(
+                db, store._fact(db, binding.artifact_id, aid, kind="attempt")
+            )["input"]
+            for aid in invocation["attempt_ids"]
+        ]
+        if not any(
+            request["binding_id"] == binding_id
+            and request.get("route_value") == route_value
+            for request in requests
+        ):
+            raise store.HistoryAccessError("Fast-path validator is outside the admitted invocation")
+        operation = (
+            "chat-validator-fast-path-config:"
+            + budget.episode_id
+            + ":"
+            + binding_id
+            + ":rubric:"
+            + rubric_id
+        )
         if route_value is not None:
             operation += ":route:" + store.canonical({"route_value": route_value})[0]
         from sqlalchemy import select

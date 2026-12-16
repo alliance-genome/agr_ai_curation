@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Callable, Literal, Mapping
+import hashlib
+import json
+from typing import Annotated, Any, Callable, Literal, Mapping, Sequence
 from uuid import uuid4
 
 from pydantic import Field, JsonValue, StrictStr, TypeAdapter
@@ -75,6 +77,139 @@ class CanonicalValidatorRecord:
 
 
 @dataclass(frozen=True)
+class FastPathRiskPredicate:
+    """One package-supplied yes/no predicate for validation fast-path screening."""
+
+    key: str
+    instructions: str
+    criteria: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class FastPathReasonOption:
+    """One package-supplied model-selectable standard reason choice."""
+
+    reason_id: str
+    description: str
+    curator_explanation: str
+
+
+@dataclass(frozen=True)
+class FastPathRubric:
+    """Package-owned scientific rubric for Gemini Decisions validation fast-path.
+
+    Core code owns only generic prompt-envelope assembly, scoring math, and
+    canonical assembly. All domain-specific wording, group rules, mechanical
+    coverage/contract checks, and standard reason text live in the package.
+    """
+
+    rubric_id: str
+    version: str
+    common_instructions: str
+    identity_criteria: str
+    match_instructions: str
+    conflict_instructions: str
+    winner_instructions: str
+    assess_instructions: str
+    reason_instructions: str
+    risk_predicates: tuple[FastPathRiskPredicate, ...] = ()
+    corroboration_predicate: FastPathRiskPredicate | None = None
+    reason_options: tuple[FastPathReasonOption, ...] = ()
+    exclusion_reason_options: tuple[FastPathReasonOption, ...] = ()
+    eligible_lookup_methods: frozenset[str] = frozenset()
+    max_candidates_override: int | None = None
+    scientific_resolved_defaults: Mapping[str, Any] = field(default_factory=dict)
+    group_rules_context: str | None = None
+    check_eligibility: Callable[
+        [
+            DomainValidationRequest,
+            Sequence[ValidatorLookupAttempt],
+            Sequence[tuple[str, CanonicalValidatorRecord]],
+            Mapping[str, Mapping[str, Any]],
+        ],
+        str | None,
+    ] | None = None
+    validate_selection: Callable[
+        [
+            DomainValidationRequest,
+            str,
+            CanonicalValidatorRecord,
+            Sequence[ValidatorLookupAttempt],
+            Mapping[str, Mapping[str, Any]],
+        ],
+        str | None,
+    ] | None = None
+    corroboration_required: Callable[
+        [
+            DomainValidationRequest,
+            Sequence[ValidatorLookupAttempt],
+            Sequence[tuple[str, CanonicalValidatorRecord]],
+        ],
+        bool,
+    ] | None = None
+
+    def rubric_fingerprint(self) -> str:
+        """Return a stable SHA-256 hex digest of this rubric's exact text and options."""
+        canonical = json.dumps(
+            {
+                "rubric_id": self.rubric_id,
+                "version": self.version,
+                "common_instructions": self.common_instructions,
+                "identity_criteria": self.identity_criteria,
+                "match_instructions": self.match_instructions,
+                "conflict_instructions": self.conflict_instructions,
+                "winner_instructions": self.winner_instructions,
+                "assess_instructions": self.assess_instructions,
+                "reason_instructions": self.reason_instructions,
+                "risk_predicates": [
+                    {
+                        "key": item.key,
+                        "instructions": item.instructions,
+                        "criteria": dict(item.criteria) if item.criteria else None,
+                    }
+                    for item in self.risk_predicates
+                ],
+                "corroboration_predicate": (
+                    {
+                        "key": self.corroboration_predicate.key,
+                        "instructions": self.corroboration_predicate.instructions,
+                        "criteria": (
+                            dict(self.corroboration_predicate.criteria)
+                            if self.corroboration_predicate.criteria
+                            else None
+                        ),
+                    }
+                    if self.corroboration_predicate is not None
+                    else None
+                ),
+                "reason_options": [
+                    {
+                        "reason_id": opt.reason_id,
+                        "description": opt.description,
+                        "curator_explanation": opt.curator_explanation,
+                    }
+                    for opt in self.reason_options
+                ],
+                "exclusion_reason_options": [
+                    {
+                        "reason_id": opt.reason_id,
+                        "description": opt.description,
+                        "curator_explanation": opt.curator_explanation,
+                    }
+                    for opt in self.exclusion_reason_options
+                ],
+                "eligible_lookup_methods": sorted(self.eligible_lookup_methods),
+                "max_candidates_override": self.max_candidates_override,
+                "scientific_resolved_defaults": dict(self.scientific_resolved_defaults),
+                "group_rules_context": self.group_rules_context,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
 class DecisionContract:
     request: DomainValidationRequest
     result_schema: type[DomainValidatorResultBase] = DomainValidatorResultBase
@@ -97,6 +232,8 @@ class DecisionContract:
     # components). A record slot may copy these as well as root selections;
     # the package assembler still checks every one of those selections.
     selected_refs: Callable[[CompactValidatorDecision], set[str]] | None = None
+    # Optional package-owned rubric enabling Gemini Decisions fast-path screening.
+    fast_path_rubric: FastPathRubric | None = None
 
 
 class ValidatorDecisionWorkspace:
@@ -158,6 +295,41 @@ class ValidatorDecisionWorkspace:
     def records(self, request_id: str) -> list[CanonicalValidatorRecord]:
         self._contract(request_id)
         return [deepcopy(record) for owner, _call_id, record in self._records.values() if owner == request_id]
+
+    def scoped_record_entries(self, request_id: str) -> tuple[tuple[str, CanonicalValidatorRecord], ...]:
+        """Return detached (record_ref, record) pairs registered for exactly one request."""
+        self._contract(request_id)
+        return tuple(
+            (reference, deepcopy(record))
+            for reference, (owner, _call_id, record) in self._records.items()
+            if owner == request_id
+        )
+
+    def scoped_record_source_metadata(self, request_id: str) -> dict[str, list[dict[str, str]]]:
+        """Return strictly content-free operational lookup provenance per ``vr:`` record ref.
+
+        Exposes ONLY ``tool_name``, ``method``, and ``lookup_status`` (never query
+        arguments, candidate values, labels, CURIEs, or quotes).
+        """
+        self._contract(request_id)
+        attempts_by_call_id = dict(self._lookups[request_id])
+        sources: dict[str, list[dict[str, str]]] = {}
+        for reference, (owner, call_id, _record) in self._records.items():
+            if owner != request_id:
+                continue
+            attempt = attempts_by_call_id.get(call_id)
+            if attempt is None:
+                continue
+            entry: dict[str, str] = {}
+            if attempt.provider:
+                entry["tool_name"] = str(attempt.provider)
+            if attempt.method:
+                entry["method"] = str(attempt.method)
+            if attempt.outcome:
+                entry["lookup_status"] = str(attempt.outcome)
+            if entry:
+                sources[reference] = [entry]
+        return sources
 
     def lookup_attempts(self, request_id: str) -> list[ValidatorLookupAttempt]:
         self._contract(request_id)
