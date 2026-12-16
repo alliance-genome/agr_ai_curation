@@ -15,6 +15,7 @@ from email.utils import parsedate_to_datetime
 import json
 import math
 import random
+import re
 from typing import Any
 
 import httpx
@@ -35,6 +36,7 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 429})
 # Strict allowlist of canonical upstream status/error codes safe for logs/traces.
 _SAFE_PROVIDER_ERROR_CODES = frozenset({
     "INVALID_ARGUMENT",
+    "INVALID_REQUEST",
     "UNAUTHENTICATED",
     "PERMISSION_DENIED",
     "NOT_FOUND",
@@ -306,11 +308,20 @@ def normalize_gemini_usage(payload: Mapping[str, Any]) -> dict[str, int] | None:
     }
 
 
+# Google Decisions API enforces 1-64 characters matching [A-Za-z0-9_-]+ for question IDs.
+_GEMINI_QUESTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def encode_gemini_questions(questions: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     """Convert internal Decisions question specs to Google's keyed Decisions request map."""
     encoded: dict[str, dict[str, Any]] = {}
     for question in questions:
         name = question["name"]
+        if not isinstance(name, str) or not _GEMINI_QUESTION_ID_RE.fullmatch(name):
+            raise ValueError(
+                f"Invalid Gemini Decisions question ID {name!r}: "
+                "must be 1-64 characters matching [A-Za-z0-9_-]+"
+            )
         if name in encoded:
             raise ValueError(f"Duplicate Decisions question name: {name}")
         q_type = question["type"]

@@ -182,6 +182,42 @@ def test_encode_gemini_questions_preserves_wording_and_choice_criteria():
     assert all(choice["criteria"].values())
 
 
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        "match:R1",
+        "risk:unexplained_clue",
+        "has space",
+        "bad.dot",
+        "x" * 65,
+    ],
+)
+def test_encode_gemini_questions_rejects_invalid_question_ids(bad_name: str):
+    with pytest.raises(ValueError, match="Invalid Gemini Decisions question ID"):
+        encode_gemini_questions(
+            [{"name": bad_name, "type": "predicate", "instructions": "Check item."}]
+        )
+
+
+def test_encode_gemini_questions_accepts_max_length_and_underscore_ids():
+    valid_names = ["match__R1", "risk__provider_taxon_conflict", "a" * 64, "Q-1_ok"]
+    encoded = encode_gemini_questions(
+        [{"name": name, "type": "predicate", "instructions": "Check."} for name in valid_names]
+    )
+    assert set(encoded) == set(valid_names)
+
+
+def test_extract_safe_error_code_recognizes_invalid_request():
+    from src.lib.validation_review.decisions_transport import _extract_safe_error_code
+
+    resp = httpx.Response(
+        400,
+        json={"error": {"message": "bad question id", "code": "invalid_request"}},
+    )
+    assert _extract_safe_error_code(resp) == "INVALID_REQUEST"
+
+
 @pytest.mark.asyncio
 async def test_gemini_noul_reads_yes_probability_never_confidence():
     """P0 regression: noul=0.03 with confidence=0.97 must yield raw 0.03 and oriented negated 0.97."""

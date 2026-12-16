@@ -41,6 +41,7 @@ from src.lib.openai_agents.config import (
 from src.lib.validation_review.decisions_transport import (
     DecisionsCallResult,
     QuickCheckProviderError,
+    encode_gemini_questions,
 )
 from src.schemas.domain_validator import (
     DomainValidationRequest,
@@ -82,6 +83,8 @@ class _FakeDecisionsTransport:
         questions: Sequence[Mapping[str, Any]],
         cache_key: str | None = None,
     ) -> DecisionsCallResult:
+        # Enforce live Gemini Decisions API question-ID and schema constraints on every call.
+        encode_gemini_questions(questions)
         self.calls.append({"input_text": input_text, "questions": list(questions)})
         return self._responder(input_text, list(questions))
 
@@ -135,16 +138,16 @@ def _clear_winner_responder(
             if name == eff_refuse:
                 answers.append({"name": name, "type": "refusal"})
                 continue
-            if name.startswith("match:"):
-                lbl = name.split(":", 1)[1]
+            if name.startswith("match__"):
+                lbl = name.split("__", 1)[1]
                 prob = eff_winner_match if lbl == eff_winner else eff_other_match
                 answers.append({"name": name, "type": "predicate", "probability": prob})
-            elif name.startswith("conflict:"):
-                lbl = name.split(":", 1)[1]
+            elif name.startswith("conflict__"):
+                lbl = name.split("__", 1)[1]
                 prob = eff_conflict if lbl == eff_winner else 0.90
                 answers.append({"name": name, "type": "predicate", "probability": prob})
-            elif name.startswith("risk:"):
-                key = name.split(":", 1)[1]
+            elif name.startswith("risk__"):
+                key = name.split("__", 1)[1]
                 prob = (risk_overrides or {}).get(key, eff_risk)
                 answers.append({"name": name, "type": "predicate", "probability": prob})
             elif name == "corroborated":
@@ -184,8 +187,8 @@ def _clear_winner_responder(
                         ],
                     }
                 )
-            elif name.startswith("assess:"):
-                lbl = name.split(":", 1)[1]
+            elif name.startswith("assess__"):
+                lbl = name.split("__", 1)[1]
                 choices = [c["value"] for c in q["choices"]]
                 eff_assess_override = ov.get("assess_override", assess_override)
                 if eff_assess_override and lbl in eff_assess_override:
@@ -1638,29 +1641,29 @@ def test_dual_order_k3_reverses_candidates_choices_and_questions_without_double_
     assert [c["value"] for c in fwd_winner["choices"]] == ["R1", "R2", "R3", ESCALATE_WINNER_CHOICE]
     assert [c["value"] for c in rev_winner["choices"]] == [ESCALATE_WINNER_CHOICE, "R3", "R2", "R1"]
 
-    # Reason and assess:* choices reverse strictly once
+    # Reason and assess__* choices reverse strictly once
     fwd_reason = next(q for q in fwd_call["questions"] if q["name"] == "reason")
     rev_reason = next(q for q in rev_call["questions"] if q["name"] == "reason")
     assert [c["value"] for c in rev_reason["choices"]] == list(
         reversed([c["value"] for c in fwd_reason["choices"]])
     )
 
-    fwd_assess_r1 = next(q for q in fwd_call["questions"] if q["name"] == "assess:R1")
-    rev_assess_r1 = next(q for q in rev_call["questions"] if q["name"] == "assess:R1")
+    fwd_assess_r1 = next(q for q in fwd_call["questions"] if q["name"] == "assess__R1")
+    rev_assess_r1 = next(q for q in rev_call["questions"] if q["name"] == "assess__R1")
     assert [c["value"] for c in rev_assess_r1["choices"]] == list(
         reversed([c["value"] for c in fwd_assess_r1["choices"]])
     )
 
-    # Per-candidate match:, conflict:, and assess: questions follow R3, R2, R1 in reversed call
-    fwd_match_names = [q["name"] for q in fwd_call["questions"] if q["name"].startswith("match:")]
-    rev_match_names = [q["name"] for q in rev_call["questions"] if q["name"].startswith("match:")]
-    assert fwd_match_names == ["match:R1", "match:R2", "match:R3"]
-    assert rev_match_names == ["match:R3", "match:R2", "match:R1"]
+    # Per-candidate match__, conflict__, and assess__ questions follow R3, R2, R1 in reversed call
+    fwd_match_names = [q["name"] for q in fwd_call["questions"] if q["name"].startswith("match__")]
+    rev_match_names = [q["name"] for q in rev_call["questions"] if q["name"].startswith("match__")]
+    assert fwd_match_names == ["match__R1", "match__R2", "match__R3"]
+    assert rev_match_names == ["match__R3", "match__R2", "match__R1"]
 
-    fwd_assess_names = [q["name"] for q in fwd_call["questions"] if q["name"].startswith("assess:")]
-    rev_assess_names = [q["name"] for q in rev_call["questions"] if q["name"].startswith("assess:")]
-    assert fwd_assess_names == ["assess:R1", "assess:R2", "assess:R3"]
-    assert rev_assess_names == ["assess:R3", "assess:R2", "assess:R1"]
+    fwd_assess_names = [q["name"] for q in fwd_call["questions"] if q["name"].startswith("assess__")]
+    rev_assess_names = [q["name"] for q in rev_call["questions"] if q["name"].startswith("assess__")]
+    assert fwd_assess_names == ["assess__R1", "assess__R2", "assess__R3"]
+    assert rev_assess_names == ["assess__R3", "assess__R2", "assess__R1"]
 
     # Transport entered ONCE across both orders (shared client lifecycle).
     assert transport.enter_count == 1
@@ -2521,3 +2524,61 @@ def test_missing_allele_group_rules_directory_raises_file_not_found(monkeypatch,
             cc._load_allele_group_rule_content("MGI")
     finally:
         cc._load_allele_group_rule_content.cache_clear()
+
+
+def test_all_alliance_fast_path_rubrics_encode_valid_gemini_question_ids():
+    """Every Alliance rubric family must produce valid Gemini Decisions question IDs."""
+    from agr_ai_curation_alliance import compact_contracts as cc
+    from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord
+    from src.lib.domain_packs.validation_fast_path import _build_order_envelope_and_questions
+    from src.schemas.domain_validator import ValidatorCandidate
+
+    cases = [
+        ("ControlledVocabularyValidationResult", {"vocabulary": "topic"}, None),
+        ("DataProviderValidationResult", {"data_provider": "WB"}, None),
+        ("ReferenceValidationResult", {"identifier": "PMID:12345"}, None),
+        ("OntologyTermValidationResult", {"ontology_family": "go"}, None),
+        ("OntologyTermValidationResult", {"ontology_family": "disease"}, None),
+        ("GeneResultEnvelope", {"symbol": "daf-2", "taxon": "NCBITaxon:6239"}, None),
+        ("AlleleResultEnvelope", {"symbol": "vg 1", "data_provider": "FB"}, ["FB"]),
+        ("AgmValidationResult", {"name": "N2", "taxon": "NCBITaxon:6239"}, None),
+    ]
+    records = [
+        (
+            f"R{i}",
+            CanonicalValidatorRecord(
+                candidate=ValidatorCandidate(
+                    value=f"ID:{i}",
+                    label=f"label-{i}",
+                ),
+                values={"curie": f"ID:{i}", "symbol": f"sym-{i}"},
+            ),
+        )
+        for i in range(1, 6)
+    ]
+
+    seen_rubric_ids: set[str] = set()
+    for schema_name, inputs, groups in cases:
+        req = _make_request(
+            request_id=f"req-encode-{schema_name}",
+            selected_inputs=inputs,
+            expected_result_fields={"curie": "curie"},
+        )
+        rubric = cc._build_fast_path_rubric(
+            schema_name, req, authenticated_groups=groups
+        )
+        assert rubric is not None, f"Expected fast-path rubric for {schema_name}"
+        seen_rubric_ids.add(rubric.rubric_id)
+        for count in (1, 5):
+            for order in ("forward", "reversed"):
+                prepared = _build_order_envelope_and_questions(
+                    request=req,
+                    rubric=rubric,
+                    labelled_records=records[:count],
+                    corroboration_asked=rubric.corroboration_predicate is not None,
+                    order=order,
+                )
+                encoded = encode_gemini_questions(prepared.questions)
+                assert len(encoded) == len(prepared.questions)
+    assert "alliance.ontology_term.disease" in seen_rubric_ids
+    assert len(seen_rubric_ids) == len(cases)
