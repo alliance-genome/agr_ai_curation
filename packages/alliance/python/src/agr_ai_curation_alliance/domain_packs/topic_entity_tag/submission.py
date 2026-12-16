@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import cache
 import json
 import logging
 import math
@@ -15,6 +14,11 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
+from agr_ai_curation_alliance.literature.corpus import (
+    canonical_alliance_mods,
+    in_corpus_mods_from_associations,
+    parse_mod_corpus_associations,
+)
 from agr_ai_curation_runtime.observability import report_runtime_exception, sanitized_runtime_error
 from src.lib.curation_workspace.submission_adapters.base import (
     SubmissionAuthContext,
@@ -30,13 +34,11 @@ from src.schemas.curation_workspace import (
 )
 from src.schemas.domain_envelope import DefinitionState
 
-from ..loader import get_alliance_domain_pack
 from .constants import (
     TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
     TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
     TOPIC_ENTITY_TAG_ABC_TRANSPORT_KEY,
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
-    TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,13 +78,8 @@ def _report_abc_failure(phase: Literal["preflight", "write"], reason: _OutageRea
         logger.warning("Could not report ABC submission failure", extra={"sentry_skip_event": True})
 
 
-@cache
 def _valid_topic_tag_mods() -> frozenset[str]:
-    pack = get_alliance_domain_pack(TOPIC_ENTITY_TAG_DOMAIN_PACK_ID)
-    enum = next(
-        item for item in pack.metadata.enum_definitions if item.enum_id == "TopicEntityTagMod"
-    )
-    return frozenset(item.value.strip().upper() for item in enum.values)
+    return canonical_alliance_mods()
 
 
 def abc_topic_tag_submission_enabled() -> bool:
@@ -181,6 +178,14 @@ class _CanonicalTopicTagSubmission:
         if self.tag_source_id is not None:
             body["tag_source_id"] = self.tag_source_id
         return body
+
+
+@dataclass(frozen=True)
+class _CorpusCheckOutcome:
+    state: dict[str, Any]
+    error: str | None = None
+    warning: str | None = None
+    failure_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -324,6 +329,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             idempotency_key=idempotency_key,
             canonical=canonical,
             secret_token=bearer_token,
+            warnings=evaluation.readiness.warnings,
         )
 
     def _evaluate_preflight(
@@ -401,34 +407,36 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         timeout_seconds = abc_topic_tag_submission_timeout_seconds()
-        corpus_error, corpus_state, failure_kind = self._check_abc_corpus_membership(
+        corpus_outcome = self._check_abc_corpus_membership(
             base_url=base_url,
             timeout_seconds=timeout_seconds,
             bearer_token=bearer_token,
             reference_curie=canonical.reference_curie,
             mod_abbreviation=canonical.mod_abbreviation,
         )
-        if corpus_error is not None:
+        if corpus_outcome.error is not None:
             return _PreflightEvaluation(
                 readiness=normalize_submission_readiness_result(
                     ready=False,
-                    validation_errors=(corpus_error,),
-                    response_message=corpus_error,
+                    validation_errors=(corpus_outcome.error,),
+                    response_message=corpus_outcome.error,
                     submission_state={
                         "preflight_ready": False,
                         "submission_enabled": True,
                         "reference_curie": canonical.reference_curie,
                         "topic": canonical.topic,
                         "mod_abbreviation": canonical.mod_abbreviation,
-                        **corpus_state,
+                        **corpus_outcome.state,
                     },
                 ),
-                failure_kind=failure_kind,
+                failure_kind=corpus_outcome.failure_kind,
             )
 
+        warnings = (corpus_outcome.warning,) if corpus_outcome.warning is not None else ()
         return _PreflightEvaluation(
             readiness=normalize_submission_readiness_result(
                 ready=True,
+                warnings=warnings,
                 response_message=(
                     f"Ready to submit topic tag {canonical.topic} "
                     f"({canonical.mod_abbreviation}) for {canonical.reference_curie} to ABC."
@@ -439,7 +447,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                     "reference_curie": canonical.reference_curie,
                     "topic": canonical.topic,
                     "mod_abbreviation": canonical.mod_abbreviation,
-                    "in_corpus": True,
+                    **corpus_outcome.state,
                 },
             ),
             base_url=base_url,
@@ -456,7 +464,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         bearer_token: str,
         reference_curie: str,
         mod_abbreviation: str,
-    ) -> tuple[str | None, dict[str, Any], str | None]:
+    ) -> _CorpusCheckOutcome:
         encoded_curie = quote(reference_curie, safe=":")
         endpoint = f"{base_url}/reference/{encoded_curie}"
         headers = {
@@ -473,114 +481,127 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 )
         except httpx.TimeoutException:
             _report_abc_failure("preflight", "timeout")
-            return (
-                (
+            return _CorpusCheckOutcome(
+                error=(
                     f"Timed out checking ABC corpus membership for {reference_curie}. "
                     "Please try again."
                 ),
-                {"in_corpus": None, "corpus_check_status": "timeout"},
-                "upstream_unavailable",
+                state={"in_corpus": None, "corpus_check_status": "timeout"},
+                failure_kind="upstream_unavailable",
             )
         except httpx.RequestError:
             _report_abc_failure("preflight", "transport_error")
-            return (
-                (
+            return _CorpusCheckOutcome(
+                error=(
                     f"Could not reach ABC to verify corpus membership for "
                     f"{reference_curie}. Please try again."
                 ),
-                {"in_corpus": None, "corpus_check_status": "transport_error"},
-                "upstream_unavailable",
+                state={"in_corpus": None, "corpus_check_status": "transport_error"},
+                failure_kind="upstream_unavailable",
             )
 
         if response.status_code == 404:
-            return (
-                f"Reference {reference_curie} was not found in ABC.",
-                {"in_corpus": False, "corpus_check_status": "not_found"},
-                "not_found",
+            return _CorpusCheckOutcome(
+                error=f"Reference {reference_curie} was not found in ABC.",
+                state={"in_corpus": False, "corpus_check_status": "not_found"},
+                failure_kind="not_found",
             )
         if response.status_code in {401, 403}:
-            return (
-                "ABC rejected your Alliance login session; please sign in again.",
-                {"in_corpus": None, "corpus_check_status": "auth_rejected"},
-                "auth_rejected",
+            return _CorpusCheckOutcome(
+                error="ABC rejected your Alliance login session; please sign in again.",
+                state={"in_corpus": None, "corpus_check_status": "auth_rejected"},
+                failure_kind="auth_rejected",
             )
         if response.status_code != 200:
             if not response.is_client_error or response.status_code in {408, 429}:
                 _report_abc_failure("preflight", "upstream_http_error")
-            return (
-                (
+            return _CorpusCheckOutcome(
+                error=(
                     f"Could not verify ABC corpus membership for {reference_curie} "
                     f"(HTTP {response.status_code}). Please try again."
                 ),
-                {
+                state={
                     "in_corpus": None,
                     "corpus_check_status": "http_error",
                     "http_status": response.status_code,
                 },
-                "upstream_unavailable",
+                failure_kind="upstream_unavailable",
             )
 
         try:
             body = response.json()
         except ValueError:
             _report_abc_failure("preflight", "invalid_json")
-            return (
-                (
+            return _CorpusCheckOutcome(
+                error=(
                     f"ABC returned an unreadable response while checking corpus "
                     f"membership for {reference_curie}."
                 ),
-                {"in_corpus": None, "corpus_check_status": "invalid_json"},
-                "upstream_unavailable",
+                state={"in_corpus": None, "corpus_check_status": "invalid_json"},
+                failure_kind="upstream_unavailable",
             )
 
         if not isinstance(body, Mapping):
             _report_abc_failure("preflight", "invalid_body")
-            return (
-                (
+            return _CorpusCheckOutcome(
+                error=(
                     f"ABC returned an unexpected response while checking corpus "
                     f"membership for {reference_curie}."
                 ),
-                {"in_corpus": None, "corpus_check_status": "invalid_body"},
-                "upstream_unavailable",
+                state={"in_corpus": None, "corpus_check_status": "invalid_body"},
+                failure_kind="upstream_unavailable",
             )
 
-        associations = body.get("mod_corpus_associations")
-        target_mod = mod_abbreviation.strip().upper()
-        matched_corpus: Any = None
-        found_entry = False
-        if isinstance(associations, list):
-            for entry in associations:
-                if not isinstance(entry, Mapping):
-                    continue
-                raw_entry_mod = entry.get("mod_abbreviation")
-                if not isinstance(raw_entry_mod, str):
-                    continue
-                entry_mod = raw_entry_mod.strip().upper()
-                if entry_mod == target_mod:
-                    found_entry = True
-                    matched_corpus = entry.get("corpus")
-                    if matched_corpus is True:
-                        return None, {"in_corpus": True}, None
-
-        if found_entry and matched_corpus is False:
-            return (
-                (
-                    f"This paper is marked outside the {mod_abbreviation} corpus in ABC. "
-                    f"Move it into the {mod_abbreviation} corpus in ABC before "
-                    "submitting a topic tag."
+        associations = parse_mod_corpus_associations(body)
+        if associations is None:
+            _report_abc_failure("preflight", "invalid_body")
+            return _CorpusCheckOutcome(
+                error=(
+                    f"ABC returned an unexpected corpus response for {reference_curie}. "
+                    "Please try again."
                 ),
-                {"in_corpus": False, "corpus_check_status": "outside_corpus"},
-                "outside_corpus",
+                state={"in_corpus": None, "corpus_check_status": "invalid_body"},
+                failure_kind="upstream_unavailable",
             )
 
-        return (
-            (
-                f"This paper is not yet in the {mod_abbreviation} corpus in ABC. "
-                f"Add it to the {mod_abbreviation} corpus in ABC before "
-                "submitting a topic tag."
+        target_mod = mod_abbreviation.strip().upper()
+        if associations.get(target_mod) is True:
+            return _CorpusCheckOutcome(state={"in_corpus": True})
+
+        in_corpus_mods = in_corpus_mods_from_associations(associations)
+        currently_in_suffix = (
+            f" (currently in: {', '.join(in_corpus_mods)})" if in_corpus_mods else ""
+        )
+        base_state: dict[str, Any] = {
+            "in_corpus": False,
+            "corpus_member_mods": list(in_corpus_mods),
+        }
+
+        if associations.get(target_mod) is False:
+            return _CorpusCheckOutcome(
+                warning=(
+                    f"This paper is marked outside the {mod_abbreviation} corpus in ABC"
+                    f"{currently_in_suffix}. Submitting this topic tag will move it "
+                    f"into the {mod_abbreviation} corpus in ABC."
+                ),
+                state={**base_state, "corpus_check_status": "outside_corpus"},
+            )
+        if target_mod in associations:
+            return _CorpusCheckOutcome(
+                warning=(
+                    f"This paper is not yet confirmed in the {mod_abbreviation} corpus "
+                    f"in ABC{currently_in_suffix}. Submitting this topic tag will add "
+                    f"it to the {mod_abbreviation} corpus in ABC."
+                ),
+                state={**base_state, "corpus_check_status": "unconfirmed_corpus"},
+            )
+        return _CorpusCheckOutcome(
+            warning=(
+                f"This paper is not yet in the {mod_abbreviation} corpus in ABC"
+                f"{currently_in_suffix}. Submitting this topic tag will add it to "
+                f"the {mod_abbreviation} corpus in ABC."
             ),
-            {"in_corpus": False, "corpus_check_status": "not_in_corpus"},
-            "not_in_corpus",
+            state={**base_state, "corpus_check_status": "not_in_corpus"},
         )
 
     def _map_validate_response(
@@ -591,6 +612,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         idempotency_key: str,
         canonical: _CanonicalTopicTagSubmission,
         secret_token: str,
+        warnings: tuple[str, ...] = (),
     ) -> SubmissionTransportResult:
         status_code = response.status_code
 
@@ -661,6 +683,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 status=CurationSubmissionStatus.ACCEPTED,
                 external_reference=str(tag_id).strip(),
                 response_message=_accepted_response_message(outcome=outcome, tag_id=tag_id),
+                warnings=warnings,
                 submission_state=submission_state,
                 target_result_history=(
                     {

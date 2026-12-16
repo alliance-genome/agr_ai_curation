@@ -2356,12 +2356,26 @@ def _reviewed_payload_digest(payload: SubmissionPayloadContract) -> str:
     )
 
 
-def _load_preview_digest(
+@dataclass(frozen=True)
+class _VerifiedPreviewProof:
+    payload_digest: str
+    transport_warnings: frozenset[str]
+
+
+def _normalize_preview_warnings(raw: Any) -> frozenset[str]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return frozenset()
+    return frozenset(
+        item.strip() for item in raw if isinstance(item, str) and item.strip()
+    )
+
+
+def _load_verified_preview(
     db: Session,
     session_row: ReviewSessionModel,
     request: CurationSubmissionExecuteRequest,
     actor_claims: dict[str, Any],
-) -> str | None:
+) -> _VerifiedPreviewProof | None:
     if request.preview_proof is None:
         return None
     try:
@@ -2381,7 +2395,37 @@ def _load_preview_digest(
         or (request.candidate_ids and preview.action_metadata["candidate_ids"] != request.candidate_ids)
     ):
         raise _preview_conflict()
-    return preview.action_metadata["payload_digest"]
+    return _VerifiedPreviewProof(
+        payload_digest=preview.action_metadata["payload_digest"],
+        transport_warnings=_normalize_preview_warnings(
+            preview.action_metadata.get("transport_warnings")
+        ),
+    )
+
+
+def _load_preview_transport_warnings_for_retry(
+    db: Session,
+    *,
+    session_id: UUID,
+    idempotency_key: str,
+    target_key: str,
+) -> frozenset[str] | None:
+    """Load confirmed transport warnings from the original preview for a retry, if one exists."""
+
+    preview = db.scalar(
+        select(SessionActionLogModel)
+        .where(
+            SessionActionLogModel.session_id == session_id,
+            SessionActionLogModel.action_type == CurationActionType.SUBMISSION_PREVIEWED,
+            SessionActionLogModel.action_metadata["idempotency_key"].as_string() == idempotency_key,
+            SessionActionLogModel.action_metadata["target_key"].as_string() == target_key,
+        )
+        .order_by(SessionActionLogModel.occurred_at.desc())
+        .limit(1)
+    )
+    if preview is None:
+        return None
+    return _normalize_preview_warnings(preview.action_metadata.get("transport_warnings"))
 
 
 def _execute_direct_submission_attempt(
@@ -2399,6 +2443,7 @@ def _execute_direct_submission_attempt(
     idempotency_key: str,
     intent_fingerprint: str | None,
     preview_digest: str | None = None,
+    preview_transport_warnings: frozenset[str] | None = None,
     retry_confirmed_failure: bool = False,
     action_metadata: Mapping[str, Any] | None = None,
     auth_context: SubmissionAuthContext | None = None,
@@ -2438,6 +2483,10 @@ def _execute_direct_submission_attempt(
                         "validation_errors": list(readiness_result.validation_errors),
                     },
                 )
+            if preview_transport_warnings is not None:
+                current_warnings = _normalize_preview_warnings(readiness_result.warnings)
+                if not current_warnings.issubset(preview_transport_warnings):
+                    raise _preview_conflict()
         if preview_digest is not None or isinstance(
             _resolve_export_adapter(adapter_key), SubmissionConfirmationProvider
         ):
@@ -2494,6 +2543,39 @@ def _execute_direct_submission_attempt(
             )
             if submission_row is None:
                 raise
+
+    if (
+        not created_attempt
+        and retry_confirmed_failure
+        and submission_row is not None
+        and submission_row.attempt_state == CurationSubmissionAttemptState.FAILED
+        and preview_transport_warnings is not None
+        and hasattr(transport_adapter, "check_readiness")
+    ):
+        retry_payload = _submission_payload(submission_row) or payload
+        retry_readiness = transport_adapter.check_readiness(
+            payload=retry_payload,
+            auth_context=auth_context,
+        )
+        if not retry_readiness.ready:
+            message = (
+                retry_readiness.response_message
+                or (
+                    retry_readiness.validation_errors[0]
+                    if retry_readiness.validation_errors
+                    else "Submission pre-flight checks failed."
+                )
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "message": message,
+                    "validation_errors": list(retry_readiness.validation_errors),
+                },
+            )
+        current_warnings = _normalize_preview_warnings(retry_readiness.warnings)
+        if not current_warnings.issubset(preview_transport_warnings):
+            raise _preview_conflict()
 
     # Claim delivery while holding the database row lock. Concurrent requests
     # with the same key serialize here; only the request that observes pending
@@ -3003,6 +3085,9 @@ def submission_preview(
                 "target_key": target_key,
                 "candidate_ids": payload.candidate_ids,
                 "payload_digest": _reviewed_payload_digest(payload),
+                "transport_warnings": list(
+                    transport_readiness.warnings if transport_readiness is not None else ()
+                ),
             },
         ))
         db.flush()
@@ -3069,7 +3154,7 @@ def execute_submission(
     precheck_session = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
-    preview_digest = _load_preview_digest(db, precheck_session, request, actor_claims)
+    verified_preview = _load_verified_preview(db, precheck_session, request, actor_claims)
     _, resolved_target_candidate_ids = _resolve_submission_target_candidate_ids(
         precheck_session, request.candidate_ids
     )
@@ -3165,7 +3250,12 @@ def execute_submission(
         action_type=CurationActionType.SUBMISSION_EXECUTED,
         idempotency_key=request.idempotency_key,
         intent_fingerprint=intent_fingerprint,
-        preview_digest=preview_digest,
+        preview_digest=(
+            verified_preview.payload_digest if verified_preview is not None else None
+        ),
+        preview_transport_warnings=(
+            verified_preview.transport_warnings if verified_preview is not None else None
+        ),
         auth_context=effective_auth_context,
     )
     db.expire_all()
@@ -3300,6 +3390,16 @@ def retry_submission(
     )
     retry_reason = _normalized_optional_string(request.reason, field_name="reason")
     effective_auth_context = _effective_submission_auth_context(auth_context, actor_claims)
+    retry_preview_warnings = (
+        _load_preview_transport_warnings_for_retry(
+            db,
+            session_id=session_row.id,
+            idempotency_key=original_submission.idempotency_key,
+            target_key=original_submission.target_key,
+        )
+        if original_submission.attempt_state == CurationSubmissionAttemptState.FAILED
+        else None
+    )
     response_submission, action_log_entry = _execute_direct_submission_attempt(
         db=db,
         session_row=session_row,
@@ -3313,6 +3413,7 @@ def retry_submission(
         action_type=CurationActionType.SUBMISSION_RETRIED,
         idempotency_key=original_submission.idempotency_key,
         intent_fingerprint=None,
+        preview_transport_warnings=retry_preview_warnings,
         retry_confirmed_failure=(
             original_submission.attempt_state == CurationSubmissionAttemptState.FAILED
         ),

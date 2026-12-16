@@ -9,6 +9,7 @@ from .models import (
     DocumentSourceMarkdownValidatorUnavailable,
     DocumentSourceProvider,
     ProviderBearerKind,
+    ReferenceScopeWarningDocumentSourceProvider,
     SourceAccessPolicy,
     SourceAccessScope,
     SourceArtifact,
@@ -17,6 +18,7 @@ from .models import (
     SourceArtifactRole,
     SourceArtifactStatus,
     SourceReference,
+    SourceReferenceScopeWarning,
     ViewerMode,
 )
 from .access import (
@@ -42,6 +44,7 @@ __all__ = [
     "DocumentSourceMarkdownValidatorUnavailable",
     "DocumentSourceProvider",
     "ProviderBearerKind",
+    "ReferenceScopeWarningDocumentSourceProvider",
     "SourceAccessPolicy",
     "SourceAccessScope",
     "SourceArtifact",
@@ -50,6 +53,7 @@ __all__ = [
     "SourceArtifactRole",
     "SourceArtifactStatus",
     "SourceReference",
+    "SourceReferenceScopeWarning",
     "ViewerMode",
     "build_document_source_request_context",
     "check_configured_document_source_health",

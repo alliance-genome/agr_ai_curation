@@ -1281,4 +1281,51 @@ describe('SubmissionPreviewDialog', () => {
     })
     expect(screen.queryByTestId('submission-preview-loading')).not.toBeInTheDocument()
   })
+
+  it('shows non-blocking pre-flight warnings in direct_submit mode while keeping Submit enabled', async () => {
+    const user = userEvent.setup()
+    const warningText = (
+      'This paper is marked outside the ORG1 scope (currently in: ORG2). '
+      + 'Submitting this annotation will move it into the ORG1 scope.'
+    )
+    const previewResponse = buildResponse({
+      mode: 'direct_submit',
+      readyCandidateIds: ['candidate-ready', 'candidate-pending'],
+    })
+    previewResponse.submission.target_key = 'upstream_direct_target'
+    previewResponse.submission.warnings = [warningText, `  ${warningText}  `, '']
+    previewResponse.submission.submission_state = {
+      preflight_ready: true,
+      in_corpus: false,
+      corpus_check_status: 'outside_corpus',
+    }
+    previewResponse.confirmation_summary = topicConfirmation('Positive')
+
+    const onSubmit = vi.fn().mockResolvedValue({
+      ...previewResponse.submission,
+      status: 'accepted',
+      external_reference: 'TAG-99',
+      response_message: 'Submitted.',
+    })
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(previewResponse)
+
+    renderDialog({
+      initialMode: 'direct_submit',
+      destinationLabel: 'Upstream',
+      onSubmit,
+    })
+
+    const warningAlert = await screen.findByTestId('direct-submit-preflight-warnings')
+    expect(warningAlert).toHaveTextContent('Check before submitting')
+    expect(warningAlert).toHaveTextContent(warningText)
+    expect(screen.queryByTestId('direct-submit-preflight-alert')).not.toBeInTheDocument()
+
+    const submitButton = screen.getByRole('button', { name: 'Submit' })
+    expect(submitButton).toBeEnabled()
+
+    await user.click(submitButton)
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+    })
+  })
 })

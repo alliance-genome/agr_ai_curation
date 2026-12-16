@@ -75,6 +75,7 @@ from src.lib.document_sources.models import (
     SourceConversionResult,
     SourceConversionStatus,
     SourceReference,
+    SourceReferenceScopeWarning,
     ViewerMode,
 )
 from src.lib.document_sources.provenance import (
@@ -286,6 +287,8 @@ class ReferenceImportDecision:
     conversion_requested_at: datetime | None = None
     # Listed artifacts fetched during decision making, used to resolve supplement display names.
     artifacts: tuple[SourceArtifact, ...] = ()
+    # Optional non-blocking provider warning when the reference is outside the caller's groups.
+    scope_warning: SourceReferenceScopeWarning | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -322,8 +325,19 @@ class IdentifierImportItemResult:
     error_code: str | None = None
     existing_document_id: str | None = None
     source_provenance: Mapping[str, Any] | None = None
+    scope_warning: SourceReferenceScopeWarning | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        scope_warning = (
+            {
+                "code": self.scope_warning.code,
+                "label": self.scope_warning.label,
+                "message": self.scope_warning.message,
+                "member_groups": list(self.scope_warning.member_groups),
+            }
+            if self.scope_warning is not None
+            else None
+        )
         payload = {
             "identifier": self.identifier,
             "normalized_identifier": self.normalized_identifier,
@@ -335,6 +349,7 @@ class IdentifierImportItemResult:
             "error_code": self.error_code,
             "existing_document_id": self.existing_document_id,
             "source_provenance": self.source_provenance,
+            "scope_warning": scope_warning,
         }
         return {key: value for key, value in payload.items() if value is not None}
 
@@ -481,6 +496,24 @@ async def select_reference_import_candidate(
     )
 
 
+def _evaluate_reference_scope_warning(
+    provider: DocumentSourceProvider,
+    reference: SourceReference,
+    *,
+    authorized_group_ids: tuple[str, ...] | list[str] | set[str],
+) -> SourceReferenceScopeWarning | None:
+    evaluator = getattr(provider, "reference_scope_warning", None)
+    if not callable(evaluator):
+        return None
+    warning = evaluator(reference, authorized_group_ids=tuple(authorized_group_ids))
+    if warning is not None and not isinstance(warning, SourceReferenceScopeWarning):
+        raise TypeError(
+            "Document-source provider reference_scope_warning must return "
+            "SourceReferenceScopeWarning or None"
+        )
+    return warning
+
+
 async def decide_reference_import(
     *,
     provider: DocumentSourceProvider,
@@ -498,6 +531,38 @@ async def decide_reference_import(
     listing; the file listing calls it on the listing it already holds, so the
     main paper it shows is the one an import would choose.
     """
+
+    decision = await _decide_reference_import_artifacts(
+        provider=provider,
+        identifier=identifier,
+        reference=reference,
+        artifacts=artifacts,
+        authorized_group_ids=authorized_group_ids,
+        bearer_kind=bearer_kind,
+        request_bearer_token=request_bearer_token,
+        allow_conversion_request=allow_conversion_request,
+    )
+    scope_warning = _evaluate_reference_scope_warning(
+        provider,
+        reference,
+        authorized_group_ids=authorized_group_ids,
+    )
+    if scope_warning is None:
+        return decision
+    return replace(decision, scope_warning=scope_warning)
+
+
+async def _decide_reference_import_artifacts(
+    *,
+    provider: DocumentSourceProvider,
+    identifier: str,
+    reference: SourceReference,
+    artifacts: list[SourceArtifact],
+    authorized_group_ids: tuple[str, ...] | list[str] | set[str],
+    bearer_kind: ProviderBearerKind,
+    request_bearer_token: str | None = None,
+    allow_conversion_request: bool = True,
+) -> ReferenceImportDecision:
 
     source_artifacts: tuple[SourceArtifact, ...] = tuple(
         artifact
@@ -1188,6 +1253,7 @@ class IdentifierImportService:
                 message="Ready to import.",
                 filename=filename,
                 source_provenance=source_provenance,
+                scope_warning=decision.scope_warning,
             )
         except (DocumentSourceConfigError, DocumentSourceError) as exc:
             if isinstance(exc, DocumentSourceLoginExpired):
@@ -1230,6 +1296,7 @@ class IdentifierImportService:
     ) -> IdentifierImportItemResult | _PreparedImport:
         assert normalized.normalized is not None
         provider: DocumentSourceProvider | None = None
+        decision: ReferenceImportDecision | None = None
         try:
             provider = self._provider_factory()
             decision = await self._reference_import_selector(
@@ -1259,7 +1326,11 @@ class IdentifierImportService:
                     or not will_ask_provider(decision, bearer_kind=document_source_context.bearer_kind,
                                              route=ListingRoute.IDENTIFIER)
                 ):
-                    return self._file_not_tickable(normalized, decision.provider)
+                    return self._file_not_tickable(
+                        normalized,
+                        decision.provider,
+                        scope_warning=decision.scope_warning,
+                    )
                 assert decision.reference is not None
                 listing = await list_files_for_import_selection(
                     provider, decision.reference, document_source_context,
@@ -1267,7 +1338,11 @@ class IdentifierImportService:
                 )
                 chosen, refused = reconcile_waiting_choices(chosen, listing)
                 if refused:
-                    return self._file_not_tickable(normalized, decision.provider)
+                    return self._file_not_tickable(
+                        normalized,
+                        decision.provider,
+                        scope_warning=decision.scope_warning,
+                    )
             elif chosen:
                 chosen = _resolve_chosen_display_names(
                     chosen,
@@ -1293,18 +1368,34 @@ class IdentifierImportService:
                 download = stage_pdf(content)
             except DocumentSourceError as exc:
                 # Keep the per-paper error without retaining a download traceback or PDF bytes.
-                download = self._source_import_error(normalized, document_source_context.bearer_kind, exc)
+                download = self._source_import_error(
+                    normalized,
+                    document_source_context.bearer_kind,
+                    exc,
+                    scope_warning=decision.scope_warning,
+                )
             return _PreparedImport(normalized, decision, source_provenance, plan, download)
         except DocumentSourceError as exc:
-            return self._source_import_error(normalized, document_source_context.bearer_kind, exc)
+            return self._source_import_error(
+                normalized,
+                document_source_context.bearer_kind,
+                exc,
+                scope_warning=decision.scope_warning if decision is not None else None,
+            )
         finally:
             await _close_provider(provider, operation="source_import_provider_close_failed")
 
     @staticmethod
-    def _file_not_tickable(normalized: NormalizedSourceIdentifier, provider: str) -> IdentifierImportItemResult:
+    def _file_not_tickable(
+        normalized: NormalizedSourceIdentifier,
+        provider: str,
+        *,
+        scope_warning: SourceReferenceScopeWarning | None = None,
+    ) -> IdentifierImportItemResult:
         return IdentifierImportItemResult(
             identifier=normalized.original, normalized_identifier=normalized.normalized,
             status="error", error_code="file_not_tickable", message=file_not_tickable_message(provider),
+            scope_warning=scope_warning,
         )
 
     async def _finish_import(
@@ -1338,11 +1429,20 @@ class IdentifierImportService:
                 login_expires_at=login_expires_at,
             )
         except DocumentSourceError as exc:
-            return self._source_import_error(item.normalized, bearer_kind, exc)
+            return self._source_import_error(
+                item.normalized,
+                bearer_kind,
+                exc,
+                scope_warning=item.decision.scope_warning,
+            )
 
     @staticmethod
     def _source_import_error(
-        normalized: NormalizedSourceIdentifier, bearer_kind: ProviderBearerKind, exc: DocumentSourceError,
+        normalized: NormalizedSourceIdentifier,
+        bearer_kind: ProviderBearerKind,
+        exc: DocumentSourceError,
+        *,
+        scope_warning: SourceReferenceScopeWarning | None = None,
     ) -> IdentifierImportItemResult:
         if isinstance(exc, DocumentSourceAccessDenied):
             logger.warning(
@@ -1355,6 +1455,7 @@ class IdentifierImportService:
                 status="error",
                 error_code="document_source_access_denied",
                 message="Access to the document-source PDF was denied.",
+                scope_warning=scope_warning,
             )
         if isinstance(exc, DocumentSourceLoginExpired):
             _report_service_login_expired(
@@ -1374,6 +1475,7 @@ class IdentifierImportService:
             status="error",
             error_code="document_source_unavailable",
             message="Document-source lookup is unavailable.",
+            scope_warning=scope_warning,
         )
 
     async def _persist_pdf_backed_import(
@@ -1470,6 +1572,7 @@ class IdentifierImportService:
                     existing_document_id=str(existing_hash_document.id),
                     filename=getattr(existing_hash_document, "filename", None),
                     source_provenance=source_provenance,
+                    scope_warning=decision.scope_warning,
                 )
 
             await self._create_document(user_sub, document)
@@ -1665,6 +1768,7 @@ class IdentifierImportService:
             job_id=job.job_id,
             filename=filename,
             source_provenance=source_provenance,
+            scope_warning=decision.scope_warning,
         )
 
     async def _source_duplicate_result(
@@ -1694,6 +1798,7 @@ class IdentifierImportService:
                 identifier=normalized.original, normalized_identifier=normalized.normalized, status="duplicate",
                 message="This provider document has already been imported.", existing_document_id=str(existing.id),
                 filename=getattr(existing, "filename", None), source_provenance=source_provenance,
+                scope_warning=decision.scope_warning,
             )
         finally:
             duplicate_session.close()
@@ -1954,6 +2059,7 @@ class IdentifierImportService:
                 "document_source_import_unavailable",
             ),
             message=decision.message or "Document-source import is unavailable.",
+            scope_warning=decision.scope_warning,
         )
 
 

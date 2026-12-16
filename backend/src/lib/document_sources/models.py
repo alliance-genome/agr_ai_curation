@@ -234,6 +234,16 @@ class SourceReference:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceReferenceScopeWarning:
+    """Non-blocking provider warning when a reference is outside the caller's group scope."""
+
+    code: str
+    label: str
+    message: str
+    member_groups: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class NormalizedSourceIdentifier:
     """A curator-supplied identifier after provider-aware normalization."""
 
@@ -525,4 +535,17 @@ class SupplementUploadDocumentSourceProvider(DocumentSourceProvider, Protocol):
         request_bearer_token: str,
     ) -> SourceSupplementUploadResult:
         """Upload a supplementary file to the upstream document source as the curator."""
+        raise NotImplementedError
+
+
+class ReferenceScopeWarningDocumentSourceProvider(DocumentSourceProvider, Protocol):
+    """Optional provider capability for non-blocking group-scope reference warnings."""
+
+    def reference_scope_warning(
+        self,
+        reference: SourceReference,
+        *,
+        authorized_group_ids: Sequence[str],
+    ) -> SourceReferenceScopeWarning | None:
+        """Return a non-blocking warning when ``reference`` is outside the caller's groups."""
         raise NotImplementedError

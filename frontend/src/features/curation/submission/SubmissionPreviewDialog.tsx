@@ -746,6 +746,11 @@ export default function SubmissionPreviewDialog({
     return []
   }, [response])
 
+  const previewWarnings = useMemo(() => {
+    const raw = response?.submission.warnings ?? []
+    return Array.from(new Set(raw.map((item) => item.trim()).filter(Boolean)))
+  }, [response])
+
   const preflightBlocked = Boolean(
     mode === 'direct_submit'
       && response
@@ -1036,6 +1041,13 @@ export default function SubmissionPreviewDialog({
                 items={previewValidationErrors}
                 message={response.submission.response_message ?? 'Resolve pre-flight blockers before submitting.'}
               />
+            </Alert>
+          ) : null}
+
+          {!loading && response && !submissionResult && mode === 'direct_submit' && !preflightBlocked && previewWarnings.length > 0 ? (
+            <Alert data-testid="direct-submit-preflight-warnings" severity="warning">
+              <AlertTitle>Check before submitting</AlertTitle>
+              <ErrorMessageList items={previewWarnings} />
             </Alert>
           ) : null}
 

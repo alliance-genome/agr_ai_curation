@@ -585,6 +585,13 @@ export type LiteratureImportStatus =
   | 'no_converted_text'
   | 'provider_unavailable';
 
+export interface ReferenceScopeWarning {
+  code: string;
+  label: string;
+  message: string;
+  memberGroups: string[];
+}
+
 export interface LiteratureImportResult {
   identifier: string;
   normalizedIdentifier: string | null;
@@ -594,6 +601,7 @@ export interface LiteratureImportResult {
   documentId?: string;
   filename?: string;
   jobId?: string;
+  scopeWarning?: ReferenceScopeWarning;
   source?: {
     provider: string;
     viewerMode: 'local_pdf';
@@ -629,6 +637,13 @@ export class SourceIdentifierImportError extends Error {
   }
 }
 
+interface IdentifierImportApiScopeWarning {
+  code?: string | null;
+  label?: string | null;
+  message?: string | null;
+  member_groups?: unknown;
+}
+
 interface IdentifierImportApiResult {
   identifier: string;
   normalized_identifier?: string | null;
@@ -640,6 +655,7 @@ interface IdentifierImportApiResult {
   error_code?: string | null;
   existing_document_id?: string | null;
   source_provenance?: Record<string, unknown> | null;
+  scope_warning?: IdentifierImportApiScopeWarning | null;
 }
 
 export interface IdentifierImportResponse {
@@ -1038,6 +1054,51 @@ const identifierStatusFromApiResult = (
   }
 };
 
+const toNonEmptyTrimmedString = (value: unknown): string | null => {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+};
+
+const normalizeReferenceScopeWarning = (
+  raw: IdentifierImportApiScopeWarning | null | undefined,
+): ReferenceScopeWarning | undefined => {
+  if (raw === null || raw === undefined) {
+    return undefined;
+  }
+  const record = toRecordOrNull(raw);
+  if (!record) {
+    throw new Error('Document-source scope_warning must be an object.');
+  }
+  const code = toNonEmptyTrimmedString(record.code);
+  const label = toNonEmptyTrimmedString(record.label);
+  const message = toNonEmptyTrimmedString(record.message);
+  if (!code || !label || !message) {
+    throw new Error('Document-source scope_warning is missing required code, label, or message.');
+  }
+  let memberGroups: string[] = [];
+  if (record.member_groups !== undefined && record.member_groups !== null) {
+    if (!Array.isArray(record.member_groups)) {
+      throw new Error('Document-source scope_warning member_groups must be an array of strings.');
+    }
+    memberGroups = record.member_groups.map((entry) => {
+      const normalized = toNonEmptyTrimmedString(entry);
+      if (normalized === null) {
+        throw new Error('Document-source scope_warning member_groups entries must be non-empty strings.');
+      }
+      return normalized;
+    });
+  }
+  return {
+    code,
+    label,
+    message,
+    memberGroups,
+  };
+};
+
 const normalizeIdentifierImportResult = (
   result: IdentifierImportApiResult,
 ): LiteratureImportResult => {
@@ -1047,6 +1108,7 @@ const normalizeIdentifierImportResult = (
   // obsolete *_referencefile_id aliases are deliberately not normalized.
   const pdfArtifactId = provenance ? toStringOrNull(provenance.pdf_artifact_id) : null;
   const provider = provenance ? toStringOrNull(provenance.provider) : null;
+  const scopeWarning = normalizeReferenceScopeWarning(result.scope_warning);
 
   if (typeof result.message !== 'string') {
     throw new Error('Document-source result is missing its required message.');
@@ -1063,6 +1125,7 @@ const normalizeIdentifierImportResult = (
     ...(typeof result.error_code === 'string' && result.error_code.trim()
       ? { errorCode: result.error_code.trim() }
       : {}),
+    ...(scopeWarning ? { scopeWarning } : {}),
     documentId: result.document_id ?? result.existing_document_id ?? undefined,
     filename: result.filename ?? undefined,
     jobId: result.job_id ?? undefined,

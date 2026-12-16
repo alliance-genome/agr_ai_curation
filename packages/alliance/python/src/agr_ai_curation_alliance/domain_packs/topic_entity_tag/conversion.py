@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
 from typing import Any
 
+from agr_ai_curation_alliance.literature.corpus import canonical_alliance_mods
 from agr_ai_curation_runtime.group_errors import MultipleEligibleActiveGroups, NoEligibleActiveGroup
 from pydantic import ValidationError
 
@@ -19,11 +19,9 @@ from src.schemas.domain_envelope import (
 from src.schemas.evidence_workspace import normalize_workspace_records
 from src.schemas.models.domain_envelope_extraction import DomainEnvelopeExtractionResult
 
-from ..loader import get_alliance_domain_pack
 from .constants import (
     ABC_LITERATURE_SERVICE_COMMIT,
     TOPIC_ENTITY_TAG_DEFINITION_NOTES,
-    TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
     TOPIC_ENTITY_TAG_MATERIALIZER_ID,
     TOPIC_ENTITY_TAG_MODEL_ID,
     TOPIC_ENTITY_TAG_OBJECT_ROLE,
@@ -40,11 +38,8 @@ from .constants import (
 _DISCARDED = "discarded"
 
 
-@cache
 def _topic_tag_mods() -> frozenset[str]:
-    pack = get_alliance_domain_pack(TOPIC_ENTITY_TAG_DOMAIN_PACK_ID)
-    enum = next(item for item in pack.metadata.enum_definitions if item.enum_id == "TopicEntityTagMod")
-    return frozenset(item.value for item in enum.values)
+    return canonical_alliance_mods()
 
 
 def _schema_ref() -> SchemaRef:

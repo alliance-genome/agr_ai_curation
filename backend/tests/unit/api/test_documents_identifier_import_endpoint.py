@@ -327,3 +327,46 @@ def test_a_supplement_choice_accepts_optional_display_name_and_rejects_unknown_f
 
     with pytest.raises(ValidationError):
         DocumentSourceSupplementChoice(identifier="123", provider_file_id="30", file_id="x")
+
+
+def test_identifier_import_response_schema_validates_optional_scope_warning():
+    from src.models.api_schemas import DocumentSourceIdentifierImportResponse
+
+    response = DocumentSourceIdentifierImportResponse.model_validate(
+        {
+            "results": [
+                {
+                    "identifier": "123",
+                    "normalized_identifier": "PMID:123",
+                    "status": "resolved",
+                    "message": "Ready to import.",
+                    "filename": "paper.pdf",
+                    "scope_warning": {
+                        "code": "not_in_scope",
+                        "label": "Outside GROUP_A scope",
+                        "message": "Reference is outside GROUP_A.",
+                        "member_groups": ["GROUP_B"],
+                    },
+                },
+                {
+                    "identifier": "456",
+                    "normalized_identifier": "PMID:456",
+                    "status": "resolved",
+                    "message": "Ready to import.",
+                },
+            ],
+            "requested_count": 2,
+            "imported_count": 0,
+            "duplicate_count": 0,
+            "error_count": 0,
+        }
+    )
+
+    assert response.results[0].scope_warning is not None
+    assert response.results[0].scope_warning.model_dump() == {
+        "code": "not_in_scope",
+        "label": "Outside GROUP_A scope",
+        "message": "Reference is outside GROUP_A.",
+        "member_groups": ["GROUP_B"],
+    }
+    assert response.results[1].scope_warning is None

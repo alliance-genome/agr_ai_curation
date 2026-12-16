@@ -130,6 +130,74 @@ describe('weaviate service', () => {
       );
     });
 
+    it('normalizes valid optional scope_warning payloads and rejects malformed non-null warnings', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'SOURCE:1',
+              normalized_identifier: 'SOURCE:1',
+              status: 'resolved',
+              message: 'Ready to import.',
+              scope_warning: {
+                code: 'outside_corpus',
+                label: 'Outside GROUP_A scope',
+                message: 'This reference is marked outside the GROUP_A scope (currently in: GROUP_B).',
+                member_groups: ['GROUP_B'],
+              },
+            },
+            {
+              identifier: 'SOURCE:2',
+              normalized_identifier: 'SOURCE:2',
+              status: 'resolved',
+              message: 'Ready to import.',
+              scope_warning: null,
+            },
+          ],
+        }),
+      });
+
+      const response = await resolveSourceIdentifiers('SOURCE:1\nSOURCE:2');
+
+      expect(response.results[0]?.scopeWarning).toEqual({
+        code: 'outside_corpus',
+        label: 'Outside GROUP_A scope',
+        message: 'This reference is marked outside the GROUP_A scope (currently in: GROUP_B).',
+        memberGroups: ['GROUP_B'],
+      });
+      expect(response.results[1]?.scopeWarning).toBeUndefined();
+
+      for (const badWarning of [
+        'not-an-object',
+        { code: 'not_in_corpus', message: 'Missing label.' },
+        { label: 'Outside scope', message: 'Missing code.' },
+        { code: 'not_in_corpus', label: 'Outside scope' },
+        { code: 'not_in_corpus', label: '   ', message: 'Blank label.' },
+        { code: 'not_in_corpus', label: 'Outside scope', message: 'Bad groups.', member_groups: 'GROUP_B' },
+        { code: 'not_in_corpus', label: 'Outside scope', message: 'Blank group.', member_groups: ['GROUP_B', ''] },
+      ]) {
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            imported_count: 0,
+            results: [
+              {
+                identifier: 'SOURCE:BAD',
+                status: 'resolved',
+                message: 'Ready to import.',
+                scope_warning: badWarning,
+              },
+            ],
+          }),
+        });
+        await expect(resolveSourceIdentifiers('SOURCE:BAD')).rejects.toThrow(
+          /Document-source scope_warning/,
+        );
+      }
+    });
+
     it('rejects malformed successful response envelopes and result contracts', async () => {
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ imported_count: 0 }) })

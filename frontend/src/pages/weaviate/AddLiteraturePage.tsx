@@ -343,8 +343,15 @@ const buildResolveFeedback = (nextResults: LiteratureImportResult[]): Identifier
   const resolvedCount = nextResults.filter((result) => result.status === 'resolved').length;
   const duplicateCount = nextResults.filter((result) => result.status === 'duplicate').length;
   const otherUnresolvedCount = nextResults.length - resolvedCount - duplicateCount;
+  const scopeWarningCount = nextResults.filter((result) => Boolean(result.scopeWarning)).length;
 
   if (duplicateCount === nextResults.length) {
+    if (scopeWarningCount > 0) {
+      return {
+        severity: 'warning',
+        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library (${scopeWarningCount} outside your scope) — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
+      };
+    }
     return {
       severity: 'info',
       message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library — open ${duplicateCount === 1 ? 'it' : 'them'} or review details in Identifier Results.`,
@@ -352,9 +359,22 @@ const buildResolveFeedback = (nextResults: LiteratureImportResult[]): Identifier
   }
 
   if (duplicateCount > 0) {
+    if (scopeWarningCount > 0) {
+      return {
+        severity: 'warning',
+        message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'} (${duplicateCount} already in your library). ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; no imports were started.`,
+      };
+    }
     return {
       severity: otherUnresolvedCount > 0 ? 'warning' : 'info',
       message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'} (${duplicateCount} already in your library). Open existing papers or review details in Identifier Results; no imports were started.`,
+    };
+  }
+
+  if (scopeWarningCount > 0) {
+    return {
+      severity: 'warning',
+      message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'}. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; no imports were started.`,
     };
   }
 
@@ -372,12 +392,25 @@ const buildImportFeedback = (
   const otherNonImportedCount = mergedResults.filter(
     (result) => result.status !== 'imported' && result.status !== 'duplicate',
   ).length;
+  const scopeWarningCount = mergedResults.filter((result) => Boolean(result.scopeWarning)).length;
 
   if (importedCount > 0) {
     if (duplicateCount > 0) {
+      if (scopeWarningCount > 0) {
+        return {
+          severity: 'warning',
+          message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}; ${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
+        };
+      }
       return {
         severity: otherNonImportedCount > 0 ? 'warning' : 'success',
         message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}; ${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. Progress remains visible in PDF Jobs, and existing papers can be opened from Identifier Results.`,
+      };
+    }
+    if (scopeWarningCount > 0) {
+      return {
+        severity: 'warning',
+        message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
       };
     }
     return {
@@ -387,6 +420,12 @@ const buildImportFeedback = (
   }
 
   if (duplicateCount > 0 && otherNonImportedCount === 0) {
+    if (scopeWarningCount > 0) {
+      return {
+        severity: 'warning',
+        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library (${scopeWarningCount} outside your scope) — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
+      };
+    }
     return {
       severity: 'info',
       message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library — open ${duplicateCount === 1 ? 'it' : 'them'} or review details in Identifier Results.`,
@@ -394,9 +433,22 @@ const buildImportFeedback = (
   }
 
   if (duplicateCount > 0) {
+    if (scopeWarningCount > 0) {
+      return {
+        severity: 'warning',
+        message: `No import jobs were started (${duplicateCount} already in your library). ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results.`,
+      };
+    }
     return {
       severity: 'warning',
       message: `No import jobs were started (${duplicateCount} already in your library). Open existing papers or review details in Identifier Results.`,
+    };
+  }
+
+  if (scopeWarningCount > 0) {
+    return {
+      severity: 'warning',
+      message: `No import jobs were started. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results for details.`,
     };
   }
 
@@ -2008,7 +2060,10 @@ const AddLiteraturePage: React.FC = () => {
 
                     return (
                       <React.Fragment key={rowKey}>
-                        <TableRow hover>
+                        <TableRow
+                          hover
+                          sx={result.scopeWarning ? { '& > td': { borderBottom: 'none' } } : undefined}
+                        >
                           <TableCell>
                             <Stack spacing={0.25}>
                               <Typography
@@ -2028,33 +2083,57 @@ const AddLiteraturePage: React.FC = () => {
                           </TableCell>
                           <TableCell>
                             <Stack spacing={0.5}>
-                              <Box
-                                component="span"
-                                sx={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 0.5,
-                                  alignSelf: 'flex-start',
-                                  height: 24,
-                                  px: 1,
-                                  borderRadius: '999px',
-                                  border: `1px solid ${alpha(pillColor, isDark ? 0.38 : 0.3)}`,
-                                  bgcolor: alpha(pillColor, isDark ? 0.14 : 0.09),
-                                  color: pillTextColor,
-                                  fontSize: '0.75rem',
-                                  fontWeight: 500,
-                                  lineHeight: 1.2,
-                                  whiteSpace: 'nowrap',
-                                  cursor: 'default',
-                                  '& svg': {
-                                    fontSize: 14,
-                                    color: pillColor,
-                                  },
-                                }}
+                              <Stack
+                                direction="row"
+                                spacing={0.75}
+                                useFlexGap
+                                sx={{ alignItems: 'center', flexWrap: 'wrap' }}
                               >
-                                {tone.icon}
-                                {tone.label}
-                              </Box>
+                                <Box
+                                  component="span"
+                                  sx={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 0.5,
+                                    alignSelf: 'flex-start',
+                                    height: 24,
+                                    px: 1,
+                                    borderRadius: '999px',
+                                    border: `1px solid ${alpha(pillColor, isDark ? 0.38 : 0.3)}`,
+                                    bgcolor: alpha(pillColor, isDark ? 0.14 : 0.09),
+                                    color: pillTextColor,
+                                    fontSize: '0.75rem',
+                                    fontWeight: 500,
+                                    lineHeight: 1.2,
+                                    whiteSpace: 'nowrap',
+                                    cursor: 'default',
+                                    '& svg': {
+                                      fontSize: 14,
+                                      color: pillColor,
+                                    },
+                                  }}
+                                >
+                                  {tone.icon}
+                                  {tone.label}
+                                </Box>
+                                {result.scopeWarning ? (
+                                  <Chip
+                                    size="small"
+                                    color="warning"
+                                    variant="outlined"
+                                    icon={<WarningAmberIcon sx={{ fontSize: 14 }} />}
+                                    label={result.scopeWarning.label}
+                                    data-testid={`scope-warning-chip-${rowIndex}`}
+                                    sx={{
+                                      height: 24,
+                                      borderRadius: '999px',
+                                      fontSize: '0.75rem',
+                                      fontWeight: 500,
+                                      '& .MuiChip-label': { px: 1 },
+                                    }}
+                                  />
+                                ) : null}
+                              </Stack>
                               {isDuplicateRow ? (
                                 <Stack spacing={0.25}>
                                   <Typography variant="caption" sx={{ color: 'text.secondary' }}>
@@ -2177,6 +2256,34 @@ const AddLiteraturePage: React.FC = () => {
                             )}
                           </TableCell>
                         </TableRow>
+                        {result.scopeWarning ? (
+                          <TableRow data-testid={`scope-warning-row-${rowIndex}`}>
+                            <TableCell
+                              colSpan={5}
+                              sx={{
+                                pt: 0,
+                                pb: 1.25,
+                                px: 2,
+                                borderTop: 'none',
+                              }}
+                            >
+                              <Alert
+                                severity="warning"
+                                variant="outlined"
+                                sx={{
+                                  py: 0.5,
+                                  borderRadius: '6px',
+                                  bgcolor: alpha(theme.palette.warning.main, isDark ? 0.1 : 0.06),
+                                  '& .MuiAlert-message': { py: 0.25 },
+                                }}
+                              >
+                                <Typography variant="body2" sx={{ fontSize: '0.8125rem' }}>
+                                  {result.scopeWarning.message}
+                                </Typography>
+                              </Alert>
+                            </TableCell>
+                          </TableRow>
+                        ) : null}
                         {isExpanded ? (
                           <TableRow>
                             <TableCell

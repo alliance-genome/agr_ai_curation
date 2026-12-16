@@ -178,6 +178,15 @@ class DocumentReferenceLookupResponse(BaseModel):
     status: Optional[str] = None
 
 
+class DocumentSourceReferenceScopeWarning(BaseModel):
+    """Non-blocking warning when a resolved reference is outside the caller's group scope."""
+
+    code: str
+    label: str
+    message: str
+    member_groups: List[str] = Field(default_factory=list)
+
+
 class DocumentSourceIdentifierImportResult(BaseModel):
     """Per-identifier source import result."""
 
@@ -191,6 +200,7 @@ class DocumentSourceIdentifierImportResult(BaseModel):
     error_code: Optional[str] = None
     existing_document_id: Optional[str] = None
     source_provenance: Optional[DocumentSourceProvenance] = None
+    scope_warning: Optional[DocumentSourceReferenceScopeWarning] = None
 
 
 class DocumentSourceIdentifierImportResponse(BaseModel):

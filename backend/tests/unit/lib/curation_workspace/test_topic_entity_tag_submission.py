@@ -480,59 +480,68 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
 
 
 @pytest.mark.parametrize(
-    ("status_code", "body", "expected_message"),
+    ("status_code", "body", "expected_message", "expect_capture"),
     [
-        (404, {"detail": "Not found"}, f"Reference {REFERENCE_CURIE} was not found in ABC."),
-        (401, {"detail": "Expired"}, "ABC rejected your Alliance login session; please sign in again."),
-        (403, {"detail": "Forbidden"}, "ABC rejected your Alliance login session; please sign in again."),
+        (404, {"detail": "Not found"}, f"Reference {REFERENCE_CURIE} was not found in ABC.", False),
+        (401, {"detail": "Expired"}, "ABC rejected your Alliance login session; please sign in again.", False),
+        (403, {"detail": "Forbidden"}, "ABC rejected your Alliance login session; please sign in again.", False),
         (
             422, {"detail": "Invalid reference"},
             f"Could not verify ABC corpus membership for {REFERENCE_CURIE} (HTTP 422). Please try again.",
-        ),
-        (
-            200,
-            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": False}]},
-            "This paper is marked outside the WB corpus in ABC. Move it into the WB corpus in ABC before submitting a topic tag.",
-        ),
-        (
-            200,
-            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": None}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            False,
         ),
         (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": "true"}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
         ),
         (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": 1}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
         ),
         (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": "WB"}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
         ),
         (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": 123, "corpus": True}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
         ),
         (
             200,
-            {"mod_corpus_associations": [{"mod_abbreviation": "FB", "corpus": True}]},
-            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": "true"}, {"mod_abbreviation": "FB", "corpus": True}]},
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
+        ),
+        (
+            200,
+            {"mod_corpus_associations": ["not-a-dict", {"mod_abbreviation": "FB", "corpus": True}]},
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
+        ),
+        (
+            200,
+            {},
+            f"ABC returned an unexpected corpus response for {REFERENCE_CURIE}. Please try again.",
+            True,
         ),
         (
             503,
             {"detail": "Service unavailable"},
             f"Could not verify ABC corpus membership for {REFERENCE_CURIE} (HTTP 503). Please try again.",
+            True,
         ),
     ],
 )
 def test_preflight_corpus_check_blocks_and_fails_closed(
-    monkeypatch, runtime_capture, status_code, body, expected_message
+    monkeypatch, runtime_capture, status_code, body, expected_message, expect_capture
 ):
     _enable_abc_env(monkeypatch)
     seen_requests: list[httpx.Request] = []
@@ -553,10 +562,116 @@ def test_preflight_corpus_check_blocks_and_fails_closed(
     assert seen_requests[0].method == "GET"
     assert seen_requests[0].url.path == f"/reference/{REFERENCE_CURIE}"
     assert seen_requests[0].headers["authorization"] == f"Bearer {SECRET_TOKEN}"
-    if status_code != 503:
-        runtime_capture.assert_not_called()
-    else:
+    if expect_capture:
         runtime_capture.assert_called_once()
+    else:
+        runtime_capture.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_status", "expected_members", "expected_warning"),
+    [
+        (
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": False}]},
+            "outside_corpus",
+            [],
+            (
+                "This paper is marked outside the WB corpus in ABC. "
+                "Submitting this topic tag will move it into the WB corpus in ABC."
+            ),
+        ),
+        (
+            {
+                "mod_corpus_associations": [
+                    {"mod_abbreviation": "WB", "corpus": False},
+                    {"mod_abbreviation": "FB", "corpus": True},
+                    {"mod_abbreviation": "untrusted@example.org", "corpus": True},
+                ]
+            },
+            "outside_corpus",
+            ["FB"],
+            (
+                "This paper is marked outside the WB corpus in ABC (currently in: FB). "
+                "Submitting this topic tag will move it into the WB corpus in ABC."
+            ),
+        ),
+        (
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": None}]},
+            "unconfirmed_corpus",
+            [],
+            (
+                "This paper is not yet confirmed in the WB corpus in ABC. "
+                "Submitting this topic tag will add it to the WB corpus in ABC."
+            ),
+        ),
+        (
+            {"mod_corpus_associations": [{"mod_abbreviation": "FB", "corpus": True}]},
+            "not_in_corpus",
+            ["FB"],
+            (
+                "This paper is not yet in the WB corpus in ABC (currently in: FB). "
+                "Submitting this topic tag will add it to the WB corpus in ABC."
+            ),
+        ),
+        (
+            {"mod_corpus_associations": []},
+            "not_in_corpus",
+            [],
+            (
+                "This paper is not yet in the WB corpus in ABC. "
+                "Submitting this topic tag will add it to the WB corpus in ABC."
+            ),
+        ),
+        (
+            {"mod_corpus_associations": [{"mod_abbreviation": "AGR", "corpus": True}]},
+            "not_in_corpus",
+            [],
+            (
+                "This paper is not yet in the WB corpus in ABC. "
+                "Submitting this topic tag will add it to the WB corpus in ABC."
+            ),
+        ),
+    ],
+)
+def test_preflight_corpus_non_membership_warns_without_blocking(
+    monkeypatch, runtime_capture, body, expected_status, expected_members, expected_warning
+):
+    _enable_abc_env(monkeypatch)
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=body)
+        if request.method == "POST":
+            return httpx.Response(201, json={"outcome": "created", "topic_entity_tag_id": 98765})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    adapter = _mock_adapter(handler)
+    readiness = adapter.check_readiness(
+        payload=_canonical_payload(),
+        auth_context=_wb_auth_context(),
+    )
+
+    assert readiness.ready is True
+    assert readiness.validation_errors == ()
+    assert readiness.warnings == (expected_warning,)
+    assert readiness.submission_state["preflight_ready"] is True
+    assert readiness.submission_state["in_corpus"] is False
+    assert readiness.submission_state["corpus_check_status"] == expected_status
+    assert readiness.submission_state["corpus_member_mods"] == expected_members
+    assert len(seen_requests) == 1
+    runtime_capture.assert_not_called()
+
+    # Non-blocking warning still permits direct submit and preserves the warning.
+    result = adapter.submit(
+        payload=_canonical_payload(),
+        idempotency_key="idem-out-of-corpus",
+        auth_context=_wb_auth_context(),
+    )
+    assert result.status is CurationSubmissionStatus.ACCEPTED
+    assert result.external_reference == "98765"
+    assert result.warnings == (expected_warning,)
 
 
 def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch, runtime_capture):
@@ -1027,7 +1142,7 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
         lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
     )
 
-    blocked_preview = submission_module.submission_preview(
+    warned_preview = submission_module.submission_preview(
         db_session,
         seeded["session_id"],
         CurationSubmissionPreviewRequest(
@@ -1038,15 +1153,22 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
         auth_context=_wb_auth_context(),
     )
 
-    assert blocked_preview.preview_proof is None
-    assert blocked_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
-    assert blocked_preview.submission.status is CurationSubmissionStatus.VALIDATION_ERRORS
-    assert blocked_preview.submission.validation_errors == [
-        "This paper is marked outside the WB corpus in ABC. Move it into the WB corpus in ABC before submitting a topic tag.",
+    assert warned_preview.preview_proof
+    assert warned_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
+    assert warned_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
+    assert warned_preview.submission.validation_errors == []
+    assert warned_preview.submission.warnings == [
+        (
+            "This paper is marked outside the WB corpus in ABC. "
+            "Submitting this topic tag will move it into the WB corpus in ABC."
+        ),
     ]
-    assert blocked_preview.submission.payload is not None
-    assert blocked_preview.submission.payload.payload_json["reference_curie"] == REFERENCE_CURIE
-    assert blocked_preview.submission.payload.payload_json["tags"] == [
+    assert warned_preview.submission.submission_state["preflight_ready"] is True
+    assert warned_preview.submission.submission_state["in_corpus"] is False
+    assert warned_preview.submission.submission_state["corpus_check_status"] == "outside_corpus"
+    assert warned_preview.submission.payload is not None
+    assert warned_preview.submission.payload.payload_json["reference_curie"] == REFERENCE_CURIE
+    assert warned_preview.submission.payload.payload_json["tags"] == [
         {
             "topic": "ATP:0000041",
             "mod_abbreviation": "WB",
@@ -1054,8 +1176,8 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
             "note": "Curator confirmed expression.",
         }
     ]
-    assert SECRET_TOKEN not in blocked_preview.model_dump_json()
-    summary = blocked_preview.confirmation_summary
+    assert SECRET_TOKEN not in warned_preview.model_dump_json()
+    summary = warned_preview.confirmation_summary
     assert summary is not None
     assert summary.ready_context is None
     assert [[(field.label, field.value) for field in group.fields] for group in summary.groups] == [
@@ -1077,11 +1199,115 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
     assert ready_preview.preview_proof
     assert ready_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
     assert ready_preview.submission.validation_errors == []
+    assert ready_preview.submission.warnings == []
     assert ready_preview.submission.submission_state["in_corpus"] is True
     assert ready_preview.confirmation_summary is not None
     assert ready_preview.confirmation_summary.ready_context == "In corpus"
     assert ready_preview.confirmation_summary.groups == summary.groups
     assert SECRET_TOKEN not in ready_preview.model_dump_json()
+
+
+def test_execute_submission_requires_recheck_when_new_corpus_warning_appears_after_preview(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    in_corpus = True
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": in_corpus}]},
+            )
+        if request.method == "POST":
+            post_calls += 1
+            return httpx.Response(
+                201,
+                json={"outcome": "created", "topic_entity_tag_id": 55501},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    # 1) Preview when in-corpus (0 warnings), then paper moves outside corpus before Submit -> 409 conflict.
+    in_corpus_preview = submission_module.submission_preview(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionPreviewRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            candidate_ids=[seeded["first_candidate_id"]],
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    db_session.commit()
+    assert in_corpus_preview.preview_proof
+    assert in_corpus_preview.submission.warnings == []
+
+    in_corpus = False
+    with pytest.raises(HTTPException) as exc_info:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            CurationSubmissionExecuteRequest(
+                session_id=seeded["session_id"],
+                mode=SubmissionMode.DIRECT_SUBMIT,
+                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+                candidate_ids=[seeded["first_candidate_id"]],
+                idempotency_key=in_corpus_preview.submission.submission_id,
+                preview_proof=in_corpus_preview.preview_proof,
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
+
+    # 2) Re-preview shows the out-of-corpus warning; confirming that preview succeeds cleanly.
+    warned_preview = submission_module.submission_preview(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionPreviewRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            candidate_ids=[seeded["first_candidate_id"]],
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    db_session.commit()
+    assert warned_preview.preview_proof
+    assert len(warned_preview.submission.warnings) == 1
+    assert "marked outside the WB corpus" in warned_preview.submission.warnings[0]
+
+    executed = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionExecuteRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+            candidate_ids=[seeded["first_candidate_id"]],
+            idempotency_key=warned_preview.submission.submission_id,
+            preview_proof=warned_preview.preview_proof,
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert executed.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert executed.submission.external_reference == "55501"
+    assert post_calls == 1
 
 
 def _preview_request(db, seeded):
@@ -1638,3 +1864,69 @@ def test_session_adapter_direct_submit_supported_tracks_registered_transports(db
         "reference",
     ):
         assert session_serializers._adapter_supports_direct_submit(non_direct_adapter_key) is False
+
+
+def test_retry_submission_requires_recheck_when_new_corpus_warning_appears_after_failure(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    in_corpus = {"value": True}
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "mod_corpus_associations": [
+                        {"mod_abbreviation": "WB", "corpus": in_corpus["value"]},
+                        {"mod_abbreviation": "FB", "corpus": True},
+                    ]
+                },
+            )
+        post_calls += 1
+        # Confirmed upstream rejection on initial attempt so retry is eligible.
+        return httpx.Response(401, json={"detail": "Expired session token"})
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    request = _preview_request(db_session, seeded)
+    failed = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        request,
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert failed.submission.status is CurationSubmissionStatus.FAILED
+    assert failed.submission.attempt_state is CurationSubmissionAttemptState.FAILED
+    assert post_calls == 1
+
+    # Reference is moved out of WB corpus before the curator retries.
+    in_corpus["value"] = False
+    with pytest.raises(HTTPException) as exc:
+        submission_module.retry_submission(
+            db_session,
+            seeded["session_id"],
+            failed.submission.submission_id,
+            CurationSubmissionRetryRequest(
+                submission_id=failed.submission.submission_id,
+                reason="Retry after transient 503",
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 1
+    db_session.expire_all()
+    stored = db_session.get(SubmissionModel, UUID(failed.submission.submission_id))
+    assert stored is not None
+    assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
