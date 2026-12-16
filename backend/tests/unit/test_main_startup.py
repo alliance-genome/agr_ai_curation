@@ -108,6 +108,7 @@ async def test_startup_stops_on_invalid_model_retry_backoff(monkeypatch, key, va
 
 
 @pytest.mark.parametrize("key,value", [
+    ("VALIDATION_REVIEW_QUICK_CHECK_PROVIDER", "anthropic"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "on"),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "0"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "-1"),

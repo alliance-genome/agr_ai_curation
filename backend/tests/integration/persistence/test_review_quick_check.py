@@ -23,6 +23,7 @@ from src.lib.flows.output_projection import (
 from src.lib.observability.cost_context import attach_agent_cost_identity
 from src.lib.validation_history import runtime, store
 from src.lib.validation_review import admission, chat, decisions, flow_steps, quick_check, reads
+from src.lib.validation_review.decisions_transport import OpenAIDecisionsTransport
 from src.lib.validation_review.chat import ChatReview
 from src.lib.validation_review.decisions import ReviewContext
 from src.lib.validation_review.flow import FlowReview
@@ -138,11 +139,13 @@ def _install_fake_luna(monkeypatch, respond=None):
     monkeypatch.setattr(
         quick_check,
         "_decisions_client",
-        lambda: AsyncOpenAI(
-            api_key="test-key",
-            base_url="https://decisions.example.test/v1",
-            max_retries=0,
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        lambda provider=None: OpenAIDecisionsTransport(
+            AsyncOpenAI(
+                api_key="test-key",
+                base_url="https://decisions.example.test/v1",
+                max_retries=0,
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+            )
         ),
     )
     return requests
@@ -325,7 +328,7 @@ async def test_chat_strict_skip_full_skip_completes_with_zero_reviewer_turns_and
         decision_body = store._content(db, decision_fact)
         assert decision_body["actor"] == {
             "type": "agent",
-            "id": f"validation_review.quick_check:{quick_check.MODEL}",
+            "id": "validation_review.quick_check:gpt-6-luna",
         }
 
     # Episode is complete/ready, so pin_review_packet returns None without hitting Luna.

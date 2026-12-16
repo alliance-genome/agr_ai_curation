@@ -51,6 +51,7 @@ write_test_env() {
       'VALIDATION_HISTORY_PAGE_SIZE=17' \
       'WORKSPACE_REVIEW_WORKER_ENABLED=false' \
       'WORKSPACE_REVIEW_CONCURRENCY=3' \
+      'VALIDATION_REVIEW_QUICK_CHECK_PROVIDER=gemini' \
       'VALIDATION_REVIEW_QUICK_CHECK_MODE=shadow' \
       'VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS=12.5' \
       'VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES=0' \
@@ -377,6 +378,7 @@ assert str(backend_env["WORKSPACE_REVIEW_WORKER_ENABLED"]).lower() == "true"
 assert str(backend_env["WORKSPACE_REVIEW_CONCURRENCY"]) == "1"
 for service in ("backend", "benchmark_worker"):
     service_env = config["services"][service]["environment"]
+    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_PROVIDER"]) == "openai"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "strict_skip"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"]) == "30"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"]) == "2"
@@ -664,6 +666,7 @@ assert str(backend_env["WORKSPACE_REVIEW_WORKER_ENABLED"]).lower() == "false"
 assert str(backend_env["WORKSPACE_REVIEW_CONCURRENCY"]) == "3"
 for service in ("backend", "benchmark_worker"):
     service_env = config["services"][service]["environment"]
+    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_PROVIDER"]) == "gemini"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "shadow"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"]) == "12.5"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"]) == "0"

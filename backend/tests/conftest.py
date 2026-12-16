@@ -86,6 +86,7 @@ os.environ.setdefault("HIERARCHY_LLM_REASONING", "low")
 # that inherits VALIDATION_REVIEW_QUICK_CHECK_MODE=strict_skip from docker-compose.yml);
 # tests covering strict_skip or the unset default override explicitly via monkeypatch.
 os.environ["VALIDATION_REVIEW_QUICK_CHECK_MODE"] = "off"
+os.environ["VALIDATION_REVIEW_QUICK_CHECK_PROVIDER"] = "openai"
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +109,7 @@ def _ensure_required_model_env(monkeypatch):
         if key not in os.environ:
             monkeypatch.setenv(key, value)
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "off")
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_PROVIDER", "openai")
     yield
 
 

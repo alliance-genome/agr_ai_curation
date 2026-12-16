@@ -211,12 +211,12 @@ def test_review_guidance_explains_rechecks_and_how_review_ends():
 def test_review_guidance_describes_strict_skip_and_shadow_quick_check_modes():
     guide = _alliance_guide("review_history")
     for phrase in (
-        "Quick check beside review: the server setting VALIDATION_REVIEW_QUICK_CHECK_MODE supports strict_skip (default), shadow, and off",
+        "Quick check beside review: the server setting VALIDATION_REVIEW_QUICK_CHECK_MODE supports strict_skip (default), shadow, and off, and VALIDATION_REVIEW_QUICK_CHECK_PROVIDER selects openai (gpt-6-luna, default) or gemini (gemini-decision-2)",
         "with the records in forward and in reversed order",
         "question set v6-shadow",
         "TraceReview groups these events under review_quick_check",
         "In strict_skip mode (trace event review_quick_check.strict_skip)",
-        "actor validation_review.quick_check:gpt-6-luna",
+        "actor validation_review.quick_check:<model>",
         "never auto-removed and stay for the supervisor reviewer",
         "In shadow mode (trace event review_quick_check.shadow), it is logging only: the supervisor still reviews every record",
         "never present shadow probabilities or would-be routes as review decisions",

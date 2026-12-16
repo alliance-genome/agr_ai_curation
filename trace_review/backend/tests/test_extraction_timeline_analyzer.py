@@ -100,7 +100,7 @@ def test_analyzer_merges_durable_events_and_agents_sdk_tool_observations(tmp_pat
         observations=observations,
     )
 
-    assert timeline["schema_version"] == "extraction_timeline_analyzer.v5"
+    assert timeline["schema_version"] == "extraction_timeline_analyzer.v6"
     assert timeline["durable_event_count"] == 3
     assert timeline["observation_event_count"] == 1
     assert timeline["reasoning_summary"]["status"] == "present"
@@ -755,11 +755,35 @@ def test_review_quick_check_strict_skip_events_use_active_gating_note(tmp_path, 
     assert [item['event_type'] for item in events] == ['review_quick_check.strict_skip']
     note = result['review_quick_check']['note']
     assert 'Active strict_skip' in note and 'auto-accepted' in note
+    assert 'validation_review.quick_check:<model>' in note
     assert 'calibration only' not in note
     report = ExtractionTimelineAnalyzer.diagnostic_report(result)
     assert report['review_quick_check']['events'][0]['output']['preview']['skipped_reviewer'] is True
     brief = ExtractionTimelineAnalyzer.analyze(trace_id='active', raw_trace={}, observations=[])
     assert brief['review_quick_check']['events'][0]['output'] == 'status: completed'
+
+
+def test_review_quick_check_strict_skip_preserves_gemini_provider_metadata(tmp_path, monkeypatch):
+    monkeypatch.setenv('EXTRACTION_TRACE_EVENT_DIR', str(tmp_path))
+    summary = {
+        'packet_id': 'packet-2', 'wording_id': 'v6-shadow', 'provider': 'gemini',
+        'model': 'gemini-decision-2', 'mode': 'strict_skip',
+        'status': 'completed', 'latency_ms': 210, 'auto_accepted_record_count': 1,
+        'auto_accepted_handle_count': 1, 'skipped_reviewer': True, 'decision_id': 'dec-2',
+        'routes': {'strict': {'skip': 1, 'remove': 0, 'sol': 0}},
+        'records': [{'record': 'R1', 'kind': 'object', 'routes': {'strict': 'skip'}, 'applied_route': 'skip'}],
+    }
+    stored = {'preview': summary, 'preview_length': len(json.dumps(summary, sort_keys=True)),
+              'size': {'kind': 'mapping', 'json_chars': 512, 'json_bytes': 512, 'estimated_tokens': 128,
+                       'top_level_keys': len(summary)},
+              'bounded': True}
+    _write_event(tmp_path, 'active-gemini', _event('active-gemini', 1, 'review_quick_check.strict_skip', output_summary=stored))
+
+    result = ExtractionTimelineAnalyzer.analyze(trace_id='active-gemini', raw_trace={}, observations=[], include_raw_outputs=True)
+
+    assert result['review_quick_check']['events'][0]['output']['preview']['provider'] == 'gemini'
+    assert result['review_quick_check']['events'][0]['output']['preview']['model'] == 'gemini-decision-2'
+    assert 'validation_review.quick_check:<model>' in result['review_quick_check']['note']
 
 
 def test_review_quick_check_section_is_absent_when_no_check_ran(tmp_path, monkeypatch):

@@ -18,7 +18,8 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 # v3: document_hierarchy reads the per-file outline; section reads show the file
 #     and the section answer codes (ALL-1460, P8c).
 # v4: document_hierarchy counts each parent once and retains unnamed files (ALL-1697).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v5"
+# v6: review_quick_check strict_skip note is provider-neutral across Decisions models (ALL-1964).
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v6"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500
@@ -1058,9 +1059,10 @@ class ExtractionTimelineAnalyzer:
             quick_check_note = (
                 "Active strict_skip Decisions check before supervisor review: structurally eligible top-level "
                 "records that satisfied the calibrated strict skip rule were auto-accepted with actor "
-                "validation_review.quick_check:gpt-6-luna; records routed to remove or sol (and any blocked "
-                "record) stayed for the supervisor reviewer. When every obligation was ready after advancing "
-                "dependent validators, the supervisor reviewer was skipped (skipped_reviewer=true)."
+                "validation_review.quick_check:<model> (such as gpt-6-luna or gemini-decision-2); records "
+                "routed to remove or sol (and any blocked record) stayed for the supervisor reviewer. When "
+                "every obligation was ready after advancing dependent validators, the supervisor reviewer "
+                "was skipped (skipped_reviewer=true)."
             )
         else:
             quick_check_note = (

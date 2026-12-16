@@ -190,9 +190,11 @@ cached input, $0.125 cache write, $0.50 output per million tokens) via
 `model_prices_cli`, each with 2x input/cache and 1.5x output above 272K input
 tokens, 2x Fast mode, and 0.5x Flex, so Langfuse GENERATION observations for
 both models record accurate USD instead of `$0`. (Note: validation review
-quick-check `/decisions` calls on `gpt-6-luna` currently record usage in
-paper-run budgets and extraction trace events rather than Langfuse GENERATION
-observations.)
+quick-check Decisions calls on `gpt-6-luna` or `gemini-decision-2` record usage
+in paper-run budgets and extraction trace events rather than Langfuse GENERATION
+observations. Before enabling `VALIDATION_REVIEW_QUICK_CHECK_PROVIDER=gemini`
+in production, ensure the active reviewed pricing snapshot includes
+`provider="gemini"`, `model="gemini-decision-2"`.)
 
 No production pricing is changed during code preparation. At release, review and
 apply the missing Astra definition separately, then run a bounded read-only report
