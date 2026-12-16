@@ -1384,6 +1384,11 @@ def test_dispatch_deduplicates_equivalent_identity_requests_before_validation(
 
 
 def test_dispatch_runs_unique_validator_requests_in_parallel(tmp_path: Path):
+    from src.lib.config import agent_loader
+
+    # Ensure prior tests that call agent_loader.reset_cache() do not inject a
+    # cold YAML disk reload (~1-2s) into the <0.9s parallelism timer below.
+    agent_loader.load_agent_definitions()
     pack = _loaded_pack(tmp_path)
     barrier = threading.Barrier(2)
     seen_thread_ids: set[int] = set()

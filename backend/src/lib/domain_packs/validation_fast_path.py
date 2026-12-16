@@ -422,6 +422,22 @@ def _candidate_view(label: str, record: CanonicalValidatorRecord) -> dict[str, A
     }
 
 
+def _match_question_name(label: str) -> str:
+    return f"match__{label}"
+
+
+def _conflict_question_name(label: str) -> str:
+    return f"conflict__{label}"
+
+
+def _risk_question_name(key: str) -> str:
+    return f"risk__{key}"
+
+
+def _assess_question_name(label: str) -> str:
+    return f"assess__{label}"
+
+
 def _build_order_envelope_and_questions(
     *,
     request: DomainValidationRequest,
@@ -458,12 +474,12 @@ def _build_order_envelope_and_questions(
     match_conflict_block: list[dict[str, Any]] = []
     for label, _ in ordered_candidates:
         match_q = {
-            "name": f"match:{label}",
+            "name": _match_question_name(label),
             "type": "predicate",
             "instructions": rubric.match_instructions.format(candidate=label),
         }
         conflict_q = {
-            "name": f"conflict:{label}",
+            "name": _conflict_question_name(label),
             "type": "predicate",
             "instructions": rubric.conflict_instructions.format(candidate=label),
         }
@@ -507,7 +523,7 @@ def _build_order_envelope_and_questions(
     )
     for pred in risk_preds:
         q: dict[str, Any] = {
-            "name": f"risk:{pred.key}",
+            "name": _risk_question_name(pred.key),
             "type": "predicate",
             "instructions": pred.instructions,
         }
@@ -584,7 +600,7 @@ def _build_order_envelope_and_questions(
         for label, _ in ordered_candidates:
             assess_block.append(
                 {
-                    "name": f"assess:{label}",
+                    "name": _assess_question_name(label),
                     "type": "choice",
                     "instructions": rubric.assess_instructions.format(candidate=label),
                     "choices": assess_choices,
@@ -934,10 +950,12 @@ def _score_and_assemble_item(
         else:
             chosen_label = sole_winner
 
-    # 2. Highest match:* must agree with chosen_label in every order.
+    # 2. Highest match__* must agree with chosen_label in every order.
     if chosen_label is not None:
         for order_ans in parsed_by_order:
-            match_by_label = {label: order_ans[f"match:{label}"] for label in labels}
+            match_by_label = {
+                label: order_ans[_match_question_name(label)] for label in labels
+            }
             top_match_label = max(sorted(match_by_label.keys()), key=lambda lbl: match_by_label[lbl])
             if top_match_label != chosen_label:
                 order_disagreement = True
@@ -947,16 +965,19 @@ def _score_and_assemble_item(
     # Compute worst-case candidate scores for trace diagnostics regardless of accept/escalate.
     candidate_scores: dict[str, dict[str, Any]] = {}
     for label, ref in item.label_to_ref.items():
-        min_match = min(order_ans[f"match:{label}"] for order_ans in parsed_by_order)
-        max_match = max(order_ans[f"match:{label}"] for order_ans in parsed_by_order)
-        max_conflict = max(order_ans[f"conflict:{label}"] for order_ans in parsed_by_order)
+        min_match = min(order_ans[_match_question_name(label)] for order_ans in parsed_by_order)
+        max_match = max(order_ans[_match_question_name(label)] for order_ans in parsed_by_order)
+        max_conflict = max(order_ans[_conflict_question_name(label)] for order_ans in parsed_by_order)
         entry: dict[str, Any] = {
             "match_min": round(min_match, 6),
             "match_max": round(max_match, 6),
             "conflict_max": round(max_conflict, 6),
         }
         if len(labels) >= 2:
-            assess_choices = [_argmax_choice(order_ans[f"assess:{label}"])[0] for order_ans in parsed_by_order]
+            assess_choices = [
+                _argmax_choice(order_ans[_assess_question_name(label)])[0]
+                for order_ans in parsed_by_order
+            ]
             entry["assessment_code"] = (
                 assess_choices[0] if len(set(assess_choices)) == 1 else "order_disagreement"
             )
@@ -973,7 +994,9 @@ def _score_and_assemble_item(
     exclusion_reasons_by_label: dict[str, FastPathReasonOption] = {}
 
     if chosen_label is not None:
-        winner_match = min(order_ans[f"match:{chosen_label}"] for order_ans in parsed_by_order)
+        winner_match = min(
+            order_ans[_match_question_name(chosen_label)] for order_ans in parsed_by_order
+        )
         winner_choice_prob = min(order_ans["winner"][chosen_label] for order_ans in parsed_by_order)
         if winner_match < thresholds.min_winner_match:
             escalation_codes.append("low_winner_match")
@@ -983,7 +1006,7 @@ def _score_and_assemble_item(
         if len(labels) >= 2:
             other_labels = [lbl for lbl in labels if lbl != chosen_label]
             runner_up_match = max(
-                order_ans[f"match:{lbl}"]
+                order_ans[_match_question_name(lbl)]
                 for order_ans in parsed_by_order
                 for lbl in other_labels
             )
@@ -993,10 +1016,14 @@ def _score_and_assemble_item(
             if runner_up_match > thresholds.max_runner_up_match:
                 escalation_codes.append("high_runner_up_match")
 
-        winner_conflict = max(order_ans[f"conflict:{chosen_label}"] for order_ans in parsed_by_order)
+        winner_conflict = max(
+            order_ans[_conflict_question_name(chosen_label)] for order_ans in parsed_by_order
+        )
         risk_values = [winner_conflict]
         for pred in rubric.risk_predicates:
-            risk_values.extend(order_ans[f"risk:{pred.key}"] for order_ans in parsed_by_order)
+            risk_values.extend(
+                order_ans[_risk_question_name(pred.key)] for order_ans in parsed_by_order
+            )
         max_risk_score = max(risk_values)
         if max_risk_score > thresholds.max_risk:
             escalation_codes.append("high_risk_or_conflict")
@@ -1029,7 +1056,7 @@ def _score_and_assemble_item(
         if len(labels) >= 2:
             excl_option_map = {opt.reason_id: opt for opt in rubric.exclusion_reason_options}
             winner_assess_argmaxes = [
-                _argmax_choice(order_ans[f"assess:{chosen_label}"])
+                _argmax_choice(order_ans[_assess_question_name(chosen_label)])
                 for order_ans in parsed_by_order
             ]
             winner_assess_ids = {choice for choice, _ in winner_assess_argmaxes}
@@ -1039,7 +1066,7 @@ def _score_and_assemble_item(
             else:
                 sole_winner_assess = next(iter(winner_assess_ids))
                 winner_assess_prob = min(
-                    order_ans[f"assess:{chosen_label}"][sole_winner_assess]
+                    order_ans[_assess_question_name(chosen_label)][sole_winner_assess]
                     for order_ans in parsed_by_order
                 )
                 if sole_winner_assess != ASSESS_SELECTED_MATCH_CHOICE:
@@ -1051,7 +1078,7 @@ def _score_and_assemble_item(
                 if other_label == chosen_label:
                     continue
                 assess_argmaxes = [
-                    _argmax_choice(order_ans[f"assess:{other_label}"])
+                    _argmax_choice(order_ans[_assess_question_name(other_label)])
                     for order_ans in parsed_by_order
                 ]
                 assess_ids = {choice for choice, _ in assess_argmaxes}
@@ -1061,7 +1088,7 @@ def _score_and_assemble_item(
                     continue
                 sole_assess = next(iter(assess_ids))
                 assess_prob = min(
-                    order_ans[f"assess:{other_label}"][sole_assess]
+                    order_ans[_assess_question_name(other_label)][sole_assess]
                     for order_ans in parsed_by_order
                 )
                 if sole_assess == ASSESS_SELECTED_MATCH_CHOICE:
@@ -1152,7 +1179,9 @@ def _score_and_assemble_item(
             )
         else:
             excl_opt = exclusion_reasons_by_label[lbl]
-            other_score = max(order_ans[f"match:{lbl}"] for order_ans in parsed_by_order)
+            other_score = max(
+                order_ans[_match_question_name(lbl)] for order_ans in parsed_by_order
+            )
             candidates_payload.append(
                 {
                     "record_ref": ref,
