@@ -77,6 +77,7 @@ def _seed_document(
     source_external_ids: dict | None = None,
     upload_timestamp: datetime | None = None,
 ) -> PDFDocument:
+    ts = upload_timestamp or datetime.now(timezone.utc)
     doc = PDFDocument(
         id=uuid4(),
         user_id=user_id,
@@ -88,7 +89,8 @@ def _seed_document(
         source_provider_reference_id=source_provider_reference_id,
         source_provider_reference_curie=source_provider_reference_curie,
         source_external_ids=source_external_ids,
-        upload_timestamp=upload_timestamp or datetime.now(timezone.utc),
+        upload_timestamp=ts,
+        last_accessed=ts,
     )
     session.add(doc)
     session.commit()
