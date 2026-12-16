@@ -5106,6 +5106,15 @@ def get_validation_review_reasoning() -> str:
     return _get_env("VALIDATION_REVIEW_REASONING", "medium").strip()
 
 
+def get_validation_review_quick_check_provider() -> str:
+    """Decisions provider for validation-review quick checks: openai or gemini."""
+    name = "VALIDATION_REVIEW_QUICK_CHECK_PROVIDER"
+    value = _get_env(name, "openai").strip().lower()
+    if value not in {"openai", "gemini"}:
+        raise ValueError(f"{name} must be openai or gemini")
+    return value
+
+
 def get_validation_review_quick_check_mode() -> str:
     """Decisions quick check beside supervisor review: off, shadow, or strict_skip."""
     name = "VALIDATION_REVIEW_QUICK_CHECK_MODE"
@@ -5136,8 +5145,9 @@ def get_validation_review_quick_check_max_retries() -> int:
 
 
 def validate_validation_review_quick_check_settings() -> None:
-    """Startup check: an invalid quick-check mode, timeout or retry count fails the deploy."""
+    """Startup check: an invalid quick-check provider, mode, timeout or retry count fails the deploy."""
     try:
+        get_validation_review_quick_check_provider()
         get_validation_review_quick_check_mode()
         get_validation_review_quick_check_timeout_seconds()
         get_validation_review_quick_check_max_retries()

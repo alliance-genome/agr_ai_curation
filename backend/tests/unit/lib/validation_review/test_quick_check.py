@@ -14,6 +14,7 @@ from openai import AsyncOpenAI
 from src.lib.validation_history.store import HistoryScope
 from src.lib.validation_review import quick_check
 from src.lib.validation_review.decisions import ReviewContext
+from src.lib.validation_review.decisions_transport import DecisionsCallResult, OpenAIDecisionsTransport
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "validation_review"
 QUESTION = "What transgenic flies are used in the publication?"
@@ -79,11 +80,12 @@ class FakeDecisions:
             return response
         return httpx2.Response(200, json=response)
 
-    def client(self):
+    def client(self, provider=None):
+        del provider
         client = AsyncOpenAI(api_key="test-placeholder", base_url="https://decisions.test/v1", max_retries=0,
                              http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handler)))
         self.clients.append(client)
-        return client
+        return OpenAIDecisionsTransport(client)
 
     def order(self, order):
         return [sent for sent in self.requests if sent["body"]["prompt_cache_key"].endswith(":" + order)]
@@ -491,10 +493,10 @@ async def test_shadow_check_logs_one_trace_event_per_fresh_packet(decisions, cap
     [event] = captured.events
     assert event["event_type"] == "review_quick_check.shadow"
     payload = event["output_summary"]
-    assert {key: payload[key] for key in ("packet_id", "episode_id", "wording_id", "model", "mode", "status",
-                                          "request_source")} == {
-        "packet_id": "packet-1", "episode_id": "episode-1", "wording_id": "v6-shadow", "model": "gpt-6-luna",
-        "mode": "shadow", "status": "completed", "request_source": "curator_request"}
+    assert {key: payload[key] for key in ("packet_id", "episode_id", "wording_id", "provider", "model", "mode",
+                                          "status", "request_source")} == {
+        "packet_id": "packet-1", "episode_id": "episode-1", "wording_id": "v6-shadow", "provider": "openai",
+        "model": "gpt-6-luna", "mode": "shadow", "status": "completed", "request_source": "curator_request"}
     assert all(call["latency_ms"] >= 0 and call["usage"]["input"] == 3000 for call in payload["calls"])
     assert decisions.requests[0]["body"]["input"].startswith(
         'A curator asked an AI curation assistant this request about one publication:\n"' + QUESTION + '"')
@@ -1127,7 +1129,7 @@ async def test_strict_skip_auto_accepts_all_eligible_records_and_skips_reviewer(
     checkpoint.assert_called_once()
     assert len(recorded) == 1
     actor_ctx, ckpt_req, op_id, pkt_id, pkt_decisions = recorded[0]
-    assert actor_ctx.actor_id == f"validation_review.quick_check:{quick_check.MODEL}"
+    assert actor_ctx.actor_id == "validation_review.quick_check:gpt-6-luna"
     assert actor_ctx.actor_type == "agent"
     assert ckpt_req == "checkpoint-req"
     assert op_id == "quick-check-strict-skip:packet-1"
@@ -1139,6 +1141,8 @@ async def test_strict_skip_auto_accepts_all_eligible_records_and_skips_reviewer(
     [event] = captured.events
     assert event["event_type"] == "review_quick_check.strict_skip"
     payload = event["output_summary"]
+    assert payload["provider"] == "openai"
+    assert payload["model"] == "gpt-6-luna"
     assert payload["mode"] == "strict_skip"
     assert payload["status"] == "completed"
     assert payload["auto_accepted_record_count"] == 6
@@ -1265,16 +1269,19 @@ async def test_strict_skip_propagates_cancellation_and_paper_run_budget_without_
     monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
 
     class _FailingClient:
+        provider = "openai"
+        model = "gpt-6-luna"
+
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, *args, **kwargs):
+        async def ask(self, *args, **kwargs):
             raise exc_factory()
 
-    monkeypatch.setattr(quick_check, "_decisions_client", _FailingClient)
+    monkeypatch.setattr(quick_check, "_decisions_client", lambda provider=None: _FailingClient())
 
     with pytest.raises(type(exc_factory())):
         await quick_check.apply_strict_skip(
@@ -1400,14 +1407,17 @@ async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilitie
     monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
 
     class _BadProbClient:
+        provider = "openai"
+        model = "gpt-6-luna"
+
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, path, *, cast_to, body):
-            answers = _answers(body["questions"])
+        async def ask(self, *, input_text, questions, cache_key=None):
+            answers = _answers(questions)
             for answer in answers:
                 if kind == "predicate" and answer["type"] == "predicate" and answer["name"].startswith("scope_lenient__"):
                     answer["probability"] = bad_value
@@ -1415,9 +1425,13 @@ async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilitie
                 if kind == "choice" and answer["type"] == "choice":
                     answer["probabilities"][0]["probability"] = bad_value
                     break
-            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+            return DecisionsCallResult(
+                answers=answers,
+                usage={"input": 500, "cached_input": 0, "cache_write_input": 0, "output": 0},
+                request_id=None,
+            )
 
-    monkeypatch.setattr(quick_check, "_decisions_client", _BadProbClient)
+    monkeypatch.setattr(quick_check, "_decisions_client", lambda provider=None: _BadProbClient())
 
     outcome = await quick_check.apply_strict_skip(
         _context(),
@@ -1452,14 +1466,17 @@ async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
     monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
 
     class _DupClient:
+        provider = "openai"
+        model = "gpt-6-luna"
+
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, path, *, cast_to, body):
-            answers = _answers(body["questions"])
+        async def ask(self, *, input_text, questions, cache_key=None):
+            answers = _answers(questions)
             if dup_kind == "question_name":
                 # A refusal followed by a favorable answer for the same question name must fail.
                 target_name = next(a["name"] for a in answers if a["name"].startswith("scope_lenient__"))
@@ -1468,9 +1485,13 @@ async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
                 # Duplicate "accept" probability entry within one choice answer must fail.
                 choice_answer = next(a for a in answers if a["type"] == "choice")
                 choice_answer["probabilities"].insert(0, {"value": "accept", "probability": 0.05})
-            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+            return DecisionsCallResult(
+                answers=answers,
+                usage={"input": 500, "cached_input": 0, "cache_write_input": 0, "output": 0},
+                request_id=None,
+            )
 
-    monkeypatch.setattr(quick_check, "_decisions_client", _DupClient)
+    monkeypatch.setattr(quick_check, "_decisions_client", lambda provider=None: _DupClient())
 
     outcome = await quick_check.apply_strict_skip(
         _context(),
@@ -1506,16 +1527,19 @@ async def test_strict_skip_propagates_episode_deadline_expiry_as_review_stopped(
     )
 
     class _SlowClient:
+        provider = "openai"
+        model = "gpt-6-luna"
+
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, *args, **kwargs):
+        async def ask(self, *args, **kwargs):
             await asyncio.sleep(5)
 
-    monkeypatch.setattr(quick_check, "_decisions_client", _SlowClient)
+    monkeypatch.setattr(quick_check, "_decisions_client", lambda provider=None: _SlowClient())
 
     with pytest.raises(ReviewStopped, match="expired"):
         await quick_check.apply_strict_skip(
@@ -1548,6 +1572,9 @@ async def test_strict_skip_expired_before_dispatch_makes_zero_provider_calls(cap
     post_calls = []
 
     class _NoCallClient:
+        provider = "openai"
+        model = "gpt-6-luna"
+
         async def __aenter__(self):
             post_calls.append("enter")
             return self
@@ -1555,11 +1582,11 @@ async def test_strict_skip_expired_before_dispatch_makes_zero_provider_calls(cap
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, *args, **kwargs):
+        async def ask(self, *args, **kwargs):
             post_calls.append("post")
             raise AssertionError("Luna provider must not be called after episode expiry")
 
-    monkeypatch.setattr(quick_check, "_decisions_client", _NoCallClient)
+    monkeypatch.setattr(quick_check, "_decisions_client", lambda provider=None: _NoCallClient())
 
     with pytest.raises(ReviewStopped, match="expired"):
         await quick_check.apply_strict_skip(

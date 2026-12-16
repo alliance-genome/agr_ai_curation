@@ -2024,6 +2024,8 @@ def test_workspace_review_concurrency_deployment_parity(monkeypatch):
 
 
 QUICK_CHECK_CONTRACT = [
+    ("VALIDATION_REVIEW_QUICK_CHECK_PROVIDER", "get_validation_review_quick_check_provider", "openai", "gemini",
+     "gemini"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "get_validation_review_quick_check_mode", "strict_skip", "shadow", "shadow"),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "get_validation_review_quick_check_timeout_seconds",
      "30", "12.5", 12.5),
@@ -2053,6 +2055,8 @@ def test_review_quick_check_settings_reach_every_review_runtime(key, getter, def
 
 
 @pytest.mark.parametrize("key,value", [
+    ("VALIDATION_REVIEW_QUICK_CHECK_PROVIDER", "anthropic"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_PROVIDER", ""),
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "on"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", ""),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "0"),

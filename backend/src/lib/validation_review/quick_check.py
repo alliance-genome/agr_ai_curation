@@ -40,13 +40,19 @@ from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
 
+from .decisions_transport import (
+    DecisionsCallResult,
+    QuickCheckResponseError,
+    QuickCheckUnavailable as QuickCheckUnavailable,
+    actor_id_for_model,
+    build_decisions_transport,
+    resolve_quick_check_provider_model,
+)
+
 logger = logging.getLogger(__name__)
 
 EVENT_TYPE = "review_quick_check.shadow"
 STRICT_SKIP_EVENT_TYPE = "review_quick_check.strict_skip"
-MODEL = "gpt-6-luna"
-STRICT_SKIP_ACTOR_ID = f"validation_review.quick_check:{MODEL}"
-DECISIONS_PATH = "/decisions"
 # Provider request contract: one Decisions request carries 1 to 400 questions.
 MAX_QUESTIONS_PER_REQUEST = 400
 FORWARD, REVERSED = "forward", "reversed"
@@ -450,54 +456,8 @@ def route(record, scores, rule, definition=DEFINITION):
     return "sol", None
 
 
-class QuickCheckUnavailable(RuntimeError):
-    """The deployment has no usable OpenAI credentials for the check."""
-
-
-class QuickCheckResponseError(RuntimeError):
-    """The provider returned a body without the Decisions answer structure."""
-
-
-def _decisions_client():
-    from openai import AsyncOpenAI
-    from src.lib.openai_agents.config import (
-        get_api_key,
-        get_base_url,
-        get_validation_review_quick_check_max_retries,
-        get_validation_review_quick_check_timeout_seconds,
-    )
-
-    api_key = get_api_key("openai")
-    if not str(api_key or "").strip():
-        raise QuickCheckUnavailable("OPENAI_API_KEY is not configured")
-    kwargs = {
-        "api_key": api_key,
-        "timeout": get_validation_review_quick_check_timeout_seconds(),
-        "max_retries": get_validation_review_quick_check_max_retries(),
-    }
-    base_url = get_base_url("openai")
-    if base_url:
-        kwargs["base_url"] = base_url
-    return AsyncOpenAI(**kwargs)
-
-
-def _usage(payloads):
-    """Summed token counts, or None when any response omitted usage.
-
-    Keys avoid the word token, which log redaction treats as a secret name.
-    """
-    reported = [payload.get("usage") for payload in payloads]
-    if not all(isinstance(usage, dict) and isinstance(usage.get("input_tokens"), int) for usage in reported):
-        return None
-    totals = {"input": 0, "cached_input": 0, "cache_write_input": 0, "output": 0}
-    for usage in reported:
-        # Cache details are reported only when caching applied.
-        details = usage.get("input_tokens_details") or {}
-        totals["input"] += usage["input_tokens"]
-        totals["cached_input"] += details.get("cached_tokens", 0)
-        totals["cache_write_input"] += details.get("cache_write_tokens", 0)
-        totals["output"] += usage.get("output_tokens", 0)
-    return totals
+def _decisions_client(provider: str | None = None):
+    return build_decisions_transport(provider)
 
 
 def _sum_usage(parts):
@@ -547,6 +507,7 @@ async def _ask_order(client, call, cache_key):
     from src.lib.openai_agents.paper_run_budget import (
         admit_paper_run_budget,
         guarded_paper_budget_await,
+        raise_if_paper_run_budget_exceeded,
         record_paper_run_quick_check_usage,
     )
 
@@ -555,31 +516,51 @@ async def _ask_order(client, call, cache_key):
     for part in chunks([question for question, *_ in call.asked]):
         admit_paper_run_budget()
         sent = perf_counter()
-        request_body = {
-            "model": MODEL,
-            "input": call.input,
-            "questions": part,
-            "prompt_cache_key": f"{cache_key}:{call.order}",
-        }
-        payload = await guarded_paper_budget_await(
-            lambda body=request_body: client.post(
-                DECISIONS_PATH, cast_to=object, body=body
+        try:
+            result = await guarded_paper_budget_await(
+                lambda questions=part: client.ask(
+                    input_text=call.input,
+                    questions=questions,
+                    cache_key=f"{cache_key}:{call.order}",
+                )
             )
-        )
-        if not isinstance(payload, dict) or not isinstance(payload.get("answers"), list):
+        except QuickCheckResponseError as error:
+            error_usage = getattr(error, "usage", None)
+            if error_usage is not None:
+                requests.append({
+                    "questions": len(part),
+                    "latency_ms": round((perf_counter() - sent) * 1000),
+                    "usage": error_usage,
+                })
+                record_paper_run_quick_check_usage(
+                    provider=client.provider,
+                    model=client.model,
+                    usage_totals=error_usage,
+                    request_id=getattr(error, "request_id", None),
+                )
+                raise_if_paper_run_budget_exceeded()
+            if requests:
+                error._partial_requests = list(requests)  # type: ignore[attr-defined]
+            raise
+        except Exception as error:
+            if requests:
+                error._partial_requests = list(requests)  # type: ignore[attr-defined]
+            raise
+        if not isinstance(result, DecisionsCallResult) or not isinstance(result.answers, list):
             raise QuickCheckResponseError("Decisions response has no answers list")
-        part_usage = _usage([payload])
         record_paper_run_quick_check_usage(
-            provider="openai",
-            model=MODEL,
-            usage_totals=part_usage,
-            request_id=payload.get("id") if isinstance(payload.get("id"), str) else None,
+            provider=client.provider,
+            model=client.model,
+            usage_totals=result.usage,
+            request_id=result.request_id,
         )
-        payloads.append(payload)
+        raise_if_paper_run_budget_exceeded()
+        payloads.append({"answers": result.answers})
         requests.append({"questions": len(part), "latency_ms": round((perf_counter() - sent) * 1000),
-                         "usage": part_usage})
+                         "usage": result.usage})
     return {"order": call.order, "questions": len(call.asked), "requests": requests,
-            "latency_ms": round((perf_counter() - started) * 1000), "usage": _usage(payloads)}, payloads
+            "latency_ms": round((perf_counter() - started) * 1000),
+            "usage": _sum_usage([req["usage"] for req in requests])}, payloads
 
 
 async def run_check(prepared, client, *, cache_key):
@@ -591,6 +572,7 @@ async def run_check(prepared, client, *, cache_key):
     for outcome in outcomes:
         if isinstance(outcome, PaperRunBudgetExceededError):
             raise outcome
+    for outcome in outcomes:
         if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
             raise outcome
     return outcomes
@@ -685,7 +667,12 @@ def summarize(prepared, outcomes, definition=DEFINITION):
     for call, outcome in zip(prepared.calls, outcomes):
         if isinstance(outcome, Exception):
             failures.append(outcome)
-            calls.append({"order": call.order, "questions": len(call.asked), "error": _error_summary(outcome)})
+            entry = {"order": call.order, "questions": len(call.asked), "error": _error_summary(outcome)}
+            partial_requests = getattr(outcome, "_partial_requests", None)
+            if partial_requests:
+                entry["requests"] = partial_requests
+                entry["usage"] = _sum_usage([req["usage"] for req in partial_requests])
+            calls.append(entry)
             continue
         summary, payloads = outcome
         try:
@@ -806,19 +793,21 @@ def _emit(payload, *, event_type=EVENT_TYPE):
         extra={"event": "review_quick_check", "quick_check": line, "sentry_skip_event": True})
 
 
-def _prepare(context, packet_id, scope):
+def _prepare(context, packet_id, scope, *, provider=None):
     """Off the event loop: read the pinned packet, then build every call and the client."""
     body = _load_packet(context.history_scope, context.episode_id, packet_id)
     request, source = review_request(scope.curator_request, scope.record.metadata.get("execution_context"))
     prepared = prepare_check(body, request=request)
-    return source, prepared, _decisions_client() if prepared.calls else None
+    if not prepared.calls:
+        return source, prepared, None
+    return source, prepared, _decisions_client(provider) if provider is not None else _decisions_client()
 
 
 def _prepare_strict_skip(body, curator_request, record):
-    """Off the event loop: build every order's call and the Decisions client for strict_skip."""
+    """Off the event loop: build every order's call for strict_skip (without opening a client)."""
     request, source = review_request(curator_request, record.metadata.get("execution_context"))
     prepared = prepare_check(body, request=request)
-    return source, prepared, _decisions_client() if prepared.calls else None
+    return source, prepared
 
 
 def _strict_skip_handles(item, packet_handles):
@@ -887,7 +876,10 @@ async def apply_strict_skip(
     """
     from src.lib.openai_agents.benchmark_routing import benchmark_route_plan_active
     from src.lib.openai_agents.config import get_validation_review_quick_check_mode
-    from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
+    from src.lib.openai_agents.paper_run_budget import (
+        PaperRunBudgetExceededError,
+        raise_if_paper_run_budget_exceeded,
+    )
     from . import admission, decisions, reads
     from .admission import ReviewStopped
     from .decisions import ReviewContext
@@ -900,12 +892,19 @@ async def apply_strict_skip(
     if mode != "strict_skip" or benchmark_route_plan_active():
         return None
 
+    try:
+        provider, model = resolve_quick_check_provider_model()
+    except Exception as error:
+        _report_failure(type(error).__name__)
+        return None
+
     started = perf_counter()
     payload = {
         "packet_id": None,
         "episode_id": context.episode_id,
         "wording_id": DEFINITION.wording_id,
-        "model": MODEL,
+        "provider": provider,
+        "model": model,
         "mode": "strict_skip",
         "auto_accepted_record_count": 0,
         "auto_accepted_handle_count": 0,
@@ -924,11 +923,11 @@ async def apply_strict_skip(
             return None
         packet_id, body, deadline_at = pinned
         payload["packet_id"] = packet_id
-        source, prepared, client = await asyncio.to_thread(
+        source, prepared = await asyncio.to_thread(
             _prepare_strict_skip, body, curator_request, record
         )
         payload["request_source"] = source
-        if client is None:
+        if not prepared.calls:
             payload.update(
                 status="no_questions",
                 record_count=len(prepared.records),
@@ -942,6 +941,7 @@ async def apply_strict_skip(
             remaining = (deadline_at - admission.now()).total_seconds()
             if remaining <= 0:
                 raise ReviewStopped("expired")
+        client = await asyncio.to_thread(_decisions_client, provider)
         async with client:
             if deadline_at is not None:
                 remaining = (deadline_at - admission.now()).total_seconds()
@@ -998,7 +998,7 @@ async def apply_strict_skip(
         quick_context = ReviewContext(
             context.history_scope,
             context.episode_id,
-            actor_id=STRICT_SKIP_ACTOR_ID,
+            actor_id=actor_id_for_model(model),
             actor_type="agent",
         )
         packet_decisions = [
@@ -1012,6 +1012,7 @@ async def apply_strict_skip(
             for handle in accepted_handles
         ]
         checkpoint_request = await asyncio.to_thread(checkpoint_provider)
+        raise_if_paper_run_budget_exceeded()
         saved = await asyncio.to_thread(
             decisions.record_packet_decisions,
             quick_context,
@@ -1080,7 +1081,18 @@ async def _observe(context, packet_id, scope):
     from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
 
     started = perf_counter()
-    payload = {"packet_id": packet_id, "wording_id": DEFINITION.wording_id, "model": MODEL, "mode": "shadow"}
+    try:
+        provider, model = resolve_quick_check_provider_model()
+    except Exception as error:
+        _report_failure(type(error).__name__)
+        return
+    payload = {
+        "packet_id": packet_id,
+        "wording_id": DEFINITION.wording_id,
+        "provider": provider,
+        "model": model,
+        "mode": "shadow",
+    }
     try:
         from .provider import ACTIVE_BUDGET
 
@@ -1089,7 +1101,9 @@ async def _observe(context, packet_id, scope):
         ACTIVE_BUDGET.set(None)
         payload["episode_id"] = context.episode_id
         try:
-            source, prepared, client = await asyncio.to_thread(_prepare, context, packet_id, scope)
+            source, prepared, client = await asyncio.to_thread(
+                _prepare, context, packet_id, scope, provider=provider
+            )
             payload["request_source"] = source
             if client is None:
                 payload.update(status="no_questions", record_count=len(prepared.records), calls=[])

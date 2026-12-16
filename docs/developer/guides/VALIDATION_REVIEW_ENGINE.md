@@ -320,10 +320,13 @@ their pinned route.
 ### Decisions quick check (`strict_skip` default and `shadow` mode)
 
 `VALIDATION_REVIEW_QUICK_CHECK_MODE` supports `strict_skip` (default), `shadow`, and
-`off` (`src/lib/validation_review/quick_check.py`). Both active and shadow modes send
-the review packet to the OpenAI Decisions API (`gpt-6-luna`) in two concurrent calls
-with records in forward and reversed order because order shifts the answers, and
-average the two orders. Each top-level record gets the questions of definition
+`off` (`src/lib/validation_review/quick_check.py`), and
+`VALIDATION_REVIEW_QUICK_CHECK_PROVIDER` selects `openai` (`gpt-6-luna`, default) or
+`gemini` (`gemini-decision-2` via direct Google REST in `decisions_transport.py`).
+Both active and shadow modes send the review packet to the configured Decisions API
+in two concurrent calls with records in forward and reversed order because order
+shifts the answers, and average the two orders. Each top-level record gets the
+questions of definition
 `v6-shadow`: within the request (lenient wording), an identity value missing from or
 contradicted by its quotes, not part of this study's own work, what should happen to
 it (accept, remove as out of scope, needs review), and for each resolved validator
@@ -371,7 +374,9 @@ records routed to `strict == "skip"` whose `review` items are non-empty and all 
 structural eligibility guards (single-handle `record` or completed `validator_answer`
 items without `earlier_decision` / `earlier_decisions`, `outcome`, or unanswered
 validator state) are auto-accepted via `decisions.record_packet_decisions` under the
-auditable actor `validation_review.quick_check:gpt-6-luna` with an empty reason
+auditable actor `validation_review.quick_check:<model>` (for example
+`validation_review.quick_check:gpt-6-luna` or
+`validation_review.quick_check:gemini-decision-2`) with an empty reason
 (`reason=None` normalized to `""`, which projects as `object.review_reason = None`).
 After committing, `adapter.advance(checkpoint)` runs to handle any `runs_after` wave-2
 validators unlocked by those accepts. If `admission.status` reports `ready=True`,
@@ -399,17 +404,18 @@ under each rule, and each call's latency and token counts are written as a
 texts, input caps, orders and thresholds form one versioned `Definition` in
 `quick_check.py`; changing any of them needs a new wording id and calibration.
 They are code constants rather than environment settings on purpose: every logged
-run must stay comparable with the calibration it is measured against. The mode,
-request timeout and retries are environment settings, validated at backend startup.
-`VALIDATION_REVIEW_QUICK_CHECK_MODE=off` disables the check completely.
+run must stay comparable with the calibration it is measured against. The provider,
+mode, request timeout and retries are environment settings, validated at backend
+startup. `VALIDATION_REVIEW_QUICK_CHECK_MODE=off` disables the check completely.
 
-Calibration status of `v6-shadow`: only the averaged lenient scope was analysed
-across both record orders, so the averaged scope and the removal thresholds are
-calibrated. The choice and validator (same entity and species) questions were
-asked in reversed order, but their averages were never evaluated. The negated
-support and negated own-study questions were never asked in reversed order. The
-skip thresholds come from forward-only scores. Their two-order averages are first
-measured by this shadow data.
+Calibration status of `v6-shadow`: in the original 2026-11-07 trial, only the averaged
+lenient scope was analysed across both record orders, so the averaged scope and the
+removal thresholds were calibrated there while the skip thresholds came from forward-only
+scores. A subsequent 2026-12-15 two-pass (`forward` + `reversed`) head-to-head replay on
+97 review packets (`1,076` scored cases across `dev` and `test`) evaluated both
+`gpt-6-luna` and `gemini-decision-2` under the exact two-order averaged `strict` rule;
+production enablement of `gemini` remains gated on a separate pricing-snapshot and
+soft-clear review.
 
 The supervisor chooses which records and answers are relevant. The full immutable
 baseline, typed source when available, and other history remain accessible when
