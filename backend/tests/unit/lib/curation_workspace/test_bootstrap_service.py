@@ -578,7 +578,14 @@ async def test_bootstrap_document_session_commits_persisted_session(monkeypatch)
         pipeline_request["db"] = db
         return SimpleNamespace(session_id="session-123", created=True)
 
+    import src.lib.curation_workspace.workspace_layout as workspace_layout
+
     monkeypatch.setattr(module, "run_post_curation_pipeline", _run_post_curation_pipeline)
+    monkeypatch.setattr(
+        workspace_layout,
+        "apply_default_supporting_row_layout_to_session",
+        lambda db, *, session_id: False,
+    )
 
     session_payload = {"session_id": "session-123"}
 
@@ -680,7 +687,14 @@ async def test_bootstrap_document_session_replays_envelope_refs_into_pipeline(mo
         pipeline_request["db"] = db
         return SimpleNamespace(session_id="session-env", created=True)
 
+    import src.lib.curation_workspace.workspace_layout as workspace_layout
+
     monkeypatch.setattr(module, "run_post_curation_pipeline", _run_post_curation_pipeline)
+    monkeypatch.setattr(
+        workspace_layout,
+        "apply_default_supporting_row_layout_to_session",
+        lambda db, *, session_id: False,
+    )
     monkeypatch.setattr(module, "get_session_detail", lambda db, session_id, *, owner_sub: {"session_id": session_id})
     monkeypatch.setattr(
         module,
@@ -764,7 +778,12 @@ async def test_prepare_chat_curation_sessions_bootstraps_each_adapter(monkeypatc
         assert db is fake_db
         return SimpleNamespace(
             created=request.adapter_key == "gene",
-            session=SimpleNamespace(session_id=f"session-{request.adapter_key}"),
+            session=SimpleNamespace(
+                session_id=f"session-{request.adapter_key}",
+                progress=SimpleNamespace(
+                    total_candidates=1 if request.adapter_key == "gene" else 2
+                ),
+            ),
         )
 
     fake_db = FakeDb()
@@ -842,7 +861,10 @@ async def test_prepare_chat_curation_sessions_rolls_back_when_a_later_adapter_fa
             raise RuntimeError("pipeline failed")
         return SimpleNamespace(
             created=True,
-            session=SimpleNamespace(session_id=f"session-{request.adapter_key}"),
+            session=SimpleNamespace(
+                session_id=f"session-{request.adapter_key}",
+                progress=SimpleNamespace(total_candidates=1),
+            ),
         )
 
     fake_db = FakeDb()
@@ -1115,3 +1137,141 @@ async def test_ensure_bootstrap_extraction_result_does_not_run_chat_prep_when_se
         )
 
     assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_kind", "flow_run_id", "expected_called"),
+    [
+        (CurationExtractionSourceKind.CHAT, None, True),
+        (CurationExtractionSourceKind.CHAT, "flow-run-1", False),
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", False),
+    ],
+)
+async def test_bootstrap_document_session_applies_default_supporting_layout_only_for_chat_sessions(
+    monkeypatch, source_kind, flow_run_id, expected_called
+):
+    import src.lib.curation_workspace.workspace_layout as workspace_layout
+
+    class FakeDb:
+        def commit(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def in_transaction(self):
+            return False
+
+    extraction_result = SimpleNamespace(
+        id=uuid4(),
+        source_kind=source_kind,
+        flow_run_id=flow_run_id,
+        origin_session_id="chat-session-1",
+        trace_id="trace-1",
+    )
+    layout_calls: list[str] = []
+
+    monkeypatch.setattr(module, "_require_document", lambda db, document_id: object())
+    monkeypatch.setattr(
+        module,
+        "_select_bootstrap_extraction_result",
+        lambda db, *, document_id, request, current_user_id: extraction_result,
+    )
+    monkeypatch.setattr(module, "_replayable_prep_output", lambda extraction_result: object())
+    monkeypatch.setattr(module, "_resolved_adapter_key", lambda extraction_result: "allele")
+    monkeypatch.setattr(module, "find_reusable_prepared_session", lambda *args, **kwargs: None)
+
+    async def _run_post_curation_pipeline(request, *, db):
+        return SimpleNamespace(session_id="session-allele", created=True)
+
+    monkeypatch.setattr(module, "run_post_curation_pipeline", _run_post_curation_pipeline)
+    monkeypatch.setattr(
+        workspace_layout,
+        "apply_default_supporting_row_layout_to_session",
+        lambda db, *, session_id: layout_calls.append(str(session_id)) or True,
+    )
+    monkeypatch.setattr(
+        module,
+        "get_session_detail",
+        lambda db, session_id, *, owner_sub: {"session_id": session_id},
+    )
+    monkeypatch.setattr(
+        module,
+        "CurationDocumentBootstrapResponse",
+        lambda *, created, session: SimpleNamespace(created=created, session=session),
+    )
+
+    await module.bootstrap_document_session(
+        "document-1",
+        CurationDocumentBootstrapRequest(origin_session_id="chat-session-1"),
+        current_user_id="user-1",
+        db=FakeDb(),
+    )
+
+    assert layout_calls == (["session-allele"] if expected_called else [])
+
+
+@pytest.mark.asyncio
+async def test_prepare_chat_curation_sessions_reconciles_visible_candidate_count_and_summary(
+    monkeypatch,
+):
+    class FakeDb:
+        def __init__(self):
+            self.commit_calls = 0
+
+        def commit(self):
+            self.commit_calls += 1
+
+        def rollback(self):
+            pass
+
+        def in_transaction(self):
+            return False
+
+    async def _fake_run_chat_curation_prep(request, *, user_id, db):
+        return CurationPrepChatRunResponse(
+            summary_text="Prepared 6 candidate annotations for curation review in allele adapter.",
+            document_id="document-1",
+            candidate_count=6,
+            warnings=[],
+            processing_notes=[],
+            adapter_keys=["allele"],
+        )
+
+    async def _fake_bootstrap_document_session(
+        document_id,
+        request,
+        *,
+        current_user_id,
+        active_groups,
+        db,
+        manage_transaction,
+    ):
+        return SimpleNamespace(
+            created=True,
+            session=SimpleNamespace(
+                session_id="session-allele-1",
+                progress=SimpleNamespace(total_candidates=3, hidden_candidates=3),
+            ),
+        )
+
+    fake_db = FakeDb()
+    monkeypatch.setattr(module, "run_chat_curation_prep", _fake_run_chat_curation_prep)
+    monkeypatch.setattr(module, "bootstrap_document_session", _fake_bootstrap_document_session)
+
+    response = await module.prepare_chat_curation_sessions(
+        module.CurationPrepChatRunRequest(session_id="chat-session-1"),
+        current_user_id="user-1",
+        db=fake_db,
+    )
+
+    assert response.candidate_count == 3
+    assert (
+        response.summary_text
+        == "Prepared 3 candidate annotations for curation review in allele adapter."
+    )
+    assert fake_db.commit_calls == 1

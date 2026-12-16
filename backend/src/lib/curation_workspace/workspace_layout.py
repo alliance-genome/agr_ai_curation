@@ -35,12 +35,17 @@ LAYOUT_HIDDEN_WRITE_ERROR_DETAIL = (
     "This record is hidden by the flow's Curation window layout and is read-only. "
     "Update the layout on the Curation Handoff step to change what appears in future runs."
 )
+SUPPORTING_HIDDEN_WRITE_ERROR_DETAIL = (
+    "This supporting reference record is kept out of the main review table and is read-only. "
+    "It remains linked to visible records for submission checks."
+)
 
 
 LAYOUT_HIDDEN_REASON_HIDE_RULE = "hide_rule"
 LAYOUT_HIDDEN_REASON_SUPPORTING = "supporting_reference"
 LAYOUT_SUPPORTING_MANAGED_KEY = "layout_supporting_managed"
 LAYOUT_SUPPORTING_DISPLAY_NAME_KEY = "layout_supporting_display_name"
+LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY = "layout_supporting_validation_summary"
 BLOCKING_VALIDATION_STATUSES = frozenset(
     {"ambiguous", "not_found", "invalid_format", "conflict", "unresolved"}
 )
@@ -121,9 +126,14 @@ def require_visible_candidate_for_curator_write(candidate: Any) -> None:
     """
 
     if has_persisted_layout_hidden(candidate):
+        detail = (
+            SUPPORTING_HIDDEN_WRITE_ERROR_DETAIL
+            if is_supporting_layout_hidden(candidate)
+            else LAYOUT_HIDDEN_WRITE_ERROR_DETAIL
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=LAYOUT_HIDDEN_WRITE_ERROR_DETAIL,
+            detail=detail,
         )
 
 
@@ -135,13 +145,26 @@ def hidden_records_payload(candidates: Sequence[CandidateModel]) -> list[Curatio
     for candidate in ordered:
         if not is_layout_hidden(candidate):
             continue
-        raw_hidden_by = (candidate.candidate_metadata or {}).get("layout_hidden_by")
+        meta = candidate.candidate_metadata if isinstance(candidate.candidate_metadata, Mapping) else {}
+        raw_hidden_by = meta.get("layout_hidden_by")
         hidden_by = None
         if isinstance(raw_hidden_by, Mapping):
             field_label = str(raw_hidden_by.get("field_label") or "").strip()
             value = str(raw_hidden_by.get("value") or "").strip()
             if field_label and value:
                 hidden_by = CurationLayoutHiddenBy(field_label=field_label, value=value)
+        raw_validation_state = meta.get("validation_state")
+        validation_state = (
+            raw_validation_state.strip()
+            if isinstance(raw_validation_state, str) and raw_validation_state.strip()
+            else None
+        )
+        raw_validation_summary = meta.get(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY)
+        validation_summary = (
+            raw_validation_summary.strip()
+            if isinstance(raw_validation_summary, str) and raw_validation_summary.strip()
+            else None
+        )
         records.append(
             CurationHiddenRecord(
                 candidate_id=str(candidate.id),
@@ -149,6 +172,8 @@ def hidden_records_payload(candidates: Sequence[CandidateModel]) -> list[Curatio
                 layout_hidden_by=hidden_by,
                 envelope_id=candidate.envelope_id,
                 envelope_revision=candidate.envelope_revision,
+                validation_state=validation_state,
+                validation_summary=validation_summary,
             )
         )
     return records
@@ -370,19 +395,133 @@ def _candidate_object_type_and_role(candidate: CandidateModel) -> tuple[str | No
     return obj_type, obj_role
 
 
-def _object_validation_states_for_envelope_json(
+def _object_finding_summaries_for_envelope(envelope: Any) -> dict[str, str]:
+    """Summarize open blocker/error/warning findings per stable object ID."""
+
+    from src.lib.domain_packs.materialization import _object_id_by_ref
+    from src.schemas.domain_envelope import ValidationFindingSeverity, ValidationFindingStatus
+
+    object_id_by_ref = _object_id_by_ref(envelope)
+    messages_by_object: dict[str, list[str]] = {}
+    for finding in envelope.validation_findings:
+        if finding.status is not ValidationFindingStatus.OPEN:
+            continue
+        if finding.severity not in {
+            ValidationFindingSeverity.BLOCKER,
+            ValidationFindingSeverity.ERROR,
+            ValidationFindingSeverity.WARNING,
+        }:
+            continue
+        object_ref = (
+            finding.field_ref.object_ref
+            if finding.field_ref is not None
+            else finding.object_ref
+        )
+        if object_ref is None:
+            continue
+        object_id = object_id_by_ref.get(object_ref.ref_key())
+        if not object_id:
+            continue
+        message = str(finding.message or "").strip()
+        if message:
+            bucket = messages_by_object.setdefault(object_id, [])
+            if message not in bucket:
+                bucket.append(message)
+    return {obj_id: " ".join(messages) for obj_id, messages in messages_by_object.items()}
+
+
+def _is_open_structural_finding(finding: Any) -> bool:
+    from src.schemas.domain_envelope import ValidationFindingStatus
+
+    if finding.status is not ValidationFindingStatus.OPEN:
+        return False
+    if finding.code == "domain_pack.required_field_missing":
+        return True
+    details = finding.details if isinstance(finding.details, Mapping) else {}
+    validation_meta = details.get("validation_metadata")
+    return (
+        isinstance(validation_meta, Mapping)
+        and validation_meta.get("validator_id") == "domain_pack.required_field_policy"
+    )
+
+
+def _merge_persisted_structural_findings(
+    *,
+    published_envelope: Any,
+    persisted_envelope: Any,
+) -> Any:
+    """Preserve open structural findings from ``persisted_envelope`` onto ``published_envelope``."""
+
+    from src.lib.domain_packs.materialization import _object_id_by_ref
+
+    persisted_structural = [
+        finding
+        for finding in persisted_envelope.validation_findings
+        if _is_open_structural_finding(finding)
+    ]
+    if not persisted_structural:
+        return published_envelope
+
+    published_id_by_ref = _object_id_by_ref(published_envelope)
+
+    def _finding_dedupe_key(finding: Any) -> tuple[Any, ...] | None:
+        object_ref = (
+            finding.field_ref.object_ref
+            if finding.field_ref is not None
+            else finding.object_ref
+        )
+        if object_ref is None:
+            return None
+        object_id = published_id_by_ref.get(object_ref.ref_key())
+        if not object_id:
+            return None
+        field_path = finding.field_ref.field_path if finding.field_ref is not None else None
+        return (
+            finding.code,
+            object_id,
+            field_path,
+            finding.severity,
+            str(finding.message or "").strip(),
+        )
+
+    existing_keys = {
+        key
+        for finding in published_envelope.validation_findings
+        if (key := _finding_dedupe_key(finding)) is not None
+    }
+    extra_findings = []
+    for finding in persisted_structural:
+        key = _finding_dedupe_key(finding)
+        if key is None or key in existing_keys:
+            continue
+        existing_keys.add(key)
+        extra_findings.append(finding)
+
+    if not extra_findings:
+        return published_envelope
+    return published_envelope.model_copy(
+        update={
+            "validation_findings": [
+                *published_envelope.validation_findings,
+                *extra_findings,
+            ]
+        }
+    )
+
+
+def _envelope_validation_details_for_json(
     db: Session,
     *,
     envelope_json: Any,
     document_id: Any = None,
     user_id: str | None = None,
-) -> tuple[dict[str, str], bool]:
-    """Return ``(states_by_object, authoritative_verified)`` for a DomainEnvelope.
+) -> tuple[dict[str, str], dict[str, str], bool]:
+    """Return ``(states_by_object, finding_summaries_by_object, authoritative_verified)``.
 
     When ``authoritative_verified`` is False (e.g., malformed envelope JSON, missing
     scope for a ``selected_projection``, or ``HistoryConflict``), callers must treat
-    supporting references in that envelope as unverified and keep them visible rather
-    than risking hiding a row with stale or unverified validation state.
+    supporting references in that envelope as unverified and keep them visible in
+    flow layouts rather than risking hiding a row with stale or unverified state.
     """
 
     from pydantic import ValidationError
@@ -402,30 +541,57 @@ def _object_validation_states_for_envelope_json(
             fingerprint=("curation_workspace", "supporting_row_envelope_validation"),
             include_request=False,
         )
-        return {}, False
+        return {}, {}, False
 
+    persisted_envelope = envelope
     reference = envelope.metadata.get("selected_projection")
     if isinstance(reference, Mapping):
         history = envelope.metadata.get("validation_history") or {}
         history_session_id = history.get("session_id") if isinstance(history, Mapping) else None
         if not (user_id and document_id is not None and history_session_id):
-            return {}, False
+            return {}, {}, False
         from src.lib.validation_history.projection import (
             read_published_projection_in_transaction,
         )
         from src.lib.validation_history.store import HistoryConflict, HistoryScope
 
         try:
-            envelope, _ = read_published_projection_in_transaction(
+            published_envelope, _ = read_published_projection_in_transaction(
                 db,
                 HistoryScope(str(user_id), str(document_id), str(history_session_id)),
                 reference,
                 current=True,
             )
         except HistoryConflict:
-            return {}, False
+            return {}, {}, False
+        envelope = _merge_persisted_structural_findings(
+            published_envelope=published_envelope,
+            persisted_envelope=persisted_envelope,
+        )
 
-    return _validation_state_by_object(envelope), True
+    return (
+        _validation_state_by_object(envelope),
+        _object_finding_summaries_for_envelope(envelope),
+        True,
+    )
+
+
+def _object_validation_states_for_envelope_json(
+    db: Session,
+    *,
+    envelope_json: Any,
+    document_id: Any = None,
+    user_id: str | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Return ``(states_by_object, authoritative_verified)`` for a DomainEnvelope."""
+
+    states, _, verified = _envelope_validation_details_for_json(
+        db,
+        envelope_json=envelope_json,
+        document_id=document_id,
+        user_id=user_id,
+    )
+    return states, verified
 
 
 def _candidate_has_blocking_validation_issue(
@@ -561,10 +727,11 @@ def sync_supporting_row_layout_visibility(
                     envelope_rows_by_id[str(env_row.envelope_id)] = env_row
 
     object_validation_states: dict[tuple[str, str], str] = {}
+    object_finding_summaries: dict[tuple[str, str], str] = {}
     verified_envelope_ids: set[str] = set()
     unverified_envelope_ids: set[str] = set()
     for env_key, env_row in envelope_rows_by_id.items():
-        states, verified = _object_validation_states_for_envelope_json(
+        states, summaries, verified = _envelope_validation_details_for_json(
             db,
             envelope_json=env_row.envelope_json,
             document_id=getattr(env_row, "document_id", None) or default_document_id,
@@ -576,7 +743,10 @@ def sync_supporting_row_layout_visibility(
         verified_envelope_ids.add(env_key)
         for obj_id, state in states.items():
             object_validation_states[(env_key, obj_id)] = state
+        for obj_id, summary in summaries.items():
+            object_finding_summaries[(env_key, obj_id)] = summary
 
+    keep_supporting_separated = getattr(session_row, "flow_run_id", None) is None
     changed = False
     for candidate in managed_supporting:
         meta = dict(candidate.candidate_metadata or {})
@@ -592,9 +762,38 @@ def sync_supporting_row_layout_visibility(
             if meta.get("validation_state") != fresh_state:
                 meta["validation_state"] = fresh_state
                 meta_updated = True
+            fresh_summary = object_finding_summaries.get((str(env_id), str(obj_id)))
+            if fresh_summary:
+                if meta.get(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY) != fresh_summary:
+                    meta[LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY] = fresh_summary
+                    meta_updated = True
+            elif LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY in meta:
+                meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
+                meta_updated = True
         if not meta.get(LAYOUT_SUPPORTING_MANAGED_KEY):
             meta[LAYOUT_SUPPORTING_MANAGED_KEY] = True
             meta_updated = True
+
+        if keep_supporting_separated:
+            if not has_persisted_layout_hidden(candidate):
+                display_name = (
+                    meta.get(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY)
+                    or meta.get("object_type")
+                    or "Supporting reference"
+                )
+                meta["layout_hidden"] = True
+                meta["layout_hidden_reason"] = LAYOUT_HIDDEN_REASON_SUPPORTING
+                meta["layout_hidden_by"] = {
+                    "field_label": "Supporting reference",
+                    "value": str(display_name),
+                }
+                candidate.candidate_metadata = meta
+                db.add(candidate)
+                changed = True
+            elif meta_updated:
+                candidate.candidate_metadata = meta
+                db.add(candidate)
+            continue
 
         has_blocker = _candidate_has_blocking_validation_issue(
             candidate,
@@ -941,6 +1140,7 @@ def apply_flow_curation_layout_to_session(
         meta.pop("layout_hidden_by", None)
         meta.pop(LAYOUT_SUPPORTING_MANAGED_KEY, None)
         meta.pop(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY, None)
+        meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
         source_spec = layout_by_source_id.get(step_id) if step_id else None
         if source_spec is not None:
             spec = domain_spec_by_step.get(step_id) if step_id else None
@@ -981,6 +1181,144 @@ def apply_flow_curation_layout_to_session(
 
     recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
     db.flush()
+
+
+def apply_default_supporting_row_layout_to_session(
+    db: Session,
+    *,
+    session_id: str | UUID,
+) -> bool:
+    """Apply default supporting-reference separation to a non-flow built-in pack session.
+
+    Uses the domain pack's own object-role metadata (``domain_pack_curation_layout_spec``)
+    so packs with explicit ``curatable_unit`` definitions separate supporting
+    ``validated_reference`` / ``supporting_reference`` rows into supporting records
+    (surfacing any unresolved validation status/summary there while keeping the primary
+    review grid focused on primary curation decisions), while packs without
+    ``curatable_unit`` definitions keep all primary rows visible.
+    """
+
+    normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
+    session_row = db.scalars(
+        select(ReviewSessionModel)
+        .where(ReviewSessionModel.id == normalized_session_id)
+        .options(
+            selectinload(ReviewSessionModel.candidates).selectinload(
+                CandidateModel.validation_snapshots
+            ),
+            selectinload(ReviewSessionModel.validation_snapshots),
+        )
+        .execution_options(populate_existing=True)
+    ).first()
+    if session_row is None:
+        return False
+    if session_row.flow_run_id is not None or session_row.adapter_key in {None, "generic"}:
+        return False
+
+    ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
+    if not ordered_candidates:
+        return False
+
+    envelope_ids = sorted(
+        {
+            candidate.envelope_id
+            for candidate in ordered_candidates
+            if candidate.envelope_id is not None
+        }
+    )
+    domain_pack_id_by_envelope: dict[str, str] = {}
+    object_validation_states: dict[tuple[str, str], str] = {}
+    object_finding_summaries: dict[tuple[str, str], str] = {}
+    if envelope_ids:
+        session_owner = getattr(session_row, "created_by_id", None)
+        session_doc_id = getattr(session_row, "document_id", None)
+        for env_id, env_pack_key, env_json in db.execute(
+            select(
+                DomainEnvelopeModel.envelope_id,
+                DomainEnvelopeModel.domain_pack_key,
+                DomainEnvelopeModel.envelope_json,
+            ).where(DomainEnvelopeModel.envelope_id.in_(envelope_ids))
+        ).all():
+            if env_pack_key is not None:
+                domain_pack_id_by_envelope[str(env_id)] = str(env_pack_key)
+            states, summaries, verified = _envelope_validation_details_for_json(
+                db,
+                envelope_json=env_json,
+                document_id=session_doc_id,
+                user_id=session_owner,
+            )
+            if verified:
+                for obj_id, state in states.items():
+                    object_validation_states[(str(env_id), obj_id)] = state
+                for obj_id, summary in summaries.items():
+                    object_finding_summaries[(str(env_id), obj_id)] = summary
+
+    spec_by_pack_id: dict[str, Any | None] = {}
+
+    def _spec_for_candidate(candidate: CandidateModel) -> Any | None:
+        if candidate.envelope_id is None:
+            return None
+        pack_id = domain_pack_id_by_envelope.get(str(candidate.envelope_id))
+        if not pack_id:
+            return None
+        if pack_id not in spec_by_pack_id:
+            spec, _, _, _, _ = _domain_pack_field_maps(pack_id)
+            spec_by_pack_id[pack_id] = spec
+        return spec_by_pack_id[pack_id]
+
+    changed = False
+    for candidate in ordered_candidates:
+        if is_record_retired(candidate):
+            continue
+        spec = _spec_for_candidate(candidate)
+        is_supporting, supp_display = _is_supporting_candidate_for_spec(candidate, spec)
+        meta = dict(candidate.candidate_metadata or {})
+        if is_supporting:
+            display_label = supp_display or "Supporting reference"
+            meta[LAYOUT_SUPPORTING_MANAGED_KEY] = True
+            meta[LAYOUT_SUPPORTING_DISPLAY_NAME_KEY] = display_label
+            meta["layout_hidden"] = True
+            meta["layout_hidden_reason"] = LAYOUT_HIDDEN_REASON_SUPPORTING
+            meta["layout_hidden_by"] = {
+                "field_label": "Supporting reference",
+                "value": display_label,
+            }
+            env_id = getattr(candidate, "envelope_id", None)
+            obj_id = getattr(candidate, "object_id", None)
+            if (
+                env_id is not None
+                and obj_id is not None
+                and (str(env_id), str(obj_id)) in object_validation_states
+            ):
+                meta["validation_state"] = object_validation_states[(str(env_id), str(obj_id))]
+                summary = object_finding_summaries.get((str(env_id), str(obj_id)))
+                if summary:
+                    meta[LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY] = summary
+                else:
+                    meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
+        elif is_supporting_layout_managed(candidate) or is_supporting_layout_hidden(candidate):
+            meta.pop("layout_hidden", None)
+            meta.pop("layout_hidden_reason", None)
+            meta.pop("layout_hidden_by", None)
+            meta.pop(LAYOUT_SUPPORTING_MANAGED_KEY, None)
+            meta.pop(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY, None)
+            meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
+        if meta != (candidate.candidate_metadata or {}):
+            candidate.candidate_metadata = meta
+            db.add(candidate)
+            changed = True
+
+    expected_hidden = count_hidden_candidates(ordered_candidates)
+    if changed or int(session_row.hidden_candidates or 0) != expected_hidden:
+        recompute_session_visibility_and_validation_snapshot(
+            db,
+            session_row,
+            ordered_candidates,
+            preserve_current_candidate_if_visible=True,
+        )
+        db.flush()
+        return True
+    return False
 
 
 def clear_flow_curation_layout_from_session(
@@ -1028,12 +1366,14 @@ def clear_flow_curation_layout_from_session(
             or "layout_hidden_by" in meta
             or LAYOUT_SUPPORTING_MANAGED_KEY in meta
             or LAYOUT_SUPPORTING_DISPLAY_NAME_KEY in meta
+            or LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY in meta
         ):
             meta.pop("layout_hidden", None)
             meta.pop("layout_hidden_reason", None)
             meta.pop("layout_hidden_by", None)
             meta.pop(LAYOUT_SUPPORTING_MANAGED_KEY, None)
             meta.pop(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY, None)
+            meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
             candidate.candidate_metadata = meta
             db.add(candidate)
 

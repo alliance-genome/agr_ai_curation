@@ -91,4 +91,58 @@ describe('HiddenRecordsPanel', () => {
     ).toBeInTheDocument()
     expect(within(region).getByText('Supporting reference: Disease Term')).toBeInTheDocument()
   })
+
+  it('uses chat-appropriate supporting-reference copy and surfaces unresolved status when not a flow session', () => {
+    render(
+      <HiddenRecordsPanel
+        defaultExpanded
+        isFlowSession={false}
+        records={[
+          {
+            candidate_id: 'cand-ref-1',
+            display_label: 'paper-reference-1',
+            layout_hidden_by: {
+              field_label: 'Supporting reference',
+              value: 'Reference',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+            validation_state: 'error',
+            validation_summary: 'Reference.reference_id is required by the domain pack.',
+          },
+          {
+            candidate_id: 'cand-allele-1',
+            display_label: 'crb[11A22]',
+            layout_hidden_by: {
+              field_label: 'Supporting reference',
+              value: 'Allele',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+            validation_state: 'clear',
+            validation_summary: null,
+          },
+        ]}
+      />,
+    )
+
+    const region = screen.getByRole('region', { name: 'Hidden records' })
+    expect(
+      screen.getByRole('button', { name: 'Supporting reference records (2)' }),
+    ).toBeInTheDocument()
+    expect(
+      within(region).getByText(/kept out of the main review table/i),
+    ).toBeInTheDocument()
+    expect(
+      within(region).queryByText(/Curation Handoff step/i),
+    ).not.toBeInTheDocument()
+    expect(within(region).getByText('Unresolved')).toBeInTheDocument()
+    expect(
+      within(region).getByText('Reference.reference_id is required by the domain pack.'),
+    ).toBeInTheDocument()
+    expect(within(region).getByText('Supporting reference: Reference')).toBeInTheDocument()
+    expect(within(region).getByText('Supporting reference: Allele')).toBeInTheDocument()
+    // Read-only: still only the accordion summary button
+    expect(within(region).getAllByRole('button')).toHaveLength(1)
+  })
 })

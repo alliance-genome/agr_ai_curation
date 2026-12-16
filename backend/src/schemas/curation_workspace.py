@@ -1996,6 +1996,14 @@ class CurationHiddenRecord(CurationWorkspaceBaseModel):
         default=None,
         description="Source domain envelope revision",
     )
+    validation_state: Optional[str] = Field(
+        default=None,
+        description="Object-level validation state for a hidden supporting record when present",
+    )
+    validation_summary: Optional[str] = Field(
+        default=None,
+        description="Concise summary of open validation findings on a hidden supporting record",
+    )
 
 
 class CurationReviewSession(CurationSessionSummary):

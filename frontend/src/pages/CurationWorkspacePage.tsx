@@ -2019,7 +2019,11 @@ function CurationWorkspacePageContent({
       >
         <DialogTitle>Hidden records ({hiddenRecords.length})</DialogTitle>
         <DialogContent dividers>
-          <HiddenRecordsPanel defaultExpanded records={hiddenRecords} />
+          <HiddenRecordsPanel
+            defaultExpanded
+            isFlowSession={Boolean(workspace.session.flow_run_id)}
+            records={hiddenRecords}
+          />
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setHiddenDialogOpen(false)}>Close</Button>
