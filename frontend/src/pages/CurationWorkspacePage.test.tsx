@@ -955,7 +955,7 @@ describe('CurationWorkspacePage', () => {
         focusManager.setFocused(false)
         focusManager.setFocused(true)
       })
-      await screen.findByRole('button', { name: 'Select TMEM67' })
+      await screen.findByRole('button', { name: 'Select and inspect TMEM67' })
       expect(screen.queryByText('Cannot load review rows')).not.toBeInTheDocument()
       expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).toHaveBeenCalledTimes(2)
     } finally {

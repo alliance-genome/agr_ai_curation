@@ -1,13 +1,22 @@
 import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
 import type {
   CurationDraftField,
+  DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeReviewFieldResolution,
   DomainEnvelopeReviewResolvedValue,
 } from '@/features/curation/types'
-import { HorizontalGridFieldCellContent } from './HorizontalGridCells'
-import type { HorizontalGridFieldCell } from './horizontalGridModel'
+import {
+  HorizontalGridContextCellContent,
+  HorizontalGridFieldCellContent,
+} from './HorizontalGridCells'
+import {
+  HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+  type HorizontalGridContextCell,
+  type HorizontalGridFieldCell,
+} from './horizontalGridModel'
 
 const emptyValidation = {
   summaries: [],
@@ -353,5 +362,112 @@ describe('HorizontalGridFieldCellContent', () => {
     expect(slot(container, 'field-primary-label')).toHaveTextContent('pax2atm1')
     expect(slot(container, 'field-identifier-badge')).toBeNull()
     expect(slot(container, 'field-value')).toHaveAttribute('title', 'pax2atm1 (CURIE:ALT-980203-1)')
+  })
+})
+
+function contextCell(
+  overrides: Partial<HorizontalGridContextCell['value']> = {},
+  evidence: DomainEnvelopeEvidenceAnchorProjection[] = [],
+): HorizontalGridContextCell {
+  return {
+    columnKey: HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+    value: {
+      candidateId: 'candidate-1',
+      objectId: 'object-1',
+      envelopeId: 'envelope-1',
+      envelopeRevision: 1,
+      objectType: 'Allele',
+      objectRole: null,
+      identityLabel: 'XS0401',
+      secondaryLabel: 'Temperature-sensitive allele',
+      candidateStatus: 'pending',
+      candidateSource: 'extracted',
+      candidateMetadata: {},
+      summaryFields: null,
+      reviewRowMetadata: null,
+      rationale: {
+        value: 'Full multi-sentence rationale explaining why XS0401 was extracted from the temperature sensitivity experiment.',
+      },
+      ...overrides,
+    },
+    evidence,
+    validation: emptyValidation,
+  }
+}
+
+describe('HorizontalGridContextCellContent', () => {
+  it('selects and opens record inspection on click or keyboard activation while keeping independent evidence triggers separate', async () => {
+    const user = userEvent.setup()
+    const onSelect = vi.fn()
+    const onInspect = vi.fn()
+    const onEvidence = vi.fn()
+    const projection: DomainEnvelopeEvidenceAnchorProjection = {
+      anchor_id: 'object-anchor-1',
+      evidence_record_id: 'record-1',
+      envelope_id: 'envelope-1',
+      object_id: 'object-1',
+      object_type: 'Allele',
+      field_path: null,
+      envelope_revision: 1,
+      document_id: 'doc-1',
+      quote: 'XS0401 displayed a strong larval lethal phenotype at 29C.',
+      page_number: 3,
+      page_label: '3',
+      chunk_id: 'chunk-1',
+      chunk_ids: ['chunk-1'],
+      section_title: 'Results',
+      subsection_title: null,
+      figure_reference: null,
+      table_reference: null,
+      source_id: null,
+      source_title: null,
+      source_url: null,
+      anchor: {
+        anchor_kind: 'snippet',
+        locator_quality: 'exact_quote',
+        supports_decision: 'supports',
+        snippet_text: 'XS0401 displayed a strong larval lethal phenotype at 29C.',
+        sentence_text: 'XS0401 displayed a strong larval lethal phenotype at 29C.',
+        viewer_search_text: 'XS0401 displayed a strong larval lethal phenotype at 29C.',
+        chunk_ids: ['chunk-1'],
+      },
+      metadata: {},
+    }
+
+    render(
+      <HorizontalGridContextCellContent
+        active={false}
+        cell={contextCell({}, [projection])}
+        onEvidence={onEvidence}
+        onInspect={onInspect}
+        onSelect={onSelect}
+      />,
+    )
+
+    const contextButton = screen.getByRole('button', { name: 'Select and inspect XS0401' })
+    expect(contextButton).toHaveAttribute('data-testid', 'horizontal-grid-context-candidate-1')
+    expect(contextButton).toHaveAttribute('aria-pressed', 'false')
+
+    await user.click(contextButton)
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(onInspect).toHaveBeenCalledTimes(1)
+    expect(onInspect).toHaveBeenLastCalledWith(contextButton)
+    expect(onEvidence).not.toHaveBeenCalled()
+
+    contextButton.focus()
+    await user.keyboard('{Enter}')
+    expect(onSelect).toHaveBeenCalledTimes(2)
+    expect(onInspect).toHaveBeenCalledTimes(2)
+    expect(onEvidence).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Show object evidence 1 for XS0401' }))
+    expect(onSelect).toHaveBeenCalledTimes(3)
+    expect(onInspect).toHaveBeenCalledTimes(2)
+    expect(onEvidence).toHaveBeenCalledTimes(1)
+    expect(onEvidence).toHaveBeenLastCalledWith(
+      projection,
+      expect.objectContaining({ anchorId: 'object-anchor-1' }),
+      expect.any(HTMLElement),
+    )
   })
 })
