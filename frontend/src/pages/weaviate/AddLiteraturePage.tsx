@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link as RouterLink, useNavigate } from 'react-router-dom';
+import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Alert,
   Box,
@@ -44,6 +44,11 @@ import {
 } from '@mui/icons-material';
 import { tactileButtonSx } from '@/components/common/buttonStyles';
 import { UNNAMED_FILE_LABEL } from '@/components/pdfViewer/viewerFiles';
+import {
+  applyBatchLimitToReferences,
+  formatBatchLimitWarning,
+  parseReferenceQueryParams,
+} from '@/features/documents/referenceDeepLinks';
 import {
   uploadPdfDocument,
   validatePdfSelection,
@@ -587,6 +592,7 @@ const PaperSupplementsPanel: React.FC<PaperSupplementsPanelProps> = ({
 
 const AddLiteraturePage: React.FC = () => {
   const theme = useTheme();
+  const location = useLocation();
   const navigate = useNavigate();
   const panelIdPrefix = React.useId();
   const [mode, setMode] = React.useState<ImportMode>('identifiers');
@@ -594,6 +600,8 @@ const AddLiteraturePage: React.FC = () => {
   const [results, setResults] = React.useState<LiteratureImportResult[]>([]);
   const [pendingAction, setPendingAction] = React.useState<PendingAction>(null);
   const [identifierFeedback, setIdentifierFeedback] = React.useState<IdentifierFeedback | null>(null);
+  const [deepLinkLimitWarning, setDeepLinkLimitWarning] = React.useState<string | null>(null);
+  const [deepLinkConfigError, setDeepLinkConfigError] = React.useState<string | null>(null);
   const [uploadStatus, setUploadStatus] = React.useState<UploadStatus>('idle');
   const [uploadMessage, setUploadMessage] = React.useState<string | null>(null);
   const [jobs, setJobs] = React.useState<PdfProcessingJob[]>([]);
@@ -603,6 +611,10 @@ const AddLiteraturePage: React.FC = () => {
     React.useState<DocumentSourceProviderMetadata | null>(null);
   const [providerPresentationError, setProviderPresentationError] =
     React.useState<string | null>(null);
+  const [importBatchLimit, setImportBatchLimit] = React.useState<number | null>(null);
+  const [importEnabled, setImportEnabled] = React.useState<boolean | null>(null);
+  const [providerConfigLoaded, setProviderConfigLoaded] = React.useState(false);
+  const [providerConfigRetryCount, setProviderConfigRetryCount] = React.useState(0);
   const [expandedIdentifiers, setExpandedIdentifiers] = React.useState<Record<string, boolean>>({});
   const [paperListings, setPaperListings] = React.useState<Record<string, PaperFileListingEntry>>({});
   const [selectedSupplementsByIdentifier, setSelectedSupplementsByIdentifier] = React.useState<
@@ -610,6 +622,16 @@ const AddLiteraturePage: React.FC = () => {
   >({});
   const [retryIdentifiers, setRetryIdentifiers] = React.useState<string[]>([]);
   const intakeGenerationRef = React.useRef(0);
+  const handledDeepLinkKeyRef = React.useRef<string | null>(null);
+  const manualIdentifierActionForKeyRef = React.useRef<string | null>(null);
+  const deepLinkReferences = React.useMemo(
+    () => parseReferenceQueryParams(location.search),
+    [location.search],
+  );
+  const deepLinkKey = React.useMemo(
+    () => (deepLinkReferences.length > 0 ? `${location.key}:${deepLinkReferences.join('\n')}` : null),
+    [deepLinkReferences, location.key],
+  );
   const supplementSessionRef = React.useRef(0);
   const listingAbortControllersRef = React.useRef<Map<string, AbortController>>(new Map());
   const listingRequestVersionRef = React.useRef<Record<string, number>>({});
@@ -868,6 +890,12 @@ const AddLiteraturePage: React.FC = () => {
 
   const selectedSupplementCount = selectedSupplements.length;
 
+  const handleRetryProviderConfig = React.useCallback(() => {
+    setDeepLinkConfigError(null);
+    setProviderConfigLoaded(false);
+    setProviderConfigRetryCount((previous) => previous + 1);
+  }, []);
+
   React.useEffect(() => {
     let active = true;
     void fetchDocumentSourceProviderConfiguration()
@@ -877,21 +905,27 @@ const AddLiteraturePage: React.FC = () => {
           setProviderPresentation(
             configuration.importEnabled ? configuration.presentation : null,
           );
+          setImportBatchLimit(configuration.importBatchLimit ?? null);
+          setImportEnabled(configuration.importEnabled);
+          setProviderConfigLoaded(true);
         }
       })
       .catch((error) => {
         console.error('Failed to load document-source presentation:', error);
         if (active) {
           setProviderPresentation(null);
+          setImportBatchLimit(null);
+          setImportEnabled(null);
           setProviderPresentationError(
             'Identifier guidance could not be loaded. Try refreshing the page.',
           );
+          setProviderConfigLoaded(true);
         }
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [providerConfigRetryCount]);
 
   const notifyTerminalJobTransitions = React.useCallback((nextJobs: PdfProcessingJob[]) => {
     const seedOnly = !seededTerminalNotificationsRef.current;
@@ -1167,13 +1201,13 @@ const AddLiteraturePage: React.FC = () => {
     [navigate],
   );
 
-  const handleResolve = React.useCallback(() => {
+  const runResolve = React.useCallback((rawIdentifiers: string) => {
     const requestVersion = intakeGenerationRef.current + 1;
     intakeGenerationRef.current = requestVersion;
     clearSupplementState();
     setPendingAction('resolve');
     setIdentifierFeedback({ severity: 'info', message: 'Resolving identifiers…' });
-    resolveSourceIdentifiers(identifiers)
+    resolveSourceIdentifiers(rawIdentifiers)
       .then((payload) => {
         if (intakeGenerationRef.current !== requestVersion) {
           return;
@@ -1194,7 +1228,7 @@ const AddLiteraturePage: React.FC = () => {
         }
         const message = error instanceof Error ? error.message : 'Failed to resolve source identifiers.';
         setResults([{
-          identifier: identifiers,
+          identifier: rawIdentifiers,
           normalizedIdentifier: null,
           status: 'provider_unavailable',
           message,
@@ -1207,9 +1241,89 @@ const AddLiteraturePage: React.FC = () => {
         }
         setPendingAction(null);
       });
-  }, [clearSupplementState, identifiers]);
+  }, [clearSupplementState]);
+
+  const handleResolve = React.useCallback(() => {
+    if (deepLinkKey) {
+      manualIdentifierActionForKeyRef.current = deepLinkKey;
+    }
+    setDeepLinkConfigError(null);
+    runResolve(identifiers);
+  }, [deepLinkKey, identifiers, runResolve]);
+
+  React.useEffect(() => {
+    if (!deepLinkKey || deepLinkReferences.length === 0) {
+      setDeepLinkConfigError(null);
+      return;
+    }
+
+    if (!providerConfigLoaded) {
+      return;
+    }
+
+    if (handledDeepLinkKeyRef.current === deepLinkKey) {
+      return;
+    }
+
+    if (manualIdentifierActionForKeyRef.current === deepLinkKey) {
+      handledDeepLinkKeyRef.current = deepLinkKey;
+      setDeepLinkConfigError(null);
+      return;
+    }
+
+    const hasValidBatchLimit = typeof importBatchLimit === 'number' && importBatchLimit > 0;
+    if (providerPresentationError !== null || (importEnabled === true && !hasValidBatchLimit)) {
+      setDeepLinkConfigError(
+        'Could not load document-source settings to resolve the linked references. Try again.',
+      );
+      return;
+    }
+
+    setDeepLinkConfigError(null);
+    handledDeepLinkKeyRef.current = deepLinkKey;
+
+    const { included, omitted, exceeded } = applyBatchLimitToReferences(
+      deepLinkReferences,
+      importBatchLimit,
+    );
+    const prefilledIdentifiers = included.join('\n');
+
+    setMode('identifiers');
+    setIdentifiers(prefilledIdentifiers);
+    setDeepLinkLimitWarning(
+      exceeded && hasValidBatchLimit
+        ? formatBatchLimitWarning(deepLinkReferences.length, importBatchLimit, omitted)
+        : null,
+    );
+
+    if (importEnabled === false) {
+      clearSupplementState();
+      setResults([]);
+      setPendingAction(null);
+      setIdentifierFeedback({
+        severity: 'warning',
+        message: 'Document-source import is currently disabled.',
+      });
+      return;
+    }
+
+    runResolve(prefilledIdentifiers);
+  }, [
+    clearSupplementState,
+    deepLinkKey,
+    deepLinkReferences,
+    importBatchLimit,
+    importEnabled,
+    providerConfigLoaded,
+    providerPresentationError,
+    runResolve,
+  ]);
 
   const handleResolveAndImport = React.useCallback(() => {
+    if (deepLinkKey) {
+      manualIdentifierActionForKeyRef.current = deepLinkKey;
+    }
+    setDeepLinkConfigError(null);
     const requestVersion = intakeGenerationRef.current + 1;
     intakeGenerationRef.current = requestVersion;
     const isRecoveryImport = retryIdentifiers.length > 0;
@@ -1299,6 +1413,7 @@ const AddLiteraturePage: React.FC = () => {
       });
   }, [
     clearSupplementState,
+    deepLinkKey,
     displayProvider,
     identifiers,
     refreshJobs,
@@ -1310,26 +1425,36 @@ const AddLiteraturePage: React.FC = () => {
   ]);
 
   const handleReset = React.useCallback(() => {
+    if (deepLinkKey) {
+      manualIdentifierActionForKeyRef.current = deepLinkKey;
+    }
     setIdentifiers('');
     setResults([]);
     clearSupplementState();
     setPendingAction(null);
     setIdentifierFeedback(null);
+    setDeepLinkLimitWarning(null);
+    setDeepLinkConfigError(null);
     intakeGenerationRef.current += 1;
     setUploadStatus('idle');
     setUploadMessage(null);
-  }, [clearSupplementState]);
+  }, [clearSupplementState, deepLinkKey]);
 
   const handleModeChange = React.useCallback((_event: React.SyntheticEvent, nextMode: ImportMode) => {
+    if (deepLinkKey) {
+      manualIdentifierActionForKeyRef.current = deepLinkKey;
+    }
     setMode(nextMode);
     intakeGenerationRef.current += 1;
     clearSupplementState();
     setPendingAction(null);
     setIdentifierFeedback(null);
+    setDeepLinkLimitWarning(null);
+    setDeepLinkConfigError(null);
     setResults([]);
     setUploadStatus('idle');
     setUploadMessage(null);
-  }, [clearSupplementState]);
+  }, [clearSupplementState, deepLinkKey]);
 
   const handleViewDocument = React.useCallback(
     (documentId: string | undefined, isDuplicate: boolean) => {
@@ -1347,14 +1472,19 @@ const AddLiteraturePage: React.FC = () => {
 
   const handleIdentifierChange = React.useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
+      if (deepLinkKey) {
+        manualIdentifierActionForKeyRef.current = deepLinkKey;
+      }
       setIdentifiers(event.target.value);
       setResults([]);
       clearSupplementState();
       setIdentifierFeedback(null);
+      setDeepLinkLimitWarning(null);
+      setDeepLinkConfigError(null);
       intakeGenerationRef.current += 1;
       setPendingAction(null);
     },
-    [clearSupplementState],
+    [clearSupplementState, deepLinkKey],
   );
 
   const handlePdfFiles = React.useCallback(async (selectedFiles: File[]) => {
@@ -1522,6 +1652,24 @@ const AddLiteraturePage: React.FC = () => {
               <Stack spacing={1.5}>
                 {providerPresentationError && (
                   <Alert severity="error">{providerPresentationError}</Alert>
+                )}
+                {deepLinkConfigError && (
+                  <Alert
+                    severity="warning"
+                    sx={{ borderRadius: '6px' }}
+                    action={(
+                      <Button color="inherit" size="small" onClick={handleRetryProviderConfig}>
+                        {TRY_AGAIN_BUTTON_TEXT}
+                      </Button>
+                    )}
+                  >
+                    {deepLinkConfigError}
+                  </Alert>
+                )}
+                {deepLinkLimitWarning && (
+                  <Alert severity="warning" role="alert" sx={{ borderRadius: '6px' }}>
+                    {deepLinkLimitWarning}
+                  </Alert>
                 )}
                 <TextField
                   label="Source identifiers"

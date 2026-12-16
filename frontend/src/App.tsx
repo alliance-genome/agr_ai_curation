@@ -28,6 +28,11 @@ import ConnectionsHealthBanner from './components/ConnectionsHealthBanner'
 import { GLOBAL_TOAST_EVENT, GlobalToastEventDetail } from './lib/globalNotifications'
 import { clearAiCurationLocalCache } from './lib/aiCurationLocalCache'
 import {
+  consumeIntendedPath,
+  peekIntendedPath,
+  saveIntendedPath,
+} from './lib/authReturnPath'
+import {
   BROWSER_STORAGE_PRESSURE_EVENT,
   safeGetItem,
   safeRemoveItem,
@@ -119,6 +124,7 @@ const APP_THEME_GLOBAL_ALPHA = {
 } as const
 
 const HomePage = lazy(() => import('./pages/HomePage'))
+const OpenReferencePage = lazy(() => import('./pages/OpenReferencePage'))
 const AgentStudioPage = lazy(() => import('./pages/AgentStudioPage'))
 const BatchPage = lazy(() => import('./pages/BatchPage'))
 const ChangelogPage = lazy(() => import('./pages/ChangelogPage'))
@@ -284,7 +290,11 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, isLoading, authUnavailable, retryAuth, login } = useAuth();
   const { currentUserId, isSwitchingUser } = useResetClientStateOnIdentityChange(false);
   const location = useLocation();
+  const navigate = useNavigate();
   const pendingLogoutSuppressionRef = React.useRef(false);
+  const currentPath = location.pathname + location.search + location.hash;
+  const pendingReturnPath = isAuthenticated && !isLoading ? peekIntendedPath() : null;
+  const hasPendingRedirect = pendingReturnPath !== null && pendingReturnPath !== currentPath;
 
   useEffect(() => {
     // Latch logout suppression in a ref so it survives the auth-state render sequence.
@@ -303,6 +313,12 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
     }
 
     if (isAuthenticated) {
+      if (!isLoading) {
+        const intendedPath = consumeIntendedPath();
+        if (intendedPath && intendedPath !== currentPath) {
+          navigate(intendedPath, { replace: true });
+        }
+      }
       return;
     }
 
@@ -316,17 +332,13 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Save intended destination for redirect after login (future enhancement)
-    safeSetItem(() => window.sessionStorage, 'intendedPath', location.pathname + location.search, {
-      owner: 'auth',
-      key: 'intendedPath',
-      workflowCritical: true,
-    });
-    login();
-  }, [isLoading, isAuthenticated, authUnavailable, login, location.pathname, location.search]);
+    // Save validated same-origin destination for post-login restoration.
+    const savedPath = saveIntendedPath(currentPath);
+    login(savedPath ?? undefined);
+  }, [isLoading, isAuthenticated, authUnavailable, login, navigate, currentPath]);
 
-  // Show loading spinner while checking auth
-  if (isLoading) {
+  // Show loading spinner while checking auth or restoring post-login destination
+  if (isLoading || hasPendingRedirect) {
     return (
       <Box
         sx={{
@@ -389,7 +401,8 @@ export function AppContent() {
   const location = useLocation();
   const benchmarkPortalUrl = getBenchmarkPortalUrl();
   const normalizedPathname = location.pathname.replace(/\/+$/, '');
-  const suppressChangelogDialog = normalizedPathname === '/weaviate/add-literature';
+  const suppressChangelogDialog =
+    normalizedPathname === '/weaviate/add-literature' || normalizedPathname === '/open';
   const hasAncestorIdentityReset = React.useContext(IdentityResetOwnerContext);
   useResetClientStateOnIdentityChange(hasAncestorIdentityReset);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
@@ -806,6 +819,7 @@ export function AppContent() {
         }}
       >
         <Routes>
+          <Route path="/open" element={renderLazyRoute(<OpenReferencePage />)} />
           <Route path="/history" element={renderLazyRoute(<HistoryPage />)} />
           <Route path="/changelog" element={renderLazyRoute(<ChangelogPage />)} />
           {/* Agent metadata (a multi-megabyte registry) is needed only in Agent Studio.

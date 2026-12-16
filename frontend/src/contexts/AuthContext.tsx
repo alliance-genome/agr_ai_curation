@@ -5,6 +5,10 @@ import {
   cleanupAiCurationLocalCache,
 } from '../lib/aiCurationLocalCache';
 import {
+  clearIntendedPath,
+  buildLoginUrl,
+} from '../lib/authReturnPath';
+import {
   safeSetItem,
 } from '../lib/browserStorage';
 import {
@@ -30,7 +34,7 @@ interface AuthState {
   isLoading: boolean;
   authUnavailable: boolean;
   retryAuth: () => Promise<void>;
-  login: () => void;
+  login: (returnTo?: string) => void;
   logout: () => Promise<void>;
 }
 
@@ -212,14 +216,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   /**
    * Login: Redirect to backend auth endpoint.
    */
-  const login = (): void => {
+  const login = (returnTo?: string): void => {
     logger.info('Redirecting to login', {
       component: 'AuthContext',
       action: 'login',
     });
 
     // Redirect to backend login endpoint; backend handles provider-specific flow.
-    window.location.href = '/api/auth/login';
+    window.location.href = buildLoginUrl(returnTo);
   };
 
   /**
@@ -248,6 +252,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       const data = await response.json();
 
       // Set this before auth state flips so ProtectedRoutes can suppress auto-login.
+      clearIntendedPath();
       setJustLoggedOutFlag();
 
       // Clear client-side state
@@ -275,6 +280,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         action: 'logout',
       });
 
+      clearIntendedPath();
       setJustLoggedOutFlag();
 
       // Even if logout fails, clear local state and redirect to home

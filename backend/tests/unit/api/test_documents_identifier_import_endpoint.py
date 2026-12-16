@@ -41,6 +41,7 @@ async def test_document_source_provider_configuration_exposes_registry_presentat
 ):
     monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: True)
     monkeypatch.setattr(documents, "get_document_source_provider", lambda: "Example_Source")
+    monkeypatch.setattr(documents, "get_document_source_import_batch_limit", lambda: 10)
     monkeypatch.setattr(
         documents,
         "get_document_source_provider_metadata",
@@ -65,6 +66,7 @@ async def test_document_source_provider_configuration_exposes_registry_presentat
             "identifier_help_label": "Use example identifiers.",
             "identifier_examples": ["SOURCE:1", "SOURCE:2"],
         },
+        "import_batch_limit": 10,
     }
 
 
@@ -73,6 +75,7 @@ async def test_document_source_provider_configuration_is_generic_when_disabled(
     monkeypatch,
 ):
     monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: False)
+    monkeypatch.setattr(documents, "get_document_source_import_batch_limit", lambda: 10)
     monkeypatch.setattr(
         documents,
         "get_document_source_provider_metadata",
@@ -86,6 +89,7 @@ async def test_document_source_provider_configuration_is_generic_when_disabled(
         "provider": None,
         "import_enabled": False,
         "presentation": None,
+        "import_batch_limit": 10,
     }
 
 

@@ -10,7 +10,7 @@ import type { CurationDocumentReferenceResult } from '../features/curation/types
 import { parseViewerFile, type ViewerFile } from '../components/pdfViewer/viewerFiles';
 import { logger } from './logger';
 import { clearAllNamespacedChatLocalStorage } from '../lib/chatCacheKeys';
-import { safeSetItem } from '../lib/browserStorage';
+import { buildLoginUrl, saveIntendedPath } from '../lib/authReturnPath';
 import { PDF_JOB_LIMIT } from '../features/documents/documentIntakeConfig';
 import {
   LISTING_REFUSAL_CODES,
@@ -93,14 +93,12 @@ const handleUnauthorizedResponse = (url: string, method: string, action: string)
 
   // Clear auth-bound browser state before redirecting to login.
   clearAllNamespacedChatLocalStorage();
-  safeSetItem(() => window.sessionStorage, 'intendedPath', window.location.pathname + window.location.search, {
-    owner: 'auth',
-    key: 'intendedPath',
-    workflowCritical: true,
-  });
+  const intendedPath = saveIntendedPath(
+    window.location.pathname + window.location.search + window.location.hash,
+  );
 
   // Redirect to login endpoint (backend will redirect to Cognito)
-  window.location.href = '/api/auth/login';
+  window.location.href = buildLoginUrl(intendedPath);
 
   // Throw error for any pending promises (though redirect will interrupt execution)
   throw new AuthenticationError('Session expired - redirecting to login');
@@ -276,6 +274,17 @@ export interface DocumentSourceProviderConfiguration {
   provider: string | null;
   importEnabled: boolean;
   presentation: DocumentSourceProviderMetadata | null;
+  importBatchLimit?: number;
+}
+
+export interface DocumentReferenceLookupResult {
+  found: boolean;
+  reference: string;
+  normalizedReference: string | null;
+  documentId: string | null;
+  filename: string | null;
+  title: string | null;
+  status: string | null;
 }
 
 export interface DocumentSummary {
@@ -647,6 +656,17 @@ interface RawDocumentSourceProviderConfiguration {
   provider?: string | null;
   import_enabled?: boolean;
   presentation?: RawDocumentSourceProviderMetadata | null;
+  import_batch_limit?: number | null;
+}
+
+interface RawDocumentReferenceLookupResponse {
+  found?: boolean;
+  reference?: string;
+  normalized_reference?: string | null;
+  document_id?: string | null;
+  filename?: string | null;
+  title?: string | null;
+  status?: string | null;
 }
 
 const toStringOrNull = (value: unknown): string | null => {
@@ -1186,10 +1206,31 @@ export const fetchDocumentSourceProviderConfiguration = async (
     '/documents/source-provider',
     options,
   );
+  const importBatchLimit = toPositiveIntegerOrNull(response.import_batch_limit);
   return {
     provider: toStringOrNull(response.provider),
     importEnabled: response.import_enabled === true,
     presentation: normalizeDocumentSourceProviderMetadata(response.presentation),
+    ...(importBatchLimit !== null ? { importBatchLimit } : {}),
+  };
+};
+
+export const lookupDocumentByReference = async (
+  reference: string,
+  options?: RequestInit,
+): Promise<DocumentReferenceLookupResult> => {
+  const response = await fetchApi<RawDocumentReferenceLookupResponse>(
+    `/documents/lookup-by-reference?reference=${encodeURIComponent(reference)}`,
+    options,
+  );
+  return {
+    found: response.found === true,
+    reference: toStringOrNull(response.reference) ?? reference,
+    normalizedReference: toStringOrNull(response.normalized_reference),
+    documentId: toStringOrNull(response.document_id),
+    filename: toStringOrNull(response.filename),
+    title: toStringOrNull(response.title),
+    status: toStringOrNull(response.status),
   };
 };
 
