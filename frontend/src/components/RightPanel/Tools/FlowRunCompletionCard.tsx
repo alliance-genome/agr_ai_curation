@@ -101,6 +101,34 @@ function parseAttachmentFilename(headerValue: string | null): string {
   throw new Error('Could not parse attachment filename from download response.')
 }
 
+const REVIEW_STOP_REASON_COPY: Record<string, string> = {
+  reviewer_stalled: 'Validation review paused because the reviewer stalled before finishing.',
+  review_pending: 'Validation review paused while awaiting review.',
+  reviewer_turns_exhausted: 'Validation review reached its maximum number of review steps before finishing.',
+  expired: 'Validation review timed out before finishing.',
+  cancelled: 'Validation review was stopped before finishing.',
+  interrupted: 'Validation review was interrupted before finishing.',
+  retired: 'Validation review stopped because this review was retired.',
+  superseded: 'Validation review stopped because a newer review superseded it.',
+  unsupported_exact_context_admission: 'Validation review could not continue because the required context could not be prepared.',
+  flow_step_already_submitted: 'This flow step was already submitted.',
+}
+
+function formatFlowFailureReason(failureReason: string | null): string {
+  const trimmed = failureReason?.trim()
+  if (!trimmed) {
+    return 'This flow run did not complete successfully.'
+  }
+  if (Object.hasOwn(REVIEW_STOP_REASON_COPY, trimmed)) {
+    return REVIEW_STOP_REASON_COPY[trimmed]
+  }
+  if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(trimmed)) {
+    const readable = trimmed.replaceAll('_', ' ')
+    return `${readable.charAt(0).toUpperCase()}${readable.slice(1)}.`
+  }
+  return trimmed
+}
+
 function setAsideNoticeDetail(placement: SetAsidePlacement, count: number): string {
   const one = count === 1
   if (isLeftOutSomewhere(placement)) {
@@ -260,18 +288,19 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
       }}
     >
       <Stack
-        direction="row"
-        spacing={1.5}
+        direction="column"
+        spacing={1.25}
         sx={{
-          alignItems: "flex-start",
-          justifyContent: "space-between"
+          minWidth: 0,
         }}>
-        <Box sx={{ minWidth: 0, flex: 1 }}>
+        <Box sx={{ minWidth: 0 }}>
           <Stack
             direction="row"
             spacing={1}
+            useFlexGap
             sx={{
               alignItems: "center",
+              flexWrap: "wrap",
               mb: 1
             }}>
             <Typography
@@ -285,6 +314,7 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
               label={statusChip.label}
               size="small"
               sx={{
+                maxWidth: '100%',
                 backgroundColor: alpha(statusChip.color, 0.14),
                 color: statusChip.color,
                 border: `1px solid ${alpha(statusChip.color, 0.2)}`,
@@ -297,7 +327,7 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
 
           <Typography
             variant="body2"
-            sx={{ color: theme.palette.text.primary, fontWeight: 500 }}
+            sx={{ color: theme.palette.text.primary, fontWeight: 500, overflowWrap: 'anywhere' }}
           >
             {run.flowName}
           </Typography>
@@ -314,17 +344,22 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
           </Typography>
           <Typography
             variant="caption"
-            sx={{ color: theme.palette.text.secondary, display: 'block', mt: 0.5 }}
+            sx={{ color: theme.palette.text.secondary, display: 'block', mt: 0.5, overflowWrap: 'anywhere' }}
           >
             {run.status === 'completed'
               ? `${run.totalEvidenceRecords} evidence record${run.totalEvidenceRecords === 1 ? '' : 's'} ready from the latest completed run.${setAside ? ` The review set aside ${recordCountText(setAside.count)}.` : ''}`
-              : run.failureReason || 'This flow run did not complete successfully.'}
+              : formatFlowFailureReason(run.failureReason)}
           </Typography>
         </Box>
 
-        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{
-          alignItems: "stretch"
-        }}>
+        <Stack
+          direction="row"
+          spacing={1}
+          useFlexGap
+          sx={{
+            alignItems: "center",
+            flexWrap: "wrap",
+          }}>
           <AuthoritativeReviewAndCurateButton
             authoritativeReviewSessionIds={run.reviewSessionIds}
             allowBootstrapWithoutSession={canBootstrapReviewSession}
@@ -339,7 +374,9 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
             color="primary"
             label={reviewReady && hasSavedReviewSource ? 'Review saved extraction' : 'Review & Curate'}
             sx={{
-              whiteSpace: 'nowrap',
+              whiteSpace: 'normal',
+              textAlign: 'left',
+              maxWidth: '100%',
               borderColor: alpha(theme.palette.success.main, 0.5),
               color: theme.palette.success.main,
               '&:hover': {
@@ -443,7 +480,7 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
         />
       )}
 
-      {!reviewReady && run.status === 'completed' && (
+      {!reviewReady && !hasAuthoritativeReviewSession && (
         <Alert
           severity="info"
           sx={{

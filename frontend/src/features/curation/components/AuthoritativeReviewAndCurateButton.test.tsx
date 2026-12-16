@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
 import { fireEvent, render, screen, waitFor } from '@/test/test-utils'
 
 import AuthoritativeReviewAndCurateButton from './AuthoritativeReviewAndCurateButton'
@@ -40,6 +41,49 @@ describe('AuthoritativeReviewAndCurateButton', () => {
     expect(button).toBeDisabled()
     fireEvent.click(button)
     expect(openCurationWorkspaceMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps button text compact and exposes disabledReason via accessible label and keyboard tooltip when unavailable', async () => {
+    render(
+      <AuthoritativeReviewAndCurateButton
+        authoritativeReviewSessionIds={[]}
+        documentId="doc-1"
+        disabledReason="This run does not include complete, unambiguous extraction scope."
+      />,
+    )
+
+    const button = screen.getByRole('button', {
+      name: 'Review & Curate unavailable: This run does not include complete, unambiguous extraction scope.',
+    })
+    expect(button).toBeDisabled()
+    expect(button).toHaveTextContent(/^Review & Curate$/)
+
+    const user = userEvent.setup()
+    const wrapper = button.parentElement
+    expect(wrapper).toHaveAttribute('tabindex', '0')
+    expect(wrapper).not.toHaveAttribute('aria-label')
+    await user.tab()
+    expect(wrapper).toHaveFocus()
+    fireEvent.mouseOver(wrapper!)
+    expect(
+      await screen.findByRole('tooltip'),
+    ).toHaveTextContent('This run does not include complete, unambiguous extraction scope.')
+  })
+
+  it('forwards disabledReason on iconOnly buttons without nesting tooltips', () => {
+    render(
+      <AuthoritativeReviewAndCurateButton
+        authoritativeReviewSessionIds={[]}
+        documentId="doc-1"
+        iconOnly
+        disabledReason="This run does not include complete, unambiguous extraction scope."
+      />,
+    )
+
+    const button = screen.getByRole('button', {
+      name: 'Review & Curate unavailable: This run does not include complete, unambiguous extraction scope.',
+    })
+    expect(button).toBeDisabled()
   })
 
   it('allows an explicitly validated zero-session flow to bootstrap', async () => {
