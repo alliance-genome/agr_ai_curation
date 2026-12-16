@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -81,6 +82,306 @@ PLACEHOLDER_SUBSTRINGS = (
     "your_minio_password",
     "your-langfuse-s3-bucket",
 )
+
+
+# Complete execution-settings contract compared by
+# backend/src/lib/benchmarks/dependencies.py::execution_settings() between the
+# API server (backend) and worker (benchmark_worker). Drift between these two
+# services causes benchmark_worker to reject every prepared experiment.
+BENCHMARK_SHARED_EXECUTION_ENV_KEYS = (
+    "BENCHMARK_ENVIRONMENT_ID",
+    "BENCHMARK_WORKER_CONCURRENCY",
+    "BENCHMARK_CELL_TIMEOUT_SECONDS",
+    "BENCHMARK_MAX_INVOCATIONS_PER_CELL",
+    "EXTRACTION_FANOUT_MIN_ITEMS",
+    "EXTRACTION_FANOUT_ITEMS_PER_WRITER",
+    "EXTRACTION_FANOUT_MAX_WRITERS",
+    "EXTRACTION_FANOUT_MAX_PLAN_REMINDERS",
+    "EXTRACTION_FANOUT_MAX_FINALIZE_CORRECTIONS",
+    "EXTRACTION_FANOUT_WRITER_RERUNS",
+    "EXTRACTION_FANOUT_WRITER_STORE_RESPONSES",
+    "AGENT_MAX_TURNS",
+    "MAX_PARALLEL_VALIDATORS",
+    "VALIDATOR_BATCH_MAX_SIZE",
+    "VALIDATOR_MAX_TOOL_CALLS",
+    "STRUCTURED_FINALIZATION_MAX_ATTEMPTS",
+    "STRUCTURED_FINALIZATION_HARD_MAX_ATTEMPTS",
+    "STRUCTURED_FINALIZATION_RETRY_MAX_TURNS",
+    "FLOW_SUPERVISOR_PARALLEL_TOOL_CALLS_ENABLED",
+    "FLOW_SELECTED_FIELDS_DIRECT_EXPORT",
+    "FLOW_STEP_OUTPUT_PREVIEW_CHARS",
+    "FLOW_STEP_EVIDENCE_PREVIEW_LIMIT",
+    "FLOW_MEMORY_MAX_VISIBLE_OUTPUT_CHARS",
+    "VALIDATION_REVIEW_SOURCE_GROUP_RECORDS",
+    "VALIDATION_REVIEW_MODEL",
+    "VALIDATION_REVIEW_REASONING",
+    "VALIDATION_REVIEW_ATTEMPTS_PER_TARGET",
+    "VALIDATION_REVIEW_EXTRACTION_ATTEMPTS_PER_ENTRY",
+    "VALIDATION_REVIEW_WARNING_PERCENT",
+    "VALIDATION_REVIEW_CRITICAL_PERCENT",
+    "VALIDATION_REVIEW_INSTRUCTION_CHARS",
+    "VALIDATION_REVIEW_PACKET_BYTES",
+    "VALIDATION_REVIEW_LEASE_SECONDS",
+    "VALIDATION_REVIEW_REVIEWER_TURNS",
+    "VALIDATION_REVIEW_REVIEWER_TOOLS",
+    "VALIDATION_REVIEW_DEADLINE_SECONDS",
+)
+# Keys read in backend/src/lib/openai_agents/config.py whose sole runtime owner
+# in Compose is a non-backend service. Every other config.py key must reach
+# the backend service itself (not merely benchmark_worker or another service).
+NON_BACKEND_CONFIG_SERVICE_OWNERS: dict[str, str] = {
+    "BENCHMARK_EVENT_RETENTION_COUNT": "benchmark_worker",
+    "BENCHMARK_WORKER_ENABLED": "benchmark_worker",
+    "BENCHMARK_WORKER_HEARTBEAT_SECONDS": "benchmark_worker",
+    "BENCHMARK_WORKER_LEASE_SECONDS": "benchmark_worker",
+    "TRACE_REVIEW_LANGFUSE_SCORE_PAGE_LIMIT": "trace_review_backend",
+    "TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS": "trace_review_backend",
+    "TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS": "trace_review_backend",
+    "TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT": "trace_review_backend",
+    "TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT": "trace_review_backend",
+}
+_ENV_KEY_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]+$")
+_ENV_ASSIGNMENT_PATTERN = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def parse_env_file_keys(env_file: Path) -> set[str]:
+    """Return active variable names assigned in a dotenv file without reading values."""
+    keys: set[str] = set()
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _ENV_ASSIGNMENT_PATTERN.match(stripped)
+        if match:
+            keys.add(match.group(1))
+    return keys
+
+
+def _resolve_backend_config_path(repo_root: Path = REPO_ROOT) -> Path | None:
+    candidates = [repo_root / "backend" / "src" / "lib" / "openai_agents" / "config.py"]
+    if repo_root == REPO_ROOT:
+        candidates.append(Path("/app/backend/src/lib/openai_agents/config.py"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _is_direct_env_call(call: ast.Call, imported_env_helpers: set[str]) -> bool:
+    if isinstance(call.func, ast.Attribute):
+        if (
+            call.func.attr == "getenv"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "os"
+        ):
+            return True
+        if (
+            call.func.attr == "get"
+            and isinstance(call.func.value, ast.Attribute)
+            and call.func.value.attr == "environ"
+        ):
+            return True
+    if isinstance(call.func, ast.Name) and call.func.id in imported_env_helpers:
+        return True
+    return False
+
+
+def _collect_string_constants(node_root: ast.AST, base: dict[str, str]) -> dict[str, str]:
+    consts = dict(base)
+    for node in ast.walk(node_root):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    consts[target.id] = node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            consts[node.target.id] = node.value.value
+    return consts
+
+
+def load_backend_config_env_keys(repo_root: Path = REPO_ROOT) -> set[str]:
+    """Extract environment variable names read in backend config.py via AST."""
+    config_path = _resolve_backend_config_path(repo_root)
+    if config_path is None:
+        return set()
+    tree = ast.parse(config_path.read_text(encoding="utf-8"), filename=str(config_path))
+
+    imported_env_helpers: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.endswith(".config.env"):
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                if "env" in alias.name.lower() or "env" in local_name.lower():
+                    imported_env_helpers.add(local_name)
+
+    module_consts: dict[str, str] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    module_consts[target.id] = stmt.value.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            module_consts[stmt.target.id] = stmt.value.value
+
+    func_defs = {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)}
+    env_helpers: dict[str, set[int]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for fname, fdef in func_defs.items():
+            arg_names = [arg.arg for arg in fdef.args.args]
+            if not arg_names:
+                continue
+            for node in ast.walk(fdef):
+                candidate_exprs: list[ast.AST] = []
+                if isinstance(node, ast.Call):
+                    if _is_direct_env_call(node, imported_env_helpers) and node.args:
+                        candidate_exprs.append(node.args[0])
+                    elif isinstance(node.func, ast.Name) and node.func.id in env_helpers:
+                        hdef = func_defs[node.func.id]
+                        hargs = [arg.arg for arg in hdef.args.args]
+                        for idx in env_helpers[node.func.id]:
+                            if idx < len(node.args):
+                                candidate_exprs.append(node.args[idx])
+                        for kw in node.keywords:
+                            if kw.arg in hargs and hargs.index(kw.arg) in env_helpers[node.func.id]:
+                                candidate_exprs.append(kw.value)
+                elif isinstance(node, ast.Subscript):
+                    if isinstance(node.value, ast.Attribute) and node.value.attr == "environ":
+                        candidate_exprs.append(node.slice)
+                for expr in candidate_exprs:
+                    if isinstance(expr, ast.Name) and expr.id in arg_names:
+                        pos = arg_names.index(expr.id)
+                        if pos not in env_helpers.setdefault(fname, set()):
+                            env_helpers[fname].add(pos)
+                            changed = True
+
+    keys: set[str] = set()
+
+    def _extract_scope(scope_node: ast.AST, base_consts: dict[str, str]) -> None:
+        local_consts = _collect_string_constants(scope_node, base_consts)
+        for node in ast.walk(scope_node):
+            candidate_exprs: list[ast.AST] = []
+            if isinstance(node, ast.Call):
+                if _is_direct_env_call(node, imported_env_helpers) and node.args:
+                    candidate_exprs.append(node.args[0])
+                elif isinstance(node.func, ast.Name) and node.func.id in env_helpers:
+                    hdef = func_defs[node.func.id]
+                    hargs = [arg.arg for arg in hdef.args.args]
+                    for idx in env_helpers[node.func.id]:
+                        if idx < len(node.args):
+                            candidate_exprs.append(node.args[idx])
+                    for kw in node.keywords:
+                        if kw.arg in hargs and hargs.index(kw.arg) in env_helpers[node.func.id]:
+                            candidate_exprs.append(kw.value)
+            elif isinstance(node, ast.Subscript):
+                if isinstance(node.value, ast.Attribute) and node.value.attr == "environ":
+                    candidate_exprs.append(node.slice)
+            for expr in candidate_exprs:
+                value: str | None = None
+                if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                    value = expr.value
+                elif isinstance(expr, ast.Name) and expr.id in local_consts:
+                    value = local_consts[expr.id]
+                if value and _ENV_KEY_NAME_PATTERN.fullmatch(value) and not value.endswith("_"):
+                    keys.add(value)
+
+    _extract_scope(tree, module_consts)
+    for fdef in func_defs.values():
+        _extract_scope(fdef, module_consts)
+
+    # Capture dynamically prefixed VALIDATION_REVIEW_<KEY> settings in get_validation_review_limits.
+    review_limits_fn = func_defs.get("get_validation_review_limits")
+    if review_limits_fn is not None:
+        for node in ast.walk(review_limits_fn):
+            if isinstance(node, ast.Dict):
+                for key_node in node.keys:
+                    if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                        keys.add("VALIDATION_REVIEW_" + key_node.value.upper())
+            elif isinstance(node, ast.Tuple):
+                for elt in node.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        keys.add("VALIDATION_REVIEW_" + elt.value.upper())
+
+    return keys
+
+
+def validate_env_file_forwarding(
+    env_file: Path,
+    config: dict[str, Any],
+    *,
+    compose_file: Path = PRODUCTION_COMPOSE,
+    repo_root: Path = REPO_ROOT,
+) -> list[str]:
+    """Fail if an env-file setting read by backend config.py is silently dropped by Compose."""
+    config_keys = load_backend_config_env_keys(repo_root)
+    if not config_keys:
+        return [
+            "cannot validate env-file forwarding: backend/src/lib/openai_agents/config.py "
+            "was not found or yielded no environment keys"
+        ]
+    env_keys = parse_env_file_keys(env_file)
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return []
+    errors: list[str] = []
+    for key in sorted(env_keys & config_keys):
+        expected_service = NON_BACKEND_CONFIG_SERVICE_OWNERS.get(key, "backend")
+        service_cfg = services.get(expected_service)
+        if not isinstance(service_cfg, dict):
+            errors.append(
+                f"env-file key {key} is read by backend config "
+                f"(backend/src/lib/openai_agents/config.py) for service {expected_service}, "
+                f"which is missing from rendered {compose_file.name}"
+            )
+            continue
+        if key not in _environment(service_cfg):
+            errors.append(
+                f"env-file key {key} is read by backend config "
+                f"(backend/src/lib/openai_agents/config.py) but is not forwarded to "
+                f"{expected_service} in {compose_file.name}; its value in {env_file.name} "
+                "would be silently ignored"
+            )
+    return errors
+
+
+def validate_benchmark_worker_parity(config: dict[str, Any]) -> list[str]:
+    """Ensure backend and benchmark_worker render identical shared execution settings."""
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return []
+    if "backend" not in services or "benchmark_worker" not in services:
+        return []
+    backend_env = _environment(services["backend"])
+    worker_env = _environment(services["benchmark_worker"])
+    errors: list[str] = []
+    for key in BENCHMARK_SHARED_EXECUTION_ENV_KEYS:
+        if key not in backend_env and key not in worker_env:
+            continue
+        backend_val = _env_str(backend_env, key) if key in backend_env else None
+        worker_val = _env_str(worker_env, key) if key in worker_env else None
+        if backend_val != worker_val:
+            errors.append(
+                f"backend.{key} ({backend_val!r}) does not match benchmark_worker.{key} ({worker_val!r})"
+            )
+    return errors
 
 
 def _env_str(env: dict[str, Any], key: str) -> str:
@@ -428,6 +729,8 @@ def validate_config(
                         f"{service_name}.{secret_key} must not use a placeholder value"
                     )
 
+    errors.extend(validate_benchmark_worker_parity(config))
+
     return errors
 
 
@@ -546,6 +849,16 @@ def main() -> int:
     # suite opts into default enforcement separately so documented defaults
     # cannot drift without turning those operational knobs into fixed policy.
     errors = validate_config(config)
+    resolved_env_file = args.env_file.expanduser().resolve()
+    resolved_compose_file = args.compose_file.expanduser().resolve()
+    if resolved_env_file.is_file():
+        errors.extend(
+            validate_env_file_forwarding(
+                resolved_env_file,
+                config,
+                compose_file=resolved_compose_file,
+            )
+        )
     if errors:
         print("PRODUCTION PREFLIGHT FAILED:", file=sys.stderr)
         for error in errors:
