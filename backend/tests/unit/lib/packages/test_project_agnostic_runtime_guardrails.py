@@ -191,6 +191,10 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     Path("backend/tests/unit/lib/agent_studio/test_profile_mappings.py"),
     Path("backend/tests/unit/lib/domain_packs/test_profile_validation.py"),
     Path("backend/tests/unit/lib/domain_packs/test_profile_materialization.py"),
+    # KANBAN-2340 exercises the installed Alliance package's 7 single-entity
+    # fast-path rubrics and group rules alongside generic core scoring; core
+    # validation_fast_path.py remains project-agnostic.
+    Path("backend/tests/unit/lib/domain_packs/test_validation_fast_path.py"),
     # Group-tool policy contract covers Alliance package/provider examples.
     Path("backend/tests/contract/alliance/agents/test_group_tool_policy_contract.py"),
     Path("backend/tests/unit/lib/agent_studio/test_group_tool_policy.py"),
