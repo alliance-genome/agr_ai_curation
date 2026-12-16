@@ -8,8 +8,6 @@ domain-neutral ``search_intent`` and fixed backend rubric
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -443,7 +441,6 @@ async def rerank_chunks_with_gemini_async(
     intent: str | None,
     top_n: int | None = None,
     apply_relevance_filter: bool = True,
-    report_failure: bool = True,
 ) -> RerankOutcome:
     """Rerank (and optionally filter) candidate chunks via Gemini Decision 2."""
     from src.lib.bedrock_reranker import (
@@ -455,8 +452,7 @@ async def rerank_chunks_with_gemini_async(
     )
 
     def _fail(err: RerankProviderError) -> RerankProviderError:
-        if report_failure:
-            _report_rerank_failure(err)
+        _report_rerank_failure(err)
         return err
 
     try:
@@ -780,29 +776,3 @@ async def rerank_chunks_with_gemini_async(
         request_id=call_result.request_id,
         model=GEMINI_RERANK_MODEL,
     )
-
-
-def rerank_chunks_with_gemini_sync(
-    query: str,
-    chunks: Sequence[Dict[str, Any]],
-    *,
-    intent: str | None,
-    top_n: int | None = None,
-    apply_relevance_filter: bool = True,
-    report_failure: bool = True,
-) -> RerankOutcome:
-    """Synchronous bridge to ``rerank_chunks_with_gemini_async`` for sync callers."""
-    coro = rerank_chunks_with_gemini_async(
-        query,
-        chunks,
-        intent=intent,
-        top_n=top_n,
-        apply_relevance_filter=apply_relevance_filter,
-        report_failure=report_failure,
-    )
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()

@@ -376,10 +376,9 @@ def rerank_chunks(
     query: str,
     chunks: Sequence[Dict[str, Any]],
     *,
-    intent: str | None = None,
     top_n: int | None = None,
 ) -> List[Dict[str, Any]]:
-    """Rerank chunk candidates with the configured provider."""
+    """Rerank chunk candidates with the configured sync provider."""
     provider = get_rerank_provider()
     if provider == "none":
         return list(chunks)
@@ -398,11 +397,8 @@ def rerank_chunks(
         return []
 
     try:
-        if provider == "gemini_decisions":
-            ranked_chunks = dispatch(query, chunks, intent=intent, top_n=top_n)
-        else:
-            ranked_chunks = dispatch(query, chunks, top_n=top_n)
-        if not ranked_chunks and provider != "gemini_decisions":
+        ranked_chunks = dispatch(query, chunks, top_n=top_n)
+        if not ranked_chunks:
             raise RerankProviderError(provider, "empty_response")
     except RerankProviderError as exc:
         # ALL-822: configured providers fail closed. RERANK_PROVIDER=none is the
@@ -747,27 +743,7 @@ def _rerank_chunks_with_bedrock(
     return ranked_chunks
 
 
-def _rerank_chunks_with_gemini_decisions(
-    query: str,
-    chunks: Sequence[Dict[str, Any]],
-    *,
-    intent: str | None = None,
-    top_n: int | None = None,
-) -> List[Dict[str, Any]]:
-    from src.lib.gemini_reranker import rerank_chunks_with_gemini_sync
-
-    outcome = rerank_chunks_with_gemini_sync(
-        query,
-        chunks,
-        intent=intent,
-        top_n=top_n,
-        report_failure=False,
-    )
-    return outcome.chunks
-
-
 _RERANK_DISPATCH = {
-    "gemini_decisions": _rerank_chunks_with_gemini_decisions,
     "bedrock_cohere": _rerank_chunks_with_bedrock,
     "local_transformers": _rerank_chunks_with_local_transformers,
 }

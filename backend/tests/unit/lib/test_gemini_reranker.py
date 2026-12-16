@@ -194,7 +194,7 @@ async def test_rerank_lexical_mode_ranks_without_threshold_pruning_and_preserves
 
 
 @pytest.mark.asyncio
-async def test_rerank_all_filtered_out_succeeds_with_screened_top_and_sync_wrapper_allows_empty(monkeypatch):
+async def test_rerank_all_filtered_out_succeeds_with_screened_top(monkeypatch):
     monkeypatch.setenv("RERANK_PROVIDER", "gemini_decisions")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("GEMINI_RERANK_MIN_RELEVANCE", "0.15")
@@ -229,16 +229,6 @@ async def test_rerank_all_filtered_out_succeeds_with_screened_top_and_sync_wrapp
     assert outcome.screened_top[0].score == 0.11
     assert outcome.screened_top[1].chunk_index == 2
     assert outcome.screened_top[1].score == 0.06
-
-    # Sync bedrock_reranker.rerank_chunks must NOT raise empty_response for legitimate filtering.
-    assert (
-        bedrock_reranker.rerank_chunks(
-            "absent topic",
-            _sample_chunks(),
-            intent="The passage discusses absent topic.",
-        )
-        == []
-    )
 
 
 @pytest.mark.asyncio
@@ -504,9 +494,11 @@ async def test_rerank_rejects_incomplete_or_refused_answers(monkeypatch):
     assert exc_info.value.category == "refusal"
 
 
-def test_sync_dispatch_reports_failure_only_once(monkeypatch):
+@pytest.mark.asyncio
+async def test_missing_api_key_reports_failure_only_once(monkeypatch):
     monkeypatch.setenv("RERANK_PROVIDER", "gemini_decisions")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_DISABLED_PROVIDERS", raising=False)
     reported = []
     monkeypatch.setattr(
         bedrock_reranker,
@@ -515,7 +507,7 @@ def test_sync_dispatch_reports_failure_only_once(monkeypatch):
     )
 
     with pytest.raises(bedrock_reranker.RerankProviderError) as exc_info:
-        bedrock_reranker.rerank_chunks(
+        await gemini_reranker.rerank_chunks_with_gemini_async(
             "q", _sample_chunks(), intent="The passage mentions q."
         )
 
