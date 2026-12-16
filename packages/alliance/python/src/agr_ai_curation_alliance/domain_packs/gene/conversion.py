@@ -27,6 +27,12 @@ from src.schemas.domain_envelope import (
 )
 from src.schemas.evidence_workspace import normalize_workspace_records
 
+from .._pending_refs import (
+    allocate_pending_ref_id,
+    evidence_attachment_ref_ids,
+    remap_evidence_record_targets,
+    staged_candidate_pending_ref_id,
+)
 from .._resolvable_payloads import GENE_IDENTITY_KEYS
 from ..schema_refs import (
     ALLIANCE_LINKML_COMMIT,
@@ -319,20 +325,6 @@ def _gene_pydantic_issues(exc: ValidationError) -> list[dict[str, Any]]:
     ]
 
 
-def _gene_candidate_pending_ref_id(
-    candidate: Any, staged_fields: Mapping[str, Any], index: int
-) -> str:
-    pending_ref_id = _gene_clean_text(staged_fields.get("pending_ref_id"))
-    if pending_ref_id:
-        return pending_ref_id
-    pending_ref_ids = getattr(candidate, "pending_ref_ids", None) or []
-    if pending_ref_ids:
-        pending_ref_id = _gene_clean_text(pending_ref_ids[0])
-        if pending_ref_id:
-            return pending_ref_id
-    return f"gene-mention-evidence-{index + 1}"
-
-
 def _gene_evidence_object_payload(
     mention: str,
     staged_fields: Mapping[str, Any],
@@ -401,11 +393,37 @@ def materialize_gene_builder_state(
     retained_evidence_ids: list[str] = []
     object_index = 0
 
+    staged_candidate_ref_ids = frozenset(
+        ref
+        for candidate in candidates
+        for ref in (
+            staged_candidate_pending_ref_id(
+                candidate,
+                dict(getattr(candidate, "staged_fields", {}) or {}),
+            ),
+        )
+        if ref is not None
+    )
+    reserved_ref_ids = staged_candidate_ref_ids | evidence_attachment_ref_ids(
+        normalized_evidence_records
+    )
+    used_ref_ids: set[str] = set()
+    direct_evidence_links: set[tuple[str, str]] = set()
+    evidence_target_remappings: list[tuple[str, str, str]] = []
+
     for candidate in candidates:
         staged_fields = copy.deepcopy(dict(getattr(candidate, "staged_fields", {}) or {}))
-        candidate_pending_ref = _gene_candidate_pending_ref_id(
-            candidate, staged_fields, object_index
-        )
+        staged_pending_ref = staged_candidate_pending_ref_id(candidate, staged_fields)
+        if staged_pending_ref is None:
+            issues.append(
+                _gene_materialization_issue(
+                    field_path="pending_ref_id",
+                    reason="missing_pending_ref_id",
+                    message="Finalized gene candidates require a non-empty staged pending_ref_id.",
+                    candidate_id=getattr(candidate, "candidate_id", None),
+                )
+            )
+            continue
         evidence_ids = _gene_unique_strings(
             getattr(candidate, "evidence_record_ids", None)
             or staged_fields.get("evidence_record_ids")
@@ -475,11 +493,25 @@ def materialize_gene_builder_state(
 
             # One gene_mention_evidence object per (candidate, evidence) pairing, mirroring the
             # envelope-pattern converter so the object graph stays identical.
-            pending_ref_id = (
-                candidate_pending_ref
-                if len(evidence_ids) == 1
-                else f"{candidate_pending_ref}-{object_index + 1}"
-            )
+            if len(evidence_ids) == 1:
+                pending_ref_id = allocate_pending_ref_id(
+                    staged_pending_ref,
+                    used_ref_ids,
+                    reserved_ref_ids=reserved_ref_ids,
+                    allow_reserved_preferred=True,
+                )
+            else:
+                pending_ref_id = allocate_pending_ref_id(
+                    f"{staged_pending_ref}-{object_index + 1}",
+                    used_ref_ids,
+                    reserved_ref_ids=reserved_ref_ids,
+                )
+            if pending_ref_id == staged_pending_ref:
+                direct_evidence_links.add((evidence_id, pending_ref_id))
+            else:
+                evidence_target_remappings.append(
+                    (evidence_id, staged_pending_ref, pending_ref_id)
+                )
             payload = _gene_evidence_object_payload(mention, staged_fields, evidence_record)
             evidence_position = next(
                 (
@@ -524,6 +556,12 @@ def materialize_gene_builder_state(
                 )
             )
             object_index += 1
+
+    remap_evidence_record_targets(
+        evidence_records_by_id,
+        evidence_target_remappings,
+        direct_evidence_links,
+    )
 
     provenance = {
         "source": GENE_MATERIALIZER_ID,
