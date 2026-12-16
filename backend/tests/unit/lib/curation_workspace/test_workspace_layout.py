@@ -3479,12 +3479,6 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         self, monkeypatch
     ):
         import src.lib.validation_history.projection as projection_mod
-        from src.lib.curation_workspace.adapter_registry import (
-            resolve_curation_domain_pack_by_id,
-        )
-        from src.lib.domain_packs.structural_checks import (
-            run_domain_envelope_structural_checks,
-        )
         from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
         sid = uuid4()

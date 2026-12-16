@@ -833,17 +833,17 @@ def settle_mirror_findings(
             )
             if source_decision is None:
                 continue
-            for field in declared_for_binding:
-                if field.field_path not in source_decision.values:
+            for declared_field in declared_for_binding:
+                if declared_field.field_path not in source_decision.values:
                     continue
-                raw_rf = field.metadata.get("validation_result_field")
+                raw_rf = declared_field.metadata.get("validation_result_field")
                 if not isinstance(raw_rf, str):
                     continue
                 rf = raw_rf.strip()
                 if rf not in affected_rfs:
                     continue
                 expanded = _materialized_field_paths(
-                    field.field_path,
+                    declared_field.field_path,
                     declared_fields=ref_declared_fields,
                 )
                 if not expanded:
