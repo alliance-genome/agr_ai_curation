@@ -106,7 +106,11 @@ async def test_search_keeps_every_ranked_hit_with_full_content(monkeypatch):
     monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", _search)
     tool = weaviate_search.create_search_tool("doc-1", "user-1")
 
-    result = await tool(query="catenin", limit=10)
+    result = await tool(
+        query="catenin",
+        intent="The passage discusses catenin.",
+        limit=10,
+    )
 
     assert [hit.chunk_index for hit in result.hits] == list(range(10))
     assert [hit.content for hit in result.hits] == [chunk["text"] for chunk in chunks]

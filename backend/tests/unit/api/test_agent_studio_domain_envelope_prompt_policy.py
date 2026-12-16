@@ -329,8 +329,9 @@ def test_agent_studio_system_prompt_grounded_in_pdf_evidence_span_tools():
     assert "`read_chunk`, `read_section` or `read_subsection` for exact chunk text shown as numbered sentences" in prompt
     assert "agents do not need to read those passages again with `read_chunk`" in prompt
     assert '`record_evidence(selections=[{"chunk_index": 0, "span_index": 0}])`' in prompt
+    assert "`search_document` requires both `query`" in prompt
     assert "`search_document.search_mode` supports `auto`, `hybrid`, `lexical`, and `hybrid_lexical_first`" in prompt
-    assert "Prefer lexical-heavy modes for exact biomedical symbols" in prompt
+    assert "lexical mode ranks candidates without threshold pruning" in prompt
     assert "Active-run evidence workspace tools" in prompt
     assert "Do not recommend fuzzy quote repair" in prompt
 

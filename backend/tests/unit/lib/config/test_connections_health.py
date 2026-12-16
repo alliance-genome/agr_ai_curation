@@ -12,6 +12,7 @@ from src.lib.config.connections_loader import (
     CredentialsConfig,
     HealthCheck,
     _check_bedrock_reranker_health,
+    _check_gemini_reranker_health,
     _check_http_health,
     _check_redis_health,
     _check_postgres_health,
@@ -477,12 +478,13 @@ class TestCheckBedrockRerankerHealth:
         bedrock_connection,
         monkeypatch,
     ):
-        monkeypatch.setenv("RERANK_PROVIDER", "none")
+        for other_provider in ("none", "local_transformers", "gemini_decisions"):
+            monkeypatch.setenv("RERANK_PROVIDER", other_provider)
 
-        is_healthy, error = await _check_bedrock_reranker_health(bedrock_connection)
+            is_healthy, error = await _check_bedrock_reranker_health(bedrock_connection)
 
-        assert is_healthy is None
-        assert error is None
+            assert is_healthy is None
+            assert error is None
 
     @pytest.mark.asyncio
     async def test_returns_false_when_rerank_provider_is_blank(
@@ -558,6 +560,82 @@ class TestCheckBedrockRerankerHealth:
 
         assert is_healthy is False
         assert error == "AWS_REGION must not be blank for Bedrock reranking"
+
+
+class TestCheckGeminiRerankerHealth:
+    """Tests for _check_gemini_reranker_health function."""
+
+    @pytest.fixture
+    def gemini_connection(self):
+        return ConnectionDefinition(
+            service_id="gemini_reranker",
+            description="Google Gemini Decisions reranking provider",
+            url="https://generativelanguage.googleapis.com/v1beta/decisions",
+            required=True,
+            timeout_seconds=10,
+            health_check=HealthCheck(
+                endpoint=None,
+                method="GEMINI_RERANKER",
+                expected_status=None,
+                headers={},
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_gemini_provider_is_not_selected(
+        self,
+        gemini_connection,
+        monkeypatch,
+    ):
+        for other_provider in ("none", "local_transformers", "bedrock_cohere"):
+            monkeypatch.setenv("RERANK_PROVIDER", other_provider)
+            is_healthy, error = await _check_gemini_reranker_health(gemini_connection)
+            assert is_healthy is None
+            assert error is None
+
+    @pytest.mark.asyncio
+    async def test_returns_true_when_gemini_configuration_is_ready(
+        self,
+        gemini_connection,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("RERANK_PROVIDER", "gemini_decisions")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+        monkeypatch.delenv("LLM_DISABLED_PROVIDERS", raising=False)
+
+        is_healthy, error = await _check_gemini_reranker_health(gemini_connection)
+
+        assert is_healthy is True
+        assert error is None
+
+    @pytest.mark.asyncio
+    async def test_returns_false_when_gemini_key_is_missing(
+        self,
+        gemini_connection,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("RERANK_PROVIDER", "gemini_decisions")
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+        is_healthy, error = await _check_gemini_reranker_health(gemini_connection)
+
+        assert is_healthy is False
+        assert "GEMINI_API_KEY" in error
+
+    @pytest.mark.asyncio
+    async def test_returns_false_when_gemini_provider_is_disabled(
+        self,
+        gemini_connection,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("RERANK_PROVIDER", "gemini_decisions")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+        monkeypatch.setenv("LLM_DISABLED_PROVIDERS", "gemini,openrouter")
+
+        is_healthy, error = await _check_gemini_reranker_health(gemini_connection)
+
+        assert is_healthy is False
+        assert "disabled" in error.lower()
 
 
 class TestCheckAllHealth:

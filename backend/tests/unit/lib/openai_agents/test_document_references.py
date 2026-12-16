@@ -170,7 +170,10 @@ async def test_public_sdk_discovery_read_record_and_model_projection_preserve_ca
     assert "chunk_id" not in read.params_json_schema["properties"]
     assert "selections" in record.params_json_schema["properties"]
     assert "span_ids" not in record.params_json_schema["properties"]
-    found = await search.on_invoke_tool(_build_tool_context(search.name, {}), '{"query":"negative findings"}')
+    found = await search.on_invoke_tool(
+        _build_tool_context(search.name, {}),
+        '{"query":"negative findings","intent":"The passage reports negative findings."}',
+    )
     assert found.hits[0].chunk_index == 42
     read_result = await read.on_invoke_tool(_build_tool_context(read.name, {}), '{"chunk_index":42}')
     assert read_result.chunk.chunk_index == 42
@@ -1388,7 +1391,10 @@ async def test_a_stored_page_counts_only_for_a_file_with_real_pages(store, scope
         return [dict(piece, score=0.9)]
 
     monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", hybrid)
-    search = await _invoke(weaviate_search.create_search_tool("doc-a", "alice"), {"query": "wingless"})
+    search = await _invoke(
+        weaviate_search.create_search_tool("doc-a", "alice"),
+        {"query": "wingless", "intent": "The passage mentions wingless."},
+    )
     read = await _invoke(tools["read_chunk"], {"chunk_index": 10})
     section = await _invoke(tools["read_section"], {"section_name": "Results"})
     recorded = await _invoke(tools["record_evidence"],
@@ -1536,8 +1542,8 @@ async def test_a_search_hit_records_its_file_without_issuing_evidence(store, sco
 
     monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", hybrid)
     search = weaviate_search.create_search_tool("doc-a", "alice")
-    result = await _invoke(search, {"query": "abc-1"})
-    await _invoke(search, {"query": "abc-1 again"})
+    result = await _invoke(search, {"query": "abc-1", "intent": "The passage mentions abc-1."})
+    await _invoke(search, {"query": "abc-1 again", "intent": "The passage mentions abc-1."})
 
     assert [hit.content for hit in result.hits] == ["| abc-1 | 3 | 5 |", "Wingless was absent."]
     # One row, written when the first search call stood; files in chunk order.
@@ -1558,7 +1564,10 @@ async def test_a_search_with_no_hits_records_nothing(store, scope, monkeypatch):
         return []
 
     monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", hybrid)
-    await _invoke(weaviate_search.create_search_tool("doc-a", "alice"), {"query": "nothing"})
+    await _invoke(
+        weaviate_search.create_search_tool("doc-a", "alice"),
+        {"query": "nothing", "intent": "The passage mentions nothing."},
+    )
 
     assert _files_read_rows(store) == []
 
@@ -1710,7 +1719,7 @@ async def test_selected_supplement_limits_reads_and_new_citations_but_preserves_
     get_saved = evidence_workspace.create_get_recorded_evidence_tool(document_id, "alice", workspace_records=[saved])
 
     with select_file(supplement):
-        found = await _invoke(search, {"query": "passage"})
+        found = await _invoke(search, {"query": "passage", "intent": "The passage contains matching text."})
         assert [hit.chunk_index for hit in found.hits] == [2]
         refused = await _invoke(tools["read_chunk"], {"chunk_index": 0})
         assert refused.chunk is None and refused.error_code == "invalid_result_cursor"

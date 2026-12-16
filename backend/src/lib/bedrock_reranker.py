@@ -50,7 +50,13 @@ from src.lib.observability.runtime import report_runtime_exception
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RERANK_PROVIDER = "bedrock_cohere"
+DEFAULT_RERANK_PROVIDER = "gemini_decisions"
+SUPPORTED_RERANK_PROVIDERS = frozenset({
+    "none",
+    "gemini_decisions",
+    "bedrock_cohere",
+    "local_transformers",
+})
 DEFAULT_BEDROCK_RERANK_MODEL_ARN = (
     "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"
 )
@@ -85,6 +91,16 @@ def get_effective_rerank_provider() -> str:
     return get_rerank_provider()
 
 
+def validate_rerank_provider_configuration() -> None:
+    """Reject blank or unsupported RERANK_PROVIDER values at startup (ALL-822)."""
+    provider = get_rerank_provider()
+    if provider not in SUPPORTED_RERANK_PROVIDERS:
+        raise RuntimeError(
+            f"Unsupported RERANK_PROVIDER={provider!r}; must be one of "
+            "gemini_decisions, bedrock_cohere, local_transformers, or none"
+        )
+
+
 def get_bedrock_reranker_status(*, check_credentials: bool = True) -> Dict[str, Any]:
     """Return sanitized readiness details for the Bedrock reranker provider."""
     provider = get_rerank_provider()
@@ -108,8 +124,12 @@ def get_bedrock_reranker_status(*, check_credentials: bool = True) -> Dict[str, 
         "reason": None,
     }
 
-    if provider == "none":
-        status["reason"] = "RERANK_PROVIDER disables post-retrieval reranking"
+    if provider in {"none", "gemini_decisions"}:
+        status["reason"] = (
+            "RERANK_PROVIDER disables post-retrieval reranking"
+            if provider == "none"
+            else "RERANK_PROVIDER=gemini_decisions does not use Bedrock reranking"
+        )
         return status
 
     if provider != "bedrock_cohere":
@@ -318,11 +338,12 @@ def _report_rerank_failure(exc: RerankProviderError) -> None:
         "Configured rerank provider failed provider=%s failure_category=%s",
         exc.provider,
         exc.category,
+        extra={"sentry_skip_event": True},
     )
     # Report a fresh sanitized exception without provider-response traceback
     # locals; response bodies and request content must never reach Sentry.
     incident = RerankProviderError(exc.provider, exc.category)
-    report_runtime_exception(
+    captured = report_runtime_exception(
         incident,
         component="rerank_provider",
         operation="rerank_chunks",
@@ -332,6 +353,10 @@ def _report_rerank_failure(exc: RerankProviderError) -> None:
         },
         level="error",
     )
+    if captured:
+        # Mark the propagated exception so outer execution boundaries do not
+        # emit a duplicate Sentry event for this already-captured failure.
+        setattr(exc, "_ai_curation_sentry_captured", True)
 
 
 def _parse_rerank_score(provider: str, value: Any) -> float:
@@ -351,6 +376,7 @@ def rerank_chunks(
     query: str,
     chunks: Sequence[Dict[str, Any]],
     *,
+    intent: str | None = None,
     top_n: int | None = None,
 ) -> List[Dict[str, Any]]:
     """Rerank chunk candidates with the configured provider."""
@@ -372,8 +398,11 @@ def rerank_chunks(
         return []
 
     try:
-        ranked_chunks = dispatch(query, chunks, top_n=top_n)
-        if not ranked_chunks:
+        if provider == "gemini_decisions":
+            ranked_chunks = dispatch(query, chunks, intent=intent, top_n=top_n)
+        else:
+            ranked_chunks = dispatch(query, chunks, top_n=top_n)
+        if not ranked_chunks and provider != "gemini_decisions":
             raise RerankProviderError(provider, "empty_response")
     except RerankProviderError as exc:
         # ALL-822: configured providers fail closed. RERANK_PROVIDER=none is the
@@ -718,7 +747,27 @@ def _rerank_chunks_with_bedrock(
     return ranked_chunks
 
 
+def _rerank_chunks_with_gemini_decisions(
+    query: str,
+    chunks: Sequence[Dict[str, Any]],
+    *,
+    intent: str | None = None,
+    top_n: int | None = None,
+) -> List[Dict[str, Any]]:
+    from src.lib.gemini_reranker import rerank_chunks_with_gemini_sync
+
+    outcome = rerank_chunks_with_gemini_sync(
+        query,
+        chunks,
+        intent=intent,
+        top_n=top_n,
+        report_failure=False,
+    )
+    return outcome.chunks
+
+
 _RERANK_DISPATCH = {
+    "gemini_decisions": _rerank_chunks_with_gemini_decisions,
     "bedrock_cohere": _rerank_chunks_with_bedrock,
     "local_transformers": _rerank_chunks_with_local_transformers,
 }

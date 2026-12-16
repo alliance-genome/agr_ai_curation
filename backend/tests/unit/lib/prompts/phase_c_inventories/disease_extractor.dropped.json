@@ -13,7 +13,7 @@
     "reason": "DE-16. The lexical-mode guidance for exact tokens is carried by the search_document bindings summary, which tells the model exact-word matching is best for specific symbols/strains/alleles/probes/identifiers and that very short queries automatically lean on exact-word matching. The base prompt no longer restates it.",
     "old_source": "packages/alliance/agents/disease_extractor/prompt.yaml:<search_context>",
     "new_home": "bindings:search_document",
-    "synonyms": ["Exact-word matching is best for specific gene symbols, strains, alleles, probes, or identifiers"]
+    "synonyms": ["exact-word matching (lexical) is best for specific symbols, names, identifiers, or literal strings"]
   },
   {
     "phrase": "retrieve ALL chunks under a named section using the LLM-resolved hierarchy, useful for complete coverage of Results, Discussion, figure legends, or Methods context.",

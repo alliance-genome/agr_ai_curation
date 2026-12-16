@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -261,6 +262,233 @@ async def test_hybrid_search_chunks_surfaces_configured_rerank_failure(
                 apply_reranking=True,
                 apply_mmr=False,
                 strategy="hybrid_lexical_first", readable=single_file("doc-1"),
+            )
+
+    assert exc_info.value is failure
+    assert chunk_collection.query.hybrid.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_chunks_gemini_filtered_zero_does_not_retry_weaviate(monkeypatch, caplog):
+    from src.lib.gemini_reranker import RerankOutcome, ScreenedCandidate
+
+    _sync_to_thread(monkeypatch)
+    obj = SimpleNamespace(
+        uuid="u1",
+        properties={
+            "content": "Unrelated passage text.",
+            "contentPreview": "Unrelated",
+            "pageNumber": 1,
+            "chunkIndex": 4,
+            "sectionTitle": "Discussion",
+            "elementType": "NarrativeText",
+            "documentId": "doc-1",
+            "metadata": "{}",
+            "docItemProvenance": "[]",
+        },
+        metadata=SimpleNamespace(score=0.9, explain_score="ok"),
+    )
+    chunk_collection = MagicMock()
+    chunk_collection.query.hybrid.return_value = SimpleNamespace(objects=[obj])
+    connection = _connection_with_client(MagicMock())
+
+    gemini_calls = []
+
+    async def _fake_gemini(query, rows, *, intent=None, top_n=None, apply_relevance_filter=True):
+        gemini_calls.append({
+            "query": query,
+            "intent": intent,
+            "count": len(rows),
+            "apply_relevance_filter": apply_relevance_filter,
+        })
+        return RerankOutcome(
+            chunks=[],
+            candidate_count=len(rows),
+            scored_count=len(rows),
+            filtered_out_count=len(rows),
+            min_relevance=0.15,
+            screened_top=(ScreenedCandidate(chunk_index=4, section_title="Discussion", score=0.04),),
+            usage={"input": 320, "cached_input": 0, "cache_write_input": 0, "output": 0},
+            request_id="req-zero-1",
+        )
+
+    monkeypatch.setattr(chunks, "get_effective_rerank_provider", lambda: "gemini_decisions")
+    monkeypatch.setattr(chunks, "rerank_chunks_with_gemini_async", _fake_gemini)
+    caplog.set_level(logging.INFO)
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), patch(
+        "src.lib.weaviate_helpers.get_user_collections",
+        return_value=(chunk_collection, MagicMock()),
+    ):
+        results = await chunks.hybrid_search_chunks(
+            document_id="doc-1",
+            query="short",
+            intent="The passage reports the target measurement.",
+            user_id="user-1",
+            limit=5,
+            apply_reranking=True,
+            apply_mmr=False,
+            strategy="hybrid_lexical_first",
+            readable=single_file("doc-1"),
+        )
+
+    assert results == []
+    assert chunk_collection.query.hybrid.call_count == 1
+    assert len(gemini_calls) == 1
+    assert gemini_calls[0]["apply_relevance_filter"] is True
+    assert gemini_calls[0]["intent"] == "The passage reports the target measurement."
+    assert results.search_metadata["candidate_count"] == 1
+    assert results.search_metadata["filtered_out_count"] == 1
+    assert results.search_metadata["min_relevance"] == 0.15
+    assert results.search_metadata["screened_top"] == [
+        {"chunk_index": 4, "section_title": "Discussion", "score": 0.04}
+    ]
+    audit = next(
+        record for record in caplog.records
+        if getattr(record, "operation", None) == "weaviate_retrieval_ranking_audit"
+    )
+    assert audit.retrieval_rerank_input_tokens == 320
+    assert audit.retrieval_rerank_scored_count == 1
+    assert audit.retrieval_rerank_filtered_out_count == 1
+    assert audit.retrieval_rerank_rubric_version == "document-retrieval-v1"
+    assert "Unrelated passage text." not in audit.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_chunks_gemini_disables_threshold_filter_in_lexical_mode(monkeypatch):
+    from src.lib.gemini_reranker import RerankOutcome
+
+    _sync_to_thread(monkeypatch)
+    obj = SimpleNamespace(
+        uuid="u1",
+        properties={
+            "content": "Literal token XYZ-999 appears here.",
+            "contentPreview": "Literal token",
+            "pageNumber": 2,
+            "chunkIndex": 7,
+            "sectionTitle": "Methods",
+            "elementType": "NarrativeText",
+            "documentId": "doc-1",
+            "metadata": "{}",
+            "docItemProvenance": "[]",
+        },
+        metadata=SimpleNamespace(score=0.5, explain_score="ok"),
+    )
+    chunk_collection = MagicMock()
+    chunk_collection.query.hybrid.return_value = SimpleNamespace(objects=[obj])
+    connection = _connection_with_client(MagicMock())
+
+    captured = {}
+
+    async def _fake_gemini(query, rows, *, intent=None, top_n=None, apply_relevance_filter=True):
+        captured["apply_relevance_filter"] = apply_relevance_filter
+        return RerankOutcome(
+            chunks=list(rows),
+            candidate_count=len(rows),
+            scored_count=len(rows),
+            filtered_out_count=0,
+            min_relevance=None,
+            screened_top=(),
+            usage={"input": 150, "cached_input": 0, "cache_write_input": 0, "output": 0},
+        )
+
+    monkeypatch.setattr(chunks, "get_effective_rerank_provider", lambda: "gemini_decisions")
+    monkeypatch.setattr(chunks, "rerank_chunks_with_gemini_async", _fake_gemini)
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), patch(
+        "src.lib.weaviate_helpers.get_user_collections",
+        return_value=(chunk_collection, MagicMock()),
+    ):
+        results = await chunks.hybrid_search_chunks(
+            document_id="doc-1",
+            query="XYZ-999",
+            intent="The passage mentions XYZ-999.",
+            user_id="user-1",
+            limit=5,
+            apply_reranking=True,
+            apply_mmr=False,
+            strategy="lexical",
+            readable=single_file("doc-1"),
+        )
+
+    assert len(results) == 1
+    assert captured["apply_relevance_filter"] is False
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_chunks_gemini_fails_closed_even_on_zero_candidates(monkeypatch):
+    _sync_to_thread(monkeypatch)
+    chunk_collection = MagicMock()
+    chunk_collection.query.hybrid.return_value = SimpleNamespace(objects=[])
+    connection = _connection_with_client(MagicMock())
+
+    monkeypatch.setattr(chunks, "get_effective_rerank_provider", lambda: "gemini_decisions")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_DISABLED_PROVIDERS", raising=False)
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), patch(
+        "src.lib.weaviate_helpers.get_user_collections",
+        return_value=(chunk_collection, MagicMock()),
+    ), patch("src.lib.bedrock_reranker.report_runtime_exception", return_value=True):
+        with pytest.raises(RerankProviderError) as exc_info:
+            await chunks.hybrid_search_chunks(
+                document_id="doc-1",
+                query="absent term",
+                intent="The passage mentions absent term.",
+                user_id="user-1",
+                limit=5,
+                apply_reranking=True,
+                apply_mmr=False,
+                readable=single_file("doc-1"),
+            )
+
+    assert exc_info.value.provider == "gemini_decisions"
+    assert exc_info.value.category == "credentials"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_chunks_surfaces_gemini_rerank_failure(monkeypatch):
+    _sync_to_thread(monkeypatch)
+    obj = SimpleNamespace(
+        uuid="u1",
+        properties={
+            "content": "Chunk text.",
+            "contentPreview": "Chunk",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "sectionTitle": "Intro",
+            "elementType": "NarrativeText",
+            "documentId": "doc-1",
+            "metadata": "{}",
+            "docItemProvenance": "[]",
+        },
+        metadata=SimpleNamespace(score=0.9, explain_score="ok"),
+    )
+    chunk_collection = MagicMock()
+    chunk_collection.query.hybrid.return_value = SimpleNamespace(objects=[obj])
+    connection = _connection_with_client(MagicMock())
+    failure = RerankProviderError("gemini_decisions", "timeout")
+
+    async def _boom(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(chunks, "get_effective_rerank_provider", lambda: "gemini_decisions")
+    monkeypatch.setattr(chunks, "rerank_chunks_with_gemini_async", _boom)
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), patch(
+        "src.lib.weaviate_helpers.get_user_collections",
+        return_value=(chunk_collection, MagicMock()),
+    ):
+        with pytest.raises(RerankProviderError) as exc_info:
+            await chunks.hybrid_search_chunks(
+                document_id="doc-1",
+                query="target query",
+                intent="The passage addresses target query.",
+                user_id="user-1",
+                limit=5,
+                apply_reranking=True,
+                apply_mmr=False,
+                readable=single_file("doc-1"),
             )
 
     assert exc_info.value is failure

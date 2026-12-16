@@ -234,7 +234,10 @@ async def test_pat_unc_tln_expression_records_backend_span_text_not_model_quote(
     read_tool = weaviate_search.create_read_chunk_tool(document_id, "user-1")
     record_tool = record_evidence._create_canonical_evidence_recorder(document_id, "user-1")
 
-    search_result = await search_tool("PAT-3 UNC-112 TLN-1 expression")
+    search_result = await search_tool(
+        "PAT-3 UNC-112 TLN-1 expression",
+        intent="The passage describes PAT-3, UNC-112, or TLN-1 expression.",
+    )
     read_result = await read_tool(search_result.hits[0].chunk_index)
     assert read_result.chunk is not None
 

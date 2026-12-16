@@ -10,6 +10,7 @@ This module provides tools for:
 import hashlib
 import json
 import logging
+import math
 import os
 from typing import Annotated, Optional, List, TYPE_CHECKING, Any, Literal
 
@@ -114,6 +115,114 @@ _SEARCH_INITIAL_LIMIT = min(
 _SEARCH_HYBRID_ALPHA = _env_unit_float("WEAVIATE_SEARCH_HYBRID_ALPHA", 0.4)
 _SEARCH_MMR_ENABLED = _env_bool("WEAVIATE_SEARCH_MMR_ENABLED", False)
 _SEARCH_MMR_LAMBDA = _env_unit_float("WEAVIATE_SEARCH_MMR_LAMBDA", 0.5)
+# Display formatting cap for section titles shown inside compact empty-search summaries.
+_MAX_SUMMARY_SECTION_CHARS = 80
+
+
+def _search_intent_max_chars() -> int:
+    return _env_int("WEAVIATE_SEARCH_INTENT_MAX_CHARS", 500, minimum=1)
+
+
+def _format_threshold(threshold: float) -> str:
+    """Render a relevance threshold with at least 2 decimals without truncating finer settings."""
+    two_dec = f"{threshold:.2f}"
+    if abs(float(two_dec) - threshold) < 1e-9:
+        return two_dec
+    three_dec = f"{threshold:.3f}"
+    if abs(float(three_dec) - threshold) < 1e-9:
+        return three_dec
+    return f"{threshold:.4f}".rstrip("0").rstrip(".")
+
+
+def _format_rejected_match_score(score: float, threshold: float) -> str:
+    """Format a rejected candidate score so rounding never appears >= threshold."""
+    formatted = f"{score:.3f}"
+    if score < threshold and float(formatted) >= threshold:
+        floored = math.floor(score * 1000.0) / 1000.0
+        if floored >= threshold:
+            floored = max(0.0, math.floor((threshold - 0.001) * 1000.0) / 1000.0)
+        return f"{floored:.3f}"
+    return formatted
+
+
+def _safe_section_label(section_title: Any) -> str:
+    if isinstance(section_title, str):
+        collapsed = " ".join(section_title.split()).strip()
+        if collapsed and collapsed.lower() != "unknown section":
+            return json.dumps(collapsed[:_MAX_SUMMARY_SECTION_CHARS], ensure_ascii=False)
+    return json.dumps("unnamed section")
+
+
+def _normalize_section_keywords_for_summary(section_keywords: Any) -> list[str]:
+    if not section_keywords:
+        return []
+    if isinstance(section_keywords, str):
+        raw = [section_keywords]
+    else:
+        raw = list(section_keywords)
+    return [str(kw).strip() for kw in raw if str(kw).strip()]
+
+
+def _empty_search_summary(chunks: Any, *, section_keywords: Any = None) -> str:
+    meta = getattr(chunks, "search_metadata", None)
+    if not isinstance(meta, dict):
+        meta = {}
+    candidate_count = meta.get("candidate_count") or 0
+    min_relevance = meta.get("min_relevance")
+    screened_top = meta.get("screened_top") or []
+    effective_sections = _normalize_section_keywords_for_summary(
+        meta.get("section_keywords_applied") or section_keywords
+    )
+
+    if candidate_count > 0 and min_relevance is not None:
+        threshold_value = float(min_relevance)
+        parts = [
+            f"No passages returned. None of {candidate_count} retrieved passages "
+            f"reached the match threshold ({_format_threshold(threshold_value)}).",
+            "This search alone cannot establish absence from the document.",
+        ]
+        rendered_candidates: list[str] = []
+        for entry in screened_top:
+            if not isinstance(entry, dict):
+                continue
+            chunk_idx = entry.get("chunk_index")
+            raw_score = entry.get("score")
+            if (
+                type(chunk_idx) is not int
+                or isinstance(raw_score, bool)
+                or not isinstance(raw_score, (int, float))
+            ):
+                continue
+            section_label = _safe_section_label(entry.get("section_title"))
+            score_str = _format_rejected_match_score(float(raw_score), threshold_value)
+            rendered_candidates.append(f"({chunk_idx}, {section_label}, match {score_str})")
+        if rendered_candidates:
+            parts.append(
+                "Highest matches (chunk_index, section, match; text omitted): "
+                + ", ".join(rendered_candidates)
+                + "."
+            )
+        if effective_sections:
+            parts.append(
+                "Candidates were limited to sections matching "
+                f"{json.dumps(effective_sections, ensure_ascii=False)}; "
+                "removing that filter widens the search."
+            )
+        parts.append(
+            "If further inspection is useful, call read_chunk(chunk_index) when available. "
+            "No retry is required."
+        )
+        return " ".join(parts)
+
+    section_clause = ""
+    if effective_sections:
+        section_clause = (
+            f" within sections matching {json.dumps(effective_sections, ensure_ascii=False)}"
+        )
+    return (
+        f"No passages returned. Retrieval found no candidate passages for this "
+        f"query{section_clause}. This search alone cannot establish absence from the document."
+    )
 
 _SEARCH_MODE_TO_STRATEGY: dict[str, str] = {
     "auto": "hybrid",
@@ -265,38 +374,85 @@ def create_search_tool(document_id: str, user_id: str, tracker: Optional["ToolCa
     @function_tool(failure_error_function=_raise_document_read_error)
     async def search_document(
         query: str,
+        intent: str,
         limit: int = 5,
         section_keywords: Optional[List[str]] = None,
         search_mode: SearchMode = "auto",
     ) -> ChunkSearchResult:
-        """Discovery tool: search the paper's readable files for relevant chunks.
+        """Discover passages in the active document's readable files.
 
-        Use returned chunk_index values with read_chunk for final evidence selection.
-        Do not use search snippets as retained evidence.
-        The default search_mode='auto' runs hybrid search (semantic similarity plus
-        BM25 keyword matching), so it bridges paraphrases like "expressed in" vs
-        "detected in" that pure keyword search would miss. Use search_mode='lexical'
-        for exact gene symbols, IDs, strains, alleles, probes, reagents, genotype
-        handles, and PMIDs/DOIs; use search_mode='hybrid_lexical_first' when broad
-        hybrid search should retry with lexical-heavy matching. Results are reranked
-        by a cross-encoder. MMR diversification is an optional operator-controlled
-        stage and is disabled by default. Short queries (<=3 tokens) auto-boost
-        lexical matching to avoid semantic drift. Pass
-        section_keywords to scope the search to named sections (e.g. Results or
-        figure legends) before retrieval runs.
+        Use query to retrieve candidate passages and intent to describe what
+        information makes an individual candidate useful for this search. Only
+        query is sent to the retrieval engine; intent is never searched on.
 
-        All selected hits are returned in rank order with full text. The shared
-        model-context boundary handles compaction when context grows. A hit from a
-        table also lists, under table_labels, the table's column names and which of
-        its rows the hit holds.
+        After retrieval, a fast single-pass yes/no model scores each candidate
+        passage independently in parallel with no reasoning step and no view of
+        this conversation, estimating the probability that the passage
+        contributes to your intent. Low-scoring passages are filtered out except
+        in explicit lexical mode, which ranks candidates without threshold
+        pruning. All modes return at most limit passages.
+
+        Use search_mode='auto' for general discovery and conceptual searches
+        (blends semantic similarity and keyword matching, and auto-boosts
+        lexical matching for short queries of <=3 tokens). Use
+        search_mode='lexical' for literal terms, exact names, identifiers, or
+        specific text strings. Use search_mode='hybrid_lexical_first' when
+        blended retrieval should retry with lexical-heavy matching if no
+        candidates are retrieved. Apply section_keywords only when the search
+        should be restricted to particular sections before retrieval runs.
+
+        Selected passages are returned in rank order with full text. A hit from
+        a table also lists, under table_labels, the table's column names and
+        which of its rows the hit holds. Use read_chunk with a returned
+        chunk_index for numbered sentences and evidence selection. Search
+        results alone are not retained evidence.
 
         Args:
-            query: Search terms or natural-language retrieval query.
-            limit: Maximum number of chunks to return, capped at 10.
-            section_keywords: Optional section filters such as Methods or Results.
+            query: Compact search terms or a natural-language retrieval query.
+                Preserve exact text when looking for literal occurrences.
+            intent: Required. One plain, self-contained, affirmative, testable
+                sentence stating what information a passage must provide to be
+                useful for this search (for example, "The passage states <what
+                is asked> about <subject>.", "The passage gives <field or value>
+                for <item>.", "The passage describes how <procedure or analysis>
+                was carried out.", or "The passage mentions <exact term>.").
+                Name the subject in full without pronouns or references to
+                earlier turns. Describe the kind of information sought without
+                assuming its outcome, using only names, terms, and limits from
+                the task or already read in this document. A passage that
+                contributes part of the requested information still counts: for
+                independently requested aspects allow a contribution to any one
+                of them, and preserve relationships or conditions only when the
+                task requires them together. Keep exploratory intents broad;
+                state when a literal occurrence alone is sufficient. Avoid vague
+                filler, double negatives, invented restrictions, and scoring
+                instructions.
+            limit: Maximum number of passages to return, capped at 10.
+            section_keywords: Optional section filters applied before retrieval.
             search_mode: Retrieval mode: auto, hybrid, lexical, or hybrid_lexical_first.
         """
-        # Record tool call if tracker is provided
+        normalized_intent = str(intent or "").strip()
+        if not normalized_intent:
+            return ChunkSearchResult(
+                summary=(
+                    "intent is required and must be a non-empty, self-contained "
+                    "sentence describing what information makes a passage useful "
+                    "for this search."
+                ),
+                hits=[],
+            )
+        max_intent_chars = _search_intent_max_chars()
+        if len(normalized_intent) > max_intent_chars:
+            return ChunkSearchResult(
+                summary=(
+                    f"intent exceeds the maximum length of {max_intent_chars} "
+                    "characters; shorten it to one concise, self-contained sentence "
+                    "stating what information makes a passage useful."
+                ),
+                hits=[],
+            )
+
+        # Record tool call only after required intent passes validation.
         if tracker:
             tracker.record_call("search_document")
 
@@ -312,8 +468,6 @@ def create_search_tool(document_id: str, user_id: str, tracker: Optional["ToolCa
             search_mode,
         )
 
-        # Exact biomedical tokens need explicit lexical-heavy retrieval modes;
-        # reranking/MMR must still run on full chunk content, not previews.
         try:
             strategy = _strategy_for_search_mode(search_mode)
         except ValueError as exc:
@@ -331,12 +485,16 @@ def create_search_tool(document_id: str, user_id: str, tracker: Optional["ToolCa
             apply_mmr=_SEARCH_MMR_ENABLED,
             mmr_lambda=_SEARCH_MMR_LAMBDA,
             strategy=strategy,
+            intent=normalized_intent,
             readable=current_readable_files(),
         )
 
         if not chunks:
-            logger.info("No chunks found for query_fingerprint=%s", query_fingerprint)
-            return ChunkSearchResult(summary="No relevant content found.", hits=[])
+            logger.info("No chunks returned for query_fingerprint=%s", query_fingerprint)
+            return ChunkSearchResult(
+                summary=_empty_search_summary(chunks, section_keywords=section_keywords),
+                hits=[],
+            )
 
         hits: List[ChunkHit] = []
         for chunk in chunks:
@@ -367,19 +525,48 @@ def create_search_tool(document_id: str, user_id: str, tracker: Optional["ToolCa
         # (ALL-1460). Snippets are not evidence, so no span is issued.
         await record_files_shown([hit.chunk_index for hit in hits])
         logger.debug("Returning %s structured chunks", len(hits))
-        return _search_result(hits)
+        return _search_result(hits, search_metadata=getattr(chunks, "search_metadata", None))
 
 
     return scoped_document_tool(search_document, document_id=document_id, user_id=user_id)
 
 
-def _search_summary(hits: List[ChunkHit]) -> str:
+def _search_summary(hits: List[ChunkHit], search_metadata: Optional[dict] = None) -> str:
+    if isinstance(search_metadata, dict):
+        candidate_count = search_metadata.get("candidate_count")
+        filtered_out_count = search_metadata.get("filtered_out_count")
+        min_relevance = search_metadata.get("min_relevance")
+        if (
+            type(candidate_count) is int
+            and candidate_count > 0
+            and type(filtered_out_count) is int
+            and 0 <= filtered_out_count <= candidate_count
+            and min_relevance is not None
+        ):
+            matched_count = candidate_count - filtered_out_count
+            if matched_count > len(hits):
+                return (
+                    f"Found {len(hits)} chunks "
+                    f"(showing top {len(hits)} of {matched_count} matching from "
+                    f"{candidate_count} screened passages)"
+                )
+            return (
+                f"Found {len(hits)} chunks "
+                f"({matched_count} of {candidate_count} screened passages matched intent)"
+            )
     return f"Found {len(hits)} chunks"
 
 
-def _search_result(hits: List[ChunkHit]) -> ChunkSearchResult:
+def _search_result(
+    hits: List[ChunkHit],
+    *,
+    search_metadata: Optional[dict] = None,
+) -> ChunkSearchResult:
     """Return all selected ranked hits; shared context policy owns capacity."""
-    return ChunkSearchResult(summary=_search_summary(hits), hits=hits)
+    return ChunkSearchResult(
+        summary=_search_summary(hits, search_metadata=search_metadata),
+        hits=hits,
+    )
 
 
 def _evidence_spans(

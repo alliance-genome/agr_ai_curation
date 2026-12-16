@@ -2991,6 +2991,90 @@ def get_weaviate_search_mmr_lambda() -> float:
     return _get_unit_interval_env_float("WEAVIATE_SEARCH_MMR_LAMBDA", 0.5)
 
 
+def get_weaviate_search_intent_max_chars() -> int:
+    """Max character length accepted for search_document(..., intent=...)."""
+    name = "WEAVIATE_SEARCH_INTENT_MAX_CHARS"
+    try:
+        value = int(_get_env(name, "500"))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 1") from None
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
+def get_gemini_rerank_min_relevance() -> float:
+    """Minimum Gemini Decisions match probability to retain a non-lexical search passage."""
+    name = "GEMINI_RERANK_MIN_RELEVANCE"
+    try:
+        value = float(_get_env(name, "0.15"))
+    except ValueError:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0]") from None
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0]")
+    return value
+
+
+def get_gemini_rerank_max_sources() -> int:
+    """Maximum candidate passages sent to Gemini Decisions reranking in one call."""
+    name = "GEMINI_RERANK_MAX_SOURCES"
+    try:
+        value = int(_get_env(name, "100"))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 1") from None
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
+def get_gemini_rerank_timeout_seconds() -> float:
+    """HTTP timeout in seconds for one Gemini Decisions rerank request."""
+    name = "GEMINI_RERANK_TIMEOUT_SECONDS"
+    try:
+        value = float(_get_env(name, "10"))
+    except ValueError:
+        raise ValueError(f"{name} must be finite and positive") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return value
+
+
+def get_gemini_rerank_max_retries() -> int:
+    """Retries for transient failures on one Gemini Decisions rerank request."""
+    name = "GEMINI_RERANK_MAX_RETRIES"
+    try:
+        value = int(_get_env(name, "1"))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 0") from None
+    if value < 0:
+        raise ValueError(f"{name} must be an integer >= 0")
+    return value
+
+
+def get_gemini_rerank_empty_preview_count() -> int:
+    """Maximum top screened candidates surfaced (metadata only) when all passages are filtered out."""
+    name = "GEMINI_RERANK_EMPTY_PREVIEW_COUNT"
+    try:
+        value = int(_get_env(name, "3"))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 0") from None
+    if value < 0:
+        raise ValueError(f"{name} must be an integer >= 0")
+    return value
+
+
+def get_gemini_rerank_max_section_title_chars() -> int:
+    """Maximum section-title characters included per passage in Gemini Decisions rerank input."""
+    name = "GEMINI_RERANK_MAX_SECTION_TITLE_CHARS"
+    try:
+        value = int(_get_env(name, "120"))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 1") from None
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
 # --- Agent / turn limits ---
 
 
@@ -4534,6 +4618,7 @@ def get_loki_query_limit() -> int:
 # BEDROCK_RERANK_CONNECT_TIMEOUT_SECONDS, BEDROCK_RERANK_READ_TIMEOUT_SECONDS,
 # BEDROCK_RERANK_MAX_ATTEMPTS and LOCAL_TRANSFORMERS_RERANK_TIMEOUT_SECONDS
 # directly via os.getenv for use in the isolated package subprocess.
+# gemini_reranker consumes the get_gemini_rerank_* getters above directly.
 # All of these settings are documented in .env.example.
 
 

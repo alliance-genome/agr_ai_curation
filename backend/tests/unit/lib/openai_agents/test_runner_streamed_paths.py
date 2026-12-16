@@ -1052,14 +1052,17 @@ async def test_flow_owned_dependency_outage_reaches_single_runtime_capture(monke
     from tests.readable_files_support import single_file
     monkeypatch.setattr(weaviate_search, "current_readable_files", lambda: single_file("doc-12345678"))
     weaviate_tool = weaviate_search.create_search_tool("doc-12345678", "user-flow")
-    tool_payload = {"query": "gene expression"}
+    tool_payload = {
+        "query": "gene expression",
+        "intent": "The passage describes gene expression.",
+    }
 
     async def _raising_stream(**_kwargs):
         if False:
             yield {}
         await weaviate_tool.on_invoke_tool(
             _build_tool_context(weaviate_tool.name, tool_payload),
-            '{"query": "gene expression"}',
+            '{"query": "gene expression", "intent": "The passage describes gene expression."}',
         )
 
     monkeypatch.setattr(runner, "notify_tool_failure", _notify_tool_failure)

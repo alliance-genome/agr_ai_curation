@@ -141,7 +141,7 @@ install_normalize_rerank_provider() {
   provider="${provider,,}"
 
   case "$provider" in
-    bedrock_cohere|local_transformers|none)
+    gemini_decisions|bedrock_cohere|local_transformers|none)
       printf '%s\n' "$provider"
       ;;
     *)

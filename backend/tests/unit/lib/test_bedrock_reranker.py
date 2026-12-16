@@ -84,6 +84,7 @@ def test_rerank_chunks_returns_empty_for_supported_provider(monkeypatch):
 
 def test_rerank_dispatch_maps_supported_providers_to_implementations():
     assert bedrock_reranker._RERANK_DISPATCH == {
+        "gemini_decisions": bedrock_reranker._rerank_chunks_with_gemini_decisions,
         "bedrock_cohere": bedrock_reranker._rerank_chunks_with_bedrock,
         "local_transformers": (
             bedrock_reranker._rerank_chunks_with_local_transformers
