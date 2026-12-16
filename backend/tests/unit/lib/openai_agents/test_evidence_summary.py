@@ -1730,3 +1730,41 @@ def test_canonicalize_prunes_all_evidence_when_all_extracted_objects_retired():
             envelope,
             payload_evidence="persisted",
         ) == []
+
+
+def test_canonicalize_preserves_evidence_for_legacy_items_without_evidence_record_ids():
+    evidence_record = {
+        **_record(
+            entity="TP53",
+            quote="TP53 expression increased.",
+            page=4,
+            section="Results",
+            chunk_id="chunk-tp53",
+        ),
+        "evidence_record_id": "evidence-tp53",
+    }
+    legacy_payload = {
+        "items": [{"label": "TP53"}],
+        "evidence_records": [dict(evidence_record)],
+        "run_summary": {"kept_count": 1},
+    }
+
+    canonical = canonicalize_structured_result_payload(
+        legacy_payload,
+        payload_evidence="persisted",
+    )
+    assert canonical["evidence_records"] == [evidence_record]
+    assert extract_evidence_records_from_structured_result(
+        legacy_payload,
+        payload_evidence="persisted",
+    ) == [evidence_record]
+
+    empty_items_payload = {
+        "items": [],
+        "evidence_records": [dict(evidence_record)],
+        "run_summary": {"kept_count": 0},
+    }
+    assert canonicalize_structured_result_payload(
+        empty_items_payload,
+        payload_evidence="persisted",
+    )["evidence_records"] == []
