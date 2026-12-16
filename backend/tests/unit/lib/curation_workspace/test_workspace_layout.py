@@ -2958,12 +2958,14 @@ class TestDefaultSupportingRowLayoutForChatSessions:
             ],
         )
 
-        # Run real allele structural checks so paper-reference-1 carries the real
-        # Reference.reference_id domain_pack.required_field_missing error finding.
+        # Run real allele structural checks: KANBAN-2337 aligned Reference.reference_id
+        # with phenotype/disease (deferred resolution, enforced at submission time), so
+        # paper-reference-1 has no premature structural error while still remaining hidden
+        # as a supporting reference and enforced by allele/submit.py.
         allele_pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
         assert allele_pack is not None
         envelope = run_domain_envelope_structural_checks(raw_envelope, allele_pack).envelope
-        assert any(
+        assert not any(
             f.code == "domain_pack.required_field_missing"
             and f.field_ref is not None
             and f.field_ref.object_ref.pending_ref_id == "paper-reference-1"
@@ -3020,16 +3022,16 @@ class TestDefaultSupportingRowLayoutForChatSessions:
             is False
         )
 
-        # Hidden supporting records surface validation state & open finding summary on paper-reference-1
+        # Hidden supporting records expose their validation state cleanly (clear here
+        # because Reference.reference_id is deferred to submission time).
         hidden_records = workspace_layout.hidden_records_payload(session.candidates)
         assert [rec.display_label for rec in hidden_records] == [
             "paper-reference-1",
             "crb[11A22]",
             "crb[8F105]",
         ]
-        assert hidden_records[0].validation_state == "error"
-        assert hidden_records[0].validation_summary is not None
-        assert "Reference.reference_id" in hidden_records[0].validation_summary
+        assert hidden_records[0].validation_state == "clear"
+        assert hidden_records[0].validation_summary is None
         assert hidden_records[1].validation_state == "clear"
         assert hidden_records[1].validation_summary is None
 
@@ -3533,11 +3535,31 @@ class TestDefaultSupportingRowLayoutForChatSessions:
                 "validation_history": {"session_id": "hist-1"},
             },
         )
-        allele_pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
-        assert allele_pack is not None
-        persisted_with_structural = run_domain_envelope_structural_checks(
-            published_clean_envelope, allele_pack
-        ).envelope
+        persisted_with_structural = published_clean_envelope.model_copy(
+            update={
+                "validation_findings": [
+                    ValidationFinding(
+                        finding_id="structural-finding-ref-1",
+                        code="domain_pack.required_field_missing",
+                        severity=ValidationFindingSeverity.ERROR,
+                        status=ValidationFindingStatus.OPEN,
+                        message="Reference.reference_id is required by the domain pack but missing from the envelope payload.",
+                        field_ref=FieldRef(
+                            object_ref=ObjectRef(
+                                pending_ref_id="paper-reference-1",
+                                object_type="Reference",
+                            ),
+                            field_path="reference_id",
+                        ),
+                        details={
+                            "validation_metadata": {
+                                "validator_id": "domain_pack.required_field_policy",
+                            }
+                        },
+                    )
+                ]
+            }
+        )
 
         monkeypatch.setattr(
             projection_mod,
