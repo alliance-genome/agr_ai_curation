@@ -70,7 +70,7 @@ def _staged_fields() -> dict[str, Any]:
     return {
         "domain_pack_id": ALLELE_DOMAIN_PACK_ID,
         "object_type": ALLELE_ASSOCIATION_OBJECT_TYPE,
-        "pending_ref_id": "allele-mention-1",
+        "pending_ref_id": "allele-paper-evidence-association-1",
         "mention": "unc-54(e190)",
         "source_mentions": ["unc-54(e190)"],
         "rationale": "The paper's own paralysis assay characterizes e190, so this allele is curatable here.",
@@ -104,7 +104,7 @@ def _materialize_one_candidate() -> Any:
     workspace.upsert_candidate(
         candidate_id="allele-candidate-1",
         staged_fields=_staged_fields(),
-        pending_ref_ids=["allele-mention-1"],
+        pending_ref_ids=["allele-paper-evidence-association-1"],
         evidence_record_ids=["evidence-unc54-1"],
         status=CANDIDATE_STATUS_VALID,
     )
@@ -309,7 +309,7 @@ def test_allele_builder_shares_one_reference_across_candidates():
     workspace.upsert_candidate(
         candidate_id="allele-candidate-1",
         staged_fields=_staged_fields(),
-        pending_ref_ids=["allele-mention-1"],
+        pending_ref_ids=["allele-paper-evidence-association-1"],
         evidence_record_ids=["evidence-unc54-1"],
         status=CANDIDATE_STATUS_VALID,
     )
@@ -496,7 +496,7 @@ def test_attached_field_only_evidence_survives_allele_materialization():
     records = _evidence_records()
     _sync_target_fields(records[0], [
         {'field_path': 'mention'},
-        {'pending_ref_id': 'allele-mention-1', 'field_path': 'mention'},
+        {'pending_ref_id': 'allele-paper-evidence-association-1', 'field_path': 'mention'},
     ])
     workspace = ExtractionBuilderWorkspace(
         run_id='field-only-evidence', domain_pack_id=ALLELE_DOMAIN_PACK_ID,
@@ -504,7 +504,7 @@ def test_attached_field_only_evidence_survives_allele_materialization():
     )
     workspace.upsert_candidate(
         candidate_id='allele-candidate-1', staged_fields=_staged_fields(),
-        pending_ref_ids=['allele-mention-1'], evidence_record_ids=['evidence-unc54-1'],
+        pending_ref_ids=['allele-paper-evidence-association-1'], evidence_record_ids=['evidence-unc54-1'],
         status=CANDIDATE_STATUS_VALID,
     )
     result = materialize_allele_builder_state(
@@ -1486,3 +1486,429 @@ def test_the_association_row_offers_the_full_allele_identity_for_an_override():
         "allele_taxon": None,
     }
     assert value.container_protected is False
+
+
+# --- Staged pending_ref_id preservation and evidence projection (KANBAN-2338) ---------------
+
+
+def _attached_allele_evidence(
+    evidence_record_id: str,
+    entity: str,
+    verified_quote: str,
+    targets: list[dict[str, str]],
+    *,
+    page: int = 1,
+    section: str = "Results",
+    chunk_id: str = "chunk-1",
+) -> dict[str, Any]:
+    from src.lib.openai_agents.tools.evidence_workspace import _sync_target_fields
+
+    record: dict[str, Any] = {
+        "evidence_record_id": evidence_record_id,
+        "entity": entity,
+        "verified_quote": verified_quote,
+        "page": page,
+        "section": section,
+        "chunk_id": chunk_id,
+    }
+    _sync_target_fields(record, targets)
+    return record
+
+
+def _normalize_allele_payload(payload: Mapping[str, Any]):
+    from datetime import datetime, timezone
+
+    from src.lib.curation_workspace.domain_envelope_normalization import (
+        domain_envelope_from_extraction_result,
+    )
+    from src.schemas.curation_workspace import (
+        CurationExtractionResultRecord,
+        CurationExtractionSourceKind,
+    )
+
+    record = CurationExtractionResultRecord.model_validate(
+        {
+            "extraction_result_id": "allele-kanban-2338",
+            "document_id": "sample-fly-publication",
+            "adapter_key": "allele",
+            "agent_key": "allele_extractor",
+            "source_kind": CurationExtractionSourceKind.CHAT,
+            "candidate_count": len(payload["curatable_objects"]),
+            "payload_json": dict(payload),
+            "created_at": datetime.now(timezone.utc),
+            "metadata": {},
+        }
+    )
+    return domain_envelope_from_extraction_result(record, stored=False)
+
+
+def _allele_projection_tuples(payload: Mapping[str, Any]) -> list[tuple[str, str | None, str]]:
+    from src.lib.domain_packs.materialization import project_evidence_anchor_projections
+
+    envelope = _normalize_allele_payload(payload)
+    return [
+        (proj.object_id, proj.field_path, proj.evidence_record_id)
+        for proj in project_evidence_anchor_projections(envelope, envelope_revision=1)
+    ]
+
+
+def test_allele_builder_preserves_staged_pending_ref_ids_and_projects_evidence_anchors():
+    from src.lib.domain_packs.materialization import DomainPackMetadataReviewRowMaterializer
+
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-staged-refs-v0150",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    staged_alleles = [
+        ("allele-candidate-1", "allele-crb-11A22", "crb11A22", "ev-11a22", "crb11A22 mutant embryos lose apical polarity."),
+        ("allele-candidate-2", "allele-crb-p13A9", "crbp13A9", "ev-p13a9", "crbp13A9 embryos show photoreceptor defects."),
+        ("allele-candidate-3", "allele-crb-8F105", "crb8F105", "ev-8f105", "crb8F105 truncates the intracellular domain."),
+    ]
+    evidence_records = [
+        _attached_allele_evidence(
+            ev_id,
+            mention,
+            quote,
+            [{"pending_ref_id": staged_ref, "field_path": "mention"}],
+            page=idx,
+            chunk_id=f"chunk-{idx}",
+        )
+        for idx, (_cid, staged_ref, mention, ev_id, quote) in enumerate(staged_alleles, start=1)
+    ]
+    # Extra unselected evidence record must not leak onto retained associations.
+    evidence_records.append(
+        _attached_allele_evidence(
+            "ev-white-star",
+            "w*",
+            "w* was used as background.",
+            [{"pending_ref_id": "allele-white-star", "field_path": "mention"}],
+            page=4,
+            section="Methods",
+            chunk_id="chunk-4",
+        )
+    )
+
+    for cid, staged_ref, mention, ev_id, _quote in staged_alleles:
+        workspace.upsert_candidate(
+            candidate_id=cid,
+            staged_fields={
+                **_staged_fields(),
+                "pending_ref_id": staged_ref,
+                "mention": mention,
+                "source_mentions": [mention],
+                "associated_gene": "crb",
+                "taxon": "NCBITaxon:7227",
+            },
+            pending_ref_ids=[staged_ref],
+            evidence_record_ids=[ev_id],
+            status=CANDIDATE_STATUS_VALID,
+        )
+
+    result = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=[cid for cid, *_ in staged_alleles],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    objects = result.payload["curatable_objects"]
+    assert len([obj["pending_ref_id"] for obj in objects]) == len(
+        {obj["pending_ref_id"] for obj in objects}
+    )
+
+    associations = [
+        obj for obj in objects if obj["object_type"] == ALLELE_ASSOCIATION_OBJECT_TYPE
+    ]
+    assert [obj["pending_ref_id"] for obj in associations] == [
+        "allele-crb-11A22",
+        "allele-crb-p13A9",
+        "allele-crb-8F105",
+    ]
+
+    projections = _allele_projection_tuples(result.payload)
+    assert projections == sorted(
+        [
+            ("allele-crb-11A22", "mention", "ev-11a22"),
+            ("allele-crb-p13A9", "mention", "ev-p13a9"),
+            ("allele-crb-8F105", "mention", "ev-8f105"),
+        ]
+    )
+    assert all(ev_id != "ev-white-star" for _, _, ev_id in projections)
+
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    envelope = _normalize_allele_payload(result.payload)
+    rows = DomainPackMetadataReviewRowMaterializer(pack.metadata).materialize(
+        envelope, envelope_revision=1
+    )
+    association_row_ids = {
+        row.object_id for row in rows if row.object_type == ALLELE_ASSOCIATION_OBJECT_TYPE
+    }
+    assert association_row_ids == {
+        "allele-crb-11A22",
+        "allele-crb-p13A9",
+        "allele-crb-8F105",
+    }
+    assert {obj_id for obj_id, _, _ in projections} == association_row_ids
+
+
+def test_allele_builder_rejects_missing_or_blank_staged_pending_ref_id():
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-missing-ref",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    missing_fields = {k: v for k, v in _staged_fields().items() if k != "pending_ref_id"}
+    blank_fields = {**_staged_fields(), "pending_ref_id": "   "}
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-missing",
+        staged_fields=missing_fields,
+        pending_ref_ids=[],
+        evidence_record_ids=["evidence-unc54-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-blank",
+        staged_fields=blank_fields,
+        pending_ref_ids=["  "],
+        evidence_record_ids=["evidence-unc54-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=["allele-candidate-missing", "allele-candidate-blank"],
+        evidence_records=_evidence_records(),
+    )
+    assert not result.ok
+    assert result.payload is None
+    assert [
+        (issue["candidate_id"], issue["field_path"], issue["reason"])
+        for issue in result.issues
+    ] == [
+        ("allele-candidate-missing", "pending_ref_id", "missing_pending_ref_id"),
+        ("allele-candidate-blank", "pending_ref_id", "missing_pending_ref_id"),
+    ]
+
+
+def test_allele_builder_avoids_collisions_with_supporting_defaults_and_unselected_evidence():
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-supporting-collisions",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    colliding_refs = [
+        ("allele-candidate-1", "allele-mention-1", "ev-1", "unc-54(e190)"),
+        ("allele-candidate-2", "evidence-quote-1-1", "ev-2", "daf-2(m41)"),
+        ("allele-candidate-3", "paper-reference-1", "ev-3", "crb11A22"),
+    ]
+    evidence_records = [
+        _attached_allele_evidence(
+            ev_id,
+            mention,
+            f"{mention} phenotype quote.",
+            [{"pending_ref_id": staged_ref, "field_path": "mention"}],
+            page=idx,
+            chunk_id=f"chunk-{idx}",
+        )
+        for idx, (_cid, staged_ref, ev_id, mention) in enumerate(colliding_refs, start=1)
+    ]
+    # Unselected evidence targeting the first collision-fallback name for AlleleMention must be skipped.
+    evidence_records.append(
+        _attached_allele_evidence(
+            "ev-unselected-support",
+            "other",
+            "Unselected quote attached to allele-mention-1-2.",
+            [{"pending_ref_id": "allele-mention-1-2", "field_path": "mention"}],
+            page=4,
+            chunk_id="chunk-4",
+        )
+    )
+    for cid, staged_ref, ev_id, mention in colliding_refs:
+        workspace.upsert_candidate(
+            candidate_id=cid,
+            staged_fields={
+                **_staged_fields(),
+                "pending_ref_id": staged_ref,
+                "mention": mention,
+                "source_mentions": [mention],
+            },
+            pending_ref_ids=[staged_ref],
+            evidence_record_ids=[ev_id],
+            status=CANDIDATE_STATUS_VALID,
+        )
+
+    result = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=[cid for cid, *_ in colliding_refs],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    objects = result.payload["curatable_objects"]
+    all_pending_refs = [obj["pending_ref_id"] for obj in objects]
+    assert len(all_pending_refs) == len(set(all_pending_refs))
+    assert "allele-mention-1-2" not in all_pending_refs
+
+    associations = [
+        obj for obj in objects if obj["object_type"] == ALLELE_ASSOCIATION_OBJECT_TYPE
+    ]
+    assert [obj["pending_ref_id"] for obj in associations] == [
+        "allele-mention-1",
+        "evidence-quote-1-1",
+        "paper-reference-1",
+    ]
+    reference = next(obj for obj in objects if obj["object_type"] == ALLELE_REFERENCE_OBJECT_TYPE)
+    assert reference["pending_ref_id"] != "paper-reference-1"
+
+    projections = _allele_projection_tuples(result.payload)
+    assert projections == sorted(
+        [
+            ("allele-mention-1", "mention", "ev-1"),
+            ("evidence-quote-1-1", "mention", "ev-2"),
+            ("paper-reference-1", "mention", "ev-3"),
+        ]
+    )
+    assert all(ev_id != "ev-unselected-support" for _, _, ev_id in projections)
+
+
+def test_allele_builder_disambiguates_duplicate_staged_refs_and_skips_unselected_targets():
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-duplicate-staged-ref",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    evidence_records = [
+        _attached_allele_evidence(
+            "ev-1",
+            "crb11A22",
+            "crb11A22 quote 1.",
+            [{"pending_ref_id": "allele-crb-11A22", "field_path": "mention"}],
+            page=1,
+            chunk_id="chunk-1",
+        ),
+        _attached_allele_evidence(
+            "ev-2",
+            "crb11A22",
+            "crb11A22 quote 2.",
+            [{"pending_ref_id": "allele-crb-11A22", "field_path": "associated_gene"}],
+            page=2,
+            chunk_id="chunk-2",
+        ),
+        _attached_allele_evidence(
+            "ev-3",
+            "crbp13A9",
+            "crbp13A9 quote.",
+            [{"pending_ref_id": "allele-crb-11A22-2", "field_path": "mention"}],
+            page=3,
+            chunk_id="chunk-3",
+        ),
+        # Unselected evidence targeting -3 must prevent candidate 2 from claiming -3.
+        _attached_allele_evidence(
+            "ev-unselected",
+            "w*",
+            "Unselected background quote.",
+            [{"pending_ref_id": "allele-crb-11A22-3", "field_path": "mention"}],
+            page=4,
+            chunk_id="chunk-4",
+        ),
+    ]
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-1",
+        staged_fields={**_staged_fields(), "pending_ref_id": "allele-crb-11A22", "mention": "crb11A22", "source_mentions": ["crb11A22"]},
+        pending_ref_ids=["allele-crb-11A22"],
+        evidence_record_ids=["ev-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-2",
+        staged_fields={**_staged_fields(), "pending_ref_id": "allele-crb-11A22", "mention": "crb11A22", "source_mentions": ["crb11A22"]},
+        pending_ref_ids=["allele-crb-11A22"],
+        evidence_record_ids=["ev-1", "ev-2"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-3",
+        staged_fields={**_staged_fields(), "pending_ref_id": "allele-crb-11A22-2", "mention": "crbp13A9", "source_mentions": ["crbp13A9"]},
+        pending_ref_ids=["allele-crb-11A22-2"],
+        evidence_record_ids=["ev-3"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=["allele-candidate-1", "allele-candidate-2", "allele-candidate-3"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    associations = [
+        obj for obj in result.payload["curatable_objects"]
+        if obj["object_type"] == ALLELE_ASSOCIATION_OBJECT_TYPE
+    ]
+    # -2 is reserved by candidate 3; -3 is reserved by ev-unselected; candidate 2 gets -4.
+    assert [obj["pending_ref_id"] for obj in associations] == [
+        "allele-crb-11A22",
+        "allele-crb-11A22-4",
+        "allele-crb-11A22-2",
+    ]
+    projections = _allele_projection_tuples(result.payload)
+    assert projections == [
+        ("allele-crb-11A22", "mention", "ev-1"),
+        ("allele-crb-11A22-2", "mention", "ev-3"),
+        ("allele-crb-11A22-4", "associated_gene", "ev-2"),
+        ("allele-crb-11A22-4", "mention", "ev-1"),
+    ]
+    assert all(ev_id != "ev-unselected" for _, _, ev_id in projections)
+
+
+def test_allele_builder_projects_multiple_evidence_records_on_one_allele():
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-multi-evidence",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    evidence_records = [
+        _attached_allele_evidence(
+            "ev-1",
+            "crb11A22",
+            "crb11A22 mutant embryos lose apical polarity.",
+            [{"pending_ref_id": "allele-crb-11A22", "field_path": "mention"}],
+            page=2,
+            chunk_id="chunk-1",
+        ),
+        _attached_allele_evidence(
+            "ev-2",
+            "crb11A22",
+            "The crumbs (crb) allele crb11A22 introduces a premature stop codon.",
+            [{"pending_ref_id": "allele-crb-11A22", "field_path": "associated_gene"}],
+            page=3,
+            chunk_id="chunk-2",
+        ),
+    ]
+    workspace.upsert_candidate(
+        candidate_id="allele-candidate-1",
+        staged_fields={
+            **_staged_fields(),
+            "pending_ref_id": "allele-crb-11A22",
+            "mention": "crb11A22",
+            "source_mentions": ["crb11A22"],
+            "associated_gene": "crb",
+        },
+        pending_ref_ids=["allele-crb-11A22"],
+        evidence_record_ids=["ev-1", "ev-2"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=["allele-candidate-1"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    objects = result.payload["curatable_objects"]
+    quotes = [obj for obj in objects if obj["object_type"] == ALLELE_EVIDENCE_QUOTE_OBJECT_TYPE]
+    assert len(quotes) == 2
+    assert len({obj["pending_ref_id"] for obj in objects}) == len(objects)
+
+    assert _allele_projection_tuples(result.payload) == [
+        ("allele-crb-11A22", "associated_gene", "ev-2"),
+        ("allele-crb-11A22", "mention", "ev-1"),
+    ]

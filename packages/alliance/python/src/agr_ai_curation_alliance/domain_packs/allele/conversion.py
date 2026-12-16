@@ -59,6 +59,12 @@ from src.schemas.evidence_workspace import (
     normalize_workspace_records,
 )
 
+from .._pending_refs import (
+    allocate_pending_ref_id,
+    evidence_attachment_ref_ids,
+    remap_evidence_record_targets,
+    staged_candidate_pending_ref_id,
+)
 from ..schema_refs import (
     ALLIANCE_LINKML_COMMIT,
     ALLIANCE_LINKML_PROVIDER_KEY,
@@ -623,13 +629,43 @@ def materialize_allele_builder_state(
     retained_evidence_ids: list[str] = []
     retained_count = 0
 
+    staged_candidate_ref_ids = frozenset(
+        ref
+        for candidate in candidates
+        for ref in (
+            staged_candidate_pending_ref_id(
+                candidate,
+                dict(getattr(candidate, "staged_fields", {}) or {}),
+            ),
+        )
+        if ref is not None
+    )
+    reserved_ref_ids = staged_candidate_ref_ids | evidence_attachment_ref_ids(
+        normalized_evidence_records
+    )
+    used_ref_ids: set[str] = set()
+    direct_evidence_links: set[tuple[str, str]] = set()
+    evidence_target_remappings: list[tuple[str, str, str]] = []
+
     # One shared Reference across candidates (created lazily so an all-skipped run emits nothing).
     reference_paper_title: str | None = None
     reference_paper_filename: str | None = None
     reference_emitted = False
+    shared_reference_ref_id = _SHARED_REFERENCE_REF_ID
 
     for candidate in candidates:
         staged_fields = copy.deepcopy(dict(getattr(candidate, "staged_fields", {}) or {}))
+        staged_pending_ref = staged_candidate_pending_ref_id(candidate, staged_fields)
+        if staged_pending_ref is None:
+            issues.append(
+                _materialization_issue(
+                    field_path="pending_ref_id",
+                    reason="missing_pending_ref_id",
+                    message="Finalized allele candidates require a non-empty staged pending_ref_id.",
+                    candidate_id=getattr(candidate, "candidate_id", None),
+                )
+            )
+            continue
         mention_text = _clean_text(staged_fields.get("mention"))
         if mention_text is None:
             issues.append(
@@ -722,6 +758,11 @@ def materialize_allele_builder_state(
 
         # Capture paper context for the shared Reference from the first retained candidate.
         if not reference_emitted:
+            shared_reference_ref_id = allocate_pending_ref_id(
+                _SHARED_REFERENCE_REF_ID,
+                used_ref_ids,
+                reserved_ref_ids=reserved_ref_ids,
+            )
             reference_paper_title = _clean_text(staged_fields.get("reference_title"))
             reference_paper_filename = _clean_text(staged_fields.get("reference_filename"))
             reference_payload: dict[str, Any] = {}
@@ -733,7 +774,7 @@ def materialize_allele_builder_state(
                 CuratableObjectEnvelope(
                     object_type=ALLELE_REFERENCE_OBJECT_TYPE,
                     object_role="validated_reference",
-                    pending_ref_id=_SHARED_REFERENCE_REF_ID,
+                    pending_ref_id=shared_reference_ref_id,
                     schema_ref=_reference_schema_ref(),
                     definition_state=DefinitionState.IN_DEVELOPMENT,
                     definition_notes=[
@@ -746,8 +787,17 @@ def materialize_allele_builder_state(
             )
             reference_emitted = True
 
-        mention_ref_id = f"allele-mention-{retained_count}"
-        association_ref_id = f"allele-paper-evidence-association-{retained_count}"
+        association_ref_id = allocate_pending_ref_id(
+            staged_pending_ref,
+            used_ref_ids,
+            reserved_ref_ids=reserved_ref_ids,
+            allow_reserved_preferred=True,
+        )
+        mention_ref_id = allocate_pending_ref_id(
+            f"allele-mention-{retained_count}",
+            used_ref_ids,
+            reserved_ref_ids=reserved_ref_ids,
+        )
 
         mention_payload = _mention_payload(
             staged_fields, mention_text=mention_text, source_mentions=source_mentions
@@ -766,7 +816,10 @@ def materialize_allele_builder_state(
         )
 
         association_object_refs: list[ObjectRef] = [
-            ObjectRef(pending_ref_id=_SHARED_REFERENCE_REF_ID, object_type=ALLELE_REFERENCE_OBJECT_TYPE),
+            ObjectRef(
+                pending_ref_id=shared_reference_ref_id,
+                object_type=ALLELE_REFERENCE_OBJECT_TYPE,
+            ),
             ObjectRef(pending_ref_id=mention_ref_id, object_type=ALLELE_MENTION_OBJECT_TYPE),
         ]
         association_evidence_ids: list[str] = []
@@ -777,7 +830,11 @@ def materialize_allele_builder_state(
                     "Allele builder materialization requires every resolved "
                     "evidence record to include evidence_record_id."
                 )
-            evidence_ref_id = f"evidence-quote-{retained_count}-{evidence_index}"
+            evidence_ref_id = allocate_pending_ref_id(
+                f"evidence-quote-{retained_count}-{evidence_index}",
+                used_ref_ids,
+                reserved_ref_ids=reserved_ref_ids,
+            )
             association_evidence_ids.append(evidence_id)
             association_object_refs.append(
                 ObjectRef(
@@ -828,6 +885,13 @@ def materialize_allele_builder_state(
             }
         )
         retained_evidence_ids.extend(association_evidence_ids)
+        for evidence_id in association_evidence_ids:
+            if association_ref_id == staged_pending_ref:
+                direct_evidence_links.add((evidence_id, association_ref_id))
+            else:
+                evidence_target_remappings.append(
+                    (evidence_id, staged_pending_ref, association_ref_id)
+                )
 
         curatable_objects.append(
             CuratableObjectEnvelope(
@@ -850,6 +914,12 @@ def materialize_allele_builder_state(
                 metadata=_association_object_metadata(),
             )
         )
+
+    remap_evidence_record_targets(
+        evidence_records_by_id,
+        evidence_target_remappings,
+        direct_evidence_links,
+    )
 
     provenance = {
         "source": ALLELE_MATERIALIZER_ID,

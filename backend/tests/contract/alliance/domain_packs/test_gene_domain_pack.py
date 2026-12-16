@@ -1000,3 +1000,376 @@ def test_a_full_identity_gene_override_exports_with_its_taxon():
         before={"primary_external_id": None, "gene_symbol": None}, identity=True,
     )
     assert partial.errors == ("Enter the taxon for a curator override.",)
+
+
+# --- Multi-evidence target remapping and collision safety (KANBAN-2338) --------------------
+
+
+def _attached_gene_evidence(
+    evidence_record_id: str,
+    entity: str,
+    verified_quote: str,
+    targets: list[dict[str, str]],
+    *,
+    page: int = 1,
+    section: str = "Results",
+    chunk_id: str = "chunk-1",
+) -> dict[str, Any]:
+    from src.lib.openai_agents.tools.evidence_workspace import _sync_target_fields
+
+    record: dict[str, Any] = {
+        "evidence_record_id": evidence_record_id,
+        "entity": entity,
+        "verified_quote": verified_quote,
+        "page": page,
+        "section": section,
+        "chunk_id": chunk_id,
+    }
+    _sync_target_fields(record, targets)
+    return record
+
+
+def _gene_projection_tuples(payload: Mapping[str, Any]) -> list[tuple[str, str | None, str]]:
+    from datetime import datetime, timezone
+
+    from src.lib.curation_workspace.domain_envelope_normalization import (
+        domain_envelope_from_extraction_result,
+    )
+    from src.lib.domain_packs.materialization import project_evidence_anchor_projections
+    from src.schemas.curation_workspace import (
+        CurationExtractionResultRecord,
+        CurationExtractionSourceKind,
+    )
+
+    record = CurationExtractionResultRecord.model_validate(
+        {
+            "extraction_result_id": "gene-kanban-2338",
+            "document_id": "sample-fly-publication",
+            "adapter_key": "gene",
+            "agent_key": "gene_extractor",
+            "source_kind": CurationExtractionSourceKind.CHAT,
+            "candidate_count": len(payload["curatable_objects"]),
+            "payload_json": dict(payload),
+            "created_at": datetime.now(timezone.utc),
+            "metadata": {},
+        }
+    )
+    envelope = domain_envelope_from_extraction_result(record, stored=False)
+    return [
+        (proj.object_id, proj.field_path, proj.evidence_record_id)
+        for proj in project_evidence_anchor_projections(envelope, envelope_revision=1)
+    ]
+
+
+def test_multi_evidence_gene_fanout_preserves_evidence_anchor_projections_without_crosstalk():
+    evidence_records = [
+        _attached_gene_evidence(
+            "ev-crb-1",
+            "crb",
+            "crb and yurt interact to maintain epithelial polarity.",
+            [
+                {"pending_ref_id": "gene-mention-evidence-crb", "field_path": "mention"},
+                {"pending_ref_id": "gene-mention-evidence-yurt", "field_path": "mention"},
+            ],
+            page=2,
+            chunk_id="chunk-1",
+        ),
+        _attached_gene_evidence(
+            "ev-crb-2",
+            "crb",
+            "Drosophila crb mutant embryos lose apical membrane identity.",
+            [{"pending_ref_id": "gene-mention-evidence-crb", "field_path": "species"}],
+            page=3,
+            chunk_id="chunk-2",
+        ),
+    ]
+    workspace = ExtractionBuilderWorkspace(
+        run_id="gene-multi-evidence-targets",
+        domain_pack_id=GENE_DOMAIN_PACK_ID,
+        agent_id="gene_extractor",
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-crb",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-mention-evidence-crb", "mention": "crb"},
+        pending_ref_ids=["gene-mention-evidence-crb"],
+        evidence_record_ids=["ev-crb-1", "ev-crb-2"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-yurt",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-mention-evidence-yurt", "mention": "yurt"},
+        pending_ref_ids=["gene-mention-evidence-yurt"],
+        evidence_record_ids=["ev-crb-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_gene_builder_state(
+        workspace=workspace,
+        candidate_ids=["gene-candidate-crb", "gene-candidate-yurt"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    objects = result.payload["curatable_objects"]
+    assert [obj["pending_ref_id"] for obj in objects] == [
+        "gene-mention-evidence-crb-1",
+        "gene-mention-evidence-crb-2",
+        "gene-mention-evidence-yurt",
+    ]
+    assert _gene_projection_tuples(result.payload) == [
+        ("gene-mention-evidence-crb-1", "mention", "ev-crb-1"),
+        ("gene-mention-evidence-crb-2", "species", "ev-crb-2"),
+        ("gene-mention-evidence-yurt", "mention", "ev-crb-1"),
+    ]
+
+
+def test_two_multi_evidence_gene_candidates_sharing_evidence_keep_strict_field_separation():
+    """B1 regression: multi-evidence candidate `g` must not collide with multi-evidence `g-1`."""
+
+    evidence_records = [
+        _attached_gene_evidence(
+            "ev-shared",
+            "crb",
+            "Drosophila crb and yurt both regulate apical membrane polarity.",
+            [
+                {"pending_ref_id": "g", "field_path": "mention"},
+                {"pending_ref_id": "g-1", "field_path": "species"},
+            ],
+            page=1,
+            chunk_id="chunk-1",
+        ),
+        _attached_gene_evidence(
+            "ev-g-extra",
+            "crb",
+            "crb embryos fail to maintain adherens junctions.",
+            [{"pending_ref_id": "g", "field_path": "mention"}],
+            page=2,
+            chunk_id="chunk-2",
+        ),
+        _attached_gene_evidence(
+            "ev-g1-extra",
+            "yurt",
+            "yurt encodes a FERM-domain polarity regulator.",
+            [{"pending_ref_id": "g-1", "field_path": "species"}],
+            page=3,
+            chunk_id="chunk-3",
+        ),
+    ]
+    workspace = ExtractionBuilderWorkspace(
+        run_id="gene-multi-multi-collision",
+        domain_pack_id=GENE_DOMAIN_PACK_ID,
+        agent_id="gene_extractor",
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-g",
+        staged_fields={**_staged_fields(), "pending_ref_id": "g", "mention": "crb"},
+        pending_ref_ids=["g"],
+        evidence_record_ids=["ev-shared", "ev-g-extra"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-g-1",
+        staged_fields={**_staged_fields(), "pending_ref_id": "g-1", "mention": "yurt"},
+        pending_ref_ids=["g-1"],
+        evidence_record_ids=["ev-shared", "ev-g1-extra"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_gene_builder_state(
+        workspace=workspace,
+        candidate_ids=["gene-candidate-g", "gene-candidate-g-1"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    object_ids = [obj["pending_ref_id"] for obj in result.payload["curatable_objects"]]
+    assert len(object_ids) == len(set(object_ids)) == 4
+    assert "g" not in object_ids
+    assert "g-1" not in object_ids
+
+    assert _gene_projection_tuples(result.payload) == sorted(
+        [
+            (object_ids[0], "mention", "ev-shared"),
+            (object_ids[1], "mention", "ev-g-extra"),
+            (object_ids[2], "species", "ev-shared"),
+            (object_ids[3], "species", "ev-g1-extra"),
+        ]
+    )
+
+
+def test_gene_fanout_skips_reserved_staged_and_unselected_evidence_ids():
+    """B2 regression: generated fan-out suffixes skip staged refs and unselected evidence targets."""
+
+    evidence_records = [
+        _attached_gene_evidence(
+            "ev-1",
+            "crb",
+            "crb quote 1.",
+            [{"pending_ref_id": "gene-crb", "field_path": "mention"}],
+            page=1,
+            chunk_id="chunk-1",
+        ),
+        _attached_gene_evidence(
+            "ev-2",
+            "crb",
+            "crb quote 2.",
+            [{"pending_ref_id": "gene-crb", "field_path": "mention"}],
+            page=2,
+            chunk_id="chunk-2",
+        ),
+        _attached_gene_evidence(
+            "ev-3",
+            "yurt",
+            "yurt quote.",
+            [{"pending_ref_id": "gene-crb-1", "field_path": "mention"}],
+            page=3,
+            chunk_id="chunk-3",
+        ),
+        # Unselected evidence targeting the fan-out suffix gene-crb-2 must never leak.
+        _attached_gene_evidence(
+            "ev-unselected",
+            "background-gene",
+            "Unselected background quote.",
+            [{"pending_ref_id": "gene-crb-2", "field_path": "mention"}],
+            page=4,
+            chunk_id="chunk-4",
+        ),
+    ]
+    workspace = ExtractionBuilderWorkspace(
+        run_id="gene-collision-safety",
+        domain_pack_id=GENE_DOMAIN_PACK_ID,
+        agent_id="gene_extractor",
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-1",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-crb", "mention": "crb"},
+        pending_ref_ids=["gene-crb"],
+        evidence_record_ids=["ev-1", "ev-2"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-2",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-crb-1", "mention": "yurt"},
+        pending_ref_ids=["gene-crb-1"],
+        evidence_record_ids=["ev-3"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_gene_builder_state(
+        workspace=workspace,
+        candidate_ids=["gene-candidate-1", "gene-candidate-2"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    object_ids = [obj["pending_ref_id"] for obj in result.payload["curatable_objects"]]
+    assert len(object_ids) == len(set(object_ids)) == 3
+    assert object_ids[2] == "gene-crb-1"
+    assert "gene-crb-2" not in object_ids
+
+    projections = _gene_projection_tuples(result.payload)
+    assert projections == sorted(
+        [
+            (object_ids[0], "mention", "ev-1"),
+            (object_ids[1], "mention", "ev-2"),
+            ("gene-crb-1", "mention", "ev-3"),
+        ]
+    )
+    assert all(ev_id != "ev-unselected" for _, _, ev_id in projections)
+
+
+def test_gene_duplicate_single_evidence_staged_refs_disambiguate_and_project_cleanly():
+    evidence_records = [
+        _attached_gene_evidence(
+            "ev-1",
+            "crb",
+            "crb quote 1.",
+            [{"pending_ref_id": "gene-crb", "field_path": "mention"}],
+            page=1,
+            chunk_id="chunk-1",
+        ),
+        _attached_gene_evidence(
+            "ev-2",
+            "crb",
+            "crb quote 2.",
+            [{"pending_ref_id": "gene-crb", "field_path": "species"}],
+            page=2,
+            chunk_id="chunk-2",
+        ),
+    ]
+    workspace = ExtractionBuilderWorkspace(
+        run_id="gene-duplicate-single-ref",
+        domain_pack_id=GENE_DOMAIN_PACK_ID,
+        agent_id="gene_extractor",
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-1",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-crb", "mention": "crb"},
+        pending_ref_ids=["gene-crb"],
+        evidence_record_ids=["ev-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-2",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-crb", "mention": "crb"},
+        pending_ref_ids=["gene-crb"],
+        evidence_record_ids=["ev-2"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-3",
+        staged_fields={**_staged_fields(), "pending_ref_id": "gene-crb", "mention": "crb"},
+        pending_ref_ids=["gene-crb"],
+        evidence_record_ids=["ev-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_gene_builder_state(
+        workspace=workspace,
+        candidate_ids=["gene-candidate-1", "gene-candidate-2", "gene-candidate-3"],
+        evidence_records=evidence_records,
+    )
+    assert result.ok, result.summary()
+    object_ids = [obj["pending_ref_id"] for obj in result.payload["curatable_objects"]]
+    assert object_ids == ["gene-crb", "gene-crb-2", "gene-crb-3"]
+    assert _gene_projection_tuples(result.payload) == [
+        ("gene-crb", "mention", "ev-1"),
+        ("gene-crb-2", "species", "ev-2"),
+        ("gene-crb-3", "mention", "ev-1"),
+    ]
+
+
+def test_gene_builder_rejects_missing_or_blank_staged_pending_ref_id():
+    workspace = ExtractionBuilderWorkspace(
+        run_id="gene-missing-ref",
+        domain_pack_id=GENE_DOMAIN_PACK_ID,
+        agent_id="gene_extractor",
+    )
+    missing_fields = {k: v for k, v in _staged_fields().items() if k != "pending_ref_id"}
+    blank_fields = {**_staged_fields(), "pending_ref_id": "   "}
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-missing",
+        staged_fields=missing_fields,
+        pending_ref_ids=[],
+        evidence_record_ids=["evidence-daf16-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+    workspace.upsert_candidate(
+        candidate_id="gene-candidate-blank",
+        staged_fields=blank_fields,
+        pending_ref_ids=["  "],
+        evidence_record_ids=["evidence-daf16-1"],
+        status=CANDIDATE_STATUS_VALID,
+    )
+
+    result = materialize_gene_builder_state(
+        workspace=workspace,
+        candidate_ids=["gene-candidate-missing", "gene-candidate-blank"],
+        evidence_records=_evidence_records(),
+    )
+    assert not result.ok
+    assert result.payload is None
+    assert [
+        (issue["candidate_id"], issue["field_path"], issue["reason"])
+        for issue in result.issues
+    ] == [
+        ("gene-candidate-missing", "pending_ref_id", "missing_pending_ref_id"),
+        ("gene-candidate-blank", "pending_ref_id", "missing_pending_ref_id"),
+    ]
