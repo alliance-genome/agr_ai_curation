@@ -150,4 +150,61 @@ describe('chat review readiness', () => {
     expect(divider).toHaveAttribute('title', 'Now reading: main.pdf (main paper)')
     expect(screen.queryByText('AI Assistant')).not.toBeInTheDocument()
   })
+
+  it('renders plain flow_summary and flow_diagnostic role=flow messages as Flow bubbles with Feedback actions, never as You', () => {
+    const onFeedbackClick = vi.fn()
+    render(<MemoryRouter><ChatMessageList
+      messages={[
+        {
+          id: 'u-1',
+          role: 'user',
+          content: "Run flow 'Gene Extraction'",
+          timestamp: new Date('2026-12-16T10:00:00Z'),
+        },
+        {
+          id: 'flow-diag-1',
+          role: 'flow',
+          type: 'text',
+          content: 'Flow warning: reviewer stalled on step 2.',
+          timestamp: new Date('2026-12-16T10:01:00Z'),
+          traceIds: ['trace-diag-1'],
+        },
+        {
+          id: 'flow-summary-1',
+          role: 'flow',
+          type: 'text',
+          content: 'Flow paused while validation review is pending. Reason: reviewer_stalled',
+          timestamp: new Date('2026-12-16T10:02:00Z'),
+          traceIds: ['trace-summary-1'],
+        },
+      ]}
+      isLoading={false}
+      progressMessage=""
+      flowProgress={null}
+      messagesContainerRef={createRef<HTMLDivElement>()}
+      chatCssVariables={{} as ChatCssVariables}
+      sessionId="session-flow-1"
+      onCopyMessage={vi.fn()}
+      onFeedbackClick={onFeedbackClick}
+      onOpenCurationWorkspace={vi.fn()}
+      onReviewAndCurateOpened={vi.fn()}
+      onUnsupportedEvidenceReview={vi.fn()}
+    /></MemoryRouter>)
+
+    // Only the user prompt is labeled "You" — neither role="flow" message falls through to user-message.
+    expect(screen.getAllByText('You')).toHaveLength(1)
+    expect(screen.getAllByText('Flow')).toHaveLength(2)
+
+    const summaryText = screen.getByText('Flow paused while validation review is pending. Reason: reviewer_stalled')
+    expect(summaryText.closest('.assistant-message')).not.toBeNull()
+    expect(summaryText.closest('.user-message')).toBeNull()
+
+    const feedbackButtons = screen.getAllByRole('button', { name: 'Feedback' })
+    expect(feedbackButtons).toHaveLength(2)
+    fireEvent.click(feedbackButtons[1])
+    expect(onFeedbackClick).toHaveBeenCalledWith(
+      'Flow paused while validation review is pending. Reason: reviewer_stalled',
+      ['trace-summary-1'],
+    )
+  })
 })

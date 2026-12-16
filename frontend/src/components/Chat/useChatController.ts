@@ -1212,11 +1212,28 @@ export function useChatController({
                 outputIdentity,
               ]),
             }
-            assistantBuffersRef.current[turnId] = combinedOutput
+            const currentMessages = latestMessagesRef.current
+            const currentFlowIndex = findAssistantMessageIndex(currentMessages, turnId)
+            const currentFlowMessage = currentFlowIndex >= 0 ? currentMessages[currentFlowIndex] : null
+            const restoredFlowAlreadyContainsOutput = (
+              currentFlowMessage?.role === 'flow'
+              && currentFlowMessage.content.includes(outputText)
+            )
+            if (!restoredFlowAlreadyContainsOutput) {
+              assistantBuffersRef.current[turnId] = combinedOutput
+            }
             setMessages((prev) => {
+              const existingIndex = findAssistantMessageIndex(prev, turnId)
+              const existingMessage = existingIndex >= 0 ? prev[existingIndex] : null
+              const contentToWrite = (
+                existingMessage?.role === 'flow'
+                && existingMessage.content.includes(outputText)
+              )
+                ? existingMessage.content
+                : combinedOutput
               const next = upsertAssistantTurnMessage(prev, {
                 turnId,
-                content: combinedOutput,
+                content: contentToWrite,
                 timestamp: messageTimestamp,
                 traceId: parsed.trace_id,
                 terminalState: null,

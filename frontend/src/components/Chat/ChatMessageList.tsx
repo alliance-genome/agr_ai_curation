@@ -47,10 +47,7 @@ function isAssistantTurnMessage(message: Message): boolean {
   if (message.role === 'flow' && message.flowStepEvidence) {
     return false
   }
-  return (
-    message.role === 'assistant'
-    || (message.role === 'flow' && Boolean(message.setAsideNotices?.length || message.curationHandoff))
-  )
+  return message.role === 'assistant' || message.role === 'flow'
 }
 
 function ChatMessageList({
@@ -169,7 +166,7 @@ function ChatMessageList({
                   }}
                 >
                   <div className="message-role">
-                    AI Assistant
+                    {message.role === 'flow' ? 'Flow' : 'AI Assistant'}
                   </div>
                   <div className="message-content">
                     {message.type === 'file_download' && message.fileData ? (
