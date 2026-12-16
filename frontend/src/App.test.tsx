@@ -6,9 +6,11 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import App, {
   ANSWER_READY_TITLE_PREFIX,
   AppContent,
+  buildGlobalFeedbackSessionId,
   ProtectedRoutes,
   queryClient,
 } from './App';
+import { getChatLocalStorageKeys } from './lib/chatCacheKeys';
 import { ThemeModeProvider, THEME_MODE_STORAGE_KEY } from './contexts/ThemeModeContext';
 import { isAppBarRouteActive } from './components/common/buttonStyles';
 import { GLOBAL_TOAST_EVENT } from './lib/globalNotifications';
@@ -1269,6 +1271,135 @@ describe('AppContent page weight and finished-run tab title', () => {
     for (const status of ['error', 'review_pending', 'review_exhausted', 'interrupted']) {
       finishRun(status);
       expect(document.title).toBe('AI Curation');
+    }
+  });
+});
+
+describe('AppBar global Feedback button', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    queryClient.clear();
+    localStorage.clear();
+    sessionStorage.clear();
+    localStorage.setItem('changelog:last-seen:user-1', POPUP_CHANGELOG_ENTRY!.id);
+    mockUseAuth.mockReturnValue({
+      user: { uid: 'user-1', name: 'Test Curator', email: 'curator@example.org' },
+      logout: vi.fn().mockResolvedValue(undefined),
+      isAuthenticated: true,
+    });
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/feedback/submit')) {
+        return jsonResponse({
+          status: 'success',
+          feedback_id: 'fb-1',
+          message: 'Feedback submitted successfully.',
+        });
+      }
+      if (url.includes('/api/weaviate/pdf-jobs')) {
+        return jsonResponse({ jobs: [] });
+      }
+      if (url.includes('/api/batches')) {
+        return jsonResponse({
+          batches: [],
+          next_cursor: null,
+          coverage: 'recent_window',
+          window_start: '2026-10-17T00:00:00Z',
+          window_end: '2026-10-17T01:00:00Z',
+        });
+      }
+      return jsonResponse({});
+    });
+  });
+
+  afterEach(() => {
+    queryClient.clear();
+  });
+
+  it('uses page-scoped session IDs on non-chat routes even when an active chat session exists in localStorage', async () => {
+    const keys = getChatLocalStorageKeys('user-1');
+    localStorage.setItem(keys.sessionId, 'unrelated-chat-session-99');
+
+    expect(buildGlobalFeedbackSessionId('user-1', '/curation')).toBe('ui-feedback:/curation');
+    expect(buildGlobalFeedbackSessionId('user-1', '/weaviate/add-literature')).toBe(
+      'ui-feedback:/weaviate/add-literature',
+    );
+
+    renderAppContent('/weaviate/add-literature');
+    expect(await screen.findByText('Add Literature Page')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Feedback' }));
+    expect(screen.getByRole('dialog', { name: 'Provide Feedback' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/enter your detailed feedback here/i), {
+      target: { value: 'Duplicate message on Add Literature was unclear.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/feedback/submit',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: 'ui-feedback:/weaviate/add-literature',
+            curator_id: 'curator@example.org',
+            feedback_text: 'Duplicate message on Add Literature was unclear.',
+            trace_ids: [],
+          }),
+        }),
+      );
+    });
+  });
+
+  it('attaches the active chat session ID from localStorage on the Chat route (/)', async () => {
+    const keys = getChatLocalStorageKeys('user-1');
+    localStorage.setItem(keys.sessionId, 'active-chat-session-99');
+
+    expect(buildGlobalFeedbackSessionId('user-1', '/')).toBe('active-chat-session-99');
+
+    renderAppContent('/');
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Feedback' }));
+    fireEvent.change(screen.getByPlaceholderText(/enter your detailed feedback here/i), {
+      target: { value: 'Reporting a chat issue from Home.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/feedback/submit',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: 'active-chat-session-99',
+            curator_id: 'curator@example.org',
+            feedback_text: 'Reporting a chat issue from Home.',
+            trace_ids: [],
+          }),
+        }),
+      );
+    });
+  });
+
+  it('focuses an already-open modeless feedback surface instead of stacking a second dialog', async () => {
+    renderAppContent('/');
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
+
+    const existingSurface = document.createElement('div');
+    existingSurface.setAttribute('data-testid', 'modeless-feedback-surface');
+    const existingTextarea = document.createElement('textarea');
+    existingSurface.appendChild(existingTextarea);
+    document.body.appendChild(existingSurface);
+
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Feedback' }));
+
+      expect(screen.getAllByTestId('modeless-feedback-surface')).toHaveLength(1);
+      expect(document.activeElement).toBe(existingTextarea);
+    } finally {
+      existingSurface.remove();
     }
   });
 });

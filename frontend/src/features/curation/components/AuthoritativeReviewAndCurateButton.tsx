@@ -7,7 +7,7 @@ import ReviewAndCurateButton, { type ReviewAndCurateButtonProps } from './Review
 
 type AuthoritativeReviewAndCurateButtonProps = Omit<
   ReviewAndCurateButtonProps,
-  'sessionId'
+  'sessionId' | 'ariaLabel'
 > & {
   authoritativeReviewSessionIds: string[]
   allowBootstrapWithoutSession?: boolean
@@ -40,10 +40,10 @@ export default function AuthoritativeReviewAndCurateButton({
   const sessionIds = authoritativeReviewSessionIds
   if (sessionIds.length <= 1) {
     const sessionlessLaunchDisabled = sessionIds.length === 0 && !allowBootstrapWithoutSession
-    const effectiveLabel = sessionlessLaunchDisabled && disabledReason
+    const unavailableAriaLabel = sessionlessLaunchDisabled && disabledReason
       ? `${label} unavailable: ${disabledReason}`
-      : label
-    return (
+      : undefined
+    const button = (
       <ReviewAndCurateButton
         {...launchTarget}
         sessionId={sessionIds[0]}
@@ -52,13 +52,24 @@ export default function AuthoritativeReviewAndCurateButton({
         // caller must explicitly validate the durable bootstrap scope before opting in.
         disabled={disabled || sessionlessLaunchDisabled}
         iconOnly={iconOnly}
-        label={effectiveLabel}
+        label={label}
+        ariaLabel={unavailableAriaLabel}
         size={size}
         variant={variant}
         color={color}
         sx={sx}
       />
     )
+    if (sessionlessLaunchDisabled && disabledReason && !iconOnly) {
+      return (
+        <Tooltip title={disabledReason} describeChild>
+          <span tabIndex={0} style={{ display: 'inline-flex', maxWidth: '100%' }}>
+            {button}
+          </span>
+        </Tooltip>
+      )
+    }
+    return button
   }
 
   const handleOpenMenu = (event: React.MouseEvent<HTMLElement>) => {

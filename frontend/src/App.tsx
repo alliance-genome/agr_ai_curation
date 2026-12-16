@@ -6,6 +6,7 @@ import {
   Logout as LogoutIcon,
   AutoAwesome as AgentStudioIcon,
   FactCheck as CurationIcon,
+  FeedbackOutlined as FeedbackIcon,
   Leaderboard as BenchmarkIcon,
   Home as HomeIcon,
   HelpOutlined as HelpIcon,
@@ -19,6 +20,7 @@ import { AgentMetadataProvider } from './contexts/AgentMetadataContext'
 import { ThemeModeProvider } from './contexts/ThemeModeContext'
 import { getAppBarNavItemSx, isAppBarRouteActive } from './components/common/buttonStyles'
 import LogoutDialog from './components/LogoutDialog'
+import FeedbackDialog from './components/Chat/FeedbackDialog'
 import ThemeModeToggle from './components/ThemeModeToggle'
 import WeaviateNavIcon from './components/weaviate/WeaviateNavIcon'
 import WeaviateLayout from './components/weaviate/WeaviateLayout'
@@ -26,7 +28,9 @@ import BatchNavIcon from './components/BatchNavIcon'
 import MaintenanceBanner from './components/MaintenanceBanner'
 import ConnectionsHealthBanner from './components/ConnectionsHealthBanner'
 import { GLOBAL_TOAST_EVENT, GlobalToastEventDetail } from './lib/globalNotifications'
+import { getChatLocalStorageKeys } from './lib/chatCacheKeys'
 import { clearAiCurationLocalCache } from './lib/aiCurationLocalCache'
+import { submitFeedback } from './services/feedbackService'
 import {
   consumeIntendedPath,
   peekIntendedPath,
@@ -72,6 +76,27 @@ const DEFAULT_GLOBAL_SNACKBAR_AUTO_HIDE_MS = 4000
 const RUN_COMPLETION_TOAST_DURATION_MS = 6000
 const DEFAULT_GLOBAL_SNACKBAR_ANCHOR = { vertical: 'bottom', horizontal: 'right' } as const
 export const ANSWER_READY_TITLE_PREFIX = 'Answer ready - '
+const MAX_FEEDBACK_SESSION_ID_LENGTH = 255
+
+export function buildGlobalFeedbackSessionId(
+  userId: string | undefined,
+  pathname: string,
+): string {
+  const trimmedPath = pathname.trim() || '/'
+  const normalizedRoute = trimmedPath.replace(/\/+$/, '') || '/'
+  if (userId && normalizedRoute === '/') {
+    const stored = safeGetItem(
+      () => window.localStorage,
+      getChatLocalStorageKeys(userId).sessionId,
+      { owner: 'chat', quiet: true },
+    )
+    const activeSessionId = stored.ok ? stored.value?.trim() : ''
+    if (activeSessionId) {
+      return activeSessionId.slice(0, MAX_FEEDBACK_SESSION_ID_LENGTH)
+    }
+  }
+  return `ui-feedback:${trimmedPath}`.slice(0, MAX_FEEDBACK_SESSION_ID_LENGTH)
+}
 
 // Per-environment benchmark portal address. Unset or blank hides the nav link.
 export function getBenchmarkPortalUrl(): string | null {
@@ -407,6 +432,8 @@ export function AppContent() {
   useResetClientStateOnIdentityChange(hasAncestorIdentityReset);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [changelogDialogOpen, setChangelogDialogOpen] = useState(false);
+  const [feedbackDialogOpen, setFeedbackDialogOpen] = useState(false);
+  const [globalFeedbackSessionId, setGlobalFeedbackSessionId] = useState<string | null>(null);
   const [globalSnackbar, setGlobalSnackbar] = useState<{
     open: boolean;
     message: string;
@@ -431,6 +458,29 @@ export function AppContent() {
     setLogoutDialogOpen(false);
     await logout();
   };
+
+  const handleOpenGlobalFeedback = React.useCallback(() => {
+    const existingSurface = document.querySelector<HTMLElement>('[data-testid="modeless-feedback-surface"]');
+    if (existingSurface) {
+      const focusTarget = existingSurface.querySelector<HTMLElement>('textarea, input, button') ?? existingSurface;
+      focusTarget.focus();
+      return;
+    }
+    if (!user) {
+      return;
+    }
+    setGlobalFeedbackSessionId(buildGlobalFeedbackSessionId(user.uid, location.pathname));
+    setFeedbackDialogOpen(true);
+  }, [location.pathname, user]);
+
+  const handleGlobalFeedbackSubmit = React.useCallback(async (feedback: {
+    session_id: string;
+    curator_id: string;
+    feedback_text: string;
+    trace_ids: string[];
+  }) => {
+    await submitFeedback(feedback);
+  }, []);
 
   const markLatestChangelogSeen = React.useCallback(() => {
     if (!changelogStorageKey || !POPUP_CHANGELOG_ENTRY) {
@@ -611,6 +661,8 @@ export function AppContent() {
 
   React.useLayoutEffect(() => {
     setGlobalSnackbar({ open: false, message: '', severity: 'info' });
+    setFeedbackDialogOpen(false);
+    setGlobalFeedbackSessionId(null);
   }, [isAuthenticated, user?.uid]);
 
   const batchCounts = useGlobalPolling(isAuthenticated && user?.uid ? user.uid : null, location.pathname,
@@ -621,6 +673,7 @@ export function AppContent() {
   const isCurationActive = isAppBarRouteActive(location.pathname, '/curation');
   const isHistoryActive = isAppBarRouteActive(location.pathname, '/history');
   const isChangelogActive = isAppBarRouteActive(location.pathname, '/changelog');
+  const feedbackNavItemSx = getAppBarNavItemSx(feedbackDialogOpen);
 
   return (
     <BatchCountsContext.Provider value={batchCounts}>
@@ -763,6 +816,21 @@ export function AppContent() {
             <HelpIcon fontSize="small" />
             <Typography variant="body2">Help</Typography>
           </Box>
+          {user && (
+            <Box
+              component="button"
+              type="button"
+              onClick={handleOpenGlobalFeedback}
+              aria-label="Feedback"
+              sx={[
+                ...(Array.isArray(feedbackNavItemSx) ? feedbackNavItemSx : [feedbackNavItemSx]),
+                { border: 0, font: 'inherit' },
+              ]}
+            >
+              <FeedbackIcon fontSize="small" />
+              <Typography variant="body2">Feedback</Typography>
+            </Box>
+          )}
           <ThemeModeToggle />
 
           {/* T045: User Identity Display */}
@@ -806,6 +874,15 @@ export function AppContent() {
         onClose={handleChangelogDialogClose}
         onViewAll={handleChangelogViewAll}
       />
+      {feedbackDialogOpen && user && globalFeedbackSessionId && (
+        <FeedbackDialog
+          open={feedbackDialogOpen}
+          onClose={() => setFeedbackDialogOpen(false)}
+          sessionId={globalFeedbackSessionId}
+          curatorId={user.email || user.uid}
+          onSubmit={handleGlobalFeedbackSubmit}
+        />
+      )}
 
       <Box
         component="main"

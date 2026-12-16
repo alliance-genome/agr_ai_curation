@@ -3476,4 +3476,135 @@ describe('Chat local container auto-scroll', () => {
     expect(screen.getAllByText(answerText)).toHaveLength(1)
     expect(screen.getAllByText('reagents.tsv')).toHaveLength(1)
   })
+
+  it('resumes a completed flow transcript without duplicating stale flow stream events and exposes Feedback on flow_summary', async () => {
+    const flowOutput = 'Extracted 3 validated gene candidates for this paper.'
+    const markEventsProcessed = vi.fn()
+    const restoredMessages = buildRestorableChatMessages([
+      {
+        message_id: 'user-flow-1',
+        session_id: 'session-flow-resume',
+        chat_kind: 'assistant_chat',
+        role: 'user',
+        message_type: 'text',
+        turn_id: 'turn-flow-1',
+        created_at: '2026-12-16T10:00:00Z',
+        content: "Run flow 'Gene Extraction'",
+      },
+      {
+        message_id: 'summary-flow-1',
+        session_id: 'session-flow-resume',
+        chat_kind: 'assistant_chat',
+        role: 'flow',
+        message_type: 'flow_summary',
+        turn_id: 'turn-flow-1',
+        trace_id: 'trace-flow-1',
+        created_at: '2026-12-16T10:01:00Z',
+        content: flowOutput,
+      },
+    ])
+
+    renderChat({
+      sessionId: 'session-flow-resume',
+      restoredTranscript: { sessionId: 'session-flow-resume', messages: restoredMessages },
+      eventStreamVersion: 2,
+      processedEventCount: 0,
+      markEventsProcessed,
+      events: [
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-flow-resume',
+          turn_id: 'turn-flow-1',
+          trace_id: 'trace-flow-1',
+          timestamp: '2026-12-16T10:01:00Z',
+          details: { output: flowOutput },
+        },
+        {
+          type: 'FLOW_FINISHED',
+          session_id: 'session-flow-resume',
+          turn_id: 'turn-flow-1',
+          status: 'completed',
+          timestamp: '2026-12-16T10:01:01Z',
+        },
+      ],
+    })
+
+    const outputNode = await screen.findByText(flowOutput)
+    expect(screen.getAllByText(flowOutput)).toHaveLength(1)
+    expect(outputNode.closest('.assistant-message')).not.toBeNull()
+    expect(outputNode.closest('.user-message')).toBeNull()
+    expect(screen.getAllByText('You')).toHaveLength(1)
+    expect(screen.getByText('Flow')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Feedback' })).toBeInTheDocument()
+    expect(markEventsProcessed).toHaveBeenCalledWith(2, 2)
+  })
+
+  it('preserves all 3 outputs of a restored multi-output flow summary when trailing CHAT_OUTPUT_READY events replay from a partial cursor', async () => {
+    const fullFlowSummary = 'Output A\n\nOutput B\n\nOutput C'
+    const markEventsProcessed = vi.fn()
+    const restoredMessages = buildRestorableChatMessages([
+      {
+        message_id: 'summary-multi-1',
+        session_id: 'session-flow-multi-resume',
+        chat_kind: 'assistant_chat',
+        role: 'flow',
+        message_type: 'flow_summary',
+        turn_id: 'turn-flow-multi',
+        trace_id: 'trace-flow-multi',
+        created_at: '2026-12-16T10:02:00Z',
+        content: fullFlowSummary,
+      },
+    ])
+
+    renderChat({
+      sessionId: 'session-flow-multi-resume',
+      restoredTranscript: { sessionId: 'session-flow-multi-resume', messages: restoredMessages },
+      eventStreamVersion: 3,
+      processedEventCount: 1,
+      markEventsProcessed,
+      events: [
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-flow-multi-resume',
+          turn_id: 'turn-flow-multi',
+          trace_id: 'trace-flow-multi',
+          timestamp: '2026-12-16T10:01:00Z',
+          details: { formatter_node_id: 'fmt-a', output: 'Output A' },
+        },
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-flow-multi-resume',
+          turn_id: 'turn-flow-multi',
+          trace_id: 'trace-flow-multi',
+          timestamp: '2026-12-16T10:01:30Z',
+          details: { formatter_node_id: 'fmt-b', output: 'Output B' },
+        },
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-flow-multi-resume',
+          turn_id: 'turn-flow-multi',
+          trace_id: 'trace-flow-multi',
+          timestamp: '2026-12-16T10:02:00Z',
+          details: { formatter_node_id: 'fmt-c', output: 'Output C' },
+        },
+        {
+          type: 'FLOW_FINISHED',
+          session_id: 'session-flow-multi-resume',
+          turn_id: 'turn-flow-multi',
+          status: 'completed',
+          timestamp: '2026-12-16T10:02:01Z',
+        },
+      ],
+    })
+
+    const summaryEl = await screen.findByText((_content, element) => (
+      element?.classList.contains('message-content') === true
+      && element.textContent === fullFlowSummary
+    ))
+    expect(summaryEl.closest('.assistant-message')).not.toBeNull()
+    expect(summaryEl.textContent).toContain('Output A')
+    expect(summaryEl.textContent).toContain('Output B')
+    expect(summaryEl.textContent).toContain('Output C')
+    expect(markEventsProcessed).toHaveBeenCalledWith(3, 4)
+  })
 })

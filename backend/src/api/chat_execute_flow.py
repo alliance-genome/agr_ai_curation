@@ -370,6 +370,8 @@ def _build_flow_memory_assistant_message(
             "Flow failed before producing a final output. "
             f"Reason: {_format_flow_failure_reason(failure_reason)}"
         )
+    elif (review_stop_message := _build_review_stop_summary_message(status, failure_reason)) is not None:
+        final_output_block = review_stop_message
     else:
         final_output_block = "No final user-visible output was emitted."
 
@@ -418,6 +420,34 @@ def _format_flow_failure_reason(failure_reason: Optional[str]) -> str:
     return repr(failure_reason)
 
 
+def _build_review_stop_summary_message(
+    status: str,
+    failure_reason: Optional[str],
+) -> Optional[str]:
+    """Build a curator-facing summary when a flow pauses or stops during validation review."""
+
+    base_messages = {
+        "review_pending": (
+            "Flow paused while validation review is pending. "
+            "Saved extraction and review history are retained; downstream steps have not run."
+        ),
+        "review_exhausted": (
+            "Flow stopped after reaching validation review limits. "
+            "Saved extraction and review history are retained; downstream steps have not run."
+        ),
+        "interrupted": (
+            "Flow was interrupted before validation review completed. "
+            "Any previously saved extraction and review history remains available; downstream steps have not run."
+        ),
+    }
+    base_message = base_messages.get(status)
+    if base_message is None:
+        return None
+    if isinstance(failure_reason, str) and failure_reason.strip():
+        return f"{base_message} Reason: {_format_flow_failure_reason(failure_reason)}"
+    return base_message
+
+
 def _parse_event_created_at(value: Any) -> datetime | None:
     """Return a datetime when an optional SSE timestamp string parses cleanly."""
 
@@ -451,6 +481,8 @@ def _build_execute_flow_summary_content(
             "Flow failed before producing a final output. "
             f"Reason: {_format_flow_failure_reason(failure_reason)}"
         )
+    if (review_stop_message := _build_review_stop_summary_message(status, failure_reason)) is not None:
+        return review_stop_message
     if curation_handoff_session_count == 1:
         return "Prepared 1 curation review session."
     if curation_handoff_session_count > 1:

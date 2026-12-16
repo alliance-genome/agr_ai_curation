@@ -220,7 +220,7 @@ export function findAssistantMessageIndex(messages: Message[], turnId: string): 
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (
-      message.role === 'assistant'
+      (message.role === 'assistant' || (message.role === 'flow' && !message.flowStepEvidence))
       && message.type !== 'reading_changed'
       && message.type !== 'file_download'
       && message.turnId === turnId
@@ -291,7 +291,7 @@ export function upsertAssistantTurnMessage(
 
   const nextMessage: Message = {
     ...(existingMessage ?? {}),
-    role: 'assistant',
+    role: existingMessage?.role ?? 'assistant',
     id: existingMessage?.id ?? buildAssistantTurnMessageId(options.turnId),
     turnId: options.turnId,
     content: nextContent,

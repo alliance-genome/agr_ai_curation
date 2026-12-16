@@ -332,6 +332,80 @@ const isAbortError = (error: unknown): boolean => (
   typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
 );
 
+const buildResolveFeedback = (nextResults: LiteratureImportResult[]): IdentifierFeedback => {
+  if (nextResults.length === 0) {
+    return {
+      severity: 'warning',
+      message: 'No identifiers were returned. Check the identifier format and try again.',
+    };
+  }
+
+  const resolvedCount = nextResults.filter((result) => result.status === 'resolved').length;
+  const duplicateCount = nextResults.filter((result) => result.status === 'duplicate').length;
+  const otherUnresolvedCount = nextResults.length - resolvedCount - duplicateCount;
+
+  if (duplicateCount === nextResults.length) {
+    return {
+      severity: 'info',
+      message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library — open ${duplicateCount === 1 ? 'it' : 'them'} or review details in Identifier Results.`,
+    };
+  }
+
+  if (duplicateCount > 0) {
+    return {
+      severity: otherUnresolvedCount > 0 ? 'warning' : 'info',
+      message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'} (${duplicateCount} already in your library). Open existing papers or review details in Identifier Results; no imports were started.`,
+    };
+  }
+
+  return {
+    severity: otherUnresolvedCount === 0 ? 'success' : 'warning',
+    message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'}. Review Identifier Results; no imports were started.`,
+  };
+};
+
+const buildImportFeedback = (
+  mergedResults: LiteratureImportResult[],
+  importedCount: number,
+): IdentifierFeedback => {
+  const duplicateCount = mergedResults.filter((result) => result.status === 'duplicate').length;
+  const otherNonImportedCount = mergedResults.filter(
+    (result) => result.status !== 'imported' && result.status !== 'duplicate',
+  ).length;
+
+  if (importedCount > 0) {
+    if (duplicateCount > 0) {
+      return {
+        severity: otherNonImportedCount > 0 ? 'warning' : 'success',
+        message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}; ${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. Progress remains visible in PDF Jobs, and existing papers can be opened from Identifier Results.`,
+      };
+    }
+    return {
+      severity: 'success',
+      message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}. Progress remains visible in PDF Jobs.`,
+    };
+  }
+
+  if (duplicateCount > 0 && otherNonImportedCount === 0) {
+    return {
+      severity: 'info',
+      message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library — open ${duplicateCount === 1 ? 'it' : 'them'} or review details in Identifier Results.`,
+    };
+  }
+
+  if (duplicateCount > 0) {
+    return {
+      severity: 'warning',
+      message: `No import jobs were started (${duplicateCount} already in your library). Open existing papers or review details in Identifier Results.`,
+    };
+  }
+
+  return {
+    severity: 'warning',
+    message: 'No import jobs were started. Review Identifier Results for details.',
+  };
+};
+
 interface PaperSupplementsPanelProps {
   panelId: string;
   identifier: string;
@@ -621,6 +695,8 @@ const AddLiteraturePage: React.FC = () => {
     Record<string, Record<string, ChosenSupplementInput>>
   >({});
   const [retryIdentifiers, setRetryIdentifiers] = React.useState<string[]>([]);
+  const [resultsRevision, setResultsRevision] = React.useState(0);
+  const resultsColumnRef = React.useRef<HTMLDivElement | null>(null);
   const intakeGenerationRef = React.useRef(0);
   const handledDeepLinkKeyRef = React.useRef<string | null>(null);
   const manualIdentifierActionForKeyRef = React.useRef<string | null>(null);
@@ -1201,6 +1277,20 @@ const AddLiteraturePage: React.FC = () => {
     [navigate],
   );
 
+  const notifyResultsUpdated = React.useCallback(() => {
+    setResultsRevision((previous) => previous + 1);
+    const hasMatchMedia = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
+    const isStackedViewport = hasMatchMedia
+      && window.matchMedia(`(max-width: ${theme.breakpoints.values.lg - 1}px)`).matches;
+    if (isStackedViewport) {
+      const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      resultsColumnRef.current?.scrollIntoView?.({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+    }
+  }, [theme.breakpoints.values.lg]);
+
   const runResolve = React.useCallback((rawIdentifiers: string) => {
     const requestVersion = intakeGenerationRef.current + 1;
     intakeGenerationRef.current = requestVersion;
@@ -1214,13 +1304,8 @@ const AddLiteraturePage: React.FC = () => {
         }
         const nextResults = payload.results;
         setResults(nextResults);
-        const unresolvedCount = nextResults.filter((result) => result.status !== 'resolved').length;
-        setIdentifierFeedback({
-          severity: nextResults.length > 0 && unresolvedCount === 0 ? 'success' : 'warning',
-          message: nextResults.length === 0
-            ? 'No identifiers were returned. Check the identifier format and try again.'
-            : `Resolved ${nextResults.length - unresolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'}. Review Identifier Results below; no imports were started.`,
-        });
+        notifyResultsUpdated();
+        setIdentifierFeedback(buildResolveFeedback(nextResults));
       })
       .catch((error) => {
         if (intakeGenerationRef.current !== requestVersion) {
@@ -1233,6 +1318,7 @@ const AddLiteraturePage: React.FC = () => {
           status: 'provider_unavailable',
           message,
         }]);
+        notifyResultsUpdated();
         setIdentifierFeedback({ severity: 'error', message });
       })
       .finally(() => {
@@ -1241,7 +1327,7 @@ const AddLiteraturePage: React.FC = () => {
         }
         setPendingAction(null);
       });
-  }, [clearSupplementState]);
+  }, [clearSupplementState, notifyResultsUpdated]);
 
   const handleResolve = React.useCallback(() => {
     if (deepLinkKey) {
@@ -1357,12 +1443,8 @@ const AddLiteraturePage: React.FC = () => {
           setRetryIdentifiers(refusedTickableIdentifiers);
         }
         setResults(mergedResults);
-        setIdentifierFeedback({
-          severity: importedCount > 0 ? 'success' : 'warning',
-          message: importedCount > 0
-            ? `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}. Progress remains visible in PDF Jobs below.`
-            : 'No import jobs were started. Review Identifier Results below for details.',
-        });
+        notifyResultsUpdated();
+        setIdentifierFeedback(buildImportFeedback(mergedResults, importedCount));
         if (importedCount > 0) {
           void refreshJobs(true);
         }
@@ -1403,6 +1485,7 @@ const AddLiteraturePage: React.FC = () => {
           status: 'provider_unavailable',
           message,
         }]);
+        notifyResultsUpdated();
         setIdentifierFeedback({ severity: 'error', message });
       })
       .finally(() => {
@@ -1416,6 +1499,7 @@ const AddLiteraturePage: React.FC = () => {
     deepLinkKey,
     displayProvider,
     identifiers,
+    notifyResultsUpdated,
     refreshJobs,
     results,
     retainSupplementStateForIdentifiers,
@@ -1551,6 +1635,7 @@ const AddLiteraturePage: React.FC = () => {
     }
 
     setResults(uploadResults);
+    notifyResultsUpdated();
 
     if (failures.length > 0) {
       setUploadStatus(succeeded > 0 ? 'complete' : 'error');
@@ -1560,7 +1645,7 @@ const AddLiteraturePage: React.FC = () => {
 
     setUploadStatus('complete');
     setUploadMessage(`Queued ${succeeded} PDF${succeeded === 1 ? '' : 's'} for background processing.`);
-  }, [refreshJobs]);
+  }, [notifyResultsUpdated, refreshJobs]);
 
   const handleFileSelect = React.useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1805,8 +1890,46 @@ const AddLiteraturePage: React.FC = () => {
         </Paper>
 
         {/* Right Column: Live Resolution / Import Results & Background PDF Jobs */}
-        <Stack spacing={2} data-testid="add-literature-results-column" sx={{ minWidth: 0 }}>
-          <Paper variant="outlined" sx={{ borderRadius: '8px', overflow: 'hidden' }}>
+        <Stack
+          ref={resultsColumnRef}
+          spacing={2}
+          data-testid="add-literature-results-column"
+          data-results-revision={resultsRevision}
+          sx={{ minWidth: 0 }}
+        >
+          <Paper
+            variant="outlined"
+            sx={{
+              borderRadius: '8px',
+              overflow: 'hidden',
+              '@keyframes resultsAttentionPulseA': {
+                '0%': {
+                  borderColor: theme.palette.primary.main,
+                  boxShadow: `0 0 0 3px ${alpha(theme.palette.primary.main, 0.24)}`,
+                },
+                '100%': {
+                  borderColor: theme.palette.divider,
+                  boxShadow: 'none',
+                },
+              },
+              '@keyframes resultsAttentionPulseB': {
+                '0%': {
+                  borderColor: theme.palette.primary.main,
+                  boxShadow: `0 0 0 3px ${alpha(theme.palette.primary.main, 0.24)}`,
+                },
+                '100%': {
+                  borderColor: theme.palette.divider,
+                  boxShadow: 'none',
+                },
+              },
+              animation: resultsRevision > 0
+                ? `${resultsRevision % 2 === 0 ? 'resultsAttentionPulseA' : 'resultsAttentionPulseB'} 1.2s ease-out`
+                : 'none',
+              '@media (prefers-reduced-motion: reduce)': {
+                animation: 'none',
+              },
+            }}
+          >
             <Box
               sx={{
                 minHeight: 44,

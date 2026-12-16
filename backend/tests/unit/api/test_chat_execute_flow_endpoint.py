@@ -3726,6 +3726,8 @@ def test_execute_flow_persists_review_stop_without_reporting_server_failure(monk
                  if message.message_type == chat.FLOW_SUMMARY_MESSAGE_TYPE]
     assert len(summaries) == 1
     assert summaries[0].payload_json["status"] == status
+    assert "No final user-visible output was emitted." not in summaries[0].content
+    assert "Reason: PRIVATE_review_reason" in summaries[0].content
 
 
 @pytest.mark.asyncio
@@ -4046,3 +4048,79 @@ def test_execute_flow_endpoint_rejects_active_reattach_without_document_binding(
 
     assert exc_info.value.status_code == 400
     assert "could not be verified" in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    ("status", "failure_reason", "expected_phrase", "expected_reason"),
+    [
+        (
+            "review_pending",
+            "reviewer_stalled",
+            "validation review is pending",
+            "Reason: reviewer_stalled",
+        ),
+        (
+            "review_pending",
+            None,
+            "validation review is pending",
+            None,
+        ),
+        (
+            "review_exhausted",
+            "max_review_cycles_reached",
+            "validation review limits",
+            "Reason: max_review_cycles_reached",
+        ),
+        (
+            "interrupted",
+            "cancelled",
+            "Any previously saved extraction and review history remains available",
+            "Reason: cancelled",
+        ),
+        (
+            "interrupted",
+            None,
+            "Any previously saved extraction and review history remains available",
+            None,
+        ),
+    ],
+)
+def test_review_stop_flow_summary_and_memory_message_explain_pause(
+    status,
+    failure_reason,
+    expected_phrase,
+    expected_reason,
+):
+    summary = chat._build_execute_flow_summary_content(
+        status=status,
+        final_user_output=None,
+        failure_reason=failure_reason,
+    )
+    memory_message = chat._build_flow_memory_assistant_message(
+        flow_name="Gene Flow",
+        flow_id="flow-1",
+        flow_run_id="run-1",
+        session_id="session-1",
+        document_id="doc-1",
+        status=status,
+        trace_id="trace-1",
+        final_user_output=None,
+        agents_used=["gene_extractor"],
+        extraction_result_refs=[],
+        review_session_ids=[],
+        adapter_keys=["gene"],
+        domain_warning_count=0,
+        file_outputs=[],
+        failure_reason=failure_reason,
+    )
+
+    for text in (summary, memory_message):
+        assert "No final user-visible output was emitted." not in text
+        assert expected_phrase in text
+        if status == "interrupted":
+            assert "Saved extraction and review history are retained" not in text
+        if expected_reason is not None:
+            assert expected_reason in text
+        else:
+            assert "Reason:" not in text
+

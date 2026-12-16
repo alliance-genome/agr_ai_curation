@@ -257,7 +257,7 @@ describe('AddLiteraturePage', () => {
 
     expect(await screen.findByText('Ready to import.')).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent(
-      'Resolved 1 of 1 identifier. Review Identifier Results below; no imports were started.',
+      'Resolved 1 of 1 identifier. Review Identifier Results; no imports were started.',
     );
     expect(screen.getByText('Resolved')).toBeInTheDocument();
     expect(screen.getByText('FBrf0223182.pdf')).toBeInTheDocument();
@@ -2477,6 +2477,170 @@ describe('AddLiteraturePage', () => {
         .mocked(global.fetch)
         .mock.calls.filter(([url]) => String(url).endsWith('/api/weaviate/documents/resolve/source-identifiers'));
       expect(resolveCalls).toHaveLength(0);
+    });
+  });
+
+  describe('Duplicate visibility, layout-accurate copy, and results update feedback', () => {
+    it('calls out already-in-library duplicates clearly on Resolve and Import without misleading "below" wording', async () => {
+      const user = userEvent.setup();
+      stubRoutedFetch([{
+        imported_count: 0,
+        results: [
+          {
+            identifier: 'PMID:23970418',
+            normalized_identifier: 'PMID:23970418',
+            status: 'duplicate',
+            message: 'This provider document has already been imported.',
+            existing_document_id: 'doc-existing-42',
+            filename: 'existing-paper.pdf',
+          },
+        ],
+      }]);
+
+      render(<AddLiteraturePage />);
+      const resultsColumn = screen.getByTestId('add-literature-results-column');
+      expect(resultsColumn).toHaveAttribute('data-results-revision', '0');
+
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'PMID:23970418' },
+      });
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+
+      const statusAlert = await screen.findByRole('status');
+      expect(statusAlert).toHaveTextContent(
+        '1 identifier is already in your library — open it or review details in Identifier Results.',
+      );
+      expect(statusAlert.textContent).not.toMatch(/\bbelow\b/i);
+      expect(statusAlert).toHaveClass('MuiAlert-colorInfo');
+      expect(resultsColumn).toHaveAttribute('data-results-revision', '1');
+    });
+
+    it('calls out duplicates in Resolve feedback and reports mixed imported + duplicate counts without "below"', async () => {
+      const user = userEvent.setup();
+      stubRoutedFetch([
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'PMID:111',
+              normalized_identifier: 'PMID:111',
+              status: 'resolved',
+              message: 'Ready to import.',
+              filename: 'new-paper.pdf',
+            },
+            {
+              identifier: 'PMID:222',
+              normalized_identifier: 'PMID:222',
+              status: 'duplicate',
+              message: 'Already in library.',
+              existing_document_id: 'doc-222',
+              filename: 'old-paper.pdf',
+            },
+          ],
+        },
+        {
+          imported_count: 1,
+          results: [
+            {
+              identifier: 'PMID:111',
+              normalized_identifier: 'PMID:111',
+              status: 'imported',
+              message: 'Import queued.',
+              document_id: 'doc-111',
+              job_id: 'job-111',
+              filename: 'new-paper.pdf',
+            },
+            {
+              identifier: 'PMID:222',
+              normalized_identifier: 'PMID:222',
+              status: 'duplicate',
+              message: 'Already in library.',
+              existing_document_id: 'doc-222',
+              filename: 'old-paper.pdf',
+            },
+          ],
+        },
+      ]);
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'PMID:111\nPMID:222' },
+      });
+
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+      const resolveAlert = await screen.findByRole('status');
+      expect(resolveAlert).toHaveTextContent(
+        'Resolved 1 of 2 identifiers (1 already in your library). Open existing papers or review details in Identifier Results; no imports were started.',
+      );
+      expect(resolveAlert.textContent).not.toMatch(/\bbelow\b/i);
+
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Started 1 import job; 1 identifier is already in your library. Progress remains visible in PDF Jobs, and existing papers can be opened from Identifier Results.',
+        );
+      });
+      expect(screen.getByRole('status').textContent).not.toMatch(/\bbelow\b/i);
+    });
+
+    it('scrolls results into view on stacked viewports (respecting reduced motion), but not on wide desktop viewports', async () => {
+      const user = userEvent.setup();
+      const scrollIntoViewMock = vi.fn();
+      const originalScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+      let matchesStacked = false;
+      let prefersReducedMotion = false;
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn((query: string) => ({
+          matches: query.includes('prefers-reduced-motion') ? prefersReducedMotion : matchesStacked,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      });
+
+      try {
+        stubRoutedFetch([defaultImportResponse, defaultImportResponse, defaultImportResponse]);
+        render(<AddLiteraturePage />);
+
+        fireEvent.change(screen.getByLabelText('Source identifiers'), {
+          target: { value: 'PMID:23970418' },
+        });
+        await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+        await waitFor(() => {
+          expect(screen.getByTestId('add-literature-results-column')).toHaveAttribute('data-results-revision', '1');
+        });
+        expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+        matchesStacked = true;
+        await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+        await waitFor(() => {
+          expect(screen.getByTestId('add-literature-results-column')).toHaveAttribute('data-results-revision', '2');
+        });
+        expect(scrollIntoViewMock).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'nearest' });
+
+        prefersReducedMotion = true;
+        await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+        await waitFor(() => {
+          expect(screen.getByTestId('add-literature-results-column')).toHaveAttribute('data-results-revision', '3');
+        });
+        expect(scrollIntoViewMock).toHaveBeenLastCalledWith({ behavior: 'auto', block: 'nearest' });
+      } finally {
+        Element.prototype.scrollIntoView = originalScrollIntoView;
+        Object.defineProperty(window, 'matchMedia', {
+          configurable: true,
+          writable: true,
+          value: originalMatchMedia,
+        });
+      }
     });
   });
 });

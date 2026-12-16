@@ -197,6 +197,42 @@ describe('CurationFlows', () => {
     }))
   })
 
+  it('formats snake_case review stop reasons and keeps disabled Review button text compact', async () => {
+    renderComponent([completedRunEvent({
+      status: 'review_pending',
+      review_reason: 'reviewer_stalled',
+      review_session_ids: [],
+      extraction_result_ids: [],
+      extraction_result_refs: [],
+    })])
+
+    expect(await screen.findByText('Review pending')).toBeInTheDocument()
+    expect(
+      screen.getByText('Validation review paused because the reviewer stalled before finishing.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('reviewer_stalled')).not.toBeInTheDocument()
+
+    const reviewButton = screen.getByRole('button', {
+      name: /Review & Curate unavailable: This run does not include complete, unambiguous extraction scope\./i,
+    })
+    expect(reviewButton).toBeDisabled()
+    expect(reviewButton).toHaveTextContent(/^Review & Curate$/)
+    expect(screen.getByRole('alert')).toHaveTextContent(/complete, unambiguous extraction scope/i)
+  })
+
+  it('formats unknown snake_case stop codes into readable sentence case', async () => {
+    renderComponent([completedRunEvent({
+      status: 'failed',
+      failure_reason: 'custom_stop_reason',
+      review_session_ids: [],
+      extraction_result_ids: [],
+      extraction_result_refs: [],
+    })])
+
+    expect(await screen.findByText('Custom stop reason.')).toBeInTheDocument()
+    expect(screen.queryByText('custom_stop_reason')).not.toBeInTheDocument()
+  })
+
   it.each([
     { extraction_result_ids: [], extraction_result_refs: [] },
     { extraction_result_ids: ['extract-1', 'extract-2'] },

@@ -15,6 +15,7 @@ import {
 
 export interface ReviewAndCurateButtonProps extends CurationWorkspaceLaunchTarget {
   label?: string
+  ariaLabel?: string
   disabled?: boolean
   iconOnly?: boolean
   size?: 'small' | 'medium' | 'large'
@@ -37,6 +38,7 @@ export default function ReviewAndCurateButton({
   originSessionId,
   adapterKeys,
   label = 'Review & Curate',
+  ariaLabel,
   disabled = false,
   iconOnly = false,
   size = 'small',
@@ -83,11 +85,12 @@ export default function ReviewAndCurateButton({
   }
 
   if (iconOnly) {
+    const iconLabel = ariaLabel ?? label
     return (
-      <Tooltip title={label}>
+      <Tooltip title={iconLabel}>
         <span>
           <IconButton
-            aria-label={label}
+            aria-label={iconLabel}
             onClick={() => void handleOpen()}
             disabled={disabled || isOpening}
             size={size as IconButtonProps['size']}
@@ -104,6 +107,7 @@ export default function ReviewAndCurateButton({
   return (
     <Button
       type="button"
+      aria-label={ariaLabel}
       onClick={() => void handleOpen()}
       disabled={disabled || isOpening}
       size={size}
