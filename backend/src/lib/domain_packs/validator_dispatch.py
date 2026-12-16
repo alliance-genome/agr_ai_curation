@@ -1547,10 +1547,6 @@ def _try_validation_fast_path(
     splits/shadows the run group, or ``None`` when the fast-path is bypassed so the
     caller executes the unchanged validator-agent path.
     """
-    from src.lib.agent_studio.catalog_service import (
-        get_package_tool_runner,
-        resolve_system_validator_fast_path_authorization,
-    )
     from src.lib.domain_packs.compact_runtime import runtime_for_schema
     from src.lib.domain_packs.validation_fast_path import (
         _is_fatal_fast_path_exception,
@@ -1639,6 +1635,11 @@ def _try_validation_fast_path(
 
     if not has_fast_path_credentials():
         return None
+
+    from src.lib.agent_studio.catalog_service import (
+        get_package_tool_runner,
+        resolve_system_validator_fast_path_authorization,
+    )
 
     authorized, authorized_tools, _deny_reason = resolve_system_validator_fast_path_authorization(
         agent_key,
