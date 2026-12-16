@@ -5,7 +5,10 @@ import {
   buildNavigationCommandFromChatEvidenceRecord,
   buildNavigationCommandFromEnvelopeEvidenceProjection,
 } from './navigationSourceAdapters'
-import { evidenceViewerSearchText } from './evidenceViewerSearchText'
+import {
+  evidenceViewerSearchText,
+  fragmentViewerSearchText,
+} from './evidenceViewerSearchText'
 
 // Made-up rows in the exact stored form of a whole-row table piece (P3/P4). The
 // search_text values are what the backend serves next to each table-row fragment.
@@ -37,6 +40,24 @@ describe('evidenceViewerSearchText', () => {
       { text: '', span_type: 'table_row' },
     ])).toBeNull()
     expect(evidenceViewerSearchText(undefined)).toBeNull()
+  })
+})
+
+describe('fragmentViewerSearchText', () => {
+  it('returns backend-served cell search_text for table rows and raw trimmed text for prose', () => {
+    expect(fragmentViewerSearchText({
+      text: SHORT_ROW,
+      span_type: 'table_row',
+      search_text: SHORT_ROW_SEARCH,
+    })).toBe(SHORT_ROW_SEARCH)
+    expect(fragmentViewerSearchText({
+      text: SHORT_ROW,
+      span_type: 'table_row',
+    })).toBe(SHORT_ROW)
+    expect(fragmentViewerSearchText({
+      text: `  ${PROSE_WITH_PIPE}  `,
+      span_type: 'sentence',
+    })).toBe(PROSE_WITH_PIPE)
   })
 })
 

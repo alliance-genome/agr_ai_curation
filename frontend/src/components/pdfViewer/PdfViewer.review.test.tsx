@@ -878,5 +878,62 @@ describe('P9b review fixes', () => {
       expect(document.querySelector('img[src="x"]')).toBeNull()
       expect(within(document.body).queryByRole('img')).toBeNull()
     })
+
+    it('explicit passage selection on a multi-fragment text file highlights only that raw passage using its unsplit section', async () => {
+      stubViewerFetch({
+        textBlocks: [
+          {
+            ...TEXT_SUPPLEMENT_BLOCKS.blocks[2]!,
+            text: 'Repeated measurement sentence.',
+            section_title: 'Growth > 20 C',
+            parent_section: null,
+            subsection: null,
+          },
+          {
+            ...TEXT_SUPPLEMENT_BLOCKS.blocks[2]!,
+            text: 'Repeated measurement sentence.',
+            section_title: 'Growth > 25 C',
+            parent_section: null,
+            subsection: null,
+          },
+        ],
+      })
+      await showFourFilePaper()
+
+      const multiPassageCommand = chatCommand({
+        verified_quote: 'Repeated measurement sentence.\n\nRepeated measurement sentence.',
+        section: 'Growth > 20 C',
+        file_id: TEXT_SUPPLEMENT_FILE_ID,
+        file_name: 'Table_S1.xlsx',
+        source_fragments: [
+          {
+            text: 'Repeated measurement sentence.',
+            section: 'Growth > 20 C',
+            file_id: TEXT_SUPPLEMENT_FILE_ID,
+            file_name: 'Table_S1.xlsx',
+          },
+          {
+            text: 'Repeated measurement sentence.',
+            section: 'Growth > 25 C',
+            file_id: TEXT_SUPPLEMENT_FILE_ID,
+            file_name: 'Table_S1.xlsx',
+          },
+        ],
+      })
+
+      act(() => {
+        dispatchPDFViewerNavigateEvidence({
+          ...multiPassageCommand,
+          activeFragmentIndex: 1,
+        })
+      })
+
+      const matches = await screen.findAllByText('Repeated measurement sentence.')
+      expect(matches).toHaveLength(2)
+      await waitFor(() => {
+        expect(matches[1]).toHaveAttribute('aria-current', 'true')
+      })
+      expect(matches[0]).not.toHaveAttribute('aria-current', 'true')
+    })
   })
 })

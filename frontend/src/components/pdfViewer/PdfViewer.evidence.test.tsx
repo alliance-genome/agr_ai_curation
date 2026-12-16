@@ -5,6 +5,7 @@ import type { EvidenceNavigationCommand } from '@/features/curation/evidence'
 import {
   buildNavigationCommandFromChatEvidenceRecord,
   buildNavigationCommandFromCurationEvidenceRecord,
+  buildNavigationCommandFromEnvelopeEvidenceProjection,
 } from '@/features/curation/evidence/navigationSourceAdapters'
 import {
   fuzzyMatchPdfEvidenceQuote,
@@ -4067,6 +4068,702 @@ describe('PdfViewer evidence navigation', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(
       'Opened unresolved.pdf, but this quote could not be located in it.',
     )
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent(/^Unresolved$/)
+  })
+
+  it('localizes composite multi-fragment prose evidence spanning disjoint pages (Page 1 and Page 6) from both chat and review projections and cycles across passages', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const page1Frag1 = 'MS Western workflow is employed to determine molar abundances of proteins in eyes of Drosophila melanogaster.'
+    const page1Frag2 = 'Here, the molar abundance of proteins of the PT machinery is determined in crumbs (crb) mutant eyes.'
+    const page6Frag3 = 'Molar abundance of Crb corroborated our expectations for the different genetic lesions: crb 11A22 is a protein null allele.'
+    const page6Frag4 = 'In line with this, we detected 0.4 fmoles Crb protein/eye in crb 8F105 compared to 1.0 fmoles/eye in control flies.'
+    const page6Frag5 = 'This is significantly less than in controls and reflects the difference in severity of the mutant phenotype.'
+
+    const crbFragments = [
+      {
+        span_id: 'chunk-p1:s0002',
+        chunk_id: 'chunk-p1',
+        file_id: MAIN_FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 1,
+        section: 'Abstract',
+        subsection: null,
+        span_type: 'sentence',
+        text: page1Frag1,
+      },
+      {
+        span_id: 'chunk-p1:s0004',
+        chunk_id: 'chunk-p1',
+        file_id: MAIN_FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 1,
+        section: 'Abstract',
+        subsection: null,
+        span_type: 'sentence',
+        text: page1Frag2,
+      },
+      {
+        span_id: 'chunk-p6:s0000',
+        chunk_id: 'chunk-p6',
+        file_id: MAIN_FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 6,
+        section: '2. Results and Discussion',
+        subsection: '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+        span_type: 'sentence',
+        text: page6Frag3,
+      },
+      {
+        span_id: 'chunk-p6:s0002',
+        chunk_id: 'chunk-p6',
+        file_id: MAIN_FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 6,
+        section: '2. Results and Discussion',
+        subsection: '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+        span_type: 'sentence',
+        text: page6Frag4,
+      },
+      {
+        span_id: 'chunk-p6:s0003',
+        chunk_id: 'chunk-p6',
+        file_id: MAIN_FILE_ID,
+        file_name: 'sample_fly_publication.pdf',
+        page: 6,
+        section: '2. Results and Discussion',
+        subsection: '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+        span_type: 'sentence',
+        text: page6Frag5,
+      },
+    ]
+    const compositeQuote = crbFragments.map((fragment) => fragment.text).join('\n\n')
+
+    const pages: MockPageSpec[] = [
+      {
+        pageNumber: 1,
+        textSegments: [
+          'Abstract',
+          page1Frag1,
+          'An intervening sentence not cited as evidence.',
+          page1Frag2,
+        ],
+      },
+      { pageNumber: 2, textSegments: ['Introduction text on page 2.'] },
+      { pageNumber: 3, textSegments: ['Methods text on page 3.'] },
+      { pageNumber: 4, textSegments: ['Results text on page 4.'] },
+      { pageNumber: 5, textSegments: ['Results text on page 5.'] },
+      {
+        pageNumber: 6,
+        textSegments: [
+          '2. Results and Discussion',
+          '2.5. Linking Phenotype to Genotype through Molecular Abundance of Eye Proteins',
+          page6Frag3,
+          'Unrelated intervening sentence on page 6.',
+          page6Frag4,
+          page6Frag5,
+        ],
+      },
+    ]
+
+    const onNavigationStateChange = vi.fn()
+    render(<PdfViewer onNavigationStateChange={onNavigationStateChange} />)
+
+    showPaperFilesInViewer('doc-crb', [
+      singleMainPdfFile({ documentId: 'doc-crb', displayName: 'sample_fly_publication.pdf', pageCount: 6 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('sample_fly_publication.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    // 1) Chat evidence record with 5 source_fragments across Page 1 and Page 6.
+    const chatCommand = buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crumbs (crb)',
+      verified_quote: compositeQuote,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      file_name: 'sample_fly_publication.pdf',
+      source_fragments: crbFragments,
+    })
+
+    dispatchPDFViewerNavigateEvidence(chatCommand)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 5')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.1')
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenLastCalledWith(expect.objectContaining({
+      quote: page1Frag1,
+      pageHints: [1],
+      minScore: 70,
+    }))
+
+    // Cycle to passage 2 (still Page 1) then passage 3 (jumps to Page 6).
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('2 / 5')
+    })
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenLastCalledWith(expect.objectContaining({
+      quote: page1Frag2,
+      pageHints: [1],
+    }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('3 / 5')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.6')
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenLastCalledWith(expect.objectContaining({
+      quote: page6Frag3,
+      pageHints: [6],
+    }))
+    expect(getNativeSelectedHighlights(iframe).some((node) => node.textContent?.includes(page6Frag3))).toBe(true)
+
+    // 2) Review & Curate envelope evidence projection with the same 5 fragments.
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockClear()
+    const projectionCommand = buildNavigationCommandFromEnvelopeEvidenceProjection({
+      anchor_id: 'projection-crb-1',
+      evidence_record_id: 'evidence-9495d9228577dcb0',
+      envelope_id: 'envelope-1',
+      object_id: 'object-crb',
+      object_type: 'Gene',
+      field_path: 'mention',
+      envelope_revision: 1,
+      document_id: 'doc-crb',
+      file_id: MAIN_FILE_ID,
+      quote: compositeQuote,
+      page_number: 1,
+      page_label: '1',
+      chunk_id: 'chunk-p1',
+      chunk_ids: ['chunk-p1', 'chunk-p6'],
+      section_title: 'Abstract',
+      subsection_title: null,
+      anchor: {
+        anchor_kind: 'snippet',
+        locator_quality: 'exact_quote',
+        supports_decision: 'supports',
+        snippet_text: compositeQuote,
+        sentence_text: compositeQuote,
+        page_number: 1,
+        section_title: 'Abstract',
+        subsection_title: null,
+        chunk_ids: ['chunk-p1', 'chunk-p6'],
+      },
+      metadata: {
+        source_record: {
+          file_id: MAIN_FILE_ID,
+          file_name: 'sample_fly_publication.pdf',
+          verified_quote: compositeQuote,
+          source_fragments: crbFragments,
+        },
+      },
+    })!
+
+    dispatchPDFViewerNavigateEvidence(projectionCommand)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 5')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.1')
+
+    // Previous from 1 / 5 wraps cleanly to 5 / 5 on Page 6.
+    fireEvent.click(screen.getByRole('button', { name: 'Previous evidence passage' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('5 / 5')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.6')
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenLastCalledWith(expect.objectContaining({
+      quote: page6Frag5,
+      pageHints: [6],
+    }))
+
+    // Subsequent single-fragment evidence clears passage cycling controls cleanly.
+    dispatchPDFViewerNavigateEvidence(buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: page1Frag1,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [crbFragments[0]!],
+    }))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('pdf-evidence-passage-controls')).not.toBeInTheDocument()
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.1')
+  })
+
+  it('falls forward to a matching passage on initial multi-fragment click when passage 1 does not match, while explicit passage selection stays honest', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const missingFrag = 'Corrupted OCR passage that will not match the PDF text.'
+    const matchedFrag = 'Molar abundance of Crb corroborated our expectations on page six.'
+
+    const pages: MockPageSpec[] = [
+      { pageNumber: 1, textSegments: ['Abstract', 'Unrelated abstract text.'] },
+      { pageNumber: 2, textSegments: ['2. Results and Discussion', matchedFrag] },
+    ]
+
+    render(<PdfViewer />)
+    showPaperFilesInViewer('doc-crb-fallback', [
+      singleMainPdfFile({ documentId: 'doc-crb-fallback', displayName: 'fallback.pdf', pageCount: 2 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('fallback.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    const command = buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: `${missingFrag}\n\n${matchedFrag}`,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [
+        { span_id: 's1', chunk_id: 'c1', file_id: MAIN_FILE_ID, page: 1, section: 'Abstract', text: missingFrag },
+        { span_id: 's2', chunk_id: 'c2', file_id: MAIN_FILE_ID, page: 2, section: '2. Results and Discussion', text: matchedFrag },
+      ],
+    })
+
+    // Initial click scans past unmatchable passage 1 and lands cleanly on passage 2.
+    dispatchPDFViewerNavigateEvidence(command)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('2 / 2')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.2')
+
+    // Explicitly stepping back to passage 1 degrades honestly to passage 1's section fallback on page 1.
+    fireEvent.click(screen.getByRole('button', { name: 'Previous evidence passage' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 2')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Section fallback · p.1')
+  })
+
+  it('degrades passage 2 without a section honestly to page fallback instead of inheriting passage 1 section', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const page1Frag = 'Abstract sentence matched on page one.'
+    const page2MissingFrag = 'Missing sentence on page two with no section.'
+
+    const pages: MockPageSpec[] = [
+      { pageNumber: 1, textSegments: ['Abstract', page1Frag] },
+      { pageNumber: 2, textSegments: ['Unrelated page two prose without heading match.'] },
+    ]
+
+    render(<PdfViewer />)
+    showPaperFilesInViewer('doc-missing-section', [
+      singleMainPdfFile({ documentId: 'doc-missing-section', displayName: 'sectionless.pdf', pageCount: 2 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('sectionless.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    dispatchPDFViewerNavigateEvidence(buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: `${page1Frag}\n\n${page2MissingFrag}`,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [
+        { span_id: 's1', chunk_id: 'c1', file_id: MAIN_FILE_ID, page: 1, section: 'Abstract', text: page1Frag },
+        { span_id: 's2', chunk_id: 'c2', file_id: MAIN_FILE_ID, page: 2, section: null, text: page2MissingFrag },
+      ],
+    }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 2')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('2 / 2')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Page fallback · p.2')
+    expect(screen.getByTestId('pdf-evidence-status-pill')).not.toHaveTextContent('Section fallback')
+  })
+
+  it('does not silently fall forward to passage 2 when the RapidFuzz matcher throws on passage 1', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const frag1 = 'First passage whose matcher call fails with 500.'
+    const frag2 = 'Second passage that would match on page two.'
+    const pages: MockPageSpec[] = [
+      { pageNumber: 1, textSegments: ['Abstract', frag1] },
+      { pageNumber: 2, textSegments: ['Results', frag2] },
+    ]
+
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockRejectedValueOnce(new Error('500 matcher outage'))
+
+    render(<PdfViewer />)
+    showPaperFilesInViewer('doc-matcher-error', [
+      singleMainPdfFile({ documentId: 'doc-matcher-error', displayName: 'error.pdf', pageCount: 2 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('error.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    dispatchPDFViewerNavigateEvidence(buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: `${frag1}\n\n${frag2}`,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [
+        { span_id: 's1', chunk_id: 'c1', file_id: MAIN_FILE_ID, page: 1, section: 'Abstract', text: frag1 },
+        { span_id: 's2', chunk_id: 'c2', file_id: MAIN_FILE_ID, page: 2, section: 'Results', text: frag2 },
+      ],
+    }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent(/^Unresolved$/)
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Could not verify this quote in the PDF because the quote matcher request failed.',
+    )
+    expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 2')
+    expect(vi.mocked(fuzzyMatchPdfEvidenceQuote)).toHaveBeenCalledTimes(1)
+  })
+
+  it('handles rapid double-click Next, overlapping passage jump + Previous, hover-originated stepping, and external cancellation cleanly', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const frag1 = 'First passage on page one.'
+    const frag2 = 'Second passage on page two.'
+    const frag3 = 'Third passage on page three.'
+    const pages: MockPageSpec[] = [
+      { pageNumber: 1, textSegments: ['Abstract', frag1] },
+      { pageNumber: 2, textSegments: ['Methods', frag2] },
+      { pageNumber: 3, textSegments: ['Results', frag3] },
+    ]
+
+    const onNavigationStateChange = vi.fn()
+    render(<PdfViewer onNavigationStateChange={onNavigationStateChange} />)
+    showPaperFilesInViewer('doc-rapid', [
+      singleMainPdfFile({ documentId: 'doc-rapid', displayName: 'rapid.pdf', pageCount: 3 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('rapid.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe, eventBus } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    const hoverMultiCommand = buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: `${frag1}\n\n${frag2}\n\n${frag3}`,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [
+        { span_id: 's1', chunk_id: 'c1', file_id: MAIN_FILE_ID, page: 1, section: 'Abstract', text: frag1 },
+        { span_id: 's2', chunk_id: 'c2', file_id: MAIN_FILE_ID, page: 2, section: 'Methods', text: frag2 },
+        { span_id: 's3', chunk_id: 'c3', file_id: MAIN_FILE_ID, page: 3, section: 'Results', text: frag3 },
+      ],
+    }, 'hover')
+
+    dispatchPDFViewerNavigateEvidence(hoverMultiCommand)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 3')
+    })
+
+    // Rapid double-click Next (0 -> 1 -> 2) while stepping from a hover-originated session forces mode: 'select'.
+    let resolveSlowPassage2!: (value: PdfEvidenceFuzzyMatchResult) => void
+    const slowPassage2Promise = new Promise<PdfEvidenceFuzzyMatchResult>((resolve) => {
+      resolveSlowPassage2 = resolve
+    })
+    let slowPassage2Pending = true
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockImplementation(async (request) => {
+      if (slowPassage2Pending && request.quote === frag2) {
+        slowPassage2Pending = false
+        return slowPassage2Promise
+      }
+      return buildMockFuzzyMatchResponse(request)
+    })
+
+    const nextButton = screen.getByRole('button', { name: 'Next evidence passage' })
+    fireEvent.click(nextButton)
+    fireEvent.click(nextButton)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('3 / 3')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.3')
+    expect(onNavigationStateChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      mode: 'select',
+      matchedPage: 3,
+      passageIndex: 3,
+      passageCount: 3,
+    }))
+
+    // Resolving the superseded passage 2 promise must NOT overwrite passage 3.
+    resolveSlowPassage2(createSinglePageFuzzyMatchResult(2, pages[1]!.textSegments.join(' '), frag2))
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('3 / 3')
+
+    // Overlapping direct event jump to passage 2 followed immediately by Previous steps cleanly to passage 1 (0) without replaying passage 2.
+    let resolveEventPassage2!: (value: PdfEvidenceFuzzyMatchResult) => void
+    const eventPassage2Promise = new Promise<PdfEvidenceFuzzyMatchResult>((resolve) => {
+      resolveEventPassage2 = resolve
+    })
+    let eventPassage2Pending = true
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockImplementation(async (request) => {
+      if (eventPassage2Pending && request.quote === frag2) {
+        eventPassage2Pending = false
+        return eventPassage2Promise
+      }
+      return buildMockFuzzyMatchResponse(request)
+    })
+
+    dispatchPDFViewerNavigateEvidence({
+      ...hoverMultiCommand,
+      mode: 'select',
+      activeFragmentIndex: 1,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Previous evidence passage' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 3')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.1')
+
+    resolveEventPassage2(createSinglePageFuzzyMatchResult(2, pages[1]!.textSegments.join(' '), frag2))
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 3')
+
+    // External cancellation via Find in PDF while a passage request is in flight must clear navigationInFlightRef
+    // so subsequent navigation and native highlight reconciliation continue working normally.
+    let resolveCancelledStep!: (value: PdfEvidenceFuzzyMatchResult) => void
+    let cancelledStepPending = true
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockImplementation(async (request) => {
+      if (cancelledStepPending && request.quote === frag2) {
+        cancelledStepPending = false
+        return new Promise<PdfEvidenceFuzzyMatchResult>((resolve) => {
+          resolveCancelledStep = resolve
+        })
+      }
+      return buildMockFuzzyMatchResponse(request)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Find in PDF' }), {
+      target: { value: 'Methods' },
+    })
+    expect(screen.queryByTestId('pdf-evidence-passage-controls')).not.toBeInTheDocument()
+    resolveCancelledStep?.(createSinglePageFuzzyMatchResult(2, pages[1]!.textSegments.join(' '), frag2))
+
+    // Subsequent evidence navigation works and native highlight reconciliation runs cleanly if PDF.js drops highlights.
+    dispatchPDFViewerNavigateEvidence({
+      ...hoverMultiCommand,
+      mode: 'select',
+      activeFragmentIndex: 2,
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.3')
+    })
+    const findCallsBeforeReconcile = eventBus.findQueries.length
+    eventBus.dispatch('findbarclose', {})
+    eventBus.dispatch('updatetextlayermatches', { pageIndex: 2 })
+    await waitFor(() => {
+      expect(eventBus.findQueries.length).toBeGreaterThan(findCallsBeforeReconcile)
+    })
+  })
+
+  it('completes header updates when the same passage chip is double-clicked while delayed, and cancels in-flight steps when selecting unavailable-file evidence', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(new Response(null, { status: 200 }))
+
+    const frag1 = 'First passage on page one.'
+    const frag2 = 'Second passage on page two.'
+    const frag3 = 'Third passage on page three.'
+    const pages: MockPageSpec[] = [
+      { pageNumber: 1, textSegments: ['Abstract', frag1] },
+      { pageNumber: 2, textSegments: ['Methods', frag2] },
+      { pageNumber: 3, textSegments: ['Results', frag3] },
+    ]
+
+    render(<PdfViewer />)
+    showPaperFilesInViewer('doc-overlap', [
+      singleMainPdfFile({ documentId: 'doc-overlap', displayName: 'overlap.pdf', pageCount: 3 }),
+    ])
+    await waitFor(() => {
+      expect(screen.getByText('overlap.pdf')).toBeInTheDocument()
+    })
+
+    const { iframe, pdfViewer } = installMockPdfViewer({
+      onFind: (query) => {
+        for (let pageIdx = 0; pageIdx < pages.length; pageIdx += 1) {
+          const text = pages[pageIdx]!.textSegments.join(' ')
+          if (text.includes(query)) {
+            return { state: 0, total: 1, current: 1, pageIdx }
+          }
+        }
+        return { state: 1, total: 0, current: 0, pageIdx: null }
+      },
+      pages,
+    })
+    fireEvent.load(iframe)
+
+    const multiCommand = buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'crb',
+      verified_quote: `${frag1}\n\n${frag2}\n\n${frag3}`,
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-p1',
+      file_id: MAIN_FILE_ID,
+      source_fragments: [
+        { span_id: 's1', chunk_id: 'c1', file_id: MAIN_FILE_ID, page: 1, section: 'Abstract', text: frag1 },
+        { span_id: 's2', chunk_id: 'c2', file_id: MAIN_FILE_ID, page: 2, section: 'Methods', text: frag2 },
+        { span_id: 's3', chunk_id: 'c3', file_id: MAIN_FILE_ID, page: 3, section: 'Results', text: frag3 },
+      ],
+    })
+
+    dispatchPDFViewerNavigateEvidence(multiCommand)
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('1 / 3')
+    })
+
+    // 1) Double-clicking the same passage 2 chip while the first matcher call is still delayed must still update header to 2 / 3 · p.2.
+    const delayedPassage2Resolvers: Array<(value: PdfEvidenceFuzzyMatchResult) => void> = []
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockImplementation(async (request) => {
+      if (request.quote === frag2) {
+        return new Promise<PdfEvidenceFuzzyMatchResult>((resolve) => {
+          delayedPassage2Resolvers.push(resolve)
+        })
+      }
+      return buildMockFuzzyMatchResponse(request)
+    })
+
+    dispatchPDFViewerNavigateEvidence({ ...multiCommand, activeFragmentIndex: 1 })
+    await waitFor(() => {
+      expect(delayedPassage2Resolvers).toHaveLength(1)
+    })
+    dispatchPDFViewerNavigateEvidence({ ...multiCommand, activeFragmentIndex: 1 })
+    await waitFor(() => {
+      expect(delayedPassage2Resolvers).toHaveLength(2)
+    })
+
+    const passage2Result = createSinglePageFuzzyMatchResult(2, pages[1]!.textSegments.join(' '), frag2)
+    delayedPassage2Resolvers[0]!(passage2Result)
+    delayedPassage2Resolvers[1]!(passage2Result)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pdf-evidence-passage-counter')).toHaveTextContent('2 / 3')
+    })
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Exact quote · p.2')
+    expect(pdfViewer.currentPageNumber).toBe(2)
+
+    // 2) Clicking Next (passage 3 in flight) then immediately selecting no-file evidence must cancel passage 3 so it cannot move the PDF past the unresolved banner.
+    let resolveInFlightPassage3!: (value: PdfEvidenceFuzzyMatchResult) => void
+    vi.mocked(fuzzyMatchPdfEvidenceQuote).mockImplementation(async (request) => {
+      if (request.quote === frag3) {
+        return new Promise<PdfEvidenceFuzzyMatchResult>((resolve) => {
+          resolveInFlightPassage3 = resolve
+        })
+      }
+      return buildMockFuzzyMatchResponse(request)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next evidence passage' }))
+    await waitFor(() => {
+      expect(resolveInFlightPassage3).toBeDefined()
+    })
+
+    dispatchPDFViewerNavigateEvidence(buildNavigationCommandFromChatEvidenceRecord({
+      entity: 'legacy',
+      verified_quote: 'Pre-files evidence quote.',
+      page: 1,
+      section: 'Abstract',
+      chunk_id: 'chunk-legacy',
+      file_id: undefined,
+    }))
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('This evidence was saved before files were recorded')
+    })
+    expect(screen.queryByTestId('pdf-evidence-passage-controls')).not.toBeInTheDocument()
+
+    resolveInFlightPassage3(createSinglePageFuzzyMatchResult(3, pages[2]!.textSegments.join(' '), frag3))
+    await new Promise((resolve) => setTimeout(resolve, 35))
+
+    expect(pdfViewer.currentPageNumber).toBe(2)
+    expect(screen.getByRole('alert')).toHaveTextContent('This evidence was saved before files were recorded')
     expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent(/^Unresolved$/)
   })
 })

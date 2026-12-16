@@ -101,6 +101,10 @@ export interface PdfViewerNavigationResult {
   note: string
   /** The paper file the result is about; null when the evidence names none. */
   fileId?: string | null
+  /** 1-based index of the active passage when navigating multi-fragment evidence. */
+  passageIndex?: number | null
+  /** Total number of passages when navigating multi-fragment evidence (> 1). */
+  passageCount?: number | null
   /** Curator-facing text that replaces the generic banner message, when set. */
   curatorMessage?: string | null
   /** Curator-facing chip text that replaces the locator-quality label, when set. */
@@ -2120,6 +2124,14 @@ export const buildNavigationCommandKey = (command: EvidenceNavigationCommand): s
   return JSON.stringify([
     command.anchorId,
     command.fileId,
+    command.activeFragmentIndex ?? null,
+    command.sourceFragments?.map((fragment) => [
+      fragment.spanId,
+      fragment.chunkId,
+      fragment.fileId,
+      fragment.pageNumber,
+      fragment.searchText,
+    ]) ?? null,
     command.anchor.anchor_kind,
     command.anchor.locator_quality,
     command.anchor.supports_decision,

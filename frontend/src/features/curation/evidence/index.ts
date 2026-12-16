@@ -1,6 +1,7 @@
 export type {
   EvidenceChipProps,
   EvidenceNavigationCommand,
+  EvidenceNavigationFragment,
   TextEvidenceFragment,
   TextEvidenceTarget,
   EvidenceNavigationState,
