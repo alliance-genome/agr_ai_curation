@@ -8,6 +8,7 @@ lookup semantics must be supplied by the caller.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
@@ -212,6 +213,104 @@ def is_projection_result(result: Mapping[str, Any]) -> bool:
     )
 
 
+_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+_QUERY_CANCELED_SQLSTATE = "57014"
+_DB_TIMEOUT_MARKERS = (
+    "statement timeout",
+    "lock timeout",
+    "idle-in-transaction session timeout",
+)
+_FIXED_CATEGORY_MESSAGES = {
+    "query_timeout": "Database query exceeded statement timeout",
+    "query_canceled": "Database query was canceled",
+    "timeout": "Lookup operation timed out",
+}
+
+
+def _iter_error_chain(
+    error: BaseException,
+    *,
+    max_depth: int = 8,
+) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(chain) < max_depth:
+        seen.add(id(current))
+        chain.append(current)
+        next_exc = getattr(current, "__cause__", None)
+        if not isinstance(next_exc, BaseException):
+            next_exc = None
+            if not getattr(current, "__suppress_context__", False):
+                context_exc = getattr(current, "__context__", None)
+                if isinstance(context_exc, BaseException):
+                    next_exc = context_exc
+        orig = getattr(current, "orig", None)
+        if isinstance(orig, BaseException) and id(orig) not in seen:
+            next_exc = orig
+        current = next_exc
+    return chain
+
+
+def structured_error_payload(error: BaseException) -> dict[str, Any]:
+    """Serialize an exception using fixed diagnostics and allowlisted metadata only.
+
+    Raw driver/exception strings are inspected only for category classification
+    and never emitted, preventing bound parameters, SQL excerpts, DSNs, or
+    DETAIL/CONTEXT payloads from leaking into tool outputs or logs.
+    """
+    chain = _iter_error_chain(error)
+    root_cause = chain[-1] if len(chain) > 1 else None
+    sqlstate: str | None = None
+    has_db_timeout_evidence = False
+    has_query_canceled = False
+    has_generic_timeout = False
+
+    for exc in chain:
+        candidate_state = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+        if isinstance(candidate_state, str):
+            normalized_state = candidate_state.strip().upper()
+            if _SQLSTATE_RE.match(normalized_state):
+                sqlstate = normalized_state
+        exc_type_name = type(exc).__name__
+        raw_lower = str(exc).lower()
+        if any(marker in raw_lower for marker in _DB_TIMEOUT_MARKERS):
+            has_db_timeout_evidence = True
+        if exc_type_name in {"QueryCanceled", "QueryCanceledError"}:
+            has_query_canceled = True
+        if isinstance(exc, TimeoutError) or "timeout" in exc_type_name.lower():
+            has_generic_timeout = True
+    if sqlstate == _QUERY_CANCELED_SQLSTATE:
+        has_query_canceled = True
+
+    category: str | None = None
+    if has_db_timeout_evidence:
+        category = "query_timeout"
+    elif has_query_canceled:
+        category = "query_canceled"
+    elif has_generic_timeout:
+        category = "timeout"
+
+    if category is not None:
+        fixed_message = _FIXED_CATEGORY_MESSAGES[category]
+    elif sqlstate is not None:
+        fixed_message = f"Database query failed (SQLSTATE {sqlstate})"
+    else:
+        fixed_message = f"Lookup failed ({type(root_cause or error).__name__})"
+
+    payload: dict[str, Any] = {
+        "type": type(error).__name__,
+        "message": fixed_message,
+    }
+    if root_cause is not None:
+        payload["cause_type"] = type(root_cause).__name__
+    if sqlstate is not None:
+        payload["sqlstate"] = sqlstate
+    if category is not None:
+        payload["category"] = category
+    return payload
+
+
 def lookup_attempt(
     *,
     method: str,
@@ -254,10 +353,7 @@ def lookup_attempt(
         }
     )
     if error is not None:
-        payload["error"] = {
-            "type": type(error).__name__,
-            "message": str(error),
-        }
+        payload["error"] = structured_error_payload(error)
     return payload
 
 
@@ -781,6 +877,7 @@ __all__ = [
     "projection_from_entity_match",
     "is_projection_result",
     "lookup_attempt",
+    "structured_error_payload",
     "detail_fetch_failure",
     "entity_detail_lookup_attempt",
     "entity_detail_lookup_attempts",

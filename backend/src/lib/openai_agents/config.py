@@ -111,6 +111,10 @@ def get_allele_query_timeout_ms() -> int:
     return max(1, _get_env_int_with_fallback("AGR_ALLELE_QUERY_TIMEOUT_MS", 15000))
 
 
+def get_allele_fuzzy_min_token_length() -> int:
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", 3))
+
+
 def _get_env_bool(key: str, default: bool) -> bool:
     """Parse boolean environment variable with resilient fallback."""
     raw = os.getenv(key)

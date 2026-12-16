@@ -520,7 +520,7 @@ def test_allele_exact_paths(monkeypatch):
 
     allele = SimpleNamespace(
         primaryExternalId="BAD:0003",
-        alleleSymbol=_Display("Arx<sup>tm1Gldn</sup>"),
+        alleleSymbol=_Display("Arx<tm1Gldn>"),
         alleleFullName=_Display("targeted mutation, Jackson"),
         taxon="NCBITaxon:10090",
     )
@@ -543,10 +543,22 @@ def test_allele_exact_paths(monkeypatch):
             return []
 
         @staticmethod
-        def get_allele(curie):
-            if curie == "BAD:0003":
-                return allele
-            return None
+        def get_allele_candidate_details(identifiers):
+            if "BAD:0003" in identifiers:
+                return [
+                    {
+                        "curie": allele.primaryExternalId,
+                        "symbol": allele.alleleSymbol.displayText,
+                        "name": allele.alleleFullName.displayText,
+                        "taxon": allele.taxon,
+                        "synonyms": [],
+                        "functional_impacts": [],
+                        "mutation_types": [],
+                        "genes": [],
+                        "annotations_capped": [],
+                    }
+                ]
+            return []
 
     class Resolver:
         @staticmethod
@@ -593,7 +605,7 @@ def test_get_allele_by_exact_symbol_detail_fetch_failure_is_transient(monkeypatc
             return []
 
         @staticmethod
-        def get_allele(_curie):
+        def get_allele_candidate_details(_identifiers):
             raise TimeoutError("detail timeout")
 
     class Resolver:
@@ -616,15 +628,362 @@ def test_get_allele_by_exact_symbol_detail_fetch_failure_is_transient(monkeypatc
     assert result.failure_classification == "transient"
     assert result.coverage["source_failed"]
     assert result.coverage["detail_missing_count"] == 1
-    assert result.lookup_attempts[0]["lookup_status"] == "success"
-    assert result.lookup_attempts[0]["resolved_id"] == "WB:WBVar00000001"
-    assert result.lookup_attempts[0]["resolved_label"] == "e1370"
+    assert result.lookup_attempts[0]["lookup_status"] == "transient"
+    assert result.lookup_attempts[0]["candidate_count"] == 0
+    assert "resolved_id" not in result.lookup_attempts[0]
+    assert "1 match(es) could not be verified as active" in result.lookup_attempts[0]["explanation"]
     detail_attempt = result.lookup_attempts[1]
     assert detail_attempt["lookup_status"] == "transient"
     assert detail_attempt["attempted_query"]["lookup_stage"] == "fetch_allele_details"
     assert detail_attempt["attempted_query"]["allele_id"] == "WB:WBVar00000001"
-    assert detail_attempt["target_projection"]["resolved_id"] == "WB:WBVar00000001"
+    assert "target_projection" not in detail_attempt
+    assert "resolved_id" not in detail_attempt
+    assert "resolved_label" not in detail_attempt
     assert detail_attempt["error"]["type"] == "TimeoutError"
+    assert detail_attempt["error"]["category"] == "timeout"
+
+
+def test_get_allele_by_exact_symbol_excludes_obsolete_and_internal_consistently_with_get_allele_by_id(
+    monkeypatch,
+):
+    query_fn = _unwrap_query_function(agr_curation.agr_curation_query)
+
+    class FakeDb:
+        @staticmethod
+        def map_entity_names_to_curies(entity_type, entity_names, taxon_curie):
+            if entity_type == "allele" and taxon_curie == "NCBITaxon:7227":
+                if entity_names == ["vg<sup>1</sup>"]:
+                    # Live Alliance DB maps vg<sup>1</sup> to obsolete+internal FB:FBal0017868.
+                    return [
+                        {
+                            "entity_curie": "FB:FBal0017868",
+                            "is_obsolete": False,
+                            "entity": "vg<sup>1</sup>",
+                        }
+                    ]
+                if entity_names == ["mixed<sup>1</sup>"]:
+                    return [
+                        {
+                            "entity_curie": "FB:FBal0017868",
+                            "is_obsolete": False,
+                            "entity": "mixed<sup>1</sup>",
+                        },
+                        {
+                            "entity_curie": "FB:FBal0000002",
+                            "is_obsolete": True,
+                            "entity": "mixed<sup>1</sup>",
+                        },
+                        {
+                            "entity_curie": "FB:FBal0000003",
+                            "is_obsolete": False,
+                            "entity": "mixed<sup>1</sup>",
+                        },
+                    ]
+            return []
+
+        @staticmethod
+        def get_allele_candidate_details(identifiers):
+            # Active/public contract: excludes FB:FBal0017868 (obsolete=True, internal=True).
+            if "FB:FBal0000003" in identifiers:
+                return [
+                    {
+                        "curie": "FB:FBal0000003",
+                        "symbol": "mixed<sup>1</sup>",
+                        "name": "active allele",
+                        "taxon": "NCBITaxon:7227",
+                        "synonyms": [],
+                        "functional_impacts": [],
+                        "mutation_types": [],
+                        "genes": [],
+                        "annotations_capped": [],
+                    }
+                ]
+            return []
+
+    class Resolver:
+        @staticmethod
+        def get_db_client():
+            return FakeDb()
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: Resolver())
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(agr_curation, "TAXON_TO_PROVIDER", {"NCBITaxon:7227": "FB"})
+    monkeypatch.setattr(agr_curation, "is_valid_curie", lambda curie: curie.startswith("FB:"))
+
+    exact = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="vg<sup>1</sup>",
+        data_provider="FB",
+    )
+    by_id = query_fn(method="get_allele_by_id", allele_id="FB:FBal0017868")
+
+    assert exact.status == "ok"
+    assert exact.count == 0
+    assert exact.data == []
+    assert exact.lookup_status == "not_found"
+    assert by_id.lookup_status == "not_found"
+    assert exact.coverage["discovered_count"] == 0
+    assert exact.coverage["returned_count"] == 0
+    assert exact.coverage["detail_missing_count"] == 0
+    assert exact.coverage["source_failed"] is False
+    assert exact.lookup_attempts[0]["lookup_status"] == "not_found"
+    assert "resolved_id" not in exact.lookup_attempts[0]
+    assert "Excluded 1 obsolete or internal match(es)." in exact.lookup_attempts[0]["explanation"]
+
+    mixed = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="mixed<sup>1</sup>",
+        data_provider="FB",
+    )
+    assert mixed.status == "ok"
+    assert mixed.lookup_status == "success"
+    assert mixed.count == 1
+    assert [row["curie"] for row in mixed.data] == ["FB:FBal0000003"]
+    assert mixed.coverage["discovered_count"] == 1
+    assert mixed.coverage["detail_missing_count"] == 0
+    assert "Excluded 2 obsolete or internal match(es)." in mixed.lookup_attempts[0]["explanation"]
+
+
+def test_get_allele_by_exact_symbol_excludes_internal_symbol_annotations_and_handles_taxon_mismatch(
+    monkeypatch,
+):
+    query_fn = _unwrap_query_function(agr_curation.agr_curation_query)
+
+    class FakeDb:
+        @staticmethod
+        def map_entity_names_to_curies(entity_type, entity_names, taxon_curie):
+            if entity_type != "allele":
+                return []
+            if entity_names == ["secret_internal<sup>1</sup>"] and taxon_curie == "NCBITaxon:7227":
+                return [
+                    {"entity_curie": "FB:FBal0000010", "is_obsolete": False, "entity": "secret_internal<sup>1</sup>"},
+                    {"entity_curie": "FB:FBal0000011", "is_obsolete": False, "entity": "secret_internal<sup>1</sup>"},
+                ]
+            if entity_names == ["cross<sup>1</sup>"]:
+                # Returned under mouse first (taxon mismatch), then under fly (true taxon).
+                return [{"entity_curie": "FB:FBal0000012", "is_obsolete": False, "entity": "cross<sup>1</sup>"}]
+            return []
+
+        @staticmethod
+        def get_allele_candidate_details(identifiers):
+            rows = {
+                # Active allele whose only symbol annotation is internal -> public symbol is None.
+                "FB:FBal0000010": {
+                    "curie": "FB:FBal0000010",
+                    "symbol": None,
+                    "name": "internal symbol only",
+                    "taxon": "NCBITaxon:7227",
+                },
+                # Active allele matched via an internal symbol annotation; public symbol differs.
+                "FB:FBal0000011": {
+                    "curie": "FB:FBal0000011",
+                    "symbol": "public_other<sup>1</sup>",
+                    "name": "different public symbol",
+                    "taxon": "NCBITaxon:7227",
+                },
+                "FB:FBal0000012": {
+                    "curie": "FB:FBal0000012",
+                    "symbol": "cross<sup>1</sup>",
+                    "name": "fly allele",
+                    "taxon": "NCBITaxon:7227",
+                },
+            }
+            return [rows[curie] for curie in identifiers if curie in rows]
+
+    class Resolver:
+        @staticmethod
+        def get_db_client():
+            return FakeDb()
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: Resolver())
+    monkeypatch.setattr(
+        agr_curation,
+        "PROVIDER_TO_TAXON",
+        {"MGI": "NCBITaxon:10090", "FB": "NCBITaxon:7227"},
+    )
+    monkeypatch.setattr(
+        agr_curation,
+        "TAXON_TO_PROVIDER",
+        {"NCBITaxon:10090": "MGI", "NCBITaxon:7227": "FB"},
+    )
+    monkeypatch.setattr(agr_curation, "is_valid_curie", lambda curie: curie.startswith("FB:"))
+
+    internal_only = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="secret_internal<sup>1</sup>",
+        data_provider="FB",
+    )
+    assert internal_only.status == "ok"
+    assert internal_only.lookup_status == "not_found"
+    assert internal_only.count == 0
+    assert internal_only.data == []
+    assert "Excluded 2 obsolete or internal match(es)." in internal_only.lookup_attempts[0]["explanation"]
+
+    # Multi-taxon scan: mouse sees taxon mismatch (must not poison seen_curies or inactive count),
+    # then fly verifies and resolves FB:FBal0000012 cleanly.
+    cross = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="cross<sup>1</sup>",
+    )
+    assert cross.status == "ok"
+    assert cross.lookup_status == "success"
+    assert cross.count == 1
+    assert [row["curie"] for row in cross.data] == ["FB:FBal0000012"]
+    assert "Excluded" not in cross.lookup_attempts[0]["explanation"]
+    assert cross.lookup_attempts[0]["lookup_status"] == "not_found"
+    assert cross.lookup_attempts[1]["lookup_status"] == "success"
+
+
+def test_get_allele_by_exact_symbol_partial_detail_failure_reports_transient_without_false_resolution(
+    monkeypatch,
+):
+    query_fn = _unwrap_query_function(agr_curation.agr_curation_query)
+
+    class FakeDb:
+        @staticmethod
+        def map_entity_names_to_curies(entity_type, entity_names, taxon_curie):
+            if entity_type == "allele" and taxon_curie == "NCBITaxon:6239":
+                return [
+                    {"entity_curie": "WB:WBVar00000001", "is_obsolete": False, "entity": entity_names[0]},
+                    {"entity_curie": "WB:WBVar00000002", "is_obsolete": False, "entity": entity_names[0]},
+                ]
+            return []
+
+    class Resolver:
+        @staticmethod
+        def get_db_client():
+            return FakeDb()
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: Resolver())
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {"WB": "NCBITaxon:6239"})
+    monkeypatch.setattr(agr_curation, "TAXON_TO_PROVIDER", {"NCBITaxon:6239": "WB"})
+    monkeypatch.setattr(agr_curation, "is_valid_curie", lambda curie: curie.startswith("WB:"))
+    monkeypatch.setattr(
+        agr_curation,
+        "_fetch_allele_details_bulk",
+        lambda _db, _curies: (
+            {
+                "WB:WBVar00000001": {
+                    "curie": "WB:WBVar00000001",
+                    "symbol": "e1370",
+                    "name": "active allele",
+                    "taxon": "NCBITaxon:6239",
+                }
+            },
+            {
+                "WB:WBVar00000002": [
+                    {
+                        "lookup_status": "transient",
+                        "error": TimeoutError("synthetic-private-detail-value"),
+                    }
+                ]
+            },
+        ),
+    )
+
+    result = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="e1370",
+        data_provider="WB",
+    )
+    assert result.status == "ok"
+    assert result.lookup_status == "transient"
+    assert result.failure_classification == "transient"
+    assert result.count == 1
+    assert [row["curie"] for row in result.data] == ["WB:WBVar00000001"]
+    assert result.coverage["source_failed"] is True
+    assert result.coverage["discovered_count"] == 2
+    assert result.coverage["detail_missing_count"] == 1
+    assert result.lookup_attempts[0]["lookup_status"] == "transient"
+    assert result.lookup_attempts[0]["candidate_count"] == 1
+    assert "resolved_id" not in result.lookup_attempts[0]
+    assert "verified 1 active candidate(s), while 1 match(es) could not be verified as active" in (
+        result.lookup_attempts[0]["explanation"]
+    )
+    detail_attempt = result.lookup_attempts[1]
+    assert detail_attempt["attempted_query"]["allele_id"] == "WB:WBVar00000002"
+    assert "target_projection" not in detail_attempt
+    assert "resolved_id" not in detail_attempt
+    assert "resolved_label" not in detail_attempt
+    assert "could not complete" in (result.explanation or "")
+    assert "resolved" not in (result.explanation or "").lower()
+    assert [p["projection_status"] for p in (result.result_projections or [])] == ["candidate"]
+    assert "secret" not in str(result.lookup_attempts)
+
+
+def test_get_allele_by_exact_symbol_honors_explicit_taxon_id_and_rejects_conflict(monkeypatch):
+    query_fn = _unwrap_query_function(agr_curation.agr_curation_query)
+    queried_taxa = []
+
+    class FakeDb:
+        @staticmethod
+        def map_entity_names_to_curies(entity_type, entity_names, taxon_curie):
+            queried_taxa.append(taxon_curie)
+            if entity_type == "allele" and taxon_curie == "NCBITaxon:6239" and entity_names == ["e1370"]:
+                return [{"entity_curie": "WB:WBVar00000001", "is_obsolete": False, "entity": "e1370"}]
+            return []
+
+        @staticmethod
+        def get_allele_candidate_details(identifiers):
+            if "WB:WBVar00000001" in identifiers:
+                return [
+                    {
+                        "curie": "WB:WBVar00000001",
+                        "symbol": "e1370",
+                        "name": "worm allele",
+                        "taxon": "NCBITaxon:6239",
+                    }
+                ]
+            return []
+
+    class Resolver:
+        @staticmethod
+        def get_db_client():
+            return FakeDb()
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: Resolver())
+    monkeypatch.setattr(
+        agr_curation,
+        "PROVIDER_TO_TAXON",
+        {"WB": "NCBITaxon:6239", "FB": "NCBITaxon:7227"},
+    )
+    monkeypatch.setattr(
+        agr_curation,
+        "TAXON_TO_PROVIDER",
+        {"NCBITaxon:6239": "WB", "NCBITaxon:7227": "FB"},
+    )
+    monkeypatch.setattr(agr_curation, "is_valid_curie", lambda curie: curie.startswith("WB:"))
+
+    fly_only = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="e1370",
+        taxon_id="NCBITaxon:7227",
+    )
+    assert fly_only.status == "ok"
+    assert fly_only.lookup_status == "not_found"
+    assert fly_only.count == 0
+    assert fly_only.data == []
+    assert queried_taxa == ["NCBITaxon:7227"]
+
+    worm_only = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="e1370",
+        taxon_id="NCBITaxon:6239",
+    )
+    assert worm_only.status == "ok"
+    assert worm_only.lookup_status == "success"
+    assert worm_only.count == 1
+    assert [row["curie"] for row in worm_only.data] == ["WB:WBVar00000001"]
+
+    conflict = query_fn(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="e1370",
+        data_provider="WB",
+        taxon_id="NCBITaxon:7227",
+    )
+    assert conflict.status == "error"
+    assert conflict.lookup_status == "blocked"
+    assert "conflicts with data_provider" in (conflict.message or "")
 
 
 def test_fuzzy_allele_synthetic_attempt_does_not_claim_identity_resolution():

@@ -251,6 +251,7 @@ def test_compose_forwards_validation_prefetch_enabled_dark_launch_default(monkey
     [
         ("AGR_BULK_SYMBOL_SOFT_CAP", "40"),
         ("AGR_ALLELE_DISPLAY_LIMIT", "20"),
+        ("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "3"),
         ("AGR_ONTOLOGY_SEARCH_MIN_LIMIT", "25"),
     ],
 )
@@ -262,6 +263,17 @@ def test_compose_forwards_alliance_lookup_cap_settings_to_consumers(key, default
                 environment = _list_environment(environment)
             assert environment[key] == f"${{{key}:-{default}}}"
     assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == default
+
+
+def test_allele_fuzzy_min_token_length_getter_default_and_override(monkeypatch):
+    from src.lib.openai_agents.config import get_allele_fuzzy_min_token_length
+
+    monkeypatch.delenv("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", raising=False)
+    assert get_allele_fuzzy_min_token_length() == 3
+    monkeypatch.setenv("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "2")
+    assert get_allele_fuzzy_min_token_length() == 2
+    monkeypatch.setenv("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "0")
+    assert get_allele_fuzzy_min_token_length() == 1
 
 
 @pytest.mark.parametrize(

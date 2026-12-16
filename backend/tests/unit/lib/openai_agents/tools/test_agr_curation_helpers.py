@@ -239,12 +239,15 @@ def test_query_branch_unknown_and_exception(monkeypatch):
     class FailingResolver:
         @staticmethod
         def get_db_client():
-            raise RuntimeError("db init failed")
+            raise RuntimeError("db init failed: host=db.internal bound_val=synthetic_private_marker")
 
     monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: FailingResolver())
     failed = query_fn(method="search_genes")
     assert failed.status == "error"
-    assert "Query error: db init failed" in (failed.message or "")
+    assert failed.message == "Query error: Lookup failed (RuntimeError)"
+    assert "synthetic_private_marker" not in (failed.message or "")
+    assert "synthetic_private_marker" not in str(failed.lookup_attempts)
+    assert failed.lookup_attempts[0]["error"]["type"] == "RuntimeError"
 
 
 def test_transient_lookup_exception_preserves_attempted_query(monkeypatch):

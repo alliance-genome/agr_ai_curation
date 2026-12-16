@@ -24,6 +24,7 @@ from agr_ai_curation_runtime.agr_lookup import (
     lookup_response_payload as _runtime_lookup_response_payload,
     projection_from_entity_match as _runtime_projection_from_entity_match,
     projection_from_result as _runtime_projection_from_result,
+    structured_error_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -466,6 +467,15 @@ def fetch_allele_details_bulk(
                 if curie not in found:
                     _append_detail_failure(failures, curie, detail_fetch_failure(LOOKUP_STATUS_NOT_FOUND))
         except Exception as exc:
+            error_info = structured_error_payload(exc)
+            logger.warning(
+                "Batch allele detail fetch failed (chunk_size=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                len(chunk),
+                error_info.get("type"),
+                error_info.get("cause_type"),
+                error_info.get("category"),
+                error_info.get("sqlstate"),
+            )
             _append_batch_detail_failures(failures, chunk, lookup_stage="batch_fetch_allele_details", error=exc)
     return details, failures
 

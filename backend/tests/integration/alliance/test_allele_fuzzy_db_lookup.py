@@ -88,7 +88,9 @@ def allele_fuzzy_engine():
                     CREATE TABLE {TEST_SCHEMA}.biologicalentity (
                         id bigint PRIMARY KEY,
                         primaryexternalid text NOT NULL,
-                        taxon_id bigint REFERENCES {TEST_SCHEMA}.ontologyterm(id)
+                        taxon_id bigint REFERENCES {TEST_SCHEMA}.ontologyterm(id),
+                        obsolete boolean NOT NULL DEFAULT false,
+                        internal boolean NOT NULL DEFAULT false
                     )
                     """
                 )
@@ -110,6 +112,7 @@ def allele_fuzzy_engine():
                         singleallele_id bigint REFERENCES {TEST_SCHEMA}.allele(id),
                         slotannotationtype text NOT NULL,
                         obsolete boolean NOT NULL DEFAULT false,
+                        internal boolean NOT NULL DEFAULT false,
                         displaytext text
                     )
                     """
@@ -138,11 +141,13 @@ def allele_fuzzy_engine():
                 text(
                     f"""
                     INSERT INTO {TEST_SCHEMA}.biologicalentity
-                        (id, primaryexternalid, taxon_id)
+                        (id, primaryexternalid, taxon_id, obsolete, internal)
                     VALUES
-                        (101, :zfin_casp3b, 1),
-                        (102, :wb_casp3b, 2),
-                        (103, :zfin_shha, 1)
+                        (101, :zfin_casp3b, 1, false, false),
+                        (102, :wb_casp3b, 2, false, false),
+                        (103, :zfin_shha, 1, false, false),
+                        (104, 'ZFIN:ZDB-ALT-ALL-605-OBSOLETE', 1, true, false),
+                        (105, 'ZFIN:ZDB-ALT-ALL-605-INTERNAL', 1, false, true)
                     """
                 ),
                 {
@@ -155,7 +160,7 @@ def allele_fuzzy_engine():
                 text(
                     f"""
                     INSERT INTO {TEST_SCHEMA}.allele (id)
-                    VALUES (101), (102), (103)
+                    VALUES (101), (102), (103), (104), (105)
                     """
                 )
             )
@@ -163,12 +168,14 @@ def allele_fuzzy_engine():
                 text(
                     f"""
                     INSERT INTO {TEST_SCHEMA}.slotannotation
-                        (id, singleallele_id, slotannotationtype, obsolete, displaytext)
+                        (id, singleallele_id, slotannotationtype, obsolete, internal, displaytext)
                     VALUES
-                        (1001, 101, 'AlleleSymbolSlotAnnotation', false, 'casp3b'),
-                        (1002, 102, 'AlleleSymbolSlotAnnotation', false, 'casp3b'),
-                        (1003, 103, 'AlleleSymbolSlotAnnotation', false, 'shha'),
-                        (1004, 103, 'AlleleSynonymSlotAnnotation', false, 'sonic hedgehog alpha')
+                        (1001, 101, 'AlleleSymbolSlotAnnotation', false, false, 'casp3b'),
+                        (1002, 102, 'AlleleSymbolSlotAnnotation', false, false, 'casp3b'),
+                        (1003, 103, 'AlleleSymbolSlotAnnotation', false, false, 'shha'),
+                        (1004, 103, 'AlleleSynonymSlotAnnotation', false, false, 'sonic hedgehog alpha'),
+                        (1005, 104, 'AlleleSymbolSlotAnnotation', false, false, 'casp3b'),
+                        (1006, 105, 'AlleleSymbolSlotAnnotation', false, false, 'casp3b')
                     """
                 )
             )

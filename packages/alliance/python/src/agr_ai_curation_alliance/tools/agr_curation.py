@@ -30,6 +30,7 @@ from agr_ai_curation_runtime.agr_lookup import (
     bulk_resolution_summary as _bulk_resolution_summary,
     lookup_explanation as _lookup_explanation,
     lookup_status_from_count as _lookup_status_from_count,
+    structured_error_payload as _structured_error_payload,
 )
 from .agr_lookup import (
     ALLELE_SEARCH_ITEM_STATUS,
@@ -1348,6 +1349,48 @@ def _resolve_allele_gene_scope(
     return scope
 
 
+_SUPERSCRIPT_ANGLE_RE = re.compile(r"^([^\s<>]+)<([^\s<>]+)>$")
+_SUPERSCRIPT_BRACKET_RE = re.compile(r"^([^\s\[\]<>]+)\[([^\s\[\]<>]+)\]$")
+_SUP_TAG_RE = re.compile(r"</?sup>", re.IGNORECASE)
+_FUZZY_ALNUM_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
+def _allele_superscript_html_variant(symbol: str) -> Optional[str]:
+    """Return a mechanical HTML <sup> variant for delimited superscript notation."""
+    cleaned = symbol.strip()
+    if not cleaned or "<sup" in cleaned.lower():
+        return None
+    for pattern in (_SUPERSCRIPT_ANGLE_RE, _SUPERSCRIPT_BRACKET_RE):
+        match = pattern.match(cleaned)
+        if match:
+            return f"{match.group(1)}<sup>{match.group(2)}</sup>"
+    parts = cleaned.split()
+    if len(parts) == 2 and all("<" not in part and ">" not in part for part in parts):
+        return f"{parts[0]}<sup>{parts[1]}</sup>"
+    return None
+
+
+def _allele_fuzzy_min_token_length() -> int:
+    return _positive_env_int("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", 3)
+
+
+def _is_fuzzy_trigram_query_eligible(search_pattern: str) -> bool:
+    """Require at least one alphanumeric token long enough for selective pg_trgm lookup."""
+    min_len = _allele_fuzzy_min_token_length()
+    stripped = _SUP_TAG_RE.sub(" ", search_pattern)
+    tokens = _FUZZY_ALNUM_TOKEN_RE.findall(stripped)
+    return bool(tokens) and max(len(token) for token in tokens) >= min_len
+
+
+def _allele_failure_message(prefix: str, error_info: Mapping[str, Any]) -> str:
+    category = error_info.get("category")
+    if category in {"query_timeout", "timeout"}:
+        return f"{prefix} timed out"
+    if category == "query_canceled":
+        return f"{prefix} was canceled"
+    return f"{prefix} failed"
+
+
 def _rich_allele_search(
     db: Any, *, symbol: str, taxon: Optional[str], gene: Optional[str],
     attribution: Optional[str], impact: Optional[str], include_synonyms: bool,
@@ -1373,45 +1416,124 @@ def _rich_allele_search(
             return result
         gene = gene_scope["canonical_id"]
         taxon = gene_scope["taxon"]
-    result = db.search_allele_candidates(symbol, taxon_curie=taxon, gene_identifier=gene,
-        attribution_hint=attribution, functional_impact_hint=impact,
-        include_synonyms=include_synonyms, limit=limit, discovery_limit=discovery_limit)
+    def _literal_search_error(exc: BaseException, *, stage: str) -> AgrQueryResult:
+        error_info = _structured_error_payload(exc)
+        logger.warning(
+            "%s failed (taxon=%s, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            stage,
+            taxon,
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+        )
+        err_result = _err(
+            _allele_failure_message("Allele search", error_info),
+            method="search_alleles",
+            attempted_query=query,
+            failure_classification=LOOKUP_STATUS_TRANSIENT,
+            error=exc,
+        )
+        err_result.coverage = {
+            "retrieval_method": "gene_scoped" if gene else "literal",
+            "source_failed": True,
+            **({"gene_scope": gene_scope} if gene_scope else {}),
+            **({"error_category": error_info["category"]} if error_info.get("category") else {}),
+            **({"sqlstate": error_info["sqlstate"]} if error_info.get("sqlstate") else {}),
+        }
+        for attempt in err_result.lookup_attempts or []:
+            attempt["coverage"] = err_result.coverage
+        return err_result
+
+    try:
+        result = db.search_allele_candidates(symbol, taxon_curie=taxon, gene_identifier=gene,
+            attribution_hint=attribution, functional_impact_hint=impact,
+            include_synonyms=include_synonyms, limit=limit, discovery_limit=discovery_limit)
+    except Exception as exc:
+        return _literal_search_error(exc, stage="Allele literal search")
     rows = result["candidates"]
     coverage = dict(result["coverage"])
+    if not rows and not coverage.get("detail_missing_count"):
+        superscript_variant = _allele_superscript_html_variant(symbol)
+        if superscript_variant and superscript_variant != symbol:
+            try:
+                variant_result = db.search_allele_candidates(
+                    superscript_variant,
+                    taxon_curie=taxon,
+                    gene_identifier=gene,
+                    attribution_hint=attribution,
+                    functional_impact_hint=impact,
+                    include_synonyms=include_synonyms,
+                    limit=limit,
+                    discovery_limit=discovery_limit,
+                )
+            except Exception as exc:
+                return _literal_search_error(exc, stage="Allele superscript literal retry")
+            if variant_result["candidates"] or variant_result["coverage"].get("detail_missing_count"):
+                rows = variant_result["candidates"]
+                coverage = dict(variant_result["coverage"])
+                coverage["matched_query_variant"] = superscript_variant
     if gene_scope:
         coverage["gene_scope"] = gene_scope
     # Retain existing fuzzy discovery only when literal search found nothing.
     # An explicit gene scope must not escape to unrelated fuzzy candidates.
     retrieval_method = "gene_scoped" if gene else "literal"
+    detail_error_info: Optional[Dict[str, Any]] = None
     if not rows and not gene and not coverage.get("detail_missing_count"):
-        retrieval_method = "fuzzy_trigram"
-        try:
-            matches = _search_alleles_fuzzy_via_db(db, search_pattern=symbol,
-                taxon_curie=taxon, include_synonyms=include_synonyms, limit=discovery_limit + 1)
-        except Exception as exc:
-            result = _err("Fuzzy allele search failed", method="search_alleles", attempted_query=query,
-                          failure_classification=LOOKUP_STATUS_TRANSIENT, error=exc)
-            result.coverage = {"retrieval_method": retrieval_method, "source_failed": True}
-            for attempt in result.lookup_attempts or []:
-                attempt["coverage"] = result.coverage
-            return _report_unsupported_allele_hints(result, attribution, impact)
-        discovered = matches[:discovery_limit]
-        details, failures = _fetch_allele_details_bulk(db, [m["entity_curie"] for m in discovered])
-        if any(f.get("lookup_status") == LOOKUP_STATUS_TRANSIENT for errors in failures.values() for f in errors):
-            coverage["source_failed"] = True
-        rows = []
-        for match in discovered:
-            detail = details.get(match["entity_curie"])
-            if not detail:
-                continue
-            row = {**detail, "match_type": match["match_type"], "matched_text": match.get("entity"),
-                   "identity_status": "unconfirmed", "match_reasons": ["fuzzy_text_similarity"]}
-            enrich_with_match_context(row, match.get("entity") or symbol, row.get("symbol"), "allele")
-            rows.append(row)
-        coverage.update(discovered_count=len(discovered), returned_count=min(len(rows), limit),
-            discovery_capped=len(matches) > discovery_limit, display_capped=len(rows) > limit,
-            detail_missing_count=len(discovered) - len(rows))
-        rows = rows[:limit]
+        if not _is_fuzzy_trigram_query_eligible(symbol):
+            coverage["fuzzy_skipped_reason"] = "query_too_short_for_trigram"
+        else:
+            retrieval_method = "fuzzy_trigram"
+            try:
+                matches = _search_alleles_fuzzy_via_db(db, search_pattern=symbol,
+                    taxon_curie=taxon, include_synonyms=include_synonyms, limit=discovery_limit + 1)
+            except Exception as exc:
+                error_info = _structured_error_payload(exc)
+                result = _err(_allele_failure_message("Fuzzy allele search", error_info),
+                              method="search_alleles", attempted_query=query,
+                              failure_classification=LOOKUP_STATUS_TRANSIENT, error=exc)
+                result.coverage = {
+                    "retrieval_method": retrieval_method,
+                    "source_failed": True,
+                    **({"error_category": error_info["category"]} if error_info.get("category") else {}),
+                    **({"sqlstate": error_info["sqlstate"]} if error_info.get("sqlstate") else {}),
+                }
+                for attempt in result.lookup_attempts or []:
+                    attempt["coverage"] = result.coverage
+                return _report_unsupported_allele_hints(result, attribution, impact)
+            discovered = matches[:discovery_limit]
+            details, failures = _fetch_allele_details_bulk(db, [m["entity_curie"] for m in discovered])
+            detail_transient_failures = [
+                f
+                for errors in failures.values()
+                for f in errors
+                if f.get("lookup_status") == LOOKUP_STATUS_TRANSIENT
+            ]
+            if detail_transient_failures:
+                coverage["source_failed"] = True
+                first_exc = next(
+                    (f.get("error") for f in detail_transient_failures if isinstance(f.get("error"), BaseException)),
+                    None,
+                )
+                if first_exc is not None:
+                    detail_error_info = _structured_error_payload(first_exc)
+                    if detail_error_info.get("category"):
+                        coverage["error_category"] = detail_error_info["category"]
+                    if detail_error_info.get("sqlstate"):
+                        coverage["sqlstate"] = detail_error_info["sqlstate"]
+            rows = []
+            for match in discovered:
+                detail = details.get(match["entity_curie"])
+                if not detail:
+                    continue
+                row = {**detail, "match_type": match["match_type"], "matched_text": match.get("entity"),
+                       "identity_status": "unconfirmed", "match_reasons": ["fuzzy_text_similarity"]}
+                enrich_with_match_context(row, match.get("entity") or symbol, row.get("symbol"), "allele")
+                rows.append(row)
+            coverage.update(discovered_count=len(discovered), returned_count=min(len(rows), limit),
+                discovery_capped=len(matches) > discovery_limit, display_capped=len(rows) > limit,
+                detail_missing_count=len(discovered) - len(rows))
+            rows = rows[:limit]
     rows, invalid_curies = _validate_curie_list(rows)
     coverage["retrieval_method"] = retrieval_method
     coverage["unsupported_hints"] = []
@@ -1434,7 +1556,12 @@ def _rich_allele_search(
         "Preserve unresolved supplier, gene, taxon and allele-design questions."
     )
     if coverage.get("source_failed"):
-        message += " Detail retrieval failed for part or all of the fuzzy candidate pool."
+        if detail_error_info and detail_error_info.get("category") in {"query_timeout", "timeout"}:
+            message += " Detail retrieval timed out for part or all of the fuzzy candidate pool."
+        elif detail_error_info and detail_error_info.get("category") == "query_canceled":
+            message += " Detail retrieval was canceled for part or all of the fuzzy candidate pool."
+        else:
+            message += " Detail retrieval failed for part or all of the fuzzy candidate pool."
     lightweight = [{key: row.get(key) for key in ("curie", "symbol", "taxon", "match_type")} for row in rows]
     payload = _lookup_response_payload(method="search_alleles", data=lightweight, count=len(rows),
         attempted_query=query, message=message)
@@ -1453,6 +1580,8 @@ def _rich_allele_search(
     for attempt in payload.get("lookup_attempts") or []:
         attempt["lookup_status"] = payload["lookup_status"]
         attempt["coverage"] = coverage
+        if detail_error_info is not None:
+            attempt["error"] = dict(detail_error_info)
         attempt.pop("resolved_id", None)
         attempt.pop("resolved_label", None)
         if attempt.get("target_projection"):
@@ -1490,6 +1619,8 @@ def _search_alleles_fuzzy_via_db(
     limit: int,
 ) -> List[Dict[str, Any]]:
     """Use database trigram similarity as a generic fallback for allele search."""
+    if not _is_fuzzy_trigram_query_eligible(search_pattern):
+        return []
     session = None
     try:
         from sqlalchemy import text
@@ -1498,6 +1629,15 @@ def _search_alleles_fuzzy_via_db(
         if session is None:
             raise RuntimeError("Allele fuzzy search session unavailable")
     except Exception as exc:
+        error_info = _structured_error_payload(exc)
+        logger.warning(
+            "Allele fuzzy search setup failed (taxon=%s, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            taxon_curie,
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+        )
         raise RuntimeError("Allele fuzzy search setup failed") from exc
 
     try:
@@ -1509,17 +1649,26 @@ def _search_alleles_fuzzy_via_db(
                 SELECT
                     be.primaryexternalid AS entity_curie,
                     taxon.curie AS taxon_curie,
-                    symbol.displaytext AS matched_text,
-                    'fuzzy_symbol' AS match_type,
-                    similarity(lower(symbol.displaytext), lower(:search_pattern)) AS score
+                    sa.displaytext AS matched_text,
+                    CASE
+                        WHEN sa.slotannotationtype = 'AlleleSymbolSlotAnnotation' THEN 'fuzzy_symbol'
+                        ELSE 'fuzzy_synonym'
+                    END AS match_type,
+                    similarity(lower(sa.displaytext), lower(:search_pattern)) AS score
                 FROM biologicalentity be
                 JOIN allele a ON be.id = a.id
                 LEFT JOIN ontologyterm taxon ON be.taxon_id = taxon.id
-                JOIN slotannotation symbol ON a.id = symbol.singleallele_id
-                    AND symbol.slotannotationtype = 'AlleleSymbolSlotAnnotation'
-                    AND symbol.obsolete = false
-                WHERE (:taxon_curie IS NULL OR taxon.curie = :taxon_curie)
-                  AND symbol.displaytext IS NOT NULL
+                JOIN slotannotation sa ON a.id = sa.singleallele_id
+                    AND sa.obsolete = false
+                    AND sa.internal = false
+                    AND (
+                        sa.slotannotationtype = 'AlleleSymbolSlotAnnotation'
+                        OR (:include_synonyms = true AND sa.slotannotationtype = 'AlleleSynonymSlotAnnotation')
+                    )
+                WHERE be.obsolete = false
+                  AND be.internal = false
+                  AND (:taxon_curie IS NULL OR taxon.curie = :taxon_curie)
+                  AND sa.displaytext IS NOT NULL
                   -- Index-usable candidate pre-filter. The `%` operator is the ONLY
                   -- trigram form the planner can serve from the
                   -- gin(upper(displaytext) gin_trgm_ops) index; `similarity(...) >= x`
@@ -1527,29 +1676,7 @@ def _search_alleles_fuzzy_via_db(
                   -- this `%` pre-filter (candidate set) with the precise
                   -- `score >= :threshold` filter below keeps the same results while
                   -- turning ~16s/symbol into ~0.3s/symbol.
-                  AND upper(symbol.displaytext) % upper(:search_pattern)
-
-                UNION ALL
-
-                SELECT
-                    be.primaryexternalid AS entity_curie,
-                    taxon.curie AS taxon_curie,
-                    synonym.displaytext AS matched_text,
-                    'fuzzy_synonym' AS match_type,
-                    similarity(lower(synonym.displaytext), lower(:search_pattern)) AS score
-                FROM biologicalentity be
-                JOIN allele a ON be.id = a.id
-                LEFT JOIN ontologyterm taxon ON be.taxon_id = taxon.id
-                JOIN slotannotation synonym ON a.id = synonym.singleallele_id
-                    AND synonym.slotannotationtype = 'AlleleSynonymSlotAnnotation'
-                    AND synonym.obsolete = false
-                WHERE :include_synonyms = true
-                  AND (:taxon_curie IS NULL OR taxon.curie = :taxon_curie)
-                  AND synonym.displaytext IS NOT NULL
-                  -- Same index-usable `%` candidate pre-filter as the symbol branch
-                  -- (uses gin(upper(displaytext) gin_trgm_ops)); precise scoring is
-                  -- still done by `score >= :threshold` below.
-                  AND upper(synonym.displaytext) % upper(:search_pattern)
+                  AND upper(sa.displaytext) % upper(:search_pattern)
             ),
             ranked AS (
                 SELECT
@@ -1560,7 +1687,11 @@ def _search_alleles_fuzzy_via_db(
                     score,
                     row_number() OVER (
                         PARTITION BY entity_curie
-                        ORDER BY score DESC, length(matched_text) ASC
+                        ORDER BY
+                            score DESC,
+                            length(matched_text) ASC,
+                            CASE WHEN match_type = 'fuzzy_symbol' THEN 0 ELSE 1 END ASC,
+                            matched_text ASC
                     ) AS rank
                 FROM candidates
                 WHERE score >= :threshold
@@ -1568,7 +1699,11 @@ def _search_alleles_fuzzy_via_db(
             SELECT entity_curie, taxon_curie, matched_text, match_type, score
             FROM ranked
             WHERE rank = 1
-            ORDER BY score DESC, length(matched_text) ASC
+            ORDER BY
+                score DESC,
+                length(matched_text) ASC,
+                CASE WHEN match_type = 'fuzzy_symbol' THEN 0 ELSE 1 END ASC,
+                entity_curie ASC
             LIMIT :limit
             """
         )
@@ -1604,6 +1739,16 @@ def _search_alleles_fuzzy_via_db(
             for row in rows
         ]
     except Exception as exc:
+        error_info = _structured_error_payload(exc)
+        logger.warning(
+            "Allele fuzzy candidate query failed (taxon=%s, include_synonyms=%s, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            taxon_curie,
+            include_synonyms,
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+        )
         raise RuntimeError("Allele fuzzy candidate query failed") from exc
     finally:
         if session is not None:
@@ -2605,9 +2750,10 @@ def agr_curation_query(
                     attempted_query=_attempt_query(method, allele_symbol=allele_symbol),
                 )
 
+            taxon = taxon_id.strip() if isinstance(taxon_id, str) and taxon_id.strip() else None
             if data_provider:
-                taxon = PROVIDER_TO_TAXON.get(data_provider)
-                if not taxon:
+                provider_taxon = PROVIDER_TO_TAXON.get(data_provider)
+                if not provider_taxon:
                     return _err(
                         f"Unknown data_provider: {data_provider}",
                         method=method,
@@ -2615,8 +2761,22 @@ def agr_curation_query(
                             method,
                             allele_symbol=allele_symbol,
                             data_provider=data_provider,
+                            taxon_id=taxon,
                         ),
                     )
+                if taxon and taxon != provider_taxon:
+                    return _err(
+                        "taxon_id conflicts with data_provider",
+                        method=method,
+                        attempted_query=_attempt_query(
+                            method,
+                            allele_symbol=allele_symbol,
+                            data_provider=data_provider,
+                            taxon_id=taxon,
+                        ),
+                    )
+                taxon_ids = [provider_taxon]
+            elif taxon:
                 taxon_ids = [taxon]
             else:
                 taxon_ids = list(PROVIDER_TO_TAXON.values())
@@ -2624,7 +2784,8 @@ def agr_curation_query(
             symbol_variants = [allele_symbol]
 
             alleles_data: List[Dict[str, Any]] = []
-            seen_curies = set()  # Avoid duplicates across variants
+            seen_curies: set[str] = set()  # Avoid duplicates across variants
+            discovered_curies: set[str] = set()
             lookup_attempts: List[Dict[str, Any]] = []
             for tid in taxon_ids:
                 for symbol_variant in symbol_variants:
@@ -2634,92 +2795,86 @@ def agr_curation_query(
                             entity_names=[symbol_variant],
                             taxon_curie=tid
                         )
-                        target_projection = (
-                            _projection_from_entity_match(
-                                method,
-                                results[0],
-                                taxon_id=tid,
-                                matched_variant=symbol_variant,
-                            )
-                            if len(results) == 1
-                            else None
-                        )
-                        lookup_attempts.append(
-                            _lookup_attempt(
-                                method=method,
-                                attempted_query=_attempt_query(
-                                    method,
-                                    allele_symbol=symbol_variant,
-                                    original_allele_symbol=allele_symbol,
-                                    taxon_id=tid,
-                                    data_provider=TAXON_TO_PROVIDER.get(tid),
-                                ),
-                                lookup_status=(
-                                    LOOKUP_STATUS_SUCCESS
-                                    if len(results) == 1
-                                    else LOOKUP_STATUS_AMBIGUOUS
-                                    if len(results) > 1
-                                    else LOOKUP_STATUS_NOT_FOUND
-                                ),
-                                explanation=(
-                                    f"Tried exact allele symbol {symbol_variant!r} in taxon {tid}; "
-                                    f"the curation DB returned {len(results)} candidate(s)."
-                                ),
-                                candidate_count=len(results),
-                                target_projection=target_projection,
-                            )
-                        )
+                        candidate_results: List[Dict[str, Any]] = []
+                        obsolete_symbol_curies: set[str] = set()
+                        batch_seen: set[str] = set()
                         for result in results:
-                            curie = result.get('entity_curie')
+                            curie = result.get("entity_curie")
                             if not curie:
                                 continue
-                            detail_projection = _projection_from_entity_match(
-                                method,
-                                result,
-                                taxon_id=tid,
-                                matched_variant=symbol_variant,
-                            )
-                            try:
-                                if curie in seen_curies:
-                                    continue  # Skip duplicates
-                                seen_curies.add(curie)
+                            if result.get("is_obsolete"):
+                                obsolete_symbol_curies.add(curie)
+                                continue
+                            if curie in seen_curies or curie in batch_seen:
+                                continue
+                            batch_seen.add(curie)
+                            candidate_results.append(result)
+                        excluded_inactive_count = len(obsolete_symbol_curies - batch_seen - seen_curies)
+                        candidate_curies = [r["entity_curie"] for r in candidate_results]
+                        details, detail_failures = (
+                            _fetch_allele_details_bulk(db, candidate_curies)
+                            if candidate_curies
+                            else ({}, {})
+                        )
 
-                                allele = db.get_allele(curie)
-                                if allele:
-                                    fullname = allele.alleleFullName.displayText if allele.alleleFullName else None
-                                    alleles_data.append({
-                                        "curie": allele.primaryExternalId,
-                                        "symbol": allele.alleleSymbol.displayText if allele.alleleSymbol else result['entity'],
-                                        "name": fullname,
-                                        "taxon": tid,
-                                        "matched_variant": symbol_variant,  # Track which variant matched
-                                        "fullname_attribution": _extract_fullname_attribution(fullname, tid),
-                                    })
-                                else:
-                                    lookup_attempts.append(
-                                        _lookup_attempt(
-                                            method=method,
-                                            attempted_query=_attempt_query(
-                                                method,
-                                                allele_symbol=symbol_variant,
-                                                original_allele_symbol=allele_symbol,
-                                                allele_id=curie,
-                                                taxon_id=tid,
-                                                data_provider=TAXON_TO_PROVIDER.get(tid),
-                                                lookup_stage="fetch_allele_details",
-                                            ),
-                                            lookup_status=LOOKUP_STATUS_NOT_FOUND,
-                                            explanation=(
-                                                f"Exact allele symbol {symbol_variant!r} matched {curie!r} "
-                                                f"in taxon {tid}, but no resolved allele details were returned."
-                                            ),
-                                            candidate_count=1,
-                                            target_projection=detail_projection,
-                                        )
-                                    )
-                            except Exception as e:
-                                logger.warning('Failed to fetch allele details: %s', e)
-                                lookup_attempts.append(
+                        active_matches: List[Dict[str, Any]] = []
+                        transient_matches: List[Dict[str, Any]] = []
+                        transient_detail_attempts: List[Dict[str, Any]] = []
+                        for result in candidate_results:
+                            curie = result["entity_curie"]
+                            detail = details.get(curie)
+                            # Ignore taxon mismatches before recording seen_curies so a
+                            # multi-taxon scan can still verify the CURIE under its true taxon.
+                            if detail and detail.get("taxon") and detail["taxon"] != tid:
+                                continue
+
+                            public_symbol = detail.get("symbol") if detail else None
+                            if (
+                                detail
+                                and isinstance(public_symbol, str)
+                                and public_symbol.casefold() == symbol_variant.casefold()
+                            ):
+                                seen_curies.add(curie)
+                                active_matches.append(result)
+                                discovered_curies.add(curie)
+                                fullname = detail.get("name")
+                                allele_taxon = detail.get("taxon") or tid
+                                alleles_data.append({
+                                    **detail,
+                                    "curie": detail.get("curie") or curie,
+                                    "symbol": public_symbol,
+                                    "name": fullname,
+                                    "taxon": allele_taxon,
+                                    "matched_variant": symbol_variant,  # Track which variant matched
+                                    "fullname_attribution": _extract_fullname_attribution(fullname, allele_taxon),
+                                })
+                                continue
+
+                            curie_failures = detail_failures.get(curie, [])
+                            transient_errors = [
+                                failure.get("error")
+                                for failure in curie_failures
+                                if failure.get("lookup_status") == LOOKUP_STATUS_TRANSIENT
+                            ]
+                            if transient_errors:
+                                seen_curies.add(curie)
+                                err = transient_errors[0]
+                                err_info = (
+                                    _structured_error_payload(err)
+                                    if isinstance(err, BaseException)
+                                    else {}
+                                )
+                                logger.warning(
+                                    "Failed to fetch allele details for %s (exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                                    curie,
+                                    err_info.get("type"),
+                                    err_info.get("cause_type"),
+                                    err_info.get("category"),
+                                    err_info.get("sqlstate"),
+                                )
+                                transient_matches.append(result)
+                                discovered_curies.add(curie)
+                                transient_detail_attempts.append(
                                     _lookup_attempt(
                                         method=method,
                                         attempted_query=_attempt_query(
@@ -2737,12 +2892,77 @@ def agr_curation_query(
                                             f"in taxon {tid}, but fetching resolved allele details failed."
                                         ),
                                         candidate_count=1,
-                                        target_projection=detail_projection,
-                                        error=e,
+                                        error=err if isinstance(err, BaseException) else None,
                                     )
                                 )
+                            else:
+                                seen_curies.add(curie)
+                                excluded_inactive_count += 1
+
+                        active_count = len(active_matches)
+                        transient_count = len(transient_matches)
+                        if transient_count > 0:
+                            summary_status = LOOKUP_STATUS_TRANSIENT
+                            target_projection = None
+                            explanation = (
+                                f"Tried exact allele symbol {symbol_variant!r} in taxon {tid}; "
+                                f"verified {active_count} active candidate(s), while "
+                                f"{transient_count} match(es) could not be verified as active "
+                                "because detail retrieval failed."
+                            )
+                        else:
+                            summary_status = (
+                                LOOKUP_STATUS_SUCCESS
+                                if active_count == 1
+                                else LOOKUP_STATUS_AMBIGUOUS
+                                if active_count > 1
+                                else LOOKUP_STATUS_NOT_FOUND
+                            )
+                            target_projection = (
+                                _projection_from_entity_match(
+                                    method,
+                                    active_matches[0],
+                                    taxon_id=tid,
+                                    matched_variant=symbol_variant,
+                                )
+                                if active_count == 1
+                                else None
+                            )
+                            explanation = (
+                                f"Tried exact allele symbol {symbol_variant!r} in taxon {tid}; "
+                                f"the curation DB returned {active_count} active candidate(s)."
+                            )
+                        if excluded_inactive_count > 0:
+                            explanation += (
+                                f" Excluded {excluded_inactive_count} obsolete or internal match(es)."
+                            )
+                        lookup_attempts.append(
+                            _lookup_attempt(
+                                method=method,
+                                attempted_query=_attempt_query(
+                                    method,
+                                    allele_symbol=symbol_variant,
+                                    original_allele_symbol=allele_symbol,
+                                    taxon_id=tid,
+                                    data_provider=TAXON_TO_PROVIDER.get(tid),
+                                ),
+                                lookup_status=summary_status,
+                                explanation=explanation,
+                                candidate_count=active_count,
+                                target_projection=target_projection,
+                            )
+                        )
+                        lookup_attempts.extend(transient_detail_attempts)
                     except Exception as e:
-                        logger.warning("Failed to search alleles in taxon %s with variant '%s': %s", tid, symbol_variant, e)
+                        err_info = _structured_error_payload(e)
+                        logger.warning(
+                            "Exact allele symbol search failed (taxon=%s, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                            tid,
+                            err_info.get("type"),
+                            err_info.get("cause_type"),
+                            err_info.get("category"),
+                            err_info.get("sqlstate"),
+                        )
                         lookup_attempts.append(
                             _lookup_attempt(
                                 method=method,
@@ -2767,25 +2987,39 @@ def agr_curation_query(
             if invalid_curie_count > 0:
                 warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
 
+            source_failed = any(a["lookup_status"] == LOOKUP_STATUS_TRANSIENT for a in lookup_attempts)
+            attempted = _attempt_query(
+                method,
+                allele_symbol=allele_symbol,
+                data_provider=data_provider,
+                taxon_id=taxon,
+            )
             result = _lookup_response(
                 method=method,
                 data=validated_data,
                 count=len(validated_data),
                 warnings=warnings,
-                attempted_query=_attempt_query(
-                    method,
-                    allele_symbol=allele_symbol,
-                    data_provider=data_provider,
-                ),
+                attempted_query=attempted,
                 exact_lookup=True,
                 attempts=lookup_attempts,
             )
+            if source_failed:
+                result.lookup_status = LOOKUP_STATUS_TRANSIENT
+                result.failure_classification = LOOKUP_STATUS_TRANSIENT
+                result.explanation = _lookup_explanation(
+                    method=method,
+                    lookup_status=LOOKUP_STATUS_TRANSIENT,
+                    count=len(validated_data),
+                    attempted_query=attempted,
+                )
+                for projection in result.result_projections or []:
+                    projection["projection_status"] = "candidate"
             result.coverage = {
-                "discovered_count": len(seen_curies),
+                "discovered_count": len(discovered_curies),
                 "returned_count": len(validated_data),
                 "display_capped": len(alleles_data) > len(validated_data),
-                "detail_missing_count": len(seen_curies) - len(alleles_data),
-                "source_failed": any(a["lookup_status"] == LOOKUP_STATUS_TRANSIENT for a in lookup_attempts),
+                "detail_missing_count": len(discovered_curies) - len(alleles_data),
+                "source_failed": source_failed,
             }
             return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
@@ -3477,9 +3711,18 @@ def agr_curation_query(
     except Exception as e:
         # The structured transient result owns tool-level operational capture.
         # Keep this diagnostic as a breadcrumb when ERROR log promotion is enabled.
-        logger.error("AGR query error: %s", e, exc_info=True, extra={"sentry_skip_event": True})
+        error_info = _structured_error_payload(e)
+        logger.error(
+            "AGR query error (method=%s, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            method,
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+            extra={"sentry_skip_event": True},
+        )
         return _err(
-            f"Query error: {str(e)}",
+            f"Query error: {error_info['message']}",
             method=method,
             attempted_query=_transient_attempt_query(),
             failure_classification=LOOKUP_STATUS_TRANSIENT,
