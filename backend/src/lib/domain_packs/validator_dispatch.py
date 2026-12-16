@@ -22,6 +22,7 @@ import copy
 import dataclasses
 import json
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -1547,36 +1548,28 @@ def _try_validation_fast_path(
     splits/shadows the run group, or ``None`` when the fast-path is bypassed so the
     caller executes the unchanged validator-agent path.
     """
-    from src.lib.domain_packs.compact_runtime import runtime_for_schema
-    from src.lib.domain_packs.validation_fast_path import (
-        _is_fatal_fast_path_exception,
-        _report_unexpected_fast_path_failure,
-        has_fast_path_credentials,
-        screen_fast_path_requests,
-    )
-    from src.lib.domain_packs.validation_prefetch import (
-        PrefetchStore,
-        active_prefetch_store,
-        attach_prefetched_lookups,
-        execute_prefetch_for_requests,
-        get_active_prefetch_store,
-    )
-    from src.lib.openai_agents.benchmark_routing import benchmark_route_plan_active
     from src.lib.openai_agents.config import (
         get_validation_fast_path_mode,
         get_validation_fast_path_on_demand_prefetch_enabled,
     )
-    from src.lib.validation_review.validator_adapter import RECONSIDERATION_INPUT
 
     # Resolve mode first so invalid VALIDATION_FAST_PATH_MODE fails fast.
     mode = get_validation_fast_path_mode()
     if mode == "off":
         return None
-    if RECONSIDERATION_INPUT.get() is not None:
+    validator_adapter_mod = sys.modules.get("src.lib.validation_review.validator_adapter")
+    if (
+        validator_adapter_mod is not None
+        and validator_adapter_mod.RECONSIDERATION_INPUT.get() is not None
+    ):
         return None
     if runtime_context is not None and runtime_context.curator_revalidation:
         return None
-    if benchmark_route_plan_active():
+    benchmark_routing_mod = sys.modules.get("src.lib.openai_agents.benchmark_routing")
+    if (
+        benchmark_routing_mod is not None
+        and benchmark_routing_mod.benchmark_route_plan_active()
+    ):
         return None
 
     all_group_jobs = [
@@ -1600,6 +1593,23 @@ def _try_validation_fast_path(
     )
     if result_schema is None or not agent_key:
         return None
+
+    # Defer heavy compact_runtime / fast-path imports until a real registered
+    # system validator schema has matched.
+    from src.lib.domain_packs.compact_runtime import runtime_for_schema
+    from src.lib.domain_packs.validation_fast_path import (
+        _is_fatal_fast_path_exception,
+        _report_unexpected_fast_path_failure,
+        has_fast_path_credentials,
+        screen_fast_path_requests,
+    )
+    from src.lib.domain_packs.validation_prefetch import (
+        PrefetchStore,
+        active_prefetch_store,
+        attach_prefetched_lookups,
+        execute_prefetch_for_requests,
+        get_active_prefetch_store,
+    )
 
     # Enforce dedupe safety for Gemini screening ONLY: split any dedupe group whose
     # members carry distinct evidence/scientific inputs before screening on Gemini.
