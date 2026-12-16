@@ -846,6 +846,14 @@ def _provider_lookup_response(
         taxon_id=taxon_id,
         limit=limit,
     )
+    all_candidates = _data_provider_candidates(
+        providers,
+        abbreviation=abbreviation,
+        provider_name=provider_name,
+        taxon_id=taxon_id,
+        limit=max(limit, len(providers)) + 1,
+    )
+    result_capped = len(all_candidates) > limit
     candidates = [
         _annotate_provider_candidate(
             provider,
@@ -853,13 +861,7 @@ def _provider_lookup_response(
             provider_name=provider_name,
             taxon_id=taxon_id,
         )
-        for provider in _data_provider_candidates(
-            providers,
-            abbreviation=abbreviation,
-            provider_name=provider_name,
-            taxon_id=taxon_id,
-            limit=limit,
-        )
+        for provider in all_candidates[:limit]
     ]
     matches = [
         provider
@@ -871,6 +873,14 @@ def _provider_lookup_response(
             taxon_id=taxon_id,
         )
     ]
+    has_mismatch = any(candidate.get("mismatch_explanation") for candidate in candidates)
+    coverage = {
+        "returned_count": len(matches),
+        "candidate_count": len(candidates),
+        "result_capped": result_capped,
+        "has_mismatch": has_mismatch,
+        "complete": not result_capped,
+    }
     lookup_status = _lookup_status_from_count(len(matches), exact_lookup=True)
     explanation = _lookup_explanation(
         method=method,
@@ -878,12 +888,12 @@ def _provider_lookup_response(
         count=len(matches),
         attempted_query=attempted_query,
     )
-    if not matches and any(candidate.get("mismatch_explanation") for candidate in candidates):
+    if not matches and has_mismatch:
         explanation = "No data provider matched all requested fields; candidate provider/taxon conflicts were preserved."
     warnings = [
         *(
             ["provider_taxon_mismatch"]
-            if any(candidate.get("mismatch_explanation") for candidate in candidates)
+            if has_mismatch
             else []
         ),
         *_provider_metadata_warnings(),
@@ -896,6 +906,7 @@ def _provider_lookup_response(
         candidate_count=len(candidates),
         resolved=matches[0] if len(matches) == 1 else None,
     )
+    lookup_attempt["coverage"] = dict(coverage)
     return _ok(
         data={
             "matches": matches,
@@ -910,6 +921,7 @@ def _provider_lookup_response(
         lookup_attempts=[lookup_attempt],
         candidate_matches=[_candidate_from_result(method, candidate) for candidate in candidates],
         result_projections=[_projection_from_result(method, match) for match in matches],
+        coverage=coverage,
     )
 
 
@@ -1125,6 +1137,10 @@ def _mark_allele_search_candidates(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+def _vocabulary_subset_scan_limit() -> int:
+    return _positive_env_int("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", 500)
+
+
 def _lookup_response(
     *,
     method: str,
@@ -1135,6 +1151,7 @@ def _lookup_response(
     attempted_query: Optional[Dict[str, Any]] = None,
     exact_lookup: bool = False,
     attempts: Optional[List[Dict[str, Any]]] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> AgrQueryResult:
     payload = _lookup_response_payload(
         method=method, data=data, count=count, warnings=warnings, message=message,
@@ -1142,6 +1159,10 @@ def _lookup_response(
     )
     if method == "search_alleles":
         payload = _mark_allele_search_candidates(payload)
+    if coverage is not None:
+        payload["coverage"] = dict(coverage)
+        for attempt in payload.get("lookup_attempts") or []:
+            attempt.setdefault("coverage", dict(coverage))
     return _ok(**payload)
 
 
@@ -1791,27 +1812,32 @@ def _err(
     attempted_query: Optional[Dict[str, Any]] = None,
     failure_classification: str = LOOKUP_STATUS_BLOCKED,
     error: Optional[BaseException] = None,
+    warnings: Optional[List[str]] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> AgrQueryResult:
     lookup_attempts = None
     explanation = message
     if method is not None:
         query = attempted_query or _attempt_query(method)
-        lookup_attempts = [
-            _lookup_attempt(
-                method=method,
-                attempted_query=query,
-                lookup_status=failure_classification,
-                explanation=message,
-                error=error,
-            )
-        ]
+        attempt = _lookup_attempt(
+            method=method,
+            attempted_query=query,
+            lookup_status=failure_classification,
+            explanation=message,
+            error=error,
+        )
+        if coverage is not None:
+            attempt["coverage"] = dict(coverage)
+        lookup_attempts = [attempt]
     return AgrQueryResult(
         status="error",
         message=message,
+        warnings=warnings or None,
         lookup_status=failure_classification,
         failure_classification=failure_classification,
         explanation=explanation,
         lookup_attempts=lookup_attempts,
+        coverage=dict(coverage) if coverage is not None else None,
     )
 
 
@@ -2280,6 +2306,16 @@ def agr_curation_query(
             validated_data, invalid_curie_count = _validate_curie_list(validated_data)
             if invalid_curie_count > 0:
                 warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
+            source_failed = any(
+                a.get("lookup_status") == LOOKUP_STATUS_TRANSIENT for a in lookup_attempts
+            )
+            result_capped = len(genes_data) > len(validated_data)
+            coverage = {
+                "returned_count": len(validated_data),
+                "source_failed": source_failed,
+                "result_capped": result_capped,
+                "complete": not (source_failed or result_capped),
+            }
 
             return _lookup_response(
                 method=method,
@@ -2293,6 +2329,7 @@ def agr_curation_query(
                 ),
                 exact_lookup=True,
                 attempts=lookup_attempts,
+                coverage=coverage,
             )
 
         # SEARCH GENES (uses LIKE search - supports partial matches)
@@ -2324,6 +2361,7 @@ def agr_curation_query(
             gene_curies_by_taxon: Dict[str, List[str]] = defaultdict(list)
             genes_data: List[Dict[str, Any]] = []
             lookup_attempts: List[Dict[str, Any]] = []
+            taxon_search_capped = False
             for tid in taxon_ids:
                 try:
                     results = db.search_entities(
@@ -2333,6 +2371,8 @@ def agr_curation_query(
                         include_synonyms=include_synonyms,
                         limit=limit_value
                     )
+                    if len(results) >= limit_value:
+                        taxon_search_capped = True
                     lookup_attempts.append(
                         _lookup_attempt(
                             method=method,
@@ -2435,6 +2475,18 @@ def agr_curation_query(
             validated_data, invalid_curie_count = _validate_curie_list(validated_data)
             if invalid_curie_count > 0:
                 warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
+            detail_missing_count = max(0, len(pending_matches) - len(genes_data))
+            source_failed = any(
+                a.get("lookup_status") == LOOKUP_STATUS_TRANSIENT for a in lookup_attempts
+            )
+            result_capped = (len(genes_data) > len(validated_data)) or taxon_search_capped
+            coverage = {
+                "returned_count": len(validated_data),
+                "detail_missing_count": detail_missing_count,
+                "source_failed": source_failed,
+                "result_capped": result_capped,
+                "complete": not (source_failed or result_capped or detail_missing_count > 0),
+            }
 
             return _lookup_response(
                 method=method,
@@ -2449,6 +2501,7 @@ def agr_curation_query(
                     limit=limit_value,
                 ),
                 attempts=lookup_attempts,
+                coverage=coverage,
             )
 
         # SEARCH GENES BULK (single tool call, multiple symbols)
@@ -2500,6 +2553,7 @@ def agr_curation_query(
             pending_matches: Dict[str, List[Dict[str, Any]]] = {}
             gene_curies_by_taxon: Dict[str, List[str]] = defaultdict(list)
             lookup_attempts_by_symbol: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            taxon_capped_by_symbol: Dict[str, bool] = defaultdict(bool)
 
             for symbol in normalized_symbols:
                 symbol_matches: List[Dict[str, Any]] = []
@@ -2512,6 +2566,8 @@ def agr_curation_query(
                             include_synonyms=include_synonyms,
                             limit=limit_value
                         )
+                        if len(results) >= limit_value:
+                            taxon_capped_by_symbol[symbol] = True
                         lookup_attempts_by_symbol[symbol].append(
                             _lookup_attempt(
                                 method=method,
@@ -2641,6 +2697,27 @@ def agr_curation_query(
                     count=len(validated_data),
                     attempted_query=_attempt_query(method, gene_symbol=symbol),
                 )
+                item_attempts = lookup_attempts_by_symbol.get(symbol) or []
+                detail_missing_count = max(
+                    0, len(pending_matches.get(symbol, [])) - len(genes_data)
+                )
+                item_source_failed = any(
+                    a.get("lookup_status") == LOOKUP_STATUS_TRANSIENT for a in item_attempts
+                )
+                item_result_capped = (
+                    (len(genes_data) > len(validated_data))
+                    or bool(taxon_capped_by_symbol.get(symbol))
+                )
+                item_coverage = {
+                    "returned_count": len(validated_data),
+                    "detail_missing_count": detail_missing_count,
+                    "source_failed": item_source_failed,
+                    "result_capped": item_result_capped,
+                    "bulk_display_capped": False,
+                    "complete": not (
+                        item_source_failed or item_result_capped or detail_missing_count > 0
+                    ),
+                }
                 item_payload: Dict[str, Any] = {
                     "input": symbol,
                     "status": item_status,
@@ -2657,7 +2734,8 @@ def agr_curation_query(
                         )
                     ),
                     "explanation": item_explanation,
-                    "lookup_attempts": lookup_attempts_by_symbol.get(symbol) or None,
+                    "lookup_attempts": item_attempts or None,
+                    "coverage": item_coverage,
                     "candidate_matches": [
                         _candidate_from_result(method, row) for row in validated_data
                     ] or None,
@@ -2670,6 +2748,13 @@ def agr_curation_query(
                 bulk_items.append(item_payload)
 
             bulk_match_totals = _cap_bulk_total_matches(bulk_items)
+            for item_payload in bulk_items:
+                item_cov = item_payload.get("coverage")
+                if isinstance(item_cov, dict) and item_cov.get("returned_count") != item_payload["count"]:
+                    item_cov["returned_count"] = item_payload["count"]
+                    item_cov["bulk_display_capped"] = True
+                    item_cov["result_capped"] = True
+                    item_cov["complete"] = False
             summary = _bulk_resolution_summary(bulk_items)
             return _lookup_response(
                 method=method,
@@ -2713,6 +2798,7 @@ def agr_curation_query(
                     message=f"Gene not found: {gene_id}",
                     attempted_query=_attempt_query(method, gene_id=gene_id),
                     exact_lookup=True,
+                    coverage={"returned_count": 0, "result_capped": False, "complete": True},
                 )
 
             gene_dict = {
@@ -2722,6 +2808,10 @@ def agr_curation_query(
                 "taxon": gene.taxon,
                 "gene_type": gene.geneType.get("name") if gene.geneType and isinstance(gene.geneType, dict) else str(gene.geneType) if gene.geneType else None,
             }
+            if getattr(gene, "obsolete", False):
+                gene_dict["obsolete"] = True
+            if getattr(gene, "internal", False):
+                gene_dict["internal"] = True
 
             if hasattr(gene, 'genomeLocations') and gene.genomeLocations:
                 loc = gene.genomeLocations[0]
@@ -2739,6 +2829,7 @@ def agr_curation_query(
                 data=gene_dict,
                 attempted_query=_attempt_query(method, gene_id=gene_id),
                 exact_lookup=True,
+                coverage={"returned_count": 1, "result_capped": False, "complete": True},
             )
 
         # GET ALLELE BY EXACT SYMBOL (uses SQL IN clause - requires exact match)
@@ -3127,7 +3218,8 @@ def agr_curation_query(
                     detail["identity_status"] = "unconfirmed"
                 result = _lookup_response(method=method, data=details, count=len(details), exact_lookup=True,
                     attempted_query=_attempt_query(method, allele_id=allele_id),
-                    message="Identifier matches multiple allele records; retain candidates without choosing an identity.")
+                    message="Identifier matches multiple allele records; retain candidates without choosing an identity.",
+                    coverage={"returned_count": len(details), "result_capped": False, "complete": True})
                 for projection in result.result_projections or []:
                     projection["projection_status"] = "candidate"
                 return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
@@ -3136,7 +3228,8 @@ def agr_curation_query(
                 _validate_curie_in_result(row)
             result = _lookup_response(method=method, data=row, count=1 if row else 0,
                 message=None if row else "Allele not found",
-                attempted_query=_attempt_query(method, allele_id=allele_id), exact_lookup=True)
+                attempted_query=_attempt_query(method, allele_id=allele_id), exact_lookup=True,
+                coverage={"returned_count": 1 if row else 0, "result_capped": False, "complete": True})
             return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
         # GET SPECIES
@@ -3171,6 +3264,7 @@ def agr_curation_query(
                 count=len(providers_data),
                 warnings=_provider_metadata_warnings() or None,
                 attempted_query=_attempt_query(method),
+                coverage={"returned_count": len(providers_data), "result_capped": False, "complete": True},
             )
 
         # GET DATA PROVIDER
@@ -3238,6 +3332,7 @@ def agr_curation_query(
                     ontology_term_type=ontology_term_type,
                 ),
                 exact_lookup=True,
+                coverage={"returned_count": 1 if result_data else 0, "result_capped": False, "complete": True},
             )
 
         # GET ONTOLOGY TERMS
@@ -3264,6 +3359,7 @@ def agr_curation_query(
                 count=len(results_data),
                 warnings=validation_warnings,
                 attempted_query=_attempt_query(method, terms=requested_terms),
+                coverage={"returned_count": len(results_data), "result_capped": False, "complete": True},
             )
 
         # SEARCH ONTOLOGY TERMS
@@ -3293,6 +3389,7 @@ def agr_curation_query(
             results_data, invalid_curie_count = _validate_curie_list(results_data)
             if invalid_curie_count > 0:
                 warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
+            result_capped = len(results_data) >= limit_value
             return _lookup_response(
                 method=method,
                 data=results_data,
@@ -3306,6 +3403,12 @@ def agr_curation_query(
                     include_synonyms=include_synonyms,
                     limit=limit_value,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "limit": limit_value,
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                },
             )
 
         # CONTROLLED VOCABULARY TERM LOOKUP
@@ -3316,10 +3419,11 @@ def agr_curation_query(
                 abbreviation=abbreviation,
                 synonym=synonym,
             )
+            subset_constraints = _normalize_subset_constraints(subset)
             attempted_query = _attempt_query(
                 method,
                 vocabulary=vocabulary,
-                subset=_normalize_subset_constraints(subset) or None,
+                subset=subset_constraints or None,
                 term=vocabulary_query,
                 query_field=query_field,
                 exact_match=True,
@@ -3342,27 +3446,86 @@ def agr_curation_query(
                     failure_classification=LOOKUP_STATUS_UNDER_DEVELOPMENT,
                 )
 
+            member_names: Optional[frozenset] = None
+            subset_warnings: List[str] = []
+            if subset_constraints:
+                member_names, subset_warnings = _vocabulary_term_set_members(
+                    db, subset_constraints
+                )
+                if any(
+                    str(w).startswith("subset_restriction_unavailable:")
+                    for w in subset_warnings
+                ):
+                    warnings.extend(subset_warnings)
+                    return _err(
+                        "Vocabulary subset restriction could not be resolved from the curation database.",
+                        method=method,
+                        attempted_query=attempted_query,
+                        failure_classification=LOOKUP_STATUS_TRANSIENT,
+                        warnings=warnings,
+                        coverage={
+                            "subset_requested": list(subset_constraints),
+                            "subset_applied": False,
+                            "subset_resolution_failed": True,
+                            "result_capped": False,
+                            "complete": False,
+                        },
+                    )
+                hard_max = _positive_env_int("AGR_HARD_MAX", 500)
+                scan_limit = min(hard_max, max(limit_value, _vocabulary_subset_scan_limit()))
+            else:
+                scan_limit = limit_value
+
             results = search_method(
                 term=vocabulary_query,
                 vocabulary=vocabulary,
                 exact_match=True,
                 include_synonyms=include_synonyms,
                 include_obsolete=include_obsolete,
-                limit=limit_value,
+                limit=scan_limit,
             )
-            results_data = [_vocabulary_term_result(result) for result in results]
-            subset_constraints = _normalize_subset_constraints(subset)
+            raw_results_data = [_vocabulary_term_result(result) for result in results]
             if subset_constraints:
-                member_names, subset_warnings = _vocabulary_term_set_members(
-                    db, subset_constraints
+                filtered_data = _restrict_vocabulary_results_to_subset(
+                    raw_results_data, member_names
                 )
-                results_data = _restrict_vocabulary_results_to_subset(
-                    results_data, member_names
-                )
+                results_data = filtered_data[:limit_value]
                 warnings.append(
                     "vocabulary_subset_applied:" + "|".join(subset_constraints)
                 )
                 warnings.extend(subset_warnings)
+                subset_resolution_failed = any(
+                    str(w).startswith("subset_not_found_or_empty:")
+                    for w in subset_warnings
+                )
+                subset_scan_truncated = len(raw_results_data) >= scan_limit
+                result_capped = (
+                    (len(filtered_data) > len(results_data)) or subset_scan_truncated
+                )
+                coverage = {
+                    "subset_requested": list(subset_constraints),
+                    "subset_applied": True,
+                    "subset_resolution_failed": subset_resolution_failed,
+                    "raw_returned_count": len(raw_results_data),
+                    "subset_filtered_count": len(filtered_data),
+                    "returned_count": len(results_data),
+                    "scan_limit": scan_limit,
+                    "subset_scan_truncated": subset_scan_truncated,
+                    "result_capped": result_capped,
+                    "complete": not (subset_resolution_failed or result_capped),
+                }
+            else:
+                results_data = raw_results_data
+                result_capped = len(raw_results_data) >= limit_value
+                coverage = {
+                    "subset_requested": [],
+                    "subset_applied": False,
+                    "subset_resolution_failed": False,
+                    "raw_returned_count": len(raw_results_data),
+                    "returned_count": len(results_data),
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                }
             obsolete_count = sum(1 for result in results_data if result.get("obsolete"))
             if obsolete_count:
                 warnings.append(f"obsolete_vocabulary_terms:{obsolete_count}")
@@ -3381,6 +3544,7 @@ def agr_curation_query(
                 ),
                 attempted_query=attempted_query,
                 exact_lookup=True,
+                coverage=coverage,
             )
 
         # CONTROLLED VOCABULARY TERM SEARCH
@@ -3391,10 +3555,11 @@ def agr_curation_query(
                 abbreviation=abbreviation,
                 synonym=synonym,
             )
+            subset_constraints = _normalize_subset_constraints(subset)
             attempted_query = _attempt_query(
                 method,
                 vocabulary=vocabulary,
-                subset=_normalize_subset_constraints(subset) or None,
+                subset=subset_constraints or None,
                 term=vocabulary_query,
                 query_field=query_field,
                 exact_match=exact_match,
@@ -3417,27 +3582,86 @@ def agr_curation_query(
                     failure_classification=LOOKUP_STATUS_UNDER_DEVELOPMENT,
                 )
 
+            member_names = None
+            subset_warnings = []
+            if subset_constraints:
+                member_names, subset_warnings = _vocabulary_term_set_members(
+                    db, subset_constraints
+                )
+                if any(
+                    str(w).startswith("subset_restriction_unavailable:")
+                    for w in subset_warnings
+                ):
+                    warnings.extend(subset_warnings)
+                    return _err(
+                        "Vocabulary subset restriction could not be resolved from the curation database.",
+                        method=method,
+                        attempted_query=attempted_query,
+                        failure_classification=LOOKUP_STATUS_TRANSIENT,
+                        warnings=warnings,
+                        coverage={
+                            "subset_requested": list(subset_constraints),
+                            "subset_applied": False,
+                            "subset_resolution_failed": True,
+                            "result_capped": False,
+                            "complete": False,
+                        },
+                    )
+                hard_max = _positive_env_int("AGR_HARD_MAX", 500)
+                scan_limit = min(hard_max, max(limit_value, _vocabulary_subset_scan_limit()))
+            else:
+                scan_limit = limit_value
+
             results = search_method(
                 term=vocabulary_query,
                 vocabulary=vocabulary,
                 exact_match=exact_match,
                 include_synonyms=include_synonyms,
                 include_obsolete=include_obsolete,
-                limit=limit_value,
+                limit=scan_limit,
             )
-            results_data = [_vocabulary_term_result(result) for result in results]
-            subset_constraints = _normalize_subset_constraints(subset)
+            raw_results_data = [_vocabulary_term_result(result) for result in results]
             if subset_constraints:
-                member_names, subset_warnings = _vocabulary_term_set_members(
-                    db, subset_constraints
+                filtered_data = _restrict_vocabulary_results_to_subset(
+                    raw_results_data, member_names
                 )
-                results_data = _restrict_vocabulary_results_to_subset(
-                    results_data, member_names
-                )
+                results_data = filtered_data[:limit_value]
                 warnings.append(
                     "vocabulary_subset_applied:" + "|".join(subset_constraints)
                 )
                 warnings.extend(subset_warnings)
+                subset_resolution_failed = any(
+                    str(w).startswith("subset_not_found_or_empty:")
+                    for w in subset_warnings
+                )
+                subset_scan_truncated = len(raw_results_data) >= scan_limit
+                result_capped = (
+                    (len(filtered_data) > len(results_data)) or subset_scan_truncated
+                )
+                coverage = {
+                    "subset_requested": list(subset_constraints),
+                    "subset_applied": True,
+                    "subset_resolution_failed": subset_resolution_failed,
+                    "raw_returned_count": len(raw_results_data),
+                    "subset_filtered_count": len(filtered_data),
+                    "returned_count": len(results_data),
+                    "scan_limit": scan_limit,
+                    "subset_scan_truncated": subset_scan_truncated,
+                    "result_capped": result_capped,
+                    "complete": not (subset_resolution_failed or result_capped),
+                }
+            else:
+                results_data = raw_results_data
+                result_capped = len(raw_results_data) >= limit_value
+                coverage = {
+                    "subset_requested": [],
+                    "subset_applied": False,
+                    "subset_resolution_failed": False,
+                    "raw_returned_count": len(raw_results_data),
+                    "returned_count": len(results_data),
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                }
             obsolete_count = sum(1 for result in results_data if result.get("obsolete"))
             if obsolete_count:
                 warnings.append(f"obsolete_vocabulary_terms:{obsolete_count}")
@@ -3447,6 +3671,7 @@ def agr_curation_query(
                 count=len(results_data),
                 warnings=warnings,
                 attempted_query=attempted_query,
+                coverage=coverage,
             )
 
         # MAP ENTITY NAMES TO CURIES
@@ -3510,6 +3735,12 @@ def agr_curation_query(
                     taxon_id=resolved_taxon,
                     data_provider=data_provider,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "requested_count": len(entity_names),
+                    "result_capped": False,
+                    "complete": True,
+                },
             )
 
         # MAP ENTITY CURIES TO INFO
@@ -3543,6 +3774,12 @@ def agr_curation_query(
                     entity_type=entity_type,
                     entity_curies=requested_curies,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "requested_count": len(requested_curies),
+                    "result_capped": False,
+                    "complete": True,
+                },
             )
 
         # MAP CURIES TO NAMES
@@ -3599,6 +3836,7 @@ def agr_curation_query(
             if invalid_curie_count > 0:
                 validation_warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
 
+            result_capped = len(results_data) >= limit_value
             return _lookup_response(
                 method=method,
                 data=results_data,
@@ -3612,6 +3850,12 @@ def agr_curation_query(
                     include_synonyms=include_synonyms,
                     limit=limit_value,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "limit": limit_value,
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                },
             )
 
         # LIFE STAGE TERMS SEARCH
@@ -3640,6 +3884,7 @@ def agr_curation_query(
             if invalid_curie_count > 0:
                 validation_warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
 
+            result_capped = len(results_data) >= limit_value
             return _lookup_response(
                 method=method,
                 data=results_data,
@@ -3653,6 +3898,12 @@ def agr_curation_query(
                     include_synonyms=include_synonyms,
                     limit=limit_value,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "limit": limit_value,
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                },
             )
 
         # GO TERMS SEARCH
@@ -3677,6 +3928,7 @@ def agr_curation_query(
             if invalid_curie_count > 0:
                 validation_warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
 
+            result_capped = len(results_data) >= limit_value
             return _lookup_response(
                 method=method,
                 data=results_data,
@@ -3690,6 +3942,12 @@ def agr_curation_query(
                     include_synonyms=include_synonyms,
                     limit=limit_value,
                 ),
+                coverage={
+                    "returned_count": len(results_data),
+                    "limit": limit_value,
+                    "result_capped": result_capped,
+                    "complete": not result_capped,
+                },
             )
 
         else:

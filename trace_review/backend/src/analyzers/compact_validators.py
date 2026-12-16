@@ -306,3 +306,226 @@ def annotate_compact_validator_calls(
                     "decision_status": decision.get("status"), "references": references})
         if summaries:
             call["compact_validation"] = summaries
+
+
+def unwrap_mirrored_extraction_trace_event(obs: Any) -> dict[str, Any] | None:
+    """Return the durable extraction trace event dict from a mirrored Langfuse observation or direct event."""
+    if not isinstance(obs, dict):
+        return None
+    if obs.get("name") == "extraction_trace_event":
+        metadata = _mapping(obs.get("metadata"))
+        event_payload = _mapping(metadata.get("event_payload"))
+        if event_payload:
+            return dict(event_payload)
+        for key in ("input", "output", "metadata"):
+            container = _mapping(obs.get(key))
+            if container and ("event_type" in container or "schema_version" in container):
+                return dict(container)
+        return None
+    if "event_type" in obs or "schema_version" in obs:
+        return dict(obs)
+    return None
+
+
+def _extract_fast_path_event_payload(obs: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    """Extract a ``validation_fast_path.decision`` payload from a mirrored or durable trace event."""
+    event = unwrap_mirrored_extraction_trace_event(obs)
+    if not event or event.get("event_type") != "validation_fast_path.decision":
+        return None, None
+    event_id = event.get("event_id") if isinstance(event.get("event_id"), str) else None
+    out = _mapping(event.get("output_summary"))
+    preview = _mapping(out.get("preview")) if "preview" in out else out
+    if preview:
+        return event_id, preview
+    return None, None
+
+
+_FAST_PATH_CATALOG_REF_ALLOWLIST = (
+    "request_id",
+    "record_ref",
+    "lookup_ref",
+    "tool_name",
+    "method",
+    "outcome",
+)
+
+_FAST_PATH_INLINE_SOURCE_ALLOWLIST = (
+    "tool_name",
+    "method",
+    "lookup_status",
+)
+
+
+def _project_inline_fast_path_sources(raw_entries: Any) -> list[dict[str, Any]]:
+    """Project event-carried fast-path lookup provenance onto a strict content-free allowlist."""
+    if not isinstance(raw_entries, list):
+        return []
+    projected: list[dict[str, Any]] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        meta = {
+            key: item[key]
+            for key in _FAST_PATH_INLINE_SOURCE_ALLOWLIST
+            if isinstance(item.get(key), str) and item.get(key)
+        }
+        if meta:
+            projected.append(
+                {
+                    "source_kind": "validation_fast_path_lookup",
+                    "lookup_metadata": meta,
+                }
+            )
+    return projected
+
+
+def _project_fast_path_catalog_source(source: dict[str, Any]) -> dict[str, Any]:
+    """Project a matched lookup catalog entry onto an explicit content-free allowlist."""
+    projected: dict[str, Any] = {
+        "source_call_id": source.get("source_call_id"),
+    }
+    if source.get("source_kind") is not None:
+        projected["source_kind"] = source.get("source_kind")
+    if source.get("source_observation_id") is not None:
+        projected["source_observation_id"] = source.get("source_observation_id")
+    catalog = _mapping(source.get("catalog"))
+    catalog_refs = {
+        key: catalog[key]
+        for key in _FAST_PATH_CATALOG_REF_ALLOWLIST
+        if isinstance(catalog.get(key), str) and catalog.get(key)
+    }
+    if catalog_refs:
+        projected["catalog_refs"] = catalog_refs
+    return projected
+
+
+def extract_fast_path_decisions(
+    observations: list[dict[str, Any]] | None,
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract ``validation_fast_path.decision`` events as first-class compact decisions.
+
+    Preserves opaque ``vr:`` record references and links them against event-carried
+    content-free lookup provenance or observed lookup catalogs without inventing
+    finalization tool calls or exposing scientific content.
+    """
+    if not observations:
+        return []
+
+    catalogs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for call in tool_calls or ():
+        parsed = _mapping(_mapping(call.get("tool_result")).get("parsed"))
+        payload = _mapping(parsed.get("json_data", call.get("output")))
+        _index_catalog_payload(
+            catalogs,
+            payload,
+            source_call_id=call.get("call_id") or call.get("id"),
+        )
+
+    seen_keys: set[tuple[Any, ...]] = set()
+    decisions: list[dict[str, Any]] = []
+    for obs in observations:
+        if not isinstance(obs, dict):
+            continue
+        event_id, payload = _extract_fast_path_event_payload(obs)
+        if not payload:
+            continue
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            continue
+        dedupe_key = (
+            ("event_id", event_id)
+            if event_id
+            else (
+                "payload",
+                payload.get("execution_id"),
+                request_id,
+                payload.get("mode"),
+                payload.get("decision"),
+            )
+        )
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+
+        references: list[dict[str, Any]] = []
+        winner_ref = payload.get("winner_record_ref")
+        candidate_scores = payload.get("candidate_scores")
+        event_ref_sources = _mapping(payload.get("reference_sources"))
+        candidate_refs = (
+            list(candidate_scores.keys())
+            if isinstance(candidate_scores, dict)
+            else []
+        )
+        if isinstance(winner_ref, str) and winner_ref and winner_ref not in candidate_refs:
+            candidate_refs.insert(0, winner_ref)
+        for ref in candidate_refs:
+            if not isinstance(ref, str) or not ref:
+                continue
+            inline_sources = _project_inline_fast_path_sources(event_ref_sources.get(ref))
+            key = (request_id, "record_ref", ref)
+            catalog_sources = list(catalogs.get(key, []))
+            distinct_catalog = {json.dumps(source["catalog"], sort_keys=True) for source in catalog_sources}
+            if len(distinct_catalog) > 1:
+                ref_status = "conflicting"
+            elif inline_sources or len(distinct_catalog) == 1:
+                ref_status = "matched"
+            else:
+                ref_status = "unmatched"
+            projected_sources = [
+                *inline_sources,
+                *(_project_fast_path_catalog_source(src) for src in catalog_sources),
+            ]
+            escaped_ref = ref.replace("~", "~0").replace("/", "~1")
+            references.append(
+                {
+                    "kind": "record_ref",
+                    "reference": ref,
+                    "decision_path": (
+                        "/winner_record_ref"
+                        if ref == winner_ref
+                        else f"/candidate_scores/{escaped_ref}"
+                    ),
+                    "role": "selected" if ref == winner_ref else "assessed",
+                    "status": ref_status,
+                    "sources": projected_sources,
+                }
+            )
+
+        decision_value = str(payload.get("decision") or "")
+        entry: dict[str, Any] = {
+            "source_kind": "validation_fast_path",
+            "event_id": event_id,
+            "observation_id": _obs_id(obs),
+            "execution_id": payload.get("execution_id"),
+            "request_id": request_id,
+            "binding_id": payload.get("binding_id"),
+            "mode": payload.get("mode"),
+            "provider": payload.get("provider"),
+            "model": payload.get("model"),
+            "rubric_id": payload.get("rubric_id"),
+            "rubric_version": payload.get("rubric_version"),
+            "rubric_fingerprint": payload.get("rubric_fingerprint"),
+            "decision": decision_value,
+            "decision_status": decision_value,
+            "escalation_codes": list(payload.get("escalation_codes") or []),
+            "winner_record_ref": winner_ref,
+            "selected_reason_code": payload.get("selected_reason_code"),
+            "candidate_count": payload.get("candidate_count"),
+            "order_count": payload.get("order_count"),
+            "order_disagreement": bool(payload.get("order_disagreement")),
+            "scores": deepcopy(payload.get("scores") or {}),
+            "latency_ms": payload.get("latency_ms"),
+            "usage": deepcopy(payload.get("usage")),
+            "references": references,
+        }
+        for shadow_key in (
+            "validator_agent_status",
+            "validator_agent_selected_record_ref",
+            "shadow_agreed_with_validator_agent",
+        ):
+            if shadow_key in payload:
+                entry[shadow_key] = payload[shadow_key]
+        decisions.append(entry)
+    return decisions

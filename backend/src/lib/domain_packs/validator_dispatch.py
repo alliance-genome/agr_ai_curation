@@ -543,6 +543,7 @@ def dispatch_validator_jobs(
         event_emitter=event_emitter,
         max_parallel_validators=max_parallel_validators,
         history_binding=history_binding,
+        runtime_context=runtime_context,
     )
     LOGGER.info(
         "Executed %s prepared validator dispatch job(s) in %.3fs",
@@ -1138,6 +1139,7 @@ def _run_validator_jobs(
     batch_runner: DomainValidatorBatchAgentRunner,
     event_emitter: ValidatorDispatchEventEmitter | None,
     max_parallel_validators: int,
+    runtime_context: ValidatorRuntimeContext | None = None,
 ) -> tuple[
     list[DomainValidatorResultBase],
     list[ValidatorResultMaterializationInput],
@@ -1190,6 +1192,7 @@ def _run_validator_jobs(
                 agent_runner=agent_runner,
                 batch_runner=batch_runner,
                 event_emitter=event_emitter,
+                runtime_context=runtime_context,
             )
             group_results.update(result.dedupe_group_results)
             validator_agent_run_count += result.validator_agent_run_count
@@ -1216,6 +1219,7 @@ def _run_validator_jobs(
                 agent_runner=agent_runner,
                 batch_runner=batch_runner,
                 event_emitter=event_emitter,
+                runtime_context=runtime_context,
             )
             in_flight[future] = next_group
             future.add_done_callback(_on_future_done)
@@ -1392,7 +1396,16 @@ def _batch_group_key_for_deduped_job_group(group: list[ValidatorDispatchJob]) ->
     )
 
 
-def _execute_validator_run_group(run_group, *, grouped_jobs, agent_runner, batch_runner, event_emitter, history_binding):
+def _execute_validator_run_group(
+    run_group,
+    *,
+    grouped_jobs,
+    agent_runner,
+    batch_runner,
+    event_emitter,
+    history_binding,
+    runtime_context: ValidatorRuntimeContext | None = None,
+):
     from uuid import uuid4
     from src.lib.validation_history.runtime import begin_jobs, complete_jobs, fail_jobs, ACTIVE_VALIDATION_EXECUTION
     jobs = [job for index in run_group.dedupe_group_indexes for job in grouped_jobs[index]]
@@ -1402,8 +1415,14 @@ def _execute_validator_run_group(run_group, *, grouped_jobs, agent_runner, batch
     })
     token = ACTIVE_VALIDATION_EXECUTION.set((history_binding, invocation))
     try:
-        result = _execute_validator_run_group_uncaptured(run_group, grouped_jobs=grouped_jobs,
-            agent_runner=agent_runner, batch_runner=batch_runner, event_emitter=event_emitter)
+        result = _execute_validator_run_group_uncaptured(
+            run_group,
+            grouped_jobs=grouped_jobs,
+            agent_runner=agent_runner,
+            batch_runner=batch_runner,
+            event_emitter=event_emitter,
+            runtime_context=runtime_context,
+        )
     except BaseException as error:
         fail_jobs(history_binding, invocation, error)
         raise
@@ -1414,6 +1433,420 @@ def _execute_validator_run_group(run_group, *, grouped_jobs, agent_runner, batch
     return result
 
 
+def _fast_path_scientific_input_key(request: DomainValidationRequest) -> str:
+    """Strict scientific input identity used to avoid sharing Gemini outcomes across differing evidence."""
+    return json.dumps(
+        {
+            "selected_inputs": request.selected_inputs,
+            "target_input_values": request.target.input_values,
+            "evidence": request.evidence,
+            "validation_guidance": request.validation_guidance,
+        },
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _split_dedupe_group_for_fast_path(
+    jobs: list[ValidatorDispatchJob],
+) -> list[tuple[list[int], list[ValidatorDispatchJob]]]:
+    """Partition a dedupe group into sub-groups with identical scientific inputs.
+
+    Returns ``[(original_member_positions, sub_jobs), ...]`` preserving first-appearance order.
+    """
+    if len(jobs) <= 1:
+        return [([0], jobs)] if jobs else []
+    buckets: dict[str, tuple[list[int], list[ValidatorDispatchJob]]] = {}
+    ordered: list[tuple[list[int], list[ValidatorDispatchJob]]] = []
+    for pos, job in enumerate(jobs):
+        key = _fast_path_scientific_input_key(job.request)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = ([], [])
+            buckets[key] = bucket
+            ordered.append(bucket)
+        bucket[0].append(pos)
+        bucket[1].append(job)
+    return ordered
+
+
+def _resolve_validator_schema_and_agent_key(
+    request: DomainValidationRequest,
+) -> tuple[type[DomainValidatorResultBase] | None, str | None]:
+    """Resolve the validator's result schema and canonical system agent key."""
+    from src.lib.config.agent_loader import (
+        canonical_system_agent_key,
+        get_agent_definition_for_package,
+    )
+    from src.lib.config.schema_discovery import get_agent_schema
+
+    agent_definition = get_agent_definition_for_package(
+        request.validator_agent.package_id,
+        request.validator_agent.agent_id,
+    )
+    if agent_definition is None or not agent_definition.output_schema:
+        return None, None
+    schema = get_agent_schema(agent_definition.output_schema)
+    if not is_domain_validator_result_schema(schema):
+        return None, None
+    return cast(type[DomainValidatorResultBase], schema), canonical_system_agent_key(agent_definition)
+
+
+def _record_shadow_comparison_and_emit(
+    outcomes: Mapping[str, Any],
+    *,
+    compact_runtime: Any,
+    validator_agent_results_by_request_id: Mapping[str, DomainValidatorResultBase],
+) -> None:
+    """Attach validator-agent agreement telemetry to shadow fast-path outcomes and emit TraceReview events."""
+    from src.lib.domain_packs.validation_fast_path import emit_fast_path_trace_event
+    from src.lib.validation_history.runtime import ACTIVE_VALIDATION_EXECUTION
+
+    active_exec = ACTIVE_VALIDATION_EXECUTION.get()
+    execution_id = active_exec[1].get("execution_id") if active_exec is not None else None
+
+    for req_id, outcome in outcomes.items():
+        agent_result = validator_agent_results_by_request_id.get(req_id)
+        if agent_result is not None:
+            outcome.validator_agent_status = agent_result.status
+            agent_selected_values: set[str] = set()
+            agent_selected_ref: str | None = None
+            for cand in agent_result.candidates or ():
+                assessment = (cand.details or {}).get("scientific_assessment")
+                if isinstance(assessment, Mapping) and assessment.get("disposition") == "selected":
+                    agent_selected_values.add(str(cand.value))
+                    if agent_selected_ref is None:
+                        raw_ref = (cand.details or {}).get("source_record_ref")
+                        if isinstance(raw_ref, str):
+                            agent_selected_ref = raw_ref
+            outcome.validator_agent_selected_record_ref = agent_selected_ref
+            if outcome.decision == "shadow_would_accept" and outcome.winner_record_ref:
+                try:
+                    fp_record = compact_runtime.workspace.record(req_id, outcome.winner_record_ref)
+                    fp_val = str(fp_record.candidate.value)
+                    outcome.shadow_agreed_with_validator_agent = (
+                        agent_result.is_resolved and fp_val in agent_selected_values
+                    )
+                except Exception:
+                    outcome.shadow_agreed_with_validator_agent = None
+        emit_fast_path_trace_event(outcome, execution_id=execution_id)
+
+
+def _try_validation_fast_path(
+    run_group: _ValidatorRunGroup,
+    *,
+    grouped_jobs: list[list[ValidatorDispatchJob]],
+    agent_runner: DomainValidatorAgentRunner,
+    batch_runner: DomainValidatorBatchAgentRunner,
+    event_emitter: ValidatorDispatchEventEmitter | None,
+    runtime_context: ValidatorRuntimeContext | None,
+) -> _ValidatorRunGroupResult | None:
+    """Attempt Gemini Decisions fast-path screening for eligible items in ``run_group``.
+
+    Returns a complete ``_ValidatorRunGroupResult`` when the fast-path handles or
+    splits/shadows the run group, or ``None`` when the fast-path is bypassed so the
+    caller executes the unchanged validator-agent path.
+    """
+    from src.lib.agent_studio.catalog_service import (
+        get_package_tool_runner,
+        resolve_system_validator_fast_path_authorization,
+    )
+    from src.lib.domain_packs.compact_runtime import runtime_for_schema
+    from src.lib.domain_packs.validation_fast_path import (
+        _is_fatal_fast_path_exception,
+        _report_unexpected_fast_path_failure,
+        has_fast_path_credentials,
+        screen_fast_path_requests,
+    )
+    from src.lib.domain_packs.validation_prefetch import (
+        PrefetchStore,
+        active_prefetch_store,
+        attach_prefetched_lookups,
+        execute_prefetch_for_requests,
+        get_active_prefetch_store,
+    )
+    from src.lib.openai_agents.benchmark_routing import benchmark_route_plan_active
+    from src.lib.openai_agents.config import (
+        get_validation_fast_path_mode,
+        get_validation_fast_path_on_demand_prefetch_enabled,
+    )
+    from src.lib.validation_review.validator_adapter import RECONSIDERATION_INPUT
+
+    # Resolve mode first so invalid VALIDATION_FAST_PATH_MODE fails fast.
+    mode = get_validation_fast_path_mode()
+    if mode == "off":
+        return None
+    if RECONSIDERATION_INPUT.get() is not None:
+        return None
+    if runtime_context is not None and runtime_context.curator_revalidation:
+        return None
+    if benchmark_route_plan_active():
+        return None
+
+    all_group_jobs = [
+        job
+        for group_index in run_group.dedupe_group_indexes
+        for job in grouped_jobs[group_index]
+    ]
+    if not all_group_jobs:
+        return None
+    for job in all_group_jobs:
+        raw_binding = job.match.binding.raw
+        if (
+            raw_binding.get("custom_validator")
+            or raw_binding.get("flow_validator") is not None
+        ):
+            return None
+
+    representative_request = all_group_jobs[0].request
+    result_schema, agent_key = _resolve_validator_schema_and_agent_key(
+        representative_request
+    )
+    if result_schema is None or not agent_key:
+        return None
+
+    # Enforce dedupe safety for Gemini screening ONLY: split any dedupe group whose
+    # members carry distinct evidence/scientific inputs before screening on Gemini.
+    sub_groups: list[tuple[int, list[int], list[ValidatorDispatchJob]]] = []
+    for group_index in run_group.dedupe_group_indexes:
+        for member_positions, sub_jobs in _split_dedupe_group_for_fast_path(
+            grouped_jobs[group_index]
+        ):
+            sub_groups.append((group_index, member_positions, sub_jobs))
+
+    sub_representatives = [sub_jobs[0] for _, _, sub_jobs in sub_groups]
+    sub_requests = [job.request for job in sub_representatives]
+    profile_request_ids = tuple(
+        job.request.request_id
+        for job in sub_representatives
+        if job.match.binding.raw.get("profile_validation")
+    )
+    authenticated_groups = _normalized_authenticated_groups(runtime_context)
+    compact_runtime = runtime_for_schema(
+        sub_requests,
+        result_schema=result_schema,
+        profile_request_ids=profile_request_ids,
+        authenticated_groups=authenticated_groups,
+    )
+    if compact_runtime is None:
+        return None
+    # Check rubric eligibility BEFORE probing provider credentials or DB auth.
+    if not any(
+        contract.fast_path_rubric is not None
+        for contract in compact_runtime.contracts.values()
+    ):
+        return None
+
+    if not has_fast_path_credentials():
+        return None
+
+    authorized, authorized_tools, _deny_reason = resolve_system_validator_fast_path_authorization(
+        agent_key,
+        authenticated_groups=authenticated_groups,
+        user_id=runtime_context.user_id if runtime_context is not None else None,
+    )
+    if not authorized:
+        return None
+
+    # Restrict strictly to tools both authorized on the DB agent AND declared by
+    # the compact lookup runtime. Preserve an empty intersection rather than expanding it.
+    allowed_tools = authorized_tools.intersection(compact_runtime.lookup_tool_names)
+
+    active_store = get_active_prefetch_store()
+    seeded_ids: set[str] = set()
+    if active_store is not None and allowed_tools:
+        seeded_ids.update(
+            attach_prefetched_lookups(
+                compact_runtime,
+                {},
+                sub_requests,
+                store=active_store,
+                allowed_tool_names=allowed_tools,
+            )
+        )
+
+    local_prefetch_store: PrefetchStore | None = None
+    unseeded_requests = [
+        req
+        for req in sub_requests
+        if req.request_id not in seeded_ids
+        and compact_runtime.contracts[req.request_id].fast_path_rubric is not None
+    ]
+    if (
+        unseeded_requests
+        and allowed_tools
+        and get_validation_fast_path_on_demand_prefetch_enabled()
+    ):
+        target_store = active_store if active_store is not None else PrefetchStore()
+        try:
+            runner = get_package_tool_runner()
+            execute_prefetch_for_requests(
+                unseeded_requests,
+                store=target_store,
+                runner=runner,
+                allowed_tool_names=allowed_tools,
+            )
+            newly_seeded = attach_prefetched_lookups(
+                compact_runtime,
+                {},
+                unseeded_requests,
+                store=target_store,
+                allowed_tool_names=allowed_tools,
+            )
+            seeded_ids.update(newly_seeded)
+            if active_store is None and newly_seeded:
+                local_prefetch_store = target_store
+        except BaseException as exc:
+            if _is_fatal_fast_path_exception(exc):
+                raise
+            _report_unexpected_fast_path_failure(
+                type(exc).__name__,
+                operation="decisions_fast_path_on_demand_prefetch_failed",
+                binding_id=representative_request.validator_binding_id,
+            )
+
+    bindings_by_req_id = {
+        job.request.request_id: job.match.binding for job in sub_representatives
+    }
+    outcomes = screen_fast_path_requests(
+        requests=sub_requests,
+        bindings_by_request_id=bindings_by_req_id,
+        compact_runtime=compact_runtime,
+        seeded_ids=seeded_ids,
+        finalization_checker=_validator_result_finalization_feedback,
+        mode=mode,
+    )
+
+    accepted_by_sub_idx: dict[int, DomainValidatorResultBase] = {}
+    remaining_sub_indices: list[int] = []
+    for sub_idx, job in enumerate(sub_representatives):
+        outcome = outcomes.get(job.request.request_id)
+        if mode == "enforce" and outcome is not None and outcome.accepted and outcome.accepted_result is not None:
+            accepted_by_sub_idx[sub_idx] = _finalize_validator_result(
+                outcome.accepted_result,
+                request=job.request,
+            )
+        else:
+            remaining_sub_indices.append(sub_idx)
+
+    # Collapse non-accepted sub-groups belonging to the same original dedupe group
+    # back into ONE validator-agent representative so dedupe splitting for Gemini
+    # never multiplies full validator-agent runs or changes shadow-mode execution.
+    remaining_sub_indices_by_group: dict[int, list[int]] = {}
+    for sub_idx in remaining_sub_indices:
+        group_index = sub_groups[sub_idx][0]
+        remaining_sub_indices_by_group.setdefault(group_index, []).append(sub_idx)
+
+    remaining_agent_groups: list[tuple[int, list[int], ValidatorDispatchJob]] = [
+        (group_index, sub_idx_list, sub_representatives[sub_idx_list[0]])
+        for group_index, sub_idx_list in remaining_sub_indices_by_group.items()
+    ]
+
+    agent_rep_result_by_group: dict[int, DomainValidatorResultBase] = {}
+    validator_agent_run_count = 0
+    batch_validator_run_count = 0
+    batch_summaries: list[dict[str, Any]] = []
+
+    if remaining_agent_groups:
+        def _run_validator_agent() -> None:
+            nonlocal validator_agent_run_count, batch_validator_run_count
+            if run_group.batch_key is not None and len(remaining_agent_groups) > 1:
+                max_batch_size = _effective_validator_batch_max_size(
+                    grouped_jobs,
+                    list(run_group.dedupe_group_indexes),
+                )
+                for chunk_positions in _chunk_indexes(
+                    list(range(len(remaining_agent_groups))),
+                    max_batch_size,
+                ):
+                    chunk_entries = [remaining_agent_groups[p] for p in chunk_positions]
+                    chunk_jobs = [entry[2] for entry in chunk_entries]
+                    if len(chunk_jobs) > 1:
+                        batch_results, batch_summary = _run_validator_job_batch(
+                            chunk_jobs,
+                            batch_runner=batch_runner,
+                            event_emitter=event_emitter,
+                        )
+                        for (group_index, _, _), res in zip(
+                            chunk_entries,
+                            batch_results,
+                            strict=True,
+                        ):
+                            agent_rep_result_by_group[group_index] = res
+                        validator_agent_run_count += 1
+                        batch_validator_run_count += 1
+                        batch_summaries.append(batch_summary)
+                    else:
+                        group_index, _, rep_job = chunk_entries[0]
+                        agent_rep_result_by_group[group_index] = _run_single_validator_job(
+                            rep_job,
+                            agent_runner=agent_runner,
+                        )
+                        validator_agent_run_count += 1
+            else:
+                for group_index, _, rep_job in remaining_agent_groups:
+                    agent_rep_result_by_group[group_index] = _run_single_validator_job(
+                        rep_job,
+                        agent_runner=agent_runner,
+                    )
+                    validator_agent_run_count += 1
+
+        if local_prefetch_store is not None:
+            with active_prefetch_store(local_prefetch_store):
+                _run_validator_agent()
+        else:
+            _run_validator_agent()
+
+    # Merge accepted fast-path results and escalated validator-agent results in exact original order.
+    per_group_slots: dict[int, list[DomainValidatorResultBase | None]] = {
+        group_index: [None] * len(grouped_jobs[group_index])
+        for group_index in run_group.dedupe_group_indexes
+    }
+    agent_results_by_request_id: dict[str, DomainValidatorResultBase] = {}
+
+    for sub_idx, (group_index, member_positions, sub_jobs) in enumerate(sub_groups):
+        if sub_idx not in accepted_by_sub_idx:
+            continue
+        expanded = _shared_group_results(sub_jobs, accepted_by_sub_idx[sub_idx])
+        target_slots = per_group_slots[group_index]
+        for pos, res in zip(member_positions, expanded, strict=True):
+            target_slots[pos] = res
+
+    for group_index, sub_idx_list, _ in remaining_agent_groups:
+        rep_result = agent_rep_result_by_group[group_index]
+        non_accepted_positions: list[int] = []
+        non_accepted_jobs: list[ValidatorDispatchJob] = []
+        for sub_idx in sub_idx_list:
+            _, member_positions, sub_jobs = sub_groups[sub_idx]
+            non_accepted_positions.extend(member_positions)
+            non_accepted_jobs.extend(sub_jobs)
+        expanded = _shared_group_results(non_accepted_jobs, rep_result)
+        target_slots = per_group_slots[group_index]
+        for pos, job, res in zip(non_accepted_positions, non_accepted_jobs, expanded, strict=True):
+            target_slots[pos] = res
+            agent_results_by_request_id[job.request.request_id] = res
+
+    if mode == "shadow" and outcomes:
+        _record_shadow_comparison_and_emit(
+            outcomes,
+            compact_runtime=compact_runtime,
+            validator_agent_results_by_request_id=agent_results_by_request_id,
+        )
+
+    dedupe_group_results: dict[int, list[DomainValidatorResultBase]] = {}
+    for group_index, slots in per_group_slots.items():
+        if any(item is None for item in slots):
+            raise RuntimeError("Incomplete fast-path/validator-agent merge for validator run group")
+        dedupe_group_results[group_index] = cast(list[DomainValidatorResultBase], slots)
+
+    return _ValidatorRunGroupResult(
+        dedupe_group_results=dedupe_group_results,
+        validator_agent_run_count=validator_agent_run_count,
+        batch_validator_run_count=batch_validator_run_count,
+        batch_summaries=tuple(batch_summaries),
+    )
+
+
 def _execute_validator_run_group_uncaptured(
     run_group: _ValidatorRunGroup,
     *,
@@ -1421,9 +1854,20 @@ def _execute_validator_run_group_uncaptured(
     agent_runner: DomainValidatorAgentRunner,
     batch_runner: DomainValidatorBatchAgentRunner,
     event_emitter: ValidatorDispatchEventEmitter | None,
+    runtime_context: ValidatorRuntimeContext | None = None,
 ) -> _ValidatorRunGroupResult:
     raise_if_provider_budget_exhausted()
     raise_if_paper_run_budget_exceeded()
+    fast_path_result = _try_validation_fast_path(
+        run_group,
+        grouped_jobs=grouped_jobs,
+        agent_runner=agent_runner,
+        batch_runner=batch_runner,
+        event_emitter=event_emitter,
+        runtime_context=runtime_context,
+    )
+    if fast_path_result is not None:
+        return fast_path_result
     if run_group.batch_key is None:
         group_index = run_group.dedupe_group_indexes[0]
         return _ValidatorRunGroupResult(
@@ -1902,6 +2346,7 @@ def run_package_scoped_validator_agent(
     compact_runtime = runtime_for_schema(
         [request], result_schema=output_type,
         profile_request_ids=(request.request_id,) if binding.raw.get("profile_validation") else (),
+        authenticated_groups=authenticated_groups,
     )
     if is_domain_validator_result_schema(output_type):
         agent.output_type = AgentOutputSchema(
@@ -2181,6 +2626,7 @@ def run_package_scoped_validator_agent_batch(
     compact_runtime = runtime_for_schema(
         [job.request for job in jobs], result_schema=output_type,
         profile_request_ids=tuple(job.request.request_id for job in jobs if job.match.binding.raw.get("profile_validation")),
+        authenticated_groups=authenticated_groups,
     )
     if batch_output_type is not None:
         agent.output_type = AgentOutputSchema(

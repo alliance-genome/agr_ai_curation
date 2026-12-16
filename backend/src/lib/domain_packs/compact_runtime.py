@@ -404,7 +404,15 @@ def _record_refs_view(entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def runtime_for_schema(requests, *, result_schema, profile_request_ids=(), input_text=None, evidence=()):
+def runtime_for_schema(
+    requests,
+    *,
+    result_schema,
+    profile_request_ids=(),
+    input_text=None,
+    evidence=(),
+    authenticated_groups=None,
+):
     """Resolve the package-owned factory exported alongside the result schema."""
     module = sys.modules.get(getattr(result_schema, "__module__", ""))
     declaration = getattr(module, "COMPACT_VALIDATOR_RUNTIME", None)
@@ -420,8 +428,14 @@ def runtime_for_schema(requests, *, result_schema, profile_request_ids=(), input
     extend_sys_path_for_package(package)
     module_name, attribute = import_path.split(":", 1)
     factory = getattr(importlib.import_module(module_name), attribute)
-    return factory(requests, result_schema=result_schema, profile_request_ids=profile_request_ids,
-                   input_text=input_text, evidence=evidence)
+    return factory(
+        requests,
+        result_schema=result_schema,
+        profile_request_ids=profile_request_ids,
+        input_text=input_text,
+        evidence=evidence,
+        authenticated_groups=tuple(authenticated_groups) if authenticated_groups is not None else None,
+    )
 
 
 def prepare_compact_tools(agent, runtime):

@@ -19,7 +19,15 @@ LOOKUP_TOOLS = frozenset({"agr_curation_query", "agr_literature_reference_lookup
                           "quickgo_api_call", "chebi_api_call", "alliance_api_call"})
 
 
-def build_compact_validator_runtime(requests, *, result_schema, profile_request_ids=(), input_text=None, evidence=()):
+def build_compact_validator_runtime(
+    requests,
+    *,
+    result_schema,
+    profile_request_ids=(),
+    input_text=None,
+    evidence=(),
+    authenticated_groups=None,
+):
     """Exported by each Alliance validator schema; backend stays package-neutral."""
     from .compact_conditions import condition_decision_contract
     from .compact_contracts import simple_decision_contract
@@ -60,8 +68,12 @@ def build_compact_validator_runtime(requests, *, result_schema, profile_request_
             contract = condition_decision_contract(request, result_schema,
                 profile_mapped=request.request_id in profile_request_ids)
         else:
-            contract = simple_decision_contract(request, result_schema,
-                profile_mapped=request.request_id in profile_request_ids)
+            contract = simple_decision_contract(
+                request,
+                result_schema,
+                profile_mapped=request.request_id in profile_request_ids,
+                authenticated_groups=authenticated_groups,
+            )
         contracts.append(contract)
     runtime = CompactValidatorRuntime(contracts, capture_lookup)
     runtime.lookup_tool_names = LOOKUP_TOOLS
@@ -146,6 +158,24 @@ def capture_lookup(contract, tool_name, arguments, payload):
                 coverage["input_cap_skipped"] = skipped
                 note = f"The bulk input cap skipped {len(skipped)} input(s) for this request."
                 message = f"{message} {note}" if message else note
+        else:
+            scoped_items = [items[index] for index in matching]
+            count = len(entries)
+            if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), dict):
+                coverage = deepcopy(scoped_items[0]["coverage"])
+            elif scoped_items and all(isinstance(item.get("coverage"), dict) for item in scoped_items):
+                coverage = {
+                    "items": [
+                        {
+                            "input": item.get("input"),
+                            "coverage": deepcopy(item.get("coverage")),
+                            "returned_count": len(item.get("results") or ()),
+                        }
+                        for item in scoped_items
+                    ],
+                    "complete": all(bool(item["coverage"].get("complete")) for item in scoped_items),
+                    "result_capped": any(bool(item["coverage"].get("result_capped")) for item in scoped_items),
+                }
     attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
                                      result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema

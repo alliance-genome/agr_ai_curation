@@ -25,7 +25,7 @@ from pathlib import Path
 from functools import lru_cache
 from threading import Lock
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence
 from datetime import datetime
 from dataclasses import dataclass, replace
 from uuid import uuid4
@@ -686,6 +686,11 @@ def _get_package_tool_runner() -> "PackageToolRunner":
 
             _package_tool_runner = PackageToolRunner(tool_registry=_load_package_tool_registry())
         return _package_tool_runner
+
+
+def get_package_tool_runner() -> "PackageToolRunner":
+    """Public accessor for the shared bounded package tool worker pool."""
+    return _get_package_tool_runner()
 
 
 def close_package_tool_runner() -> None:
@@ -2642,6 +2647,99 @@ def _get_db_agent_row(agent_id: str, kwargs: Dict[str, Any]) -> Optional[Any]:
         raise AgentRuntimeUnavailable("Agent runtime lookup is temporarily unavailable") from exc
     finally:
         db.close()
+
+
+def resolve_system_validator_fast_path_authorization(
+    agent_key: str,
+    *,
+    authenticated_groups: Optional[Sequence[str]] = None,
+    user_id: Any = None,
+) -> tuple[bool, frozenset[str], Optional[str]]:
+    """Verify runtime DB authorization, active status, prompt-override absence, and allowed tools.
+
+    Returns ``(authorized, allowed_tool_ids, deny_reason)``. Any unauthorized,
+    inactive, non-system, or prompt-overridden validator returns
+    ``(False, frozenset(), reason)`` so the caller bypasses fast-path cleanly
+    without running on-demand prefetch or screening.
+    """
+    from src.lib.prompts.context import get_prompt_override
+
+    active_groups = tuple(
+        str(group).strip().upper()
+        for group in (authenticated_groups or ())
+        if isinstance(group, str) and group.strip()
+    )
+
+    override = get_prompt_override()
+    if override is not None and override.agent_name == agent_key:
+        if str(override.content or "").strip():
+            return False, frozenset(), "active_prompt_override"
+        group_map = override.group_overrides or {}
+        if any(
+            str(group_map.get(group) or "").strip()
+            for group in active_groups
+        ):
+            return False, frozenset(), "active_group_prompt_override"
+
+    try:
+        db_agent = _get_db_agent_row(
+            agent_key,
+            {
+                "authenticated_groups": list(authenticated_groups or ()),
+                "user_id": user_id,
+            },
+        )
+    except AgentRuntimeUnavailable:
+        return False, frozenset(), "agent_runtime_unavailable"
+
+    if db_agent is None:
+        return False, frozenset(), "agent_unauthorized_or_inactive"
+
+    if str(getattr(db_agent, "visibility", "") or "").strip() != "system":
+        return False, frozenset(), "non_system_validator_agent"
+
+    db_group_overrides = getattr(db_agent, "group_prompt_overrides", None) or {}
+    if isinstance(db_group_overrides, dict):
+        if any(
+            isinstance(val, str) and val.strip()
+            for key, val in db_group_overrides.items()
+            if not active_groups or str(key).strip().upper() in active_groups
+        ):
+            return False, frozenset(), "active_group_prompt_override"
+
+    from src.lib.prompts import cache as prompt_cache
+
+    if not prompt_cache.is_initialized():
+        return False, frozenset(), "prompt_cache_unavailable"
+
+    sys_prompt = prompt_cache.get_prompt_optional(agent_key, prompt_type="system")
+    if sys_prompt is not None and not getattr(sys_prompt, "source_file", None):
+        return False, frozenset(), "custom_prompt_template_active"
+    if bool(getattr(db_agent, "group_rules_enabled", False)):
+        for group in active_groups:
+            grp_prompt = prompt_cache.get_prompt_optional(
+                agent_key, prompt_type="group_rules", group_id=group
+            )
+            if grp_prompt is not None and not getattr(grp_prompt, "source_file", None):
+                return False, frozenset(), "custom_group_prompt_template_active"
+
+    base_tool_ids = [
+        str(tool_id).strip()
+        for tool_id in (getattr(db_agent, "tool_ids", None) or ())
+        if isinstance(tool_id, str) and tool_id.strip()
+    ]
+    raw_group_tool_policy = getattr(db_agent, "group_tool_policy", {}) or {}
+    group_tool_resolution = resolve_group_tool_policy(
+        base_tool_ids,
+        raw_group_tool_policy,
+        list(authenticated_groups or ()),
+    )
+    authorized_tools = frozenset(
+        str(tool_id).strip()
+        for tool_id in group_tool_resolution.tool_ids
+        if isinstance(tool_id, str) and tool_id.strip()
+    )
+    return True, authorized_tools, None
 
 
 def get_agent_by_id(agent_id: str, **kwargs: Any) -> Agent:

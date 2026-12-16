@@ -52,6 +52,7 @@ class LiteratureReferenceLookupResult(BaseModel):
     ambiguity: Optional[Dict[str, Any]] = None
     no_match: Optional[Dict[str, Any]] = None
     failure_classification: Optional[str] = None
+    coverage: Optional[Dict[str, Any]] = None
 
 
 def _default_client_factory() -> Any:
@@ -174,6 +175,7 @@ def _lookup_attempt(
     explanation: str,
     candidate_count: int = 0,
     error: Optional[Exception] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     attempt: Dict[str, Any] = {
         "provider": TOOL_PROVIDER,
@@ -190,6 +192,8 @@ def _lookup_attempt(
     }
     if error is not None:
         attempt["error_type"] = type(error).__name__
+    if coverage is not None:
+        attempt["coverage"] = dict(coverage)
     return attempt
 
 
@@ -202,6 +206,16 @@ def _success_result(
     candidates: List[Dict[str, Any]],
 ) -> LiteratureReferenceLookupResult:
     count = len(candidates)
+    result_capped = (
+        False
+        if method == "get_literature_reference"
+        else count >= limit
+    )
+    coverage = {
+        "returned_count": count,
+        "result_capped": result_capped,
+        "complete": not result_capped,
+    }
     if count == 0:
         message = (
             f"No literature reference matched {query!r}. Check the PMID, DOI, AGRKB ID, "
@@ -224,6 +238,7 @@ def _success_result(
                     lookup_status="not_found",
                     explanation=message,
                     candidate_count=0,
+                    coverage=coverage,
                 )
             ],
             no_match={
@@ -231,6 +246,7 @@ def _success_result(
                 "source": SOURCE,
                 "explanation": message,
             },
+            coverage=coverage,
         )
 
     if count == 1:
@@ -252,10 +268,12 @@ def _success_result(
                     lookup_status="success",
                     explanation=message,
                     candidate_count=1,
+                    coverage=coverage,
                 )
             ],
             resolved_reference=candidates[0],
             candidate_references=candidates,
+            coverage=coverage,
         )
 
     message = (
@@ -279,6 +297,7 @@ def _success_result(
                 lookup_status="ambiguous",
                 explanation=message,
                 candidate_count=count,
+                coverage=coverage,
             )
         ],
         candidate_references=candidates,
@@ -288,6 +307,7 @@ def _success_result(
             "source": SOURCE,
             "explanation": message,
         },
+        coverage=coverage,
     )
 
 

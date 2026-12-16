@@ -281,6 +281,12 @@ def wrap_budget_tools(tools):
     return result
 
 
+_ALLOWED_DIRECT_REVIEW_REQUESTS = frozenset({
+    ("openai", "responses.compact"),
+    ("gemini", "decisions"),
+})
+
+
 def guard_direct_request(*, provider=None, api=None):
-    if ACTIVE_BUDGET.get() is not None and (provider, api) != ("openai", "responses.compact"):
+    if ACTIVE_BUDGET.get() is not None and (provider, api) not in _ALLOWED_DIRECT_REVIEW_REQUESTS:
         raise admission.ReviewStopped("unsupported_review_direct_request")

@@ -702,6 +702,8 @@ class AllianceValidationPrefetchPlanner:
                 scoped_payload["failure_classification"] = scoped_status
             else:
                 scoped_payload["lookup_status"] = scoped_status
+                if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), Mapping):
+                    scoped_payload["coverage"] = deepcopy(dict(scoped_items[0]["coverage"]))
             return scoped_payload, ledger_remap, view_remap
 
         if method == "get_ontology_terms":

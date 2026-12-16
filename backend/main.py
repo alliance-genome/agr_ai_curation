@@ -264,11 +264,13 @@ async def lifespan(app: FastAPI):
             get_model_retry_backoff,
             validate_document_main_converted_text_limit,
             validate_document_source_wait_settings,
+            validate_validation_fast_path_settings,
             validate_validation_review_quick_check_settings,
         )
 
         get_model_retry_backoff()
         validate_validation_review_quick_check_settings()
+        validate_validation_fast_path_settings()
         validate_document_source_wait_settings()
         validate_document_main_converted_text_limit()
         validate_flow_transfer_config()

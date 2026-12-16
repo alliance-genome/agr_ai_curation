@@ -3198,9 +3198,9 @@ def get_validation_prefetch_enabled() -> bool:
 
     When true, builder staging runs read-only first-pass DB/ontology/literature
     lookups in the background and pre-seeds them into CompactValidatorRuntime.
-    Default false for dark-launch safety.
+    Default true; set false as an immediate operational kill switch.
     """
-    return _get_env_bool("VALIDATION_PREFETCH_ENABLED", False)
+    return _get_env_bool("VALIDATION_PREFETCH_ENABLED", True)
 
 
 def get_validation_prefetch_max_concurrency() -> int:
@@ -3259,6 +3259,169 @@ def get_validation_prefetch_search_limit() -> int:
     defaults apply. Minimum 1, default 20.
     """
     return max(1, _get_env_int_with_fallback("VALIDATION_PREFETCH_SEARCH_LIMIT", 20))
+
+
+def get_agr_vocabulary_subset_scan_limit() -> int:
+    """Pre-filter DB scan limit when controlled-vocabulary subset constraints apply.
+
+    Controlled by AGR_VOCABULARY_SUBSET_SCAN_LIMIT (minimum 1, default 500).
+    """
+    return max(1, _get_env_int_with_fallback("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", 500))
+
+
+_VALIDATION_FAST_PATH_MODES = frozenset({"off", "shadow", "enforce"})
+
+
+def _get_env_probability(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a probability in [0.0, 1.0], got {raw!r}") from exc
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        raise ValueError(f"{name} must be a probability in [0.0, 1.0], got {raw!r}")
+    return value
+
+
+def get_validation_fast_path_mode() -> str:
+    """Rollout mode for the Gemini Decision 2 validation fast-path (VALIDATION_FAST_PATH_MODE).
+
+    Valid values: ``off``, ``shadow``, ``enforce``. Default ``enforce``.
+    Raises ``ValueError`` on any invalid value so misconfiguration fails fast.
+    """
+    raw = os.getenv("VALIDATION_FAST_PATH_MODE")
+    if raw is None or not raw.strip():
+        return "enforce"
+    mode = raw.strip().lower()
+    if mode not in _VALIDATION_FAST_PATH_MODES:
+        raise ValueError(
+            "VALIDATION_FAST_PATH_MODE must be one of off, shadow, enforce; "
+            f"got {raw!r}"
+        )
+    return mode
+
+
+def get_validation_fast_path_on_demand_prefetch_enabled() -> bool:
+    """Whether unseeded eligible requests run synchronous read-only prefetch before fast-path screening.
+
+    Controlled by VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED. Default true.
+    """
+    return _get_env_bool("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", True)
+
+
+def get_validation_fast_path_dual_order_enabled() -> bool:
+    """Whether to evaluate forward and reversed candidate/question orders for order-invariance.
+
+    Controlled by VALIDATION_FAST_PATH_DUAL_ORDER_ENABLED. Default true.
+    """
+    return _get_env_bool("VALIDATION_FAST_PATH_DUAL_ORDER_ENABLED", True)
+
+
+def get_validation_fast_path_max_candidates() -> int:
+    """Maximum candidate records eligible for validation fast-path screening.
+
+    Controlled by VALIDATION_FAST_PATH_MAX_CANDIDATES (minimum 1, default 5).
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_CANDIDATES", 5))
+
+
+def get_validation_fast_path_min_winner_match() -> float:
+    """Minimum worst-order match probability required for fast-path acceptance.
+
+    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_MATCH (default 0.95).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_MATCH", 0.95)
+
+
+def get_validation_fast_path_min_runner_up_margin() -> float:
+    """Minimum gap between winner match and best runner-up match for multi-candidate acceptance.
+
+    Controlled by VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN (default 0.50).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN", 0.50)
+
+
+def get_validation_fast_path_max_runner_up_match() -> float:
+    """Maximum allowed runner-up match probability for multi-candidate fast-path acceptance.
+
+    Controlled by VALIDATION_FAST_PATH_MAX_RUNNER_UP_MATCH (default 0.30).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MAX_RUNNER_UP_MATCH", 0.30)
+
+
+def get_validation_fast_path_min_winner_choice() -> float:
+    """Minimum worst-order winner-choice probability required for fast-path acceptance.
+
+    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_CHOICE (default 0.90).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_CHOICE", 0.90)
+
+
+def get_validation_fast_path_max_risk() -> float:
+    """Maximum allowed conflict or risk predicate probability for fast-path acceptance.
+
+    Controlled by VALIDATION_FAST_PATH_MAX_RISK (default 0.05).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MAX_RISK", 0.05)
+
+
+def get_validation_fast_path_min_corroboration() -> float:
+    """Minimum worst-order corroboration probability when required by the package rubric.
+
+    Controlled by VALIDATION_FAST_PATH_MIN_CORROBORATION (default 0.90).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_CORROBORATION", 0.90)
+
+
+def get_validation_fast_path_min_reason_choice() -> float:
+    """Minimum worst-order probability for the selected standard reason choice.
+
+    Controlled by VALIDATION_FAST_PATH_MIN_REASON_CHOICE (default 0.70).
+    """
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_REASON_CHOICE", 0.70)
+
+
+def get_validation_fast_path_timeout_seconds() -> float:
+    """Per-request HTTP timeout in seconds for validation fast-path Decisions calls.
+
+    Controlled by VALIDATION_FAST_PATH_TIMEOUT_SECONDS (default 10.0).
+    Non-finite or non-positive values fall back to default.
+    """
+    value = _get_env_float_with_fallback("VALIDATION_FAST_PATH_TIMEOUT_SECONDS", 10.0)
+    if not math.isfinite(value) or value <= 0.0:
+        logger.warning(
+            "Invalid VALIDATION_FAST_PATH_TIMEOUT_SECONDS=%r; using default 10.0",
+            value,
+        )
+        return 10.0
+    return value
+
+
+def get_validation_fast_path_max_retries() -> int:
+    """Maximum transient HTTP retries per validation fast-path Decisions request.
+
+    Controlled by VALIDATION_FAST_PATH_MAX_RETRIES (minimum 0, default 1).
+    """
+    return max(0, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_RETRIES", 1))
+
+
+def get_validation_fast_path_max_concurrency() -> int:
+    """Maximum concurrent Gemini Decisions calls across a validation fast-path run group.
+
+    Controlled by VALIDATION_FAST_PATH_MAX_CONCURRENCY (minimum 1, default 8).
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_CONCURRENCY", 8))
+
+
+def get_validation_fast_path_max_input_chars() -> int:
+    """Maximum serialized input envelope size in characters for one fast-path item.
+
+    Requests exceeding this limit escalate to the full validator instead of truncating.
+    Controlled by VALIDATION_FAST_PATH_MAX_INPUT_CHARS (minimum 1, default 24000).
+    """
+    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_INPUT_CHARS", 24000))
 
 
 # --- Structured finalization ---
@@ -5242,6 +5405,21 @@ def validate_validation_review_quick_check_settings() -> None:
         get_validation_review_quick_check_max_retries()
     except ValueError as error:
         raise RuntimeError(f"Invalid validation review quick-check setting: {error}") from error
+
+
+def validate_validation_fast_path_settings() -> None:
+    """Startup check: an invalid validation fast-path mode or probability threshold fails the deploy."""
+    try:
+        get_validation_fast_path_mode()
+        get_validation_fast_path_min_winner_match()
+        get_validation_fast_path_min_runner_up_margin()
+        get_validation_fast_path_max_runner_up_match()
+        get_validation_fast_path_min_winner_choice()
+        get_validation_fast_path_max_risk()
+        get_validation_fast_path_min_corroboration()
+        get_validation_fast_path_min_reason_choice()
+    except ValueError as error:
+        raise RuntimeError(f"Invalid validation fast-path setting: {error}") from error
 
 
 def get_validation_review_initial_corrective_continuations() -> int:
