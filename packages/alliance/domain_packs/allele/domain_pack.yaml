@@ -461,7 +461,6 @@ object_definitions:
       - field_path: reference_id
         field_type: integer
         display_name: Reference ID
-        required: true
         metadata:
           provider_refs:
             alliance_linkml:

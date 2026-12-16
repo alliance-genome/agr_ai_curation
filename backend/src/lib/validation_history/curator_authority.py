@@ -579,7 +579,10 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
             has_mirrored_picker_definitions,
             typeahead_targets,
         )
-        from src.lib.domain_envelopes.patches import flag_dependent_scope_changes
+        from src.lib.domain_envelopes.patches import (
+            flag_dependent_scope_changes,
+            settle_mirror_findings,
+        )
 
         baseline_by_target = {
             obj.metadata["validation_history"]["target_id"]: obj.payload
@@ -654,6 +657,10 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
                         result, obj, value_path=picker.value_path, action="override",
                         registry=registry, actor_id=None, picker_binding_id=picker.match.binding.binding_id,
                     )
+                    result = settle_mirror_findings(
+                        result, obj, value_path=picker.value_path, action="override",
+                        registry=registry, actor_id=None, picker_binding_id=picker.match.binding.binding_id,
+                    )
             # Mirrored picker targets live on a linked review object while the verified
             # override and binding findings live on this source object.
             for backing_value_path in paths:
@@ -667,6 +674,15 @@ def apply_overlays(db, artifact_id, envelope, selected_answers, *, registry=None
                     )
                     if isinstance(mirror_value, dict) and mirror_picker.verified(mirror_value):
                         result = settle_value_findings(
+                            result,
+                            obj,
+                            value_path=backing_value_path,
+                            action="override",
+                            registry=registry,
+                            actor_id=None,
+                            picker_binding_id=mirror_picker.match.binding.binding_id,
+                        )
+                        result = settle_mirror_findings(
                             result,
                             obj,
                             value_path=backing_value_path,

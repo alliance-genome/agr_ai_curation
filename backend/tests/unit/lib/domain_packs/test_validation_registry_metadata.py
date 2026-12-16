@@ -1080,3 +1080,189 @@ def test_structural_checks_mark_field_definition_source_when_policy_absent(
     assert metadata["metadata_source"] == "field_definition"
     assert metadata["field_policy"]["policy_source"] == "field_definition"
     assert metadata["field_policy"]["field_path"] == "gene.identifier"
+
+
+def test_structural_checks_satisfy_required_object_ref_from_resolved_object_refs(
+    tmp_path: Path,
+):
+    from src.schemas.domain_envelope import ObjectRef
+
+    pack_text = """
+pack_id: fixture.object_refs
+display_name: Fixture Object Refs Pack
+version: 0.1.0
+metadata_api_version: 1.0.0
+status: active
+object_definitions:
+  - object_type: PaperRef
+    display_name: Paper reference
+    fields:
+      - field_path: reference_id
+        field_type: string
+        required: true
+  - object_type: QuoteNote
+    display_name: Quote note
+    fields:
+      - field_path: quote
+        field_type: string
+        required: true
+  - object_type: AssertionRow
+    display_name: Assertion row
+    fields:
+      - field_path: reference
+        field_type: object_ref
+        required: true
+        object_type_ref: PaperRef
+      - field_path: quote_link
+        field_type: object_ref
+        required: true
+        object_type_ref: QuoteNote
+      - field_path: items[0]
+        field_type: object_ref
+        required: true
+        object_type_ref: QuoteNote
+      - field_path: nested.quote
+        field_type: object_ref
+        required: true
+        object_type_ref: QuoteNote
+metadata: {}
+"""
+    pack_dir = tmp_path / "fixture.object_refs"
+    pack_dir.mkdir()
+    metadata_path = pack_dir / "domain_pack.yaml"
+    metadata_path.write_text(pack_text, encoding="utf-8")
+    loaded = LoadedDomainPack(
+        pack_id="fixture.object_refs",
+        display_name="Fixture Object Refs Pack",
+        version="0.1.0",
+        pack_path=pack_dir,
+        metadata_path=metadata_path,
+        metadata=load_domain_pack_metadata(metadata_path),
+    )
+
+    paper = CuratableObjectEnvelope(
+        object_type="PaperRef",
+        pending_ref_id="paper-1",
+        payload={},
+    )
+    quote = CuratableObjectEnvelope(
+        object_type="QuoteNote",
+        pending_ref_id="quote-1",
+        payload={"quote": "Observed in adult tissue."},
+    )
+
+    valid_row = CuratableObjectEnvelope(
+        object_type="AssertionRow",
+        pending_ref_id="row-valid",
+        payload={"items": [{"quote": "inline"}], "nested": {"quote": {"quote": "nested"}}},
+        object_refs=[
+            ObjectRef(pending_ref_id="paper-1", object_type="PaperRef"),
+            ObjectRef(pending_ref_id="quote-1", object_type="QuoteNote"),
+        ],
+    )
+    valid_result = run_domain_envelope_structural_checks(
+        DomainEnvelope(
+            envelope_id="env-valid-refs",
+            domain_pack_id="fixture.object_refs",
+            extracted_objects=[paper, quote, valid_row],
+        ),
+        loaded,
+    )
+    missing_valid = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in valid_result.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    # PaperRef.reference_id is a missing scalar field and stays flagged; the resolved
+    # top-level object_refs (reference, quote_link) do not produce spurious errors.
+    assert missing_valid == {("paper-1", "reference_id")}
+
+    # Even when a valid QuoteNote is linked in object_refs, nested and indexed object_ref
+    # paths (items[0], nested.quote) still require their payload locations to exist.
+    missing_payload_nested_row = CuratableObjectEnvelope(
+        object_type="AssertionRow",
+        pending_ref_id="row-missing-nested",
+        payload={},
+        object_refs=[
+            ObjectRef(pending_ref_id="paper-1", object_type="PaperRef"),
+            ObjectRef(pending_ref_id="quote-1", object_type="QuoteNote"),
+        ],
+    )
+    nested_result = run_domain_envelope_structural_checks(
+        DomainEnvelope(
+            envelope_id="env-missing-nested",
+            domain_pack_id="fixture.object_refs",
+            extracted_objects=[paper, quote, missing_payload_nested_row],
+        ),
+        loaded,
+    )
+    missing_nested = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in nested_result.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    assert missing_nested == {
+        ("paper-1", "reference_id"),
+        ("row-missing-nested", "items[0]"),
+        ("row-missing-nested", "nested.quote"),
+    }
+
+    unlinked_row = CuratableObjectEnvelope(
+        object_type="AssertionRow",
+        pending_ref_id="row-unlinked",
+        payload={},
+        object_refs=[
+            # Only PaperRef is linked; QuoteNote and payload items[0] / nested.quote are missing.
+            ObjectRef(pending_ref_id="paper-1", object_type="PaperRef"),
+        ],
+    )
+    unlinked_result = run_domain_envelope_structural_checks(
+        DomainEnvelope(
+            envelope_id="env-unlinked-refs",
+            domain_pack_id="fixture.object_refs",
+            extracted_objects=[paper, quote, unlinked_row],
+        ),
+        loaded,
+    )
+    missing_unlinked = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in unlinked_result.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    assert missing_unlinked == {
+        ("paper-1", "reference_id"),
+        ("row-unlinked", "quote_link"),
+        ("row-unlinked", "items[0]"),
+        ("row-unlinked", "nested.quote"),
+    }
+
+    # Even if an envelope bypasses model validation with a dangling or mismatched ref,
+    # structural checks still report the required object_ref field as missing.
+    broken_row = CuratableObjectEnvelope(
+        object_type="AssertionRow",
+        pending_ref_id="row-broken",
+        payload={},
+        object_refs=[
+            ObjectRef(pending_ref_id="paper-missing", object_type="PaperRef"),
+            ObjectRef(pending_ref_id="paper-1", object_type="QuoteNote"),
+        ],
+    )
+    broken_envelope = valid_result.envelope.model_copy(
+        update={
+            "extracted_objects": [paper, quote, broken_row],
+            "validation_findings": [],
+        }
+    )
+    broken_result = run_domain_envelope_structural_checks(broken_envelope, loaded)
+    missing_broken = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in broken_result.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    assert missing_broken == {
+        ("paper-1", "reference_id"),
+        ("row-broken", "reference"),
+        ("row-broken", "quote_link"),
+        ("row-broken", "items[0]"),
+        ("row-broken", "nested.quote"),
+    }

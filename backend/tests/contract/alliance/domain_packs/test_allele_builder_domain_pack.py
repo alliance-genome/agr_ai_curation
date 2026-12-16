@@ -1912,3 +1912,576 @@ def test_allele_builder_projects_multiple_evidence_records_on_one_allele():
         ("allele-crb-11A22", "associated_gene", "ev-2"),
         ("allele-crb-11A22", "mention", "ev-1"),
     ]
+
+
+def test_allele_validation_projects_findings_onto_associations_and_avoids_false_structural_errors():
+    from agr_ai_curation_alliance.domain_packs.allele import (
+        build_allele_association_submission_plan,
+    )
+    from src.lib.curation_workspace.validation_runtime import (
+        domain_envelope_field_validation_results,
+    )
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.domain_packs.materialization import (
+        ValidatorResultMaterializationInput,
+        _validation_state_by_object,
+        materialize_validator_results_into_envelope,
+        project_validation_summary_projections,
+    )
+    from src.lib.domain_packs.structural_checks import run_domain_envelope_structural_checks
+    from src.lib.domain_packs.validation_registry import (
+        DomainPackValidationRegistry,
+        ValidationBindingState,
+    )
+    from src.schemas.curation_workspace import (
+        DomainEnvelopeValidationStatus,
+        FieldValidationStatus,
+    )
+    from src.schemas.domain_envelope import DomainEnvelope, ObjectRef, ValidationFindingStatus
+    from src.schemas.domain_validator import DomainValidatorResultBase
+
+    workspace = ExtractionBuilderWorkspace(
+        run_id="allele-crb-end-to-end",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        agent_id="allele_extractor",
+    )
+    evidence_records = [
+        _attached_allele_evidence(
+            "ev-11A22",
+            "crb 11A22",
+            "Adult eye mosaics of crb 11A22 showed no detectable Crb protein.",
+            [{"pending_ref_id": "allele-crb-11A22", "field_path": "mention"}],
+            page=5,
+            chunk_id="chunk-1",
+        ),
+        _attached_allele_evidence(
+            "ev-p13A9",
+            "crb p13A9",
+            "crb p13A9 mutant photoreceptors lack Crb_C while retaining Crb_A.",
+            [{"pending_ref_id": "allele-crb-p13A9", "field_path": "mention"}],
+            page=5,
+            chunk_id="chunk-2",
+        ),
+        _attached_allele_evidence(
+            "ev-8F105",
+            "crb 8F105",
+            "crb 8F105 truncates the C-terminal 23 amino acids of Crb.",
+            [{"pending_ref_id": "allele-crb-8F105", "field_path": "mention"}],
+            page=5,
+            chunk_id="chunk-3",
+        ),
+    ]
+    for candidate_id, pending_ref, mention, ev_id in (
+        ("cand-1", "allele-crb-11A22", "crb 11A22", "ev-11A22"),
+        ("cand-2", "allele-crb-p13A9", "crb p13A9", "ev-p13A9"),
+        ("cand-3", "allele-crb-8F105", "crb 8F105", "ev-8F105"),
+    ):
+        workspace.upsert_candidate(
+            candidate_id=candidate_id,
+            staged_fields={
+                **_staged_fields(),
+                "pending_ref_id": pending_ref,
+                "mention": mention,
+                "source_mentions": [mention],
+                "associated_gene": "crb",
+                "taxon": "NCBITaxon:7227",
+            },
+            pending_ref_ids=[pending_ref],
+            evidence_record_ids=[ev_id],
+            status=CANDIDATE_STATUS_VALID,
+        )
+
+    built = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=["cand-1", "cand-2", "cand-3"],
+        evidence_records=evidence_records,
+    )
+    assert built.ok, built.summary()
+    envelope = DomainEnvelope(
+        envelope_id="allele-crb-e2e",
+        domain_pack_id=ALLELE_DOMAIN_PACK_ID,
+        extracted_objects=built.payload["curatable_objects"],
+        metadata=built.payload["metadata"],
+    )
+
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    assert pack is not None
+    registry = DomainPackValidationRegistry.from_domain_pack(pack)
+    matches = [
+        match
+        for match in registry.match_bindings(envelope, states=[ValidationBindingState.ACTIVE])
+        if match.binding.binding_id == "allele_mention_reference_validation"
+    ]
+    assert len(matches) == 3
+
+    outcomes_by_mention = {
+        "crb 11A22": {
+            "status": "resolved",
+            "resolved_values": {
+                "curie": "FB:FBal0001817",
+                "symbol": "crb<sup>11A22</sup>",
+                "taxon": "NCBITaxon:7227",
+            },
+            "lookup_attempts": [
+                {
+                    "provider": "agr_curation_query",
+                    "method": "search_alleles",
+                    "query": {"allele_symbol": "crb 11A22"},
+                    "result_count": 1,
+                    "outcome": "success",
+                }
+            ],
+            "explanation": "Resolved crb 11A22 to FB:FBal0001817.",
+            "curator_message": "Resolved to FB:FBal0001817.",
+        },
+        "crb p13A9": {
+            "status": "unresolved",
+            "resolved_values": {},
+            "missing_expected_fields": ["curie", "symbol", "taxon"],
+            "candidates": [
+                {
+                    "value": "FB:FBal0346630",
+                    "label": "crb<sup>p13A9</sup>",
+                    "score": 0.85,
+                }
+            ],
+            "lookup_attempts": [
+                {
+                    "provider": "agr_curation_query",
+                    "method": "search_alleles",
+                    "query": {"allele_symbol": "crb p13A9"},
+                    "result_count": 2,
+                    "outcome": "ambiguous",
+                }
+            ],
+            "explanation": "Source mentions include crb p13A; ambiguity requires curator review.",
+            "curator_message": "Unresolved: confirm whether crb p13A and crb p13A9 denote the same allele.",
+        },
+        "crb 8F105": {
+            "status": "resolved",
+            "resolved_values": {
+                "curie": "FB:FBal0001816",
+                "symbol": "crb<sup>8F105</sup>",
+                "taxon": "NCBITaxon:7227",
+            },
+            "lookup_attempts": [
+                {
+                    "provider": "agr_curation_query",
+                    "method": "search_alleles",
+                    "query": {"allele_symbol": "crb 8F105"},
+                    "result_count": 1,
+                    "outcome": "success",
+                }
+            ],
+            "explanation": "Resolved crb 8F105 to FB:FBal0001816.",
+            "curator_message": "Resolved to FB:FBal0001816.",
+        },
+    }
+
+    inputs = []
+    for match in matches:
+        request = build_domain_validation_request(match).request
+        assert request is not None
+        mention = request.selected_inputs["mention"]
+        result = result_with_history_receipt(
+            DomainValidatorResultBase(
+                request_id=request.request_id,
+                validator_binding_id=request.validator_binding_id,
+                validator_agent=request.validator_agent,
+                target=request.target,
+                resolved_objects=[],
+                **{
+                    "missing_expected_fields": [],
+                    "candidates": [],
+                    **outcomes_by_mention[mention],
+                },
+            )
+        )
+        inputs.append(ValidatorResultMaterializationInput(match=match, request=request, result=result))
+
+    materialized = materialize_validator_results_into_envelope(envelope, pack.metadata, inputs)
+    checked = run_domain_envelope_structural_checks(materialized.envelope, pack)
+    final_envelope = checked.envelope
+
+    # Defect B: zero false structural errors on AllelePaperEvidenceAssociation.reference,
+    # evidence_quote, or deferred Reference.reference_id, while submission still strictly
+    # blocks when Reference lacks a durable reference_id.
+    required_missing = [
+        (finding.field_ref.object_ref.object_type, finding.field_ref.field_path)
+        for finding in final_envelope.validation_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    ]
+    assert required_missing == []
+    plan = build_allele_association_submission_plan(final_envelope)
+    assert "alliance.allele.reference_id_unresolved" in {b["code"] for b in plan["blockers"]}
+
+    # Defect A: resolved associations project VALIDATED findings onto write-back fields;
+    # ambiguous association projects AMBIGUOUS findings with candidate matches.
+    write_back_fields = ("allele_label", "allele_identifier", "allele_taxon")
+    for pending_ref in ("allele-crb-11A22", "allele-crb-8F105"):
+        summaries = {
+            summary.field_path: summary.status
+            for summary in project_validation_summary_projections(
+                final_envelope,
+                envelope_revision=1,
+                object_id=pending_ref,
+            )
+            if summary.field_path is not None
+        }
+        assert {field: summaries[field] for field in write_back_fields} == {
+            field: DomainEnvelopeValidationStatus.RESOLVED for field in write_back_fields
+        }
+        field_results, _ = domain_envelope_field_validation_results(
+            final_envelope,
+            envelope_revision=1,
+            object_id=pending_ref,
+            field_keys=list(write_back_fields),
+        )
+        assert {field: field_results[field].status for field in write_back_fields} == {
+            field: FieldValidationStatus.VALIDATED for field in write_back_fields
+        }
+
+    ambiguous_summaries = {
+        summary.field_path: summary
+        for summary in project_validation_summary_projections(
+            final_envelope,
+            envelope_revision=1,
+            object_id="allele-crb-p13A9",
+        )
+        if summary.field_path is not None
+    }
+    assert {field: ambiguous_summaries[field].status for field in write_back_fields} == {
+        field: DomainEnvelopeValidationStatus.UNRESOLVED for field in write_back_fields
+    }
+    assert all(
+        ambiguous_summaries[field].findings[0].finding_status == ValidationFindingStatus.OPEN.value
+        for field in write_back_fields
+    )
+    ambiguous_results, _ = domain_envelope_field_validation_results(
+        final_envelope,
+        envelope_revision=1,
+        object_id="allele-crb-p13A9",
+        field_keys=list(write_back_fields),
+    )
+    assert {field: ambiguous_results[field].status for field in write_back_fields} == {
+        field: FieldValidationStatus.AMBIGUOUS for field in write_back_fields
+    }
+    assert ambiguous_results["allele_identifier"].candidate_matches[0].identifier == "FB:FBal0346630"
+
+    validation_states = _validation_state_by_object(final_envelope)
+    assert validation_states["allele-crb-11A22"] == "clear"
+    assert validation_states["allele-crb-8F105"] == "clear"
+    assert validation_states["allele-crb-p13A9"] == "blocked"
+
+    # Genuinely missing Reference / EvidenceQuote links on an association still fail structural checks.
+    unlinked_envelope = final_envelope.model_copy(
+        update={
+            "extracted_objects": [
+                obj.model_copy(
+                    update={
+                        "object_refs": [
+                            ref
+                            for ref in obj.object_refs
+                            if ref.object_type not in {"Reference", "EvidenceQuote"}
+                        ]
+                    }
+                )
+                if obj.pending_ref_id == "allele-crb-11A22"
+                else obj
+                for obj in final_envelope.extracted_objects
+            ],
+            "validation_findings": [],
+        }
+    )
+    unlinked_checked = run_domain_envelope_structural_checks(unlinked_envelope, pack)
+    unlinked_missing = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in unlinked_checked.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    assert ("allele-crb-11A22", "reference") in unlinked_missing
+    assert ("allele-crb-11A22", "evidence_quote") in unlinked_missing
+    # Dangling Reference object_ref also fails structural checks.
+    dangling_envelope = unlinked_envelope.model_copy(
+        update={
+            "extracted_objects": [
+                obj.model_copy(
+                    update={
+                        "object_refs": [
+                            *obj.object_refs,
+                            ObjectRef(pending_ref_id="missing-paper-ref", object_type="Reference"),
+                        ]
+                    }
+                )
+                if obj.pending_ref_id == "allele-crb-11A22"
+                else obj
+                for obj in unlinked_envelope.extracted_objects
+            ],
+        }
+    )
+    dangling_checked = run_domain_envelope_structural_checks(dangling_envelope, pack)
+    dangling_missing = {
+        (finding.field_ref.object_ref.pending_ref_id, finding.field_ref.field_path)
+        for finding in dangling_checked.appended_findings
+        if finding.code == "domain_pack.required_field_missing" and finding.field_ref is not None
+    }
+    assert ("allele-crb-11A22", "reference") in dangling_missing
+
+
+def test_allele_mirrored_picker_overlay_replay_settles_association_findings():
+    from unittest.mock import patch as mock_patch
+
+    from src.lib.curation_workspace import typeahead_service as ta
+    from src.lib.domain_envelopes.patches import (
+        EnvelopeFieldPatch,
+        EnvelopeFieldPatchOperation,
+        EnvelopeFieldPatchStatus,
+        apply_curator_field_patch,
+    )
+    from src.lib.domain_packs.materialization import _validation_state_by_object
+    from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+    from src.lib.validation_history import curator_authority
+    from src.schemas.domain_envelope import ValidationFindingStatus
+
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    assert pack is not None
+    registry = DomainPackValidationRegistry.from_domain_pack(pack)
+
+    unresolved_result = _validate_allele_mention(
+        _staged_allele_envelope(),
+        status="unresolved",
+        resolved_values={},
+        lookup_attempts=[
+            {
+                "provider": "agr_curation_query",
+                "method": "search_alleles",
+                "query": {"allele_symbol": "unc-54(e190)"},
+                "result_count": 2,
+                "outcome": "ambiguous",
+            }
+        ],
+        explanation="Two WB alleles share this designation.",
+        curator_message="Pick the allele in review.",
+    )
+
+    # Attach validation_history target_ids so curator_value overlays are captured and replayed
+    # identically to write_domain_envelope_checkpoint -> apply_overlays.
+    vh_objects = []
+    assoc_id = None
+    mention_id = None
+    for index, obj in enumerate(unresolved_result.envelope.extracted_objects, start=1):
+        stable_id = obj.object_id or obj.pending_ref_id
+        if obj.object_type == ALLELE_ASSOCIATION_OBJECT_TYPE:
+            assoc_id = stable_id
+        elif obj.object_type == ALLELE_MENTION_OBJECT_TYPE:
+            mention_id = stable_id
+        vh_objects.append(
+            obj.model_copy(
+                update={
+                    "object_id": stable_id,
+                    "metadata": {
+                        **obj.metadata,
+                        "validation_history": {"target_id": f"vh-target-{index}", "fields": {}},
+                    },
+                }
+            )
+        )
+    assert assoc_id is not None and mention_id is not None
+    base_envelope = unresolved_result.envelope.model_copy(update={"extracted_objects": vh_objects})
+    assert _validation_state_by_object(base_envelope)[assoc_id] == "blocked"
+
+    base_assoc = next(o for o in base_envelope.extracted_objects if o.object_id == assoc_id)
+    chosen_identity = {
+        "allele_identifier": "WB:WBVar00000190",
+        "allele_label": "e190",
+        "allele_taxon": "NCBITaxon:6239",
+    }
+    picker = ta.require_typeahead_picker(registry, base_envelope, base_assoc, "allele_identifier")
+    picker_scope = picker.resolve_scope()
+    assert picker_scope.supported
+    verified_key = picker.durable_fingerprint(picker_scope.scope_digest, chosen_identity)
+
+    patched = apply_curator_field_patch(
+        base_envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id=base_envelope.envelope_id,
+            expected_revision=1,
+            object_id=assoc_id,
+            field_path="allele_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={"allele_identifier": None, "allele_label": None, "allele_taxon": None},
+            value=chosen_identity,
+            verified_candidate_key=verified_key,
+            verified_binding_id="allele_mention_reference_validation",
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator One",
+    )
+    assert patched.status is EnvelopeFieldPatchStatus.ACCEPTED, patched.errors
+    assert all(
+        finding.status is ValidationFindingStatus.RESOLVED
+        for finding in patched.envelope.validation_findings
+    )
+    overlay_body = patched.envelope.history[-1].details["curator_value"]
+
+    # Replay the saved overlay against the fresh unresolved envelope (which carries
+    # regenerated OPEN BLOCKER findings on both AlleleMention and AllelePaperEvidenceAssociation).
+    with (
+        mock_patch.object(curator_authority, "active_overlays", return_value=[(1, overlay_body)]),
+        mock_patch.object(curator_authority.store, "_require_active_target", return_value=None),
+    ):
+        replayed = curator_authority.apply_overlays(
+            None,
+            "artifact-1",
+            base_envelope,
+            {},
+            registry=registry,
+        )
+
+    replayed_assoc = next(o for o in replayed.extracted_objects if o.object_id == assoc_id)
+    assert replayed_assoc.payload["allele_identifier"] == "WB:WBVar00000190"
+    assert replayed_assoc.payload["allele_label"] == "e190"
+    assert replayed_assoc.payload["allele_taxon"] == "NCBITaxon:6239"
+    assert replayed_assoc.payload["lookup_outcome"] == "curator_override"
+    assert replayed.validation_findings
+    assert all(
+        finding.status is ValidationFindingStatus.RESOLVED
+        for finding in replayed.validation_findings
+    )
+    assert _validation_state_by_object(replayed)[assoc_id] == "clear"
+    assert _validation_state_by_object(replayed)[mention_id] == "clear"
+
+
+def test_clearing_override_on_resolved_allele_drops_stale_validator_resolved_findings():
+    from src.lib.curation_workspace.validation_runtime import (
+        domain_envelope_field_validation_results,
+    )
+    from src.lib.domain_envelopes.patches import (
+        EnvelopeFieldPatch,
+        EnvelopeFieldPatchOperation,
+        EnvelopeFieldPatchStatus,
+        apply_curator_field_patch,
+    )
+    from src.schemas.curation_workspace import FieldValidationStatus
+
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    assert pack is not None
+
+    resolved_result = _validate_allele_mention(
+        _staged_allele_envelope(),
+        status="resolved",
+        resolved_values={
+            "curie": "WB:WBVar00000190",
+            "symbol": "e190",
+            "taxon": "NCBITaxon:6239",
+        },
+        lookup_attempts=[
+            {
+                "provider": "agr_curation_query",
+                "method": "search_alleles",
+                "query": {"allele_symbol": "unc-54(e190)"},
+                "result_count": 1,
+                "outcome": "success",
+            }
+        ],
+        explanation="Exact symbol match in WB.",
+        curator_message="Resolved unc-54(e190).",
+    )
+    objects = [
+        obj.model_copy(update={"object_id": obj.object_id or obj.pending_ref_id})
+        for obj in resolved_result.envelope.extracted_objects
+    ]
+    envelope = resolved_result.envelope.model_copy(update={"extracted_objects": objects})
+    assoc = _association(envelope)
+    assoc_id = assoc.object_id
+    assert assoc_id is not None
+
+    write_back_fields = ("allele_identifier", "allele_label", "allele_taxon")
+    before_results, _ = domain_envelope_field_validation_results(
+        envelope,
+        envelope_revision=1,
+        object_id=assoc_id,
+        field_keys=list(write_back_fields),
+    )
+    assert all(
+        before_results[field].status is FieldValidationStatus.VALIDATED
+        for field in write_back_fields
+    )
+
+    # Curator overrides the validated allele, then clears the override to empty/unresolved.
+    overridden = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id=envelope.envelope_id,
+            expected_revision=1,
+            object_id=assoc_id,
+            field_path="allele_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={
+                "allele_identifier": "WB:WBVar00000190",
+                "allele_label": "e190",
+                "allele_taxon": "NCBITaxon:6239",
+            },
+            value={
+                "allele_identifier": "WB:WBVar00000999",
+                "allele_label": "e999",
+                "allele_taxon": "NCBITaxon:6239",
+            },
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator One",
+    )
+    assert overridden.status is EnvelopeFieldPatchStatus.ACCEPTED, overridden.errors
+
+    cleared = apply_curator_field_patch(
+        overridden.envelope,
+        pack,
+        EnvelopeFieldPatch(
+            envelope_id=envelope.envelope_id,
+            expected_revision=2,
+            object_id=assoc_id,
+            field_path="allele_identifier",
+            operation=EnvelopeFieldPatchOperation.REPLACE_IDENTITY,
+            before={
+                "allele_identifier": "WB:WBVar00000999",
+                "allele_label": "e999",
+                "allele_taxon": "NCBITaxon:6239",
+            },
+            value={
+                "allele_identifier": None,
+                "allele_label": None,
+                "allele_taxon": None,
+            },
+        ),
+        current_revision=2,
+        actor_id="curator-1",
+        actor_display_name="Curator One",
+    )
+    assert cleared.status is EnvelopeFieldPatchStatus.ACCEPTED, cleared.errors
+    cleared_assoc = _association(cleared.envelope)
+    assert cleared_assoc.payload["resolution_state"] == "unresolved"
+    for field in write_back_fields:
+        assert cleared_assoc.payload[field] is None
+
+    # Stale validator_resolved findings must be dropped so empty cleared allele fields
+    # never project as VALIDATED.
+    assert not any(
+        finding.code == "domain_pack.validator_resolved"
+        and finding.field_ref is not None
+        and finding.field_ref.object_ref.ref_key() in set(cleared_assoc.ref_keys())
+        for finding in cleared.envelope.validation_findings
+    )
+    after_results, _ = domain_envelope_field_validation_results(
+        cleared.envelope,
+        envelope_revision=3,
+        object_id=assoc_id,
+        field_keys=list(write_back_fields),
+    )
+    assert all(
+        after_results[field].status is not FieldValidationStatus.VALIDATED
+        for field in write_back_fields
+    )
