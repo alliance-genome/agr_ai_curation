@@ -101,7 +101,7 @@ _SLOT_FIELDS = {
 }
 
 
-_FAST_PATH_RUBRIC_VERSION = "alliance-fast-path-v1"
+_FAST_PATH_RUBRIC_VERSION = "alliance-fast-path-v2"
 
 _COMMON_FAST_PATH_INSTRUCTIONS = (
     "Evaluate the requested identity using only the supplied source evidence, authoritative records, "
@@ -305,9 +305,23 @@ def _check_ontology_eligibility(
         allowed_lower = {str(item).strip().casefold() for item in unresolved_labels if isinstance(item, str)}
         if raw_label and raw_label in allowed_lower:
             return "unresolved_allowed_term_label"
-    reason = _attempts_complete_standard(attempts, allow_ambiguous=True)
-    if reason is not None:
-        return reason
+    if not attempts:
+        return "no_lookup_attempts"
+    for attempt in attempts:
+        if attempt.outcome not in {"success", "ambiguous"}:
+            return f"ineligible_lookup_outcome:{attempt.outcome}"
+        coverage = attempt.coverage
+        if not isinstance(coverage, Mapping):
+            return "incomplete_lookup_coverage"
+        if coverage.get("source_failed") is True:
+            return "capped_or_failed_lookup"
+        if attempt.method in {"get_ontology_term", "get_ontology_terms"}:
+            if (
+                coverage.get("complete") is not True
+                or coverage.get("result_capped") is True
+                or coverage.get("truncated") is True
+            ):
+                return "incomplete_lookup_coverage"
     if any(_record_is_inactive(rec) for _, rec in records):
         return "inactive_candidate"
     return None
@@ -381,16 +395,51 @@ def _check_gene_eligibility(
     product_type = str(inputs.get("gene_product_type") or "").strip().casefold()
     if product_type == "mature_mirna":
         return "mature_mirna_unresolved"
-    reason = _attempts_complete_standard(attempts, allow_ambiguous=True)
-    if reason is not None:
-        return reason
+    if not attempts:
+        return "no_lookup_attempts"
+    has_hit_attempt = False
     for attempt in attempts:
-        cov = attempt.coverage or {}
-        if (cov.get("detail_missing_count") or 0) > 0:
-            return "gene_detail_missing"
+        if attempt.outcome in {"success", "ambiguous"}:
+            has_hit_attempt = True
+        elif attempt.outcome == "not_found" and attempt.method in {"search_genes", "search_genes_bulk"}:
+            # Allow an initial 0-hit search attempt when a deterministic fallback search succeeded.
+            pass
+        else:
+            return f"ineligible_lookup_outcome:{attempt.outcome}"
+        coverage = attempt.coverage
+        if not isinstance(coverage, Mapping):
+            return "incomplete_lookup_coverage"
+        if coverage.get("source_failed") is True or coverage.get("bulk_display_capped") is True:
+            return "capped_or_failed_lookup"
+        items = coverage.get("items")
+        if isinstance(items, list):
+            for item in items:
+                item_cov = item.get("coverage") if isinstance(item, Mapping) else None
+                if isinstance(item_cov, Mapping) and (
+                    item_cov.get("source_failed") is True
+                    or item_cov.get("bulk_display_capped") is True
+                ):
+                    return "capped_or_failed_lookup"
+        if attempt.method in {"get_gene_by_id", "get_gene_by_exact_symbol"}:
+            if (
+                coverage.get("complete") is not True
+                or coverage.get("result_capped") is True
+                or coverage.get("truncated") is True
+            ):
+                return "incomplete_lookup_coverage"
+    if not has_hit_attempt:
+        return "ineligible_lookup_outcome:not_found"
     if any(_record_is_inactive(rec) for _, rec in records):
         return "inactive_candidate"
     return None
+
+
+def _sanitize_allele_candidate_record(facts: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip routine ``identity_status: unconfirmed`` stamped by Alliance DB ``search_alleles_literal`` on exact literal rows."""
+    cleaned = dict(facts)
+    if cleaned.get("identity_status") == "unconfirmed":
+        cleaned.pop("identity_status", None)
+    return cleaned
 
 
 def _check_allele_eligibility(
@@ -404,13 +453,18 @@ def _check_allele_eligibility(
         return "no_lookup_attempts"
     total_discovered = 0
     for attempt in attempts:
-        if attempt.outcome in {"error", "blocked", "conflict", "not_found"}:
+        if attempt.outcome not in {"success", "ambiguous"}:
             return f"ineligible_lookup_outcome:{attempt.outcome}"
         coverage = attempt.coverage
         if not isinstance(coverage, Mapping):
             return "missing_allele_coverage"
         if attempt.method == "get_allele_by_id":
-            if coverage.get("complete") is not True or coverage.get("result_capped") is True:
+            if (
+                coverage.get("complete") is not True
+                or coverage.get("result_capped") is True
+                or coverage.get("truncated") is True
+                or coverage.get("source_failed") is True
+            ):
                 return "incomplete_allele_id_lookup"
             if len(records) != 1:
                 return "non_unique_allele_id_lookup"
@@ -424,7 +478,7 @@ def _check_allele_eligibility(
         for group in groups:
             if not isinstance(group, Mapping):
                 return "malformed_allele_coverage"
-            if group.get("outcome") in {"error", "blocked", "conflict", "not_found"}:
+            if group.get("outcome") not in {"success", "ambiguous"}:
                 return f"ineligible_lookup_outcome:{group.get('outcome')}"
             facts = group.get("coverage")
             if not isinstance(facts, Mapping):
@@ -436,6 +490,8 @@ def _check_allele_eligibility(
                 or facts.get("discovery_capped") is True
                 or facts.get("display_capped") is True
                 or facts.get("bulk_display_capped") is True
+                or facts.get("result_capped") is True
+                or facts.get("truncated") is True
                 or facts.get("source_failed") is True
                 or (facts.get("detail_missing_count") or 0) > 0
                 or facts.get("retrieval_method") == "fuzzy_trigram"
@@ -450,8 +506,6 @@ def _check_allele_eligibility(
         for mapping in (rec.values, rec.candidate.details.get("source_record") or {}):
             if not isinstance(mapping, Mapping):
                 continue
-            if mapping.get("identity_status") == "unconfirmed":
-                return "unconfirmed_allele_identity"
             if mapping.get("annotations_capped") is True:
                 return "allele_annotations_capped"
             match_type = str(mapping.get("match_type") or "")
@@ -516,10 +570,19 @@ def _build_fast_path_rubric(
         return FastPathRubric(
             rubric_id="alliance.controlled_vocabulary",
             version=_FAST_PATH_RUBRIC_VERSION,
-            common_instructions=_COMMON_FAST_PATH_INSTRUCTIONS,
+            common_instructions=(
+                f"{_COMMON_FAST_PATH_INSTRUCTIONS} "
+                "For controlled-vocabulary validation, subset membership filtering has already been "
+                "enforced by the authoritative vocabulary database query, and controlled-vocabulary "
+                "term names come from the curation schema and do not need to appear verbatim in the "
+                "paper text."
+            ),
             identity_criteria=(
                 "Confirm an active controlled-vocabulary term matching the requested vocabulary, "
-                "subset constraints, and paper/request meaning. Reject obsolete terms or cross-vocabulary ambiguity."
+                "subset constraints, and paper/request meaning. Subset membership filtering has "
+                "already been enforced by the authoritative vocabulary database query, and "
+                "controlled-vocabulary term names come from the curation schema rather than needing "
+                "to appear verbatim in the paper text. Reject obsolete terms or cross-vocabulary ambiguity."
             ),
             match_instructions=(
                 "Does candidate {candidate} denote the exact requested active controlled-vocabulary term "
@@ -853,15 +916,28 @@ def _build_fast_path_rubric(
         return FastPathRubric(
             rubric_id="alliance.allele",
             version=_FAST_PATH_RUBRIC_VERSION,
-            common_instructions=_COMMON_FAST_PATH_INSTRUCTIONS,
+            common_instructions=(
+                f"{_COMMON_FAST_PATH_INSTRUCTIONS} "
+                "For allele validation, a specific official allele symbol (ignoring formatting "
+                "differences such as HTML <sup>...</sup> markup versus plain-text superscripts or "
+                "spaces) paired with matching associated gene and species/taxon is strong identifying "
+                "evidence when no supplied details contradict it. Still escalate generic or bare "
+                "mentions, ambiguous multi-candidate matches, or any unexplained or contradicted "
+                "stock/catalog number, supplier, construct/insertion notation, strain background, "
+                "or molecular detail."
+            ),
             identity_criteria=(
-                "An exact synonym, a bare mention, an extractor-proposed normalized_hint, or a unique "
-                "search hit alone does not establish allele identity. Distinguish a CURIE printed "
-                "directly in the paper mention from an unverified extractor normalized_hint proposal. "
-                "Require independent discriminating source evidence (paper-printed allele ID, full "
-                "official designation, or corroborated gene, species, and molecular design). Any unexplained "
-                "stock/catalog number, supplier, construct/insertion notation, strain background, or lab "
-                "clue must escalate to the full validator."
+                "An exact synonym, a bare or generic mention, an extractor-proposed normalized_hint, "
+                "or a unique search hit alone does not establish allele identity. Distinguish a CURIE "
+                "printed directly in the paper mention from an unverified extractor normalized_hint "
+                "proposal. A specific official allele symbol (ignoring formatting differences like "
+                "HTML <sup>...</sup> vs plain-text superscripts or spaces) paired with matching "
+                "associated gene and species/taxon is strong identifying evidence when no supplied "
+                "details contradict it. Otherwise require independent discriminating source evidence "
+                "(paper-printed allele ID or corroborated gene, species, and molecular design). "
+                "Always escalate generic/bare mentions, ambiguous multi-candidate matches, or any "
+                "unexplained or contradicted stock/catalog number, supplier, construct/insertion "
+                "notation, strain background, lab clue, or molecular detail."
             ),
             match_instructions=(
                 "Does candidate {candidate} conclusively match the exact allele described in the source "
@@ -904,9 +980,12 @@ def _build_fast_path_rubric(
                 key="corroborated",
                 instructions=(
                     "Does the source context contain independent identifying evidence beyond a bare or "
-                    "generic mention—such as a full official allele designation, explicit allele identifier, "
-                    "or corroborated molecular design, associated gene, and species—that uniquely confirms "
-                    "the best candidate record?"
+                    "generic mention—such as an explicit paper-printed allele identifier, a specific "
+                    "official allele symbol (ignoring formatting differences like HTML <sup>...</sup> vs "
+                    "spaces) paired with matching associated gene and species/taxon with no contradicting "
+                    "details, or corroborated molecular design, associated gene, and species—that uniquely "
+                    "confirms the best candidate record without unexplained stock/catalog numbers, "
+                    "suppliers, constructs/insertions, strain backgrounds, or molecular details?"
                 ),
             ),
             reason_options=(
@@ -933,6 +1012,7 @@ def _build_fast_path_rubric(
             group_rules_context=group_rules_context,
             check_eligibility=_check_allele_eligibility,
             corroboration_required=_allele_corroboration_required,
+            sanitize_candidate_record=_sanitize_allele_candidate_record,
         )
 
     if name == "AgmValidationResult":

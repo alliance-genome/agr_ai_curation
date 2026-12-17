@@ -15,11 +15,13 @@ import pytest
 from src.lib.config.schema_discovery import get_agent_schema
 from src.lib.domain_packs.compact_runtime import runtime_for_schema
 from src.lib.domain_packs.validation_fast_path import (
+    ASSESS_CUSTOM_CHOICE,
     ASSESS_PLAUSIBLE_CHOICE,
     ASSESS_SELECTED_MATCH_CHOICE,
     CUSTOM_REASON_CHOICE,
     ESCALATE_WINNER_CHOICE,
     FAST_PATH_EVENT_TYPE,
+    load_fast_path_thresholds,
     screen_fast_path_requests,
 )
 from src.lib.domain_packs.validation_prefetch import (
@@ -288,7 +290,7 @@ def test_fast_path_config_rejects_invalid_mode_and_probability(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_core_k1_and_k5_clear_acceptance_and_k6_ineligible(monkeypatch):
+def test_core_k1_and_k5_clear_acceptance_and_over_cap_ineligible(monkeypatch):
     events = _capture_trace_events(monkeypatch)
     transport = _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder(winner_label="R2")))
     schema = get_agent_schema("GeneResultEnvelope")
@@ -333,32 +335,35 @@ def test_core_k1_and_k5_clear_acceptance_and_k6_ineligible(monkeypatch):
     assert len(transport.calls) == 2
     assert any(e["event_type"] == FAST_PATH_EVENT_TYPE for e in events)
 
-    # K=6: > max_candidates=5 -> ineligible, ZERO Gemini calls.
+    # K=26: > default max_candidates=25 -> ineligible, ZERO Gemini calls.
     calls_before = len(transport.calls)
-    req_6 = _make_request(
-        request_id="gene-6",
+    req_26 = _make_request(
+        request_id="gene-26",
         agent_id="gene_validation",
         selected_inputs={"mention": "daf-16", "data_provider": "WB"},
         expected_result_fields={"gene_id": "gene_id"},
     )
-    rt_6 = runtime_for_schema([req_6], result_schema=schema)
-    rows_6 = [*rows_5, {"curie": "WB:WBGene00000006", "symbol": "daf-21", "name": "gene 6", "taxon": "NCBITaxon:6239", "match_type": "synonym"}]
-    rt_6.seed_prefetched_lookup(
-        ["gene-6"],
+    rt_26 = runtime_for_schema([req_26], result_schema=schema)
+    rows_26 = [
+        {"curie": f"WB:WBGene{i:08d}", "symbol": f"daf-{15 + i}", "name": f"gene {i}", "taxon": "NCBITaxon:6239", "match_type": "synonym"}
+        for i in range(1, 27)
+    ]
+    rt_26.seed_prefetched_lookup(
+        ["gene-26"],
         tool_name="agr_curation_query",
         arguments={"method": "search_genes", "gene_symbol": "daf-16", "data_provider": "WB"},
-        payload={"status": "ok", "lookup_status": "ambiguous", "data": rows_6, "coverage": {"complete": True, "result_capped": False, "returned_count": 6}},
+        payload={"status": "ok", "lookup_status": "ambiguous", "data": rows_26, "coverage": {"complete": True, "result_capped": False, "returned_count": 26}},
     )
-    out_6 = screen_fast_path_requests(
-        requests=[req_6],
-        bindings_by_request_id={"gene-6": SimpleNamespace(route_value=None)},
-        compact_runtime=rt_6,
-        seeded_ids={"gene-6"},
+    out_26 = screen_fast_path_requests(
+        requests=[req_26],
+        bindings_by_request_id={"gene-26": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_26,
+        seeded_ids={"gene-26"},
         finalization_checker=_validator_result_finalization_feedback,
         mode="enforce",
-    )["gene-6"]
-    assert out_6.decision == "ineligible"
-    assert "candidate_count_exceeds_cap" in out_6.escalation_codes
+    )["gene-26"]
+    assert out_26.decision == "ineligible"
+    assert "candidate_count_exceeds_cap" in out_26.escalation_codes
     assert len(transport.calls) == calls_before
 
 
@@ -367,12 +372,12 @@ def test_core_k1_and_k5_clear_acceptance_and_k6_ineligible(monkeypatch):
     [
         ({"reversed_overrides": {"winner_label": "R2"}}, "winner_order_disagreement"),
         ({"winner_label": ESCALATE_WINNER_CHOICE}, "winner_escalated"),
-        ({"winner_match": 0.90}, "low_winner_match"),
-        ({"winner_match": 0.96, "other_match": 0.48}, "insufficient_runner_up_margin"),
+        ({"winner_match": 0.85}, "low_winner_match"),
+        ({"winner_match": 0.96, "other_match": 0.60}, "insufficient_runner_up_margin"),
         ({"winner_match": 0.99, "other_match": 0.35}, "high_runner_up_match"),
-        ({"winner_choice": 0.85}, "low_winner_choice"),
+        ({"winner_choice": 0.80}, "low_winner_choice"),
         ({"risk": 0.12}, "high_risk_or_conflict"),
-        ({"conflict": 0.08}, "high_risk_or_conflict"),
+        ({"conflict": 0.12}, "high_risk_or_conflict"),
         ({"assess_override": {"R2": ASSESS_PLAUSIBLE_CHOICE}}, "plausible_runner_up"),
         ({"reason_id": CUSTOM_REASON_CHOICE}, "custom_explanation_required"),
         ({"drop_question": "winner"}, "missing_answer"),
@@ -2582,3 +2587,808 @@ def test_all_alliance_fast_path_rubrics_encode_valid_gemini_question_ids():
                 assert len(encoded) == len(prepared.questions)
     assert "alliance.ontology_term.disease" in seen_rubric_ids
     assert len(seen_rubric_ids) == len(cases)
+
+
+# ---------------------------------------------------------------------------
+# 7. KANBAN-2346 fast-path tuning regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_balanced_a_default_thresholds(monkeypatch):
+    for key in (
+        "VALIDATION_FAST_PATH_MAX_CANDIDATES",
+        "VALIDATION_FAST_PATH_MAX_INPUT_CHARS",
+        "VALIDATION_FAST_PATH_MIN_WINNER_MATCH",
+        "VALIDATION_FAST_PATH_MIN_WINNER_CHOICE",
+        "VALIDATION_FAST_PATH_MAX_RISK",
+        "VALIDATION_FAST_PATH_MIN_CORROBORATION",
+        "VALIDATION_FAST_PATH_MIN_REASON_CHOICE",
+        "VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN",
+        "VALIDATION_FAST_PATH_MAX_RUNNER_UP_MATCH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    thresholds = load_fast_path_thresholds()
+    assert thresholds.max_candidates == 25
+    assert thresholds.max_input_chars == 80000
+    assert thresholds.min_winner_match == pytest.approx(0.90)
+    assert thresholds.min_winner_choice == pytest.approx(0.85)
+    assert thresholds.max_risk == pytest.approx(0.10)
+    assert thresholds.min_corroboration == pytest.approx(0.85)
+    assert thresholds.min_reason_choice == pytest.approx(0.60)
+    assert thresholds.min_runner_up_margin == pytest.approx(0.40)
+    assert thresholds.max_runner_up_match == pytest.approx(0.30)
+
+
+def test_standard_reason_and_exclusion_aggregation_and_safety_escalations(monkeypatch):
+    _capture_trace_events(monkeypatch)
+    schema = get_agent_schema("GeneResultEnvelope")
+
+    def _run_gene_2cand(responder):
+        _patch_transport(monkeypatch, _FakeDecisionsTransport(responder))
+        req = _make_request(
+            request_id="agg-1",
+            agent_id="gene_validation",
+            selected_inputs={"mention": "Shh", "data_provider": "MGI"},
+            expected_result_fields={"gene_id": "gene_id"},
+        )
+        rt = runtime_for_schema([req], result_schema=schema)
+        rt.seed_prefetched_lookup(
+            ["agg-1"],
+            tool_name="agr_curation_query",
+            arguments={"method": "search_genes", "gene_symbol": "Shh", "data_provider": "MGI"},
+            payload={
+                "status": "ok",
+                "lookup_status": "ambiguous",
+                "data": [
+                    {"curie": "MGI:98297", "symbol": "Shh", "taxon": "NCBITaxon:10090", "match_type": "exact"},
+                    {"curie": "MGI:99999", "symbol": "Shh2", "taxon": "NCBITaxon:10090", "match_type": "synonym"},
+                ],
+                "coverage": {"complete": True, "result_capped": False, "returned_count": 2},
+            },
+        )
+        return screen_fast_path_requests(
+            requests=[req],
+            bindings_by_request_id={"agg-1": SimpleNamespace(route_value=None)},
+            compact_runtime=rt,
+            seeded_ids={"agg-1"},
+            finalization_checker=_validator_result_finalization_feedback,
+            mode="enforce",
+        )["agg-1"]
+
+    def _make_custom_probs_responder(
+        *,
+        fwd_reason_probs: dict[str, float],
+        rev_reason_probs: dict[str, float],
+        fwd_r2_assess_probs: dict[str, float],
+        rev_r2_assess_probs: dict[str, float],
+    ):
+        base = _clear_winner_responder(winner_label="R1")
+
+        def _respond(input_text: str, questions: list[dict[str, Any]]) -> DecisionsCallResult:
+            env = json.loads(input_text)
+            is_rev = env["candidates"][0]["candidate_id"] != "R1"
+            res = base(input_text, questions)
+            new_answers: list[dict[str, Any]] = []
+            for ans in res.answers:
+                if ans["name"] == "reason":
+                    dist = rev_reason_probs if is_rev else fwd_reason_probs
+                    choices = [p["value"] for p in ans["probabilities"]]
+                    new_answers.append(
+                        {
+                            "name": "reason",
+                            "type": "choice",
+                            "probabilities": [
+                                {"value": c, "probability": dist.get(c, 0.0)} for c in choices
+                            ],
+                        }
+                    )
+                elif ans["name"] == "assess__R2":
+                    dist = rev_r2_assess_probs if is_rev else fwd_r2_assess_probs
+                    choices = [p["value"] for p in ans["probabilities"]]
+                    new_answers.append(
+                        {
+                            "name": "assess__R2",
+                            "type": "choice",
+                            "probabilities": [
+                                {"value": c, "probability": dist.get(c, 0.0)} for c in choices
+                            ],
+                        }
+                    )
+                else:
+                    new_answers.append(ans)
+            return DecisionsCallResult(
+                answers=new_answers,
+                usage=res.usage,
+                request_id=res.request_id,
+            )
+
+        return _respond
+
+    # 1. Split standard winner reasons + split standard exclusion reasons across orders -> ACCEPTS!
+    out_ok = _run_gene_2cand(
+        _make_custom_probs_responder(
+            fwd_reason_probs={
+                "selected_official_designation": 0.48,
+                "selected_confirmed_synonym": 0.44,
+                "selected_direct_identifier": 0.04,
+                CUSTOM_REASON_CHOICE: 0.04,
+            },
+            rev_reason_probs={
+                "selected_confirmed_synonym": 0.50,
+                "selected_official_designation": 0.40,
+                "selected_direct_identifier": 0.05,
+                CUSTOM_REASON_CHOICE: 0.05,
+            },
+            fwd_r2_assess_probs={
+                "excluded_different_identity": 0.45,
+                "excluded_incompatible_context": 0.40,
+                "excluded_different_design": 0.05,
+                "excluded_different_specificity": 0.03,
+                "excluded_different_role": 0.02,
+                ASSESS_SELECTED_MATCH_CHOICE: 0.01,
+                ASSESS_PLAUSIBLE_CHOICE: 0.02,
+                ASSESS_CUSTOM_CHOICE: 0.02,
+            },
+            rev_r2_assess_probs={
+                "excluded_incompatible_context": 0.48,
+                "excluded_different_identity": 0.42,
+                "excluded_different_design": 0.04,
+                "excluded_different_specificity": 0.02,
+                "excluded_different_role": 0.01,
+                ASSESS_SELECTED_MATCH_CHOICE: 0.01,
+                ASSESS_PLAUSIBLE_CHOICE: 0.01,
+                ASSESS_CUSTOM_CHOICE: 0.01,
+            },
+        )
+    )
+    assert out_ok.accepted is True
+    assert out_ok.order_disagreement is False
+    # selected_confirmed_synonym sum = 0.94 > selected_official_designation sum = 0.88
+    assert out_ok.selected_reason_code == "selected_confirmed_synonym"
+    assert out_ok.scores["reason_choice"] == pytest.approx(0.95)
+    # excluded_incompatible_context sum = 0.88 > excluded_different_identity sum = 0.87
+    excluded_cands = [
+        c for c in out_ok.accepted_result.candidates
+        if c.details["scientific_assessment"]["disposition"] == "excluded"
+    ]
+    assert len(excluded_cands) == 1
+    assert "incompatible" in excluded_cands[0].details["scientific_assessment"]["explanation"].lower()
+
+    # 2. One order picks CUSTOM_REASON_CHOICE -> MUST escalate custom_explanation_required!
+    out_custom_reason = _run_gene_2cand(
+        _make_custom_probs_responder(
+            fwd_reason_probs={
+                "selected_official_designation": 0.80,
+                "selected_confirmed_synonym": 0.10,
+                "selected_direct_identifier": 0.05,
+                CUSTOM_REASON_CHOICE: 0.05,
+            },
+            rev_reason_probs={
+                "selected_official_designation": 0.30,
+                "selected_confirmed_synonym": 0.10,
+                "selected_direct_identifier": 0.05,
+                CUSTOM_REASON_CHOICE: 0.55,
+            },
+            fwd_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+            rev_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+        )
+    )
+    assert out_custom_reason.accepted is False
+    assert "custom_explanation_required" in out_custom_reason.escalation_codes
+
+    # 3. Aggregated standard reason prob < 0.60 -> low_reason_confidence!
+    out_low_reason = _run_gene_2cand(
+        _make_custom_probs_responder(
+            fwd_reason_probs={
+                "selected_official_designation": 0.45,
+                "selected_confirmed_synonym": 0.10,
+                "selected_direct_identifier": 0.02,
+                CUSTOM_REASON_CHOICE: 0.43,
+            },
+            rev_reason_probs={
+                "selected_official_designation": 0.80,
+                "selected_confirmed_synonym": 0.10,
+                "selected_direct_identifier": 0.05,
+                CUSTOM_REASON_CHOICE: 0.05,
+            },
+            fwd_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+            rev_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+        )
+    )
+    assert out_low_reason.accepted is False
+    assert "low_reason_confidence" in out_low_reason.escalation_codes
+
+    # 4. Non-winner safety escalations in ANY single order: plausible, selected_match, custom, low total!
+    for bad_rev_assess, expected_code in (
+        ({ASSESS_PLAUSIBLE_CHOICE: 0.60, "excluded_different_identity": 0.40}, "plausible_runner_up"),
+        ({ASSESS_SELECTED_MATCH_CHOICE: 0.60, "excluded_different_identity": 0.40}, "multiple_selected_assessments"),
+        ({ASSESS_CUSTOM_CHOICE: 0.60, "excluded_different_identity": 0.40}, "custom_exclusion_reason"),
+        (
+            {
+                "excluded_different_identity": 0.35,
+                "excluded_incompatible_context": 0.20,
+                ASSESS_PLAUSIBLE_CHOICE: 0.25,
+                ASSESS_CUSTOM_CHOICE: 0.20,
+            },
+            "low_exclusion_reason_confidence",
+        ),
+    ):
+        out_bad_excl = _run_gene_2cand(
+            _make_custom_probs_responder(
+                fwd_reason_probs={"selected_official_designation": 0.90, CUSTOM_REASON_CHOICE: 0.10},
+                rev_reason_probs={"selected_official_designation": 0.90, CUSTOM_REASON_CHOICE: 0.10},
+                fwd_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+                rev_r2_assess_probs=bad_rev_assess,
+            )
+        )
+        assert out_bad_excl.accepted is False
+        assert expected_code in out_bad_excl.escalation_codes
+
+
+    # 5. Exact tie-breaking safety: ties involving safety-critical choices MUST escalate
+    #    even when a standard option sorts alphabetically before the safety choice!
+    out_reason_tie = _run_gene_2cand(
+        _make_custom_probs_responder(
+            fwd_reason_probs={
+                "selected_official_designation": 0.40,
+                "selected_confirmed_synonym": 0.20,
+                CUSTOM_REASON_CHOICE: 0.40,
+            },
+            rev_reason_probs={
+                "selected_official_designation": 0.90,
+                CUSTOM_REASON_CHOICE: 0.10,
+            },
+            fwd_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+            rev_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+        )
+    )
+    assert out_reason_tie.accepted is False
+    assert "custom_explanation_required" in out_reason_tie.escalation_codes
+
+    for tied_assess, expected_code in (
+        (
+            {
+                "excluded_different_identity": 0.375,
+                "excluded_incompatible_context": 0.25,
+                ASSESS_PLAUSIBLE_CHOICE: 0.375,
+            },
+            "plausible_runner_up",
+        ),
+        (
+            {
+                "excluded_different_identity": 0.375,
+                "excluded_incompatible_context": 0.25,
+                ASSESS_SELECTED_MATCH_CHOICE: 0.375,
+            },
+            "multiple_selected_assessments",
+        ),
+        (
+            {
+                "excluded_different_identity": 0.375,
+                "excluded_incompatible_context": 0.25,
+                ASSESS_CUSTOM_CHOICE: 0.375,
+            },
+            "custom_exclusion_reason",
+        ),
+    ):
+        out_tie = _run_gene_2cand(
+            _make_custom_probs_responder(
+                fwd_reason_probs={"selected_official_designation": 0.90, CUSTOM_REASON_CHOICE: 0.10},
+                rev_reason_probs={"selected_official_designation": 0.90, CUSTOM_REASON_CHOICE: 0.10},
+                fwd_r2_assess_probs={"excluded_different_identity": 0.90, ASSESS_CUSTOM_CHOICE: 0.10},
+                rev_r2_assess_probs=tied_assess,
+            )
+        )
+        assert out_tie.accepted is False
+        assert expected_code in out_tie.escalation_codes
+
+
+def test_allele_unconfirmed_identity_allowed_and_stripped_while_fuzzy_and_capped_blocked(monkeypatch):
+    _capture_trace_events(monkeypatch)
+    schema = get_agent_schema("AlleleResultEnvelope")
+
+    # 1. Literal search_alleles row with identity_status="unconfirmed" IS eligible,
+    #    stripped from the model-facing candidate record, and ACCEPTS!
+    transport = _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder(corroborated=0.92)))
+    req = _make_request(
+        request_id="al-unconf",
+        agent_id="allele_validation",
+        selected_inputs={"mention": "crb[11A22]", "data_provider": "FB"},
+        expected_result_fields={"allele_id": "allele_id"},
+        evidence=[{"evidence_record_id": "ev1", "verified_quote": "Drosophila crb11A22 mutant"}],
+    )
+    rt = runtime_for_schema([req], result_schema=schema, authenticated_groups=("FB",))
+    rt.seed_prefetched_lookup(
+        ["al-unconf"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_alleles", "allele_symbol": "crb[11A22]", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [
+                {
+                    "curie": "FB:FBal0001836",
+                    "symbol": "crb<sup>11A22</sup>",
+                    "taxon": "NCBITaxon:7227",
+                    "match_type": "exact",
+                    "identity_status": "unconfirmed",
+                }
+            ],
+            "coverage": {
+                "discovered_count": 1,
+                "returned_count": 1,
+                "discovery_capped": False,
+                "display_capped": False,
+                "detail_missing_count": 0,
+                "source_failed": False,
+                "retrieval_method": "literal",
+            },
+        },
+    )
+    out = screen_fast_path_requests(
+        requests=[req],
+        bindings_by_request_id={"al-unconf": SimpleNamespace(route_value="allele")},
+        compact_runtime=rt,
+        seeded_ids={"al-unconf"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["al-unconf"]
+    assert out.accepted is True
+    assert out.rubric_version == "alliance-fast-path-v2"
+    assert len(transport.calls) == 2
+    for call in transport.calls:
+        env = json.loads(call["input_text"])
+        assert "identity_status" not in env["candidates"][0]["record"]
+
+    # 2. result_capped=True on search_alleles is STILL ineligible (0 Gemini calls).
+    calls_before = len(transport.calls)
+    req_capped = _make_request(
+        request_id="al-rcap",
+        agent_id="allele_validation",
+        selected_inputs={"mention": "crb[11A22]", "data_provider": "FB"},
+        expected_result_fields={"allele_id": "allele_id"},
+    )
+    rt_capped = runtime_for_schema([req_capped], result_schema=schema)
+    rt_capped.seed_prefetched_lookup(
+        ["al-rcap"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_alleles", "allele_symbol": "crb[11A22]", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [
+                {
+                    "curie": "FB:FBal0001836",
+                    "symbol": "crb<sup>11A22</sup>",
+                    "taxon": "NCBITaxon:7227",
+                    "match_type": "exact",
+                    "identity_status": "unconfirmed",
+                }
+            ],
+            "coverage": {
+                "discovered_count": 1,
+                "returned_count": 1,
+                "discovery_capped": False,
+                "display_capped": False,
+                "result_capped": True,
+                "detail_missing_count": 0,
+                "source_failed": False,
+                "retrieval_method": "literal",
+            },
+        },
+    )
+    out_capped = screen_fast_path_requests(
+        requests=[req_capped],
+        bindings_by_request_id={"al-rcap": SimpleNamespace(route_value="allele")},
+        compact_runtime=rt_capped,
+        seeded_ids={"al-rcap"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["al-rcap"]
+    assert out_capped.decision == "ineligible"
+    assert "incomplete_or_fuzzy_allele_search" in out_capped.escalation_codes
+    assert len(transport.calls) == calls_before
+
+
+def test_gene_and_ontology_result_capped_allowed_while_failed_or_error_rejected(monkeypatch):
+    _capture_trace_events(monkeypatch)
+    transport = _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder()))
+
+    # 1. Gene search_genes with result_capped=True, complete=False, detail_missing_count=2 -> ACCEPTS!
+    gene_schema = get_agent_schema("GeneResultEnvelope")
+    req_gene = _make_request(
+        request_id="gene-capped",
+        agent_id="gene_validation",
+        selected_inputs={"mention": "crb", "data_provider": "FB"},
+        expected_result_fields={"gene_id": "gene_id"},
+    )
+    rt_gene = runtime_for_schema([req_gene], result_schema=gene_schema)
+    rt_gene.seed_prefetched_lookup(
+        ["gene-capped"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_genes", "gene_symbol": "crb", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [{"curie": "FB:FBgn0259685", "symbol": "crb", "taxon": "NCBITaxon:7227"}],
+            "coverage": {
+                "returned_count": 1,
+                "detail_missing_count": 2,
+                "source_failed": False,
+                "result_capped": True,
+                "complete": False,
+            },
+        },
+    )
+    out_gene = screen_fast_path_requests(
+        requests=[req_gene],
+        bindings_by_request_id={"gene-capped": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_gene,
+        seeded_ids={"gene-capped"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["gene-capped"]
+    assert out_gene.accepted is True
+
+    # 2. Gene search_genes with 0-hit primary (not_found) + successful fallback -> ACCEPTS!
+    req_fb = _make_request(
+        request_id="gene-fallback",
+        agent_id="gene_validation",
+        selected_inputs={"mention": "crumbs (crb)", "data_provider": "FB"},
+        expected_result_fields={"gene_id": "gene_id"},
+    )
+    rt_fb = runtime_for_schema([req_fb], result_schema=gene_schema)
+    rt_fb.seed_prefetched_lookup(
+        ["gene-fallback"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_genes", "gene_symbol": "crumbs (crb)", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": [],
+            "coverage": {"returned_count": 0, "source_failed": False, "result_capped": False, "complete": True},
+        },
+        call_id="prefetch:primary-0",
+    )
+    rt_fb.seed_prefetched_lookup(
+        ["gene-fallback"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_genes", "gene_symbol": "crb", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "success",
+            "data": [{"curie": "FB:FBgn0259685", "symbol": "crb", "taxon": "NCBITaxon:7227"}],
+            "coverage": {"returned_count": 1, "source_failed": False, "result_capped": False, "complete": True},
+        },
+        call_id="prefetch:fallback-1",
+    )
+    out_fb = screen_fast_path_requests(
+        requests=[req_fb],
+        bindings_by_request_id={"gene-fallback": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_fb,
+        seeded_ids={"gene-fallback"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["gene-fallback"]
+    assert out_fb.accepted is True
+
+    # 3. Gene search_genes with source_failed=True -> INELIGIBLE (0 Gemini calls).
+    calls_before = len(transport.calls)
+    req_gene_fail = _make_request(
+        request_id="gene-fail",
+        agent_id="gene_validation",
+        selected_inputs={"mention": "crb", "data_provider": "FB"},
+        expected_result_fields={"gene_id": "gene_id"},
+    )
+    rt_gene_fail = runtime_for_schema([req_gene_fail], result_schema=gene_schema)
+    rt_gene_fail.seed_prefetched_lookup(
+        ["gene-fail"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_genes", "gene_symbol": "crb", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [{"curie": "FB:FBgn0259685", "symbol": "crb", "taxon": "NCBITaxon:7227"}],
+            "coverage": {"returned_count": 1, "source_failed": True, "result_capped": False, "complete": False},
+        },
+    )
+    out_gene_fail = screen_fast_path_requests(
+        requests=[req_gene_fail],
+        bindings_by_request_id={"gene-fail": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_gene_fail,
+        seeded_ids={"gene-fail"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["gene-fail"]
+    assert out_gene_fail.decision == "ineligible"
+    assert "capped_or_failed_lookup" in out_gene_fail.escalation_codes
+    assert len(transport.calls) == calls_before
+
+    # 4. Ontology search_anatomy_terms with result_capped=True, truncated=True, complete=False -> ACCEPTS!
+    ont_schema = get_agent_schema("OntologyTermValidationResult")
+    req_ont = _make_request(
+        request_id="ont-capped",
+        agent_id="ontology_term_validation",
+        selected_inputs={"label": "embryo", "ontology_family": "anatomy", "data_provider": "FB"},
+        expected_result_fields={"term_curie": "curie"},
+    )
+    rt_ont = runtime_for_schema([req_ont], result_schema=ont_schema)
+    rt_ont.seed_prefetched_lookup(
+        ["ont-capped"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_anatomy_terms", "term": "embryo", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [{"curie": "FBbt:00000052", "name": "embryo"}],
+            "coverage": {"returned_count": 1, "limit": 25, "result_capped": True, "truncated": True, "complete": False},
+        },
+    )
+    out_ont = screen_fast_path_requests(
+        requests=[req_ont],
+        bindings_by_request_id={"ont-capped": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_ont,
+        seeded_ids={"ont-capped"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["ont-capped"]
+    assert out_ont.accepted is True
+
+    # 5. Ontology search with source_failed=True -> INELIGIBLE (0 Gemini calls).
+    calls_before = len(transport.calls)
+    req_ont_fail = _make_request(
+        request_id="ont-fail",
+        agent_id="ontology_term_validation",
+        selected_inputs={"label": "embryo", "ontology_family": "anatomy", "data_provider": "FB"},
+        expected_result_fields={"term_curie": "curie"},
+    )
+    rt_ont_fail = runtime_for_schema([req_ont_fail], result_schema=ont_schema)
+    rt_ont_fail.seed_prefetched_lookup(
+        ["ont-fail"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_anatomy_terms", "term": "embryo", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": [{"curie": "FBbt:00000052", "name": "embryo"}],
+            "coverage": {"returned_count": 1, "source_failed": True, "result_capped": False, "complete": False},
+        },
+    )
+    out_ont_fail = screen_fast_path_requests(
+        requests=[req_ont_fail],
+        bindings_by_request_id={"ont-fail": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_ont_fail,
+        seeded_ids={"ont-fail"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["ont-fail"]
+    assert out_ont_fail.decision == "ineligible"
+    assert "capped_or_failed_lookup" in out_ont_fail.escalation_codes
+    assert len(transport.calls) == calls_before
+
+
+def test_rubric_v2_version_and_cv_allele_calibration_wording():
+    from agr_ai_curation_alliance import compact_contracts as cc
+
+    cv_req = _make_request(
+        request_id="rub-cv",
+        agent_id="controlled_vocabulary_validation",
+        selected_inputs={"vocabulary": "Disease Relation", "term_name": "is_model_of"},
+    )
+    cv_rubric = cc._build_fast_path_rubric("ControlledVocabularyValidationResult", cv_req)
+    assert cv_rubric is not None
+    assert cv_rubric.version == "alliance-fast-path-v2"
+    assert "subset membership filtering" in cv_rubric.common_instructions.lower()
+    assert "verbatim in the paper text" in cv_rubric.common_instructions.lower()
+    assert "subset membership filtering" in cv_rubric.identity_criteria.lower()
+    assert "verbatim in the paper text" in cv_rubric.identity_criteria.lower()
+
+    al_req = _make_request(
+        request_id="rub-al",
+        agent_id="allele_validation",
+        selected_inputs={"mention": "crb 11A22", "data_provider": "FB"},
+    )
+    al_rubric = cc._build_fast_path_rubric("AlleleResultEnvelope", al_req, authenticated_groups=("FB",))
+    assert al_rubric is not None
+    assert al_rubric.version == "alliance-fast-path-v2"
+    assert al_rubric.sanitize_candidate_record is not None
+    assert "<sup>" in al_rubric.common_instructions
+    assert "stock/catalog" in al_rubric.common_instructions.lower()
+    assert "<sup>" in al_rubric.identity_criteria
+    assert "<sup>" in (al_rubric.corroboration_predicate.instructions if al_rubric.corroboration_predicate else "")
+    assert al_rubric.sanitize_candidate_record({"curie": "FB:FBal1", "identity_status": "unconfirmed"}) == {
+        "curie": "FB:FBal1"
+    }
+    assert al_rubric.sanitize_candidate_record({"curie": "FB:FBal1", "identity_status": "confirmed"}) == {
+        "curie": "FB:FBal1",
+        "identity_status": "confirmed",
+    }
+
+
+def test_exact_gene_symbol_incomplete_allele_id_source_failed_and_gene_bulk_capped_rejected(monkeypatch):
+    _capture_trace_events(monkeypatch)
+    transport = _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder()))
+
+    # 1. get_gene_by_exact_symbol with complete=False -> ineligible (0 Gemini calls).
+    gene_schema = get_agent_schema("GeneResultEnvelope")
+    req_exact = _make_request(
+        request_id="gene-exact-inc",
+        agent_id="gene_validation",
+        selected_inputs={"mention": "crb", "data_provider": "FB"},
+        expected_result_fields={"gene_id": "gene_id"},
+    )
+    rt_exact = runtime_for_schema([req_exact], result_schema=gene_schema)
+    rt_exact.seed_prefetched_lookup(
+        ["gene-exact-inc"],
+        tool_name="agr_curation_query",
+        arguments={"method": "get_gene_by_exact_symbol", "gene_symbol": "crb", "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "success",
+            "data": [{"curie": "FB:FBgn0259685", "symbol": "crb", "taxon": "NCBITaxon:7227"}],
+            "coverage": {"returned_count": 1, "source_failed": False, "result_capped": False, "complete": False},
+        },
+    )
+    out_exact = screen_fast_path_requests(
+        requests=[req_exact],
+        bindings_by_request_id={"gene-exact-inc": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_exact,
+        seeded_ids={"gene-exact-inc"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["gene-exact-inc"]
+    assert out_exact.decision == "ineligible"
+    assert "incomplete_lookup_coverage" in out_exact.escalation_codes
+
+    # 2. search_genes_bulk with bulk_display_capped=True -> ineligible (0 Gemini calls).
+    req_bulk_cap = _make_request(
+        request_id="gene-bulk-cap",
+        agent_id="gene_validation",
+        selected_inputs={"mention": "crb", "data_provider": "FB"},
+        expected_result_fields={"gene_id": "gene_id"},
+    )
+    rt_bulk_cap = runtime_for_schema([req_bulk_cap], result_schema=gene_schema)
+    rt_bulk_cap.seed_prefetched_lookup(
+        ["gene-bulk-cap"],
+        tool_name="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["crb"], "data_provider": "FB"},
+        payload={
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": {
+                "items": [
+                    {
+                        "input": "crb",
+                        "status": "ambiguous",
+                        "lookup_status": "ambiguous",
+                        "results": [{"curie": "FB:FBgn0259685", "symbol": "crb", "taxon": "NCBITaxon:7227"}],
+                        "coverage": {
+                            "returned_count": 1,
+                            "bulk_display_capped": True,
+                            "result_capped": True,
+                            "source_failed": False,
+                            "complete": False,
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    out_bulk_cap = screen_fast_path_requests(
+        requests=[req_bulk_cap],
+        bindings_by_request_id={"gene-bulk-cap": SimpleNamespace(route_value=None)},
+        compact_runtime=rt_bulk_cap,
+        seeded_ids={"gene-bulk-cap"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["gene-bulk-cap"]
+    assert out_bulk_cap.decision == "ineligible"
+    assert "capped_or_failed_lookup" in out_bulk_cap.escalation_codes
+
+    # 3. get_allele_by_id with source_failed=True -> ineligible (0 Gemini calls).
+    allele_schema = get_agent_schema("AlleleResultEnvelope")
+    req_al_id = _make_request(
+        request_id="al-id-fail",
+        agent_id="allele_validation",
+        selected_inputs={"mention": "FB:FBal0001836"},
+        expected_result_fields={"allele_id": "allele_id"},
+    )
+    rt_al_id = runtime_for_schema([req_al_id], result_schema=allele_schema)
+    rt_al_id.seed_prefetched_lookup(
+        ["al-id-fail"],
+        tool_name="agr_curation_query",
+        arguments={"method": "get_allele_by_id", "allele_id": "FB:FBal0001836"},
+        payload={
+            "status": "ok",
+            "lookup_status": "success",
+            "data": {"curie": "FB:FBal0001836", "symbol": "crb[11A22]", "taxon": "NCBITaxon:7227"},
+            "coverage": {"returned_count": 1, "result_capped": False, "source_failed": True, "complete": True},
+        },
+    )
+    out_al_id = screen_fast_path_requests(
+        requests=[req_al_id],
+        bindings_by_request_id={"al-id-fail": SimpleNamespace(route_value="allele")},
+        compact_runtime=rt_al_id,
+        seeded_ids={"al-id-fail"},
+        finalization_checker=_validator_result_finalization_feedback,
+        mode="enforce",
+    )["al-id-fail"]
+    assert out_al_id.decision == "ineligible"
+    assert "incomplete_allele_id_lookup" in out_al_id.escalation_codes
+    assert len(transport.calls) == 0
+
+
+def test_two_pass_zero_hit_background_prefetch_triggers_on_demand_fallback_and_fast_path_accepts(monkeypatch):
+    _capture_trace_events(monkeypatch)
+    _allow_all_tool_policies(monkeypatch)
+    monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
+    monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "true")
+    _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder()))
+
+    # Pre-populate active PrefetchStore with a 0-hit primary background lookup.
+    store = PrefetchStore()
+    store.put(
+        PrefetchRecord(
+            tool_id="agr_curation_query",
+            arguments={
+                "method": "search_genes",
+                "gene_symbol": "crumbs (crb)",
+                "include_synonyms": True,
+                "limit": 20,
+                "data_provider": "WB",
+            },
+            payload={
+                "status": "ok",
+                "lookup_status": "not_found",
+                "data": [],
+                "coverage": {"returned_count": 0, "result_capped": False, "source_failed": False, "complete": True},
+            },
+            duration_ms=1.0,
+            ok=True,
+        )
+    )
+
+    runner_calls: list[dict[str, Any]] = []
+
+    class _FallbackRunner:
+        def execute_tool(self, tool_id, *, kwargs=None, **_kw):
+            args = dict(kwargs or {})
+            runner_calls.append({"tool_id": tool_id, "kwargs": args})
+            assert args["method"] == "search_genes"
+            assert args["gene_symbol"] == "crb"
+            return SimpleNamespace(
+                ok=True,
+                result={
+                    "status": "ok",
+                    "lookup_status": "success",
+                    "data": [{"curie": "WB:WBGene00000999", "symbol": "crb", "taxon": "NCBITaxon:6239"}],
+                    "coverage": {"returned_count": 1, "result_capped": False, "source_failed": False, "complete": True},
+                },
+            )
+
+    import src.lib.agent_studio.catalog_service as cat_mod
+
+    monkeypatch.setattr(cat_mod, "get_package_tool_runner", lambda: _FallbackRunner())
+
+    job = _make_gene_job(
+        "two-pass-1",
+        "crumbs (crb)",
+        extra_inputs={"proposed_symbol": "crb"},
+    )
+    with active_prefetch_store(store):
+        res = _execute_validator_run_group_uncaptured(
+            _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+            grouped_jobs=[[job]],
+            agent_runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Terra must not be called")),
+            batch_runner=lambda *_a, **_kw: [],
+            event_emitter=None,
+        )
+
+    assert len(runner_calls) == 1
+    assert runner_calls[0]["kwargs"]["gene_symbol"] == "crb"
+    assert res.validator_agent_run_count == 0
+    resolved = res.dedupe_group_results[0][0]
+    assert resolved.is_resolved is True
+    assert resolved.resolved_values["gene_id"] == "WB:WBGene00000999"
+    assert len(resolved.lookup_attempts) == 2
+    assert len(resolved.candidates) == 1

@@ -436,12 +436,12 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
         calls,
     )
     store = PrefetchStore()
-    # Request A mentions GeneA (0 matches) AND carries proposed_symbol="GeneB" in selected_inputs;
-    # it must NEVER pick up GeneB's record or report result_count=1/success!
+    # Request A mentions GeneA (0 matches) AND carries another string "GeneB" in selected_inputs;
+    # bulk scoping must NEVER cross-ground GeneB's record onto r_a or report result_count=1/success!
     r_a = _req(
         "r_a",
         "gene_validation",
-        selected_inputs={"mention": "GeneA", "proposed_symbol": "GeneB", "data_provider": "MGI"},
+        selected_inputs={"mention": "GeneA", "gene_name": "GeneB", "data_provider": "MGI"},
     )
     r_b = _req(
         "r_b",
@@ -759,3 +759,361 @@ def test_real_gene_builder_stage_and_patch_trigger_prefetch_and_seed_real_compac
         reset_active_evidence_records(ev_token)
         reset_active_extraction_builder_workspace(ws_token)
         coord.close()
+
+
+def test_gene_zero_hit_prefetch_fallback_uses_structured_proposed_symbol_only_and_skips_parenthetical_and_hits():
+    from src.lib.config.schema_discovery import get_agent_schema
+
+    GeneResultEnvelope = get_agent_schema("GeneResultEnvelope")
+    registry = load_curation_adapter_registry()
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+
+    req_prop = _req(
+        "g-prop",
+        "gene_validation",
+        selected_inputs={"mention": "Drosophila wingless", "proposed_symbol": "wg", "data_provider": "FB"},
+    )
+    req_hit = _req(
+        "g-hit",
+        "gene_validation",
+        selected_inputs={"mention": "timeless", "proposed_symbol": "tim", "data_provider": "FB"},
+    )
+    req_prop_curie = _req(
+        "g-curie-prop",
+        "gene_validation",
+        selected_inputs={"mention": "mystery gene", "proposed_symbol": "FB:FBgn0000123", "data_provider": "FB"},
+    )
+    # Parenthetical mentions without structured proposed_symbol MUST NOT trigger regex fallback!
+    req_sufu = _req("g-sufu", "gene_validation", selected_inputs={"mention": "Su(fu)", "data_provider": "FB"})
+    req_sudx = _req(
+        "g-sudx",
+        "gene_validation",
+        selected_inputs={"mention": "Suppressor of deltex (Su(dx))", "data_provider": "FB"},
+    )
+    req_crumbs_no_prop = _req(
+        "g-crumbs-nop",
+        "gene_validation",
+        selected_inputs={"mention": "crumbs (crb)", "data_provider": "FB"},
+    )
+    req_wt = _req("g-wt", "gene_validation", selected_inputs={"mention": "foo (WT)", "data_provider": "FB"})
+
+    calls: list[dict[str, Any]] = []
+
+    def _bulk_resp(args):
+        items = []
+        for sym in args["gene_symbols"]:
+            if sym == "timeless":
+                items.append(
+                    {
+                        "input": sym,
+                        "status": "resolved",
+                        "lookup_status": "ok",
+                        "results": [{"curie": "FB:FBgn0014396", "symbol": "tim", "name": "timeless", "taxon": "NCBITaxon:7227"}],
+                        "coverage": {"returned_count": 1, "complete": True, "result_capped": False, "source_failed": False},
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "input": sym,
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"returned_count": 0, "complete": True, "result_capped": False, "source_failed": False},
+                    }
+                )
+        return {"status": "ok", "lookup_status": "ok", "data": {"items": items}}
+
+    def _single_resp(args):
+        sym = args["gene_symbol"]
+        if sym == "wg":
+            return {
+                "status": "ok",
+                "lookup_status": "ok",
+                "data": [{"curie": "FB:FBgn0284084", "symbol": "wg", "name": "wingless", "taxon": "NCBITaxon:7227"}],
+                "coverage": {"returned_count": 1, "complete": True, "result_capped": False, "source_failed": False},
+            }
+        raise AssertionError(f"Unexpected fallback search_genes call for {sym!r}")
+
+    store = PrefetchStore()
+    execute_prefetch_for_requests(
+        [req_prop, req_hit, req_prop_curie, req_sufu, req_sudx, req_crumbs_no_prop, req_wt],
+        store=store,
+        runner=_fake_runner_factory(
+            {"search_genes_bulk": _bulk_resp, "search_genes": _single_resp},
+            calls,
+        ),
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+
+    single_fallback_symbols = [
+        c["kwargs"]["gene_symbol"]
+        for c in calls
+        if c["kwargs"].get("method") == "search_genes"
+    ]
+    assert single_fallback_symbols == ["wg"]
+
+    # Verify attach_prefetched_lookups attaches BOTH the 0-hit primary AND the fallback records cleanly!
+    compact_runtime = build_compact_validator_runtime(
+        [req_prop, req_hit, req_sufu],
+        result_schema=GeneResultEnvelope,
+    )
+    provider_payload: dict[str, Any] = {}
+    with active_prefetch_store(store):
+        seeded = attach_prefetched_lookups(
+            compact_runtime,
+            provider_payload,
+            [req_prop, req_hit, req_sufu],
+            registry=registry,
+            allowed_tool_names={"agr_curation_query"},
+            tool_policy_checker=_allow_all_policies,
+        )
+    assert seeded == ["g-prop", "g-hit", "g-sufu"]
+    assert [r.candidate.value for _, r in compact_runtime.workspace.scoped_record_entries("g-prop")] == ["FB:FBgn0284084"]
+    assert [r.candidate.value for _, r in compact_runtime.workspace.scoped_record_entries("g-hit")] == ["FB:FBgn0014396"]
+    assert compact_runtime.workspace.scoped_record_entries("g-sufu") == ()
+    assert len(compact_runtime.workspace.lookup_attempts("g-hit")) == 1
+    assert len(compact_runtime.workspace.lookup_attempts("g-prop")) == 2
+    assert len(compact_runtime.workspace.lookup_attempts("g-sufu")) == 1
+
+    # Verify negative _payload_result_count / incomplete coverage cases NEVER trigger fallback.
+    incomplete_or_failed_payloads = [
+        # Single lookup with complete=False and detail_missing_count > 0
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": [],
+            "coverage": {"returned_count": 0, "complete": False, "detail_missing_count": 2, "source_failed": False},
+        },
+        # Single lookup with failed / timeout / unknown status
+        {"status": "failed", "lookup_status": "failed", "data": []},
+        {"status": "timeout", "lookup_status": "timeout", "data": []},
+        {"status": "partial", "data": []},
+        # Bulk lookup with empty items list
+        {"status": "ok", "lookup_status": "not_found", "data": {"items": []}},
+        # Bulk lookup with per-entry source_failed=True (real bulk status="no_matches")
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": {
+                "items": [
+                    {
+                        "input": "Drosophila wingless",
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"returned_count": 0, "source_failed": True, "complete": False},
+                    }
+                ]
+            },
+        },
+        # Bulk lookup with per-entry bulk_display_capped=True (real bulk status="no_matches")
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": {
+                "items": [
+                    {
+                        "input": "Drosophila wingless",
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"returned_count": 0, "bulk_display_capped": True, "complete": False},
+                    }
+                ]
+            },
+        },
+        # Absent coverage, empty coverage {}, missing complete, and contradictory returned_count
+        {"status": "ok", "lookup_status": "not_found", "data": []},
+        {"status": "ok", "lookup_status": "not_found", "data": [], "coverage": {}},
+        {"status": "ok", "lookup_status": "not_found", "data": [], "coverage": {"returned_count": 0}},
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": [],
+            "coverage": {"complete": True, "returned_count": 2},
+        },
+        # Bulk item with absent coverage, empty coverage, missing complete, contradictory returned_count
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": {
+                "items": [
+                    {
+                        "input": "Drosophila wingless",
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                    }
+                ]
+            },
+        },
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": {
+                "items": [
+                    {
+                        "input": "Drosophila wingless",
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"complete": True, "returned_count": 2},
+                    }
+                ]
+            },
+        },
+        # Missing returned_count in coverage (single & bulk) must NOT default to 0
+        {"status": "ok", "lookup_status": "not_found", "data": [], "coverage": {"complete": True}},
+        {
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": {
+                "items": [
+                    {
+                        "input": "Drosophila wingless",
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"complete": True},
+                    }
+                ]
+            },
+        },
+        # data=None with status="ok" (not explicitly "not_found")
+        {"status": "ok", "data": None, "coverage": {"complete": True}},
+        # data=None with status="not_found" but complete=False
+        {"status": "ok", "lookup_status": "not_found", "data": None, "coverage": {"complete": False}},
+    ]
+    for bad_payload in incomplete_or_failed_payloads:
+        assert planner.plan_zero_hit_fallback(req_prop, [bad_payload]) == [], f"Unexpected fallback for {bad_payload}"
+
+    # Positive check: data=None with explicit lookup_status="not_found" and clean complete=True DOES trigger fallback.
+    clean_none_payload = {
+        "status": "ok",
+        "lookup_status": "not_found",
+        "data": None,
+        "coverage": {"returned_count": 0, "complete": True, "source_failed": False},
+    }
+    fb_items = planner.plan_zero_hit_fallback(req_prop, [clean_none_payload])
+    assert len(fb_items) == 1
+    assert fb_items[0].arguments["gene_symbol"] == "wg"
+
+
+def test_shared_call_id_primary_and_fallback_merge_paged_view_without_duplicates():
+    from src.lib.config.schema_discovery import get_agent_schema
+
+    GeneResultEnvelope = get_agent_schema("GeneResultEnvelope")
+    registry = load_curation_adapter_registry()
+
+    req_b = _req(
+        "req-B",
+        "gene_validation",
+        selected_inputs={"mention": "wg", "data_provider": "FB"},
+    )
+    req_a = _req(
+        "req-A",
+        "gene_validation",
+        selected_inputs={"mention": "Drosophila wingless", "proposed_symbol": "wg", "data_provider": "FB"},
+    )
+
+    store = PrefetchStore()
+    primary_zero_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={
+            "method": "search_genes",
+            "gene_symbol": "Drosophila wingless",
+            "include_synonyms": True,
+            "limit": 20,
+            "data_provider": "FB",
+        },
+        payload={
+            "status": "ok",
+            "lookup_status": "not_found",
+            "data": [],
+            "coverage": {"returned_count": 0, "complete": True, "result_capped": False, "source_failed": False},
+        },
+        duration_ms=1.0,
+        is_bulk=False,
+        ok=True,
+    )
+    shared_wg_rec = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={
+            "method": "search_genes",
+            "gene_symbol": "wg",
+            "include_synonyms": True,
+            "limit": 20,
+            "data_provider": "FB",
+        },
+        payload={
+            "status": "ok",
+            "lookup_status": "ok",
+            "data": [{"curie": "FB:FBgn0284084", "symbol": "wg", "name": "wingless", "taxon": "NCBITaxon:7227"}],
+            "coverage": {"returned_count": 1, "complete": True, "result_capped": False, "source_failed": False},
+        },
+        duration_ms=1.0,
+        is_bulk=False,
+        ok=True,
+    )
+    store.put(primary_zero_rec)
+    store.put(shared_wg_rec)
+
+    compact_runtime = build_compact_validator_runtime(
+        [req_b, req_a],
+        result_schema=GeneResultEnvelope,
+    )
+    provider_payload: dict[str, Any] = {}
+    seeded = attach_prefetched_lookups(
+        compact_runtime,
+        provider_payload,
+        [req_b, req_a],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert seeded == ["req-B", "req-A"]
+
+    # Primary (req-B) and fallback (req-A) use distinct lookup_refs so Phase 2
+    # never overwrites Phase 1's stored paged view or emits duplicate lookup_refs.
+    primary_ref = shared_wg_rec.prefetch_id
+    fallback_ref = f"{shared_wg_rec.prefetch_id}:fallback"
+    lookup_refs = [v["lookup_ref"] for v in provider_payload["prefetched_lookups"]]
+    assert len(lookup_refs) == len(set(lookup_refs))
+    assert primary_ref in lookup_refs
+    assert fallback_ref in lookup_refs
+
+    primary_view = next(v for v in provider_payload["prefetched_lookups"] if v["lookup_ref"] == primary_ref)
+    fallback_view = next(v for v in provider_payload["prefetched_lookups"] if v["lookup_ref"] == fallback_ref)
+    assert {r["request_id"] for r in primary_view["result"]["validator_lookup_refs"]} == {"req-B"}
+    assert {r["request_id"] for r in primary_view["result"]["validator_record_refs"]} == {"req-B"}
+    assert {r["request_id"] for r in fallback_view["result"]["validator_lookup_refs"]} == {"req-A"}
+    assert {r["request_id"] for r in fallback_view["result"]["validator_record_refs"]} == {"req-A"}
+
+    # Paging each stored lookup_ref in compact_runtime retains its own intact catalog!
+    paged_b = compact_runtime._bounded_lookup_view(
+        compact_runtime._lookup_views[primary_ref],
+        {"offset": 0, "limit": 5},
+    )
+    paged_a = compact_runtime._bounded_lookup_view(
+        compact_runtime._lookup_views[fallback_ref],
+        {"offset": 0, "limit": 5},
+    )
+    assert {r["request_id"] for r in paged_b["validator_lookup_refs"]} == {"req-B"}
+    assert {r["request_id"] for r in paged_b["validator_record_refs"]} == {"req-B"}
+    assert {r["request_id"] for r in paged_a["validator_lookup_refs"]} == {"req-A"}
+    assert {r["request_id"] for r in paged_a["validator_record_refs"]} == {"req-A"}
+
+    # Re-attaching is idempotent (neither primary nor fallback re-registers).
+    second_seeded = attach_prefetched_lookups(
+        compact_runtime,
+        provider_payload,
+        [req_b, req_a],
+        store=store,
+        registry=registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert second_seeded == []

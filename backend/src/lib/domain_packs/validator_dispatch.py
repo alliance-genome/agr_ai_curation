@@ -1680,8 +1680,11 @@ def _try_validation_fast_path(
     unseeded_requests = [
         req
         for req in sub_requests
-        if req.request_id not in seeded_ids
-        and compact_runtime.contracts[req.request_id].fast_path_rubric is not None
+        if compact_runtime.contracts[req.request_id].fast_path_rubric is not None
+        and (
+            req.request_id not in seeded_ids
+            or len(compact_runtime.workspace.scoped_record_entries(req.request_id)) == 0
+        )
     ]
     if (
         unseeded_requests

@@ -262,6 +262,65 @@ class PrefetchStore:
                 return rec
         return None
 
+    def _peek_exact(self, tool_id: str, arguments: Mapping[str, Any]) -> PrefetchRecord | None:
+        key = canonical_query_key(tool_id, arguments)
+        with self._lock:
+            return self._by_key.get(key)
+
+    def _peek_bulk_match(
+        self,
+        item: PrefetchPlanItem,
+        planner: ValidationPrefetchPlanner,
+    ) -> PrefetchRecord | None:
+        with self._lock:
+            candidates = list(self._bulk_results)
+        for candidate in candidates:
+            if not candidate.ok or candidate.tool_id != item.tool_id:
+                continue
+            if planner.matches_bulk_record(item, candidate):
+                return candidate
+        return None
+
+    def resolve_item_match(
+        self,
+        item: PrefetchPlanItem,
+        planner: ValidationPrefetchPlanner,
+        *,
+        record_hit: bool = True,
+    ) -> tuple[PrefetchRecord | None, bool]:
+        """Resolve cached ``(record, used_bulk)`` consistently across Pass 2 and attachment.
+
+        Prefers a cached bulk match first whenever ``item.bulk_family`` is set,
+        then falls back to an exact single-call match.
+        """
+        if item.bulk_family:
+            rec = (
+                self.find_bulk_match(item, planner)
+                if record_hit
+                else self._peek_bulk_match(item, planner)
+            )
+            if rec is not None:
+                return rec, True
+            rec = (
+                self.get(item.tool_id, item.arguments)
+                if record_hit
+                else self._peek_exact(item.tool_id, item.arguments)
+            )
+            return rec, False
+        rec = (
+            self.get(item.tool_id, item.arguments)
+            if record_hit
+            else self._peek_exact(item.tool_id, item.arguments)
+        )
+        if rec is not None:
+            return rec, False
+        rec = (
+            self.find_bulk_match(item, planner)
+            if record_hit
+            else self._peek_bulk_match(item, planner)
+        )
+        return rec, rec is not None
+
 
 @contextmanager
 def active_prefetch_store(store: PrefetchStore | None) -> Iterator[PrefetchStore | None]:
@@ -501,6 +560,60 @@ def _execute_single_prefetch_call(
                     queue[:0] = replanned
 
 
+def _scoped_payload_for_attempt(
+    item: PrefetchPlanItem,
+    record: PrefetchRecord,
+    planner: ValidationPrefetchPlanner,
+    *,
+    used_bulk: bool,
+) -> Mapping[str, Any] | None:
+    """Return the per-item payload view used to evaluate zero-hit fallback eligibility."""
+    if used_bulk or record.is_bulk:
+        scope_view_fn = getattr(planner, "scope_bulk_view", None)
+        if callable(scope_view_fn):
+            try:
+                scoped = scope_view_fn([item], record)
+            except Exception as exc:
+                _report_unexpected_prefetch_error(
+                    exc,
+                    operation="prefetch_fallback_scope_failed",
+                )
+                return None
+            if isinstance(scoped, Mapping):
+                return scoped
+            return None
+    return record.payload if isinstance(record.payload, Mapping) else None
+
+
+def _execute_prefetch_call_batch(
+    calls: Sequence[PrefetchCall],
+    *,
+    store: PrefetchStore,
+    runner: Any,
+    max_workers: int,
+    timeout_seconds: float,
+    tool_policy_checker: Callable[[Collection[str]], None] | None,
+) -> None:
+    if not calls:
+        return
+    with ThreadPoolExecutor(
+        max_workers=min(max_workers, len(calls)),
+        thread_name_prefix="val-prefetch",
+    ) as pool:
+        futs = [
+            pool.submit(
+                _execute_single_prefetch_call,
+                call,
+                store=store,
+                runner=runner,
+                timeout_seconds=timeout_seconds,
+                tool_policy_checker=tool_policy_checker,
+            )
+            for call in calls
+        ]
+        wait_futures(futs)
+
+
 def execute_prefetch_for_requests(
     requests: Sequence[DomainValidationRequest],
     *,
@@ -523,15 +636,20 @@ def execute_prefetch_for_requests(
         }
 
     by_package: dict[str, list[PrefetchPlanItem]] = defaultdict(list)
+    planned_primary_by_req: dict[str, tuple[ValidationPrefetchPlanner, list[PrefetchPlanItem]]] = {}
     for req in requests:
         pkg_id = req.validator_agent.package_id
         planner = _resolve_planner(pkg_id, registry=registry)
         if planner is None:
             continue
+        req_items: list[PrefetchPlanItem] = []
         for item in planner.plan_request(req):
             if allowed_set is not None and item.tool_id not in allowed_set:
                 continue
             by_package[pkg_id].append(item)
+            req_items.append(item)
+        if req_items:
+            planned_primary_by_req[req.request_id] = (planner, req_items)
 
     calls: list[PrefetchCall] = []
     planned_count = 0
@@ -556,27 +674,74 @@ def execute_prefetch_for_requests(
     )
 
     wall_start = time.monotonic()
-    if calls:
-        with ThreadPoolExecutor(
-            max_workers=min(effective_workers, len(calls)),
-            thread_name_prefix="val-prefetch",
-        ) as pool:
-            futs = [
-                pool.submit(
-                    _execute_single_prefetch_call,
-                    call,
-                    store=store,
-                    runner=runner,
-                    timeout_seconds=effective_timeout,
-                    tool_policy_checker=tool_policy_checker,
-                )
-                for call in calls
-            ]
-            wait_futures(futs)
+    _execute_prefetch_call_batch(
+        calls,
+        store=store,
+        runner=runner,
+        max_workers=effective_workers,
+        timeout_seconds=effective_timeout,
+        tool_policy_checker=tool_policy_checker,
+    )
+
+    # Pass 2: optional package-owned deterministic zero-hit fallback when a request's
+    # primary lookup(s) completed cleanly with zero candidates.
+    fallback_by_package: dict[str, list[PrefetchPlanItem]] = defaultdict(list)
+    for req in requests:
+        entry = planned_primary_by_req.get(req.request_id)
+        if entry is None:
+            continue
+        planner, primary_items = entry
+        fallback_fn = getattr(planner, "plan_zero_hit_fallback", None)
+        if not callable(fallback_fn):
+            continue
+        attempt_payloads: list[Mapping[str, Any]] = []
+        all_primary_clean = True
+        for item in primary_items:
+            rec, used_bulk = store.resolve_item_match(item, planner, record_hit=False)
+            if rec is None or not rec.ok:
+                all_primary_clean = False
+                break
+            scoped = _scoped_payload_for_attempt(item, rec, planner, used_bulk=used_bulk)
+            if scoped is None:
+                all_primary_clean = False
+                break
+            attempt_payloads.append(scoped)
+        if not all_primary_clean or not attempt_payloads:
+            continue
+        pkg_id = req.validator_agent.package_id
+        for fb_item in fallback_fn(req, attempt_payloads):
+            if allowed_set is not None and fb_item.tool_id not in allowed_set:
+                continue
+            fallback_by_package[pkg_id].append(fb_item)
+
+    fallback_calls: list[PrefetchCall] = []
+    fallback_planned_count = 0
+    for pkg_id, fb_items in fallback_by_package.items():
+        planner = _resolve_planner(pkg_id, registry=registry)
+        if planner is None:
+            continue
+        uncached_fb = [item for item in fb_items if not store.has_cached_match(item, planner)]
+        fallback_planned_count += len(uncached_fb)
+        if uncached_fb:
+            coalesced_fb = planner.coalesce(uncached_fb)
+            if allowed_set is not None:
+                coalesced_fb = [call for call in coalesced_fb if call.tool_id in allowed_set]
+            fallback_calls.extend(coalesced_fb)
+
+    if fallback_calls:
+        store.record_bulk_coalesced(max(0, fallback_planned_count - len(fallback_calls)))
+        _execute_prefetch_call_batch(
+            fallback_calls,
+            store=store,
+            runner=runner,
+            max_workers=effective_workers,
+            timeout_seconds=effective_timeout,
+            tool_policy_checker=tool_policy_checker,
+        )
 
     return {
-        "planned_items": planned_count,
-        "coalesced_calls": len(calls),
+        "planned_items": planned_count + fallback_planned_count,
+        "coalesced_calls": len(calls) + len(fallback_calls),
         "prefetch_wall_ms": round((time.monotonic() - wall_start) * 1000.0, 1),
         "store_stats": store.snapshot_stats(),
     }
@@ -1175,108 +1340,205 @@ def attach_prefetched_lookups(
             policy_cache[tool_id] = cached
         return cached
 
-    # Group by actual executed PrefetchRecord:
-    # record_id -> (record, planner, request_id -> [PrefetchPlanItem, ...], used_bulk)
-    record_buckets: dict[
+    BucketMap = dict[
         int,
         tuple[PrefetchRecord, ValidationPrefetchPlanner, dict[str, list[PrefetchPlanItem]], bool],
-    ] = {}
+    ]
+
+    def _add_to_bucket(
+        buckets: BucketMap,
+        rec: PrefetchRecord,
+        planner: ValidationPrefetchPlanner,
+        req_id: str,
+        item: PrefetchPlanItem,
+        used_bulk: bool,
+    ) -> None:
+        rec_key = id(rec)
+        bucket = buckets.get(rec_key)
+        if bucket is None:
+            buckets[rec_key] = (rec, planner, {req_id: [item]}, used_bulk)
+        else:
+            req_map = bucket[2]
+            req_map.setdefault(req_id, []).append(item)
+            if used_bulk and not bucket[3]:
+                buckets[rec_key] = (bucket[0], bucket[1], req_map, True)
+
+    primary_buckets: BucketMap = {}
+    expected_primary_call_ids: dict[str, set[str]] = defaultdict(set)
+    fallback_candidates: list[
+        tuple[DomainValidationRequest, ValidationPrefetchPlanner, list[Mapping[str, Any]]]
+    ] = []
+
     for req in requests:
         planner = _resolve_planner(req.validator_agent.package_id, registry=registry)
         if planner is None:
             continue
-        for item in planner.plan_request(req):
-            if not _tool_allowed(item.tool_id):
-                continue
-            rec = active_store.get(item.tool_id, item.arguments)
-            used_bulk = False
-            if rec is None:
-                rec = active_store.find_bulk_match(item, planner)
-                used_bulk = rec is not None
+        allowed_primary_items = [
+            item for item in planner.plan_request(req) if _tool_allowed(item.tool_id)
+        ]
+        if not allowed_primary_items:
+            continue
+        primary_attempt_payloads: list[Mapping[str, Any]] = []
+        all_primary_clean = True
+        for item in allowed_primary_items:
+            rec, used_bulk = active_store.resolve_item_match(item, planner, record_hit=True)
             if rec is None or not rec.ok:
+                all_primary_clean = False
                 continue
 
-            rec_key = id(rec)
-            bucket = record_buckets.get(rec_key)
-            if bucket is None:
-                record_buckets[rec_key] = (rec, planner, {req.request_id: [item]}, used_bulk)
+            _add_to_bucket(primary_buckets, rec, planner, req.request_id, item, used_bulk)
+            expected_primary_call_ids[req.request_id].add(rec.prefetch_id)
+            scoped = _scoped_payload_for_attempt(item, rec, planner, used_bulk=used_bulk)
+            if scoped is None:
+                all_primary_clean = False
             else:
-                req_map = bucket[2]
-                req_map.setdefault(req.request_id, []).append(item)
-                if used_bulk and not bucket[3]:
-                    record_buckets[rec_key] = (bucket[0], bucket[1], req_map, True)
+                primary_attempt_payloads.append(scoped)
 
-    if not record_buckets:
+        fallback_fn = getattr(planner, "plan_zero_hit_fallback", None)
+        if all_primary_clean and primary_attempt_payloads and callable(fallback_fn):
+            fallback_candidates.append((req, planner, primary_attempt_payloads))
+
+    if not primary_buckets:
         return []
 
+    workspace = getattr(compact_runtime, "workspace", None)
+    has_lookup_fn = getattr(workspace, "has_lookup_call", None)
+
     seeded_views: list[dict[str, Any]] = []
+    view_index_by_ref: dict[str, int] = {}
     seeded_req_ids: set[str] = set()
-    for rec, planner, req_items_map, used_bulk in record_buckets.values():
-        req_ids = list(req_items_map.keys())
-        try:
-            per_request_payloads: dict[str, Mapping[str, Any]] | None = None
-            per_request_ledger_remaps: dict[str, Mapping[str, str]] | None = None
-            per_request_view_remaps: dict[str, Mapping[str, str]] | None = None
-            view_payload: Mapping[str, Any] | None = None
+    registered_call_ids_by_req: dict[str, set[str]] = defaultdict(set)
 
-            if used_bulk or rec.is_bulk:
-                all_items = [it for r_items in req_items_map.values() for it in r_items]
-                scope_view_fn = getattr(planner, "scope_bulk_view", None)
-                if callable(scope_view_fn):
-                    view_payload = scope_view_fn(all_items, rec)
+    def _seed_buckets(buckets: BucketMap, *, call_id_suffix: str = "") -> None:
+        for rec, planner, req_items_map, used_bulk in buckets.values():
+            effective_call_id = f"{rec.prefetch_id}{call_id_suffix}"
+            if callable(has_lookup_fn):
+                filtered_map: dict[str, list[PrefetchPlanItem]] = {}
+                for rid, r_items in req_items_map.items():
+                    if has_lookup_fn(rid, effective_call_id):
+                        registered_call_ids_by_req[rid].add(effective_call_id)
+                    else:
+                        filtered_map[rid] = r_items
+                req_items_map = filtered_map
+                if not req_items_map:
+                    continue
+            req_ids = list(req_items_map.keys())
+            try:
+                per_request_payloads: dict[str, Mapping[str, Any]] | None = None
+                per_request_ledger_remaps: dict[str, Mapping[str, str]] | None = None
+                per_request_view_remaps: dict[str, Mapping[str, str]] | None = None
+                view_payload: Mapping[str, Any] | None = None
 
-                scope_req_fn = getattr(planner, "scope_bulk_record_for_request", None)
-                if callable(scope_req_fn):
-                    scoped_map: dict[str, Mapping[str, Any]] = {}
-                    ledger_map: dict[str, Mapping[str, str]] = {}
-                    view_map: dict[str, Mapping[str, str]] = {}
-                    for rid, r_items in req_items_map.items():
-                        result = scope_req_fn(r_items, rec, view_payload=view_payload)
-                        if result is None:
-                            continue
-                        if isinstance(result, tuple):
-                            scoped_payload, l_remap, v_remap = result
-                            scoped_map[rid] = scoped_payload
-                            if l_remap:
-                                ledger_map[rid] = l_remap
-                            if v_remap:
-                                view_map[rid] = v_remap
-                        else:
-                            scoped_map[rid] = result
-                    if scoped_map:
-                        per_request_payloads = scoped_map
-                    if ledger_map:
-                        per_request_ledger_remaps = ledger_map
-                    if view_map:
-                        per_request_view_remaps = view_map
+                if used_bulk or rec.is_bulk:
+                    all_items = [it for r_items in req_items_map.values() for it in r_items]
+                    scope_view_fn = getattr(planner, "scope_bulk_view", None)
+                    if callable(scope_view_fn):
+                        view_payload = scope_view_fn(all_items, rec)
 
-            view = compact_runtime.seed_prefetched_lookup(
-                req_ids,
-                tool_name=rec.tool_id,
-                arguments=rec.arguments,
-                payload=rec.payload,
-                call_id=rec.prefetch_id,
-                per_request_payloads=per_request_payloads,
-                view_payload=view_payload,
-                per_request_ledger_path_remaps=per_request_ledger_remaps,
-                per_request_view_path_remaps=per_request_view_remaps,
+                    scope_req_fn = getattr(planner, "scope_bulk_record_for_request", None)
+                    if callable(scope_req_fn):
+                        scoped_map: dict[str, Mapping[str, Any]] = {}
+                        ledger_map: dict[str, Mapping[str, str]] = {}
+                        view_map: dict[str, Mapping[str, str]] = {}
+                        for rid, r_items in req_items_map.items():
+                            result = scope_req_fn(r_items, rec, view_payload=view_payload)
+                            if result is None:
+                                continue
+                            if isinstance(result, tuple):
+                                scoped_payload, l_remap, v_remap = result
+                                scoped_map[rid] = scoped_payload
+                                if l_remap:
+                                    ledger_map[rid] = l_remap
+                                if v_remap:
+                                    view_map[rid] = v_remap
+                            else:
+                                scoped_map[rid] = result
+                        if scoped_map:
+                            per_request_payloads = scoped_map
+                        if ledger_map:
+                            per_request_ledger_remaps = ledger_map
+                        if view_map:
+                            per_request_view_remaps = view_map
+
+                view = compact_runtime.seed_prefetched_lookup(
+                    req_ids,
+                    tool_name=rec.tool_id,
+                    arguments=rec.arguments,
+                    payload=rec.payload,
+                    call_id=effective_call_id,
+                    per_request_payloads=per_request_payloads,
+                    view_payload=view_payload,
+                    per_request_ledger_path_remaps=per_request_ledger_remaps,
+                    per_request_view_path_remaps=per_request_view_remaps,
+                )
+                lookup_ref = view.get("lookup_ref") if isinstance(view, Mapping) else None
+                if isinstance(lookup_ref, str) and lookup_ref in view_index_by_ref:
+                    seeded_views[view_index_by_ref[lookup_ref]] = view
+                else:
+                    if isinstance(lookup_ref, str):
+                        view_index_by_ref[lookup_ref] = len(seeded_views)
+                    seeded_views.append(view)
+                seeded_req_ids.update(req_ids)
+                for rid in req_ids:
+                    registered_call_ids_by_req[rid].add(effective_call_id)
+            except Exception as exc:
+                _report_unexpected_prefetch_error(exc, operation="prefetch_seed_failed")
+                LOGGER.warning(
+                    "Skipping incompatible prefetched lookup %s(%s) (%s)",
+                    rec.tool_id,
+                    rec.arguments.get("method"),
+                    type(exc).__name__,
+                    extra={"sentry_skip_event": True},
+                )
+
+    _seed_buckets(primary_buckets)
+
+    # Phase 2: attach zero-hit fallback lookups only for requests whose allowed
+    # primary lookups ALL registered cleanly in compact_runtime.
+    fallback_buckets: BucketMap = {}
+    for req, planner, primary_attempt_payloads in fallback_candidates:
+        expected_ids = expected_primary_call_ids.get(req.request_id)
+        if not expected_ids or not expected_ids.issubset(
+            registered_call_ids_by_req.get(req.request_id, set())
+        ):
+            continue
+        fallback_fn = getattr(planner, "plan_zero_hit_fallback", None)
+        if not callable(fallback_fn):
+            continue
+        for fb_item in fallback_fn(req, primary_attempt_payloads):
+            if not _tool_allowed(fb_item.tool_id):
+                continue
+            fb_rec, fb_used_bulk = active_store.resolve_item_match(
+                fb_item,
+                planner,
+                record_hit=True,
             )
-            seeded_views.append(view)
-            seeded_req_ids.update(req_ids)
-        except Exception as exc:
-            _report_unexpected_prefetch_error(exc, operation="prefetch_seed_failed")
-            LOGGER.warning(
-                "Skipping incompatible prefetched lookup %s(%s) (%s)",
-                rec.tool_id,
-                rec.arguments.get("method"),
-                type(exc).__name__,
-                extra={"sentry_skip_event": True},
-            )
+            if fb_rec is None or not fb_rec.ok:
+                continue
+            _add_to_bucket(fallback_buckets, fb_rec, planner, req.request_id, fb_item, fb_used_bulk)
+
+    if fallback_buckets:
+        _seed_buckets(fallback_buckets, call_id_suffix=":fallback")
 
     if not seeded_views:
         return []
 
     ordered_seeded = [req.request_id for req in requests if req.request_id in seeded_req_ids]
     active_store.record_seeded_requests(len(ordered_seeded))
-    provider_payload["prefetched_lookups"] = seeded_views
+    existing_views = provider_payload.get("prefetched_lookups")
+    merged_views = list(existing_views) if isinstance(existing_views, list) else []
+    existing_idx = {
+        v.get("lookup_ref"): idx
+        for idx, v in enumerate(merged_views)
+        if isinstance(v, Mapping) and isinstance(v.get("lookup_ref"), str)
+    }
+    for view in seeded_views:
+        ref = view.get("lookup_ref") if isinstance(view, Mapping) else None
+        if isinstance(ref, str) and ref in existing_idx:
+            merged_views[existing_idx[ref]] = view
+        else:
+            if isinstance(ref, str):
+                existing_idx[ref] = len(merged_views)
+            merged_views.append(view)
+    provider_payload["prefetched_lookups"] = merged_views
     return ordered_seeded
