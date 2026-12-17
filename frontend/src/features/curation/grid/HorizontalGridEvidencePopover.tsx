@@ -29,6 +29,7 @@ import type {
 } from '@/features/curation/types'
 import {
   formatHorizontalGridValue,
+  horizontalGridResolvedStatusLabel,
   horizontalGridValidationDetails,
 } from './horizontalGridFormatting'
 import {
@@ -64,6 +65,7 @@ export interface HorizontalGridEvidencePopoverTarget {
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
   sourceMention: string | null
   state: FieldStateKind | null
+  curatorOverride?: boolean
   validatorResolved: boolean
   validationMessages: readonly string[]
   recordTitle?: string
@@ -283,9 +285,31 @@ function EvidenceLocationFooter({
   )
 }
 
-function statePresentation(state: FieldStateKind | null, isRecordScope = false) {
+function statePresentation(
+  state: FieldStateKind | null,
+  options: {
+    isRecordScope?: boolean
+    curatorOverride?: boolean
+    extractorComparisonOutcome?: HorizontalGridExtractorComparison['outcome'] | null
+    candidateStatus?: CurationCandidateStatus
+  } = {},
+) {
+  const {
+    isRecordScope = false,
+    curatorOverride = false,
+    extractorComparisonOutcome,
+    candidateStatus,
+  } = options
   if (state === 'resolved') {
-    return { color: 'success.main', icon: <CheckRoundedIcon />, label: 'Curator validated' }
+    return {
+      color: 'success.main',
+      icon: <CheckRoundedIcon />,
+      label: horizontalGridResolvedStatusLabel({
+        curatorOverride,
+        extractorComparisonOutcome,
+        candidateStatus,
+      }),
+    }
   }
   if (state === 'needs-review') {
     return { color: 'warning.main', icon: <PriorityHighRoundedIcon />, label: 'Needs review' }
@@ -410,7 +434,12 @@ export default function HorizontalGridEvidencePopover({
         ? `${target.recordTitle}${target.recordSubtitle ? ` · ${target.recordSubtitle}` : ''}`
         : null)
   const headerEyebrowPlain = headerEyebrow ? stripScientificMarkup(headerEyebrow) : null
-  const presentation = statePresentation(target.state ?? null, isRecordScope)
+  const presentation = statePresentation(target.state ?? null, {
+    isRecordScope,
+    curatorOverride: target.curatorOverride,
+    extractorComparisonOutcome: target.extractorComparison?.outcome,
+    candidateStatus: target.candidateStatus,
+  })
   const decisionMeta = candidateDecisionLabel(target.candidateStatus)
   const showHistoryTab = Boolean(target.candidateId)
 

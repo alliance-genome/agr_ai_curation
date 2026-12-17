@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
 import type { DomainEnvelopeReviewResolvedValue } from '@/features/curation/types'
-import { formatHorizontalGridValue, horizontalGridOverrideText } from './horizontalGridFormatting'
+import {
+  formatHorizontalGridValue,
+  horizontalGridOverrideText,
+  horizontalGridResolvedStatusLabel,
+} from './horizontalGridFormatting'
 
 describe('horizontal grid formatting', () => {
   it('never shows a curator override record as part of a value', () => {
@@ -31,5 +35,18 @@ describe('horizontal grid formatting', () => {
     expect(formatHorizontalGridValue(true, labels)).toBe('No data (Negative)')
     expect(formatHorizontalGridValue(false)).toBe('false')
     expect(formatHorizontalGridValue(true)).toBe('true')
+  })
+
+  it('distinguishes Agent Validated from Curator validated for resolved states', () => {
+    expect(horizontalGridResolvedStatusLabel({ curatorOverride: false, candidateStatus: 'pending' })).toBe('Agent Validated')
+    expect(horizontalGridResolvedStatusLabel({ curatorOverride: false, candidateStatus: 'rejected' })).toBe('Agent Validated')
+    expect(horizontalGridResolvedStatusLabel({ curatorOverride: false })).toBe('Agent Validated')
+    expect(horizontalGridResolvedStatusLabel({ curatorOverride: true, candidateStatus: 'pending' })).toBe('Curator validated')
+    expect(horizontalGridResolvedStatusLabel({
+      curatorOverride: false,
+      extractorComparisonOutcome: 'overridden',
+      candidateStatus: 'pending',
+    })).toBe('Curator validated')
+    expect(horizontalGridResolvedStatusLabel({ curatorOverride: false, candidateStatus: 'accepted' })).toBe('Curator validated')
   })
 })

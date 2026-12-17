@@ -1122,6 +1122,7 @@ export default function InteractiveHorizontalCurationGrid({
         resolutionValues: [],
         sourceMention: row.contextCell.value.identityLabel,
         state: recordStateForRow(row, candidate),
+        curatorOverride: false,
         validatorResolved: false,
         validationMessages: row.validation.summaries.flatMap((summary) => summary.messages),
       }
@@ -1164,6 +1165,7 @@ export default function InteractiveHorizontalCurationGrid({
       resolutionValues: activeCell.resolution?.values ?? [],
       sourceMention: row.contextCell.value.identityLabel,
       state: activeCell.state,
+      curatorOverride: activeCell.curatorOverride,
       validatorResolved: !activeCell.staleValidation
         && activeCell.validation.statuses.some((status) => status === 'resolved')
         && activeCell.validation.statuses.every((status) => (
@@ -1210,6 +1212,7 @@ export default function InteractiveHorizontalCurationGrid({
     return (
       <HorizontalGridFieldCellContent
         active={activeCandidateId === args.row.candidateId}
+        candidateStatus={args.row.contextCell.value.candidateStatus}
         cell={args.cell}
         field={field}
         onSelect={() => selectCandidate(args.row.candidateId)}
