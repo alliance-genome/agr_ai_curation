@@ -978,3 +978,262 @@ def test_execute_prefetch_for_requests_filters_by_allowed_tool_names():
     )
     assert summary_empty["coalesced_calls"] == 0
     assert calls_empty == []
+
+
+def test_execute_prefetch_runs_optional_zero_hit_fallback_only_when_primary_empty():
+    class _FallbackFixturePlanner(_FixturePrefetchPlanner):
+        def plan_zero_hit_fallback(self, request, attempt_results):
+            if not attempt_results:
+                return []
+            if any(len(res.get("data") or []) > 0 for res in attempt_results):
+                return []
+            alt = request.selected_inputs.get("fallback_symbol")
+            if not alt:
+                return []
+            return [
+                PrefetchPlanItem(
+                    tool_id="fixture_lookup_tool",
+                    arguments={"method": "search_entity", "symbol": alt},
+                    request_id=request.request_id,
+                    package_id=request.validator_agent.package_id,
+                )
+            ]
+
+    reg = SimpleNamespace(
+        get_validation_prefetch_planner=lambda pkg_id: (
+            _FallbackFixturePlanner() if pkg_id == FIXTURE_PACKAGE_ID else None
+        )
+    )
+    req_zero = _req("r_zero", "entity_lookup", {"symbol": "full name (ALT)", "scope": "ORG_A", "fallback_symbol": "ALT"})
+    req_hit = _req("r_hit", "entity_lookup", {"symbol": "Found", "scope": "ORG_B", "fallback_symbol": "SHOULD_NOT_RUN"})
+
+    calls: list[dict[str, Any]] = []
+
+    def _search_resp(args):
+        sym = args.get("symbol")
+        if sym == "full name (ALT)":
+            return {"status": "ok", "lookup_status": "not_found", "data": []}
+        if sym == "ALT":
+            return {"status": "ok", "lookup_status": "ok", "data": [{"id": "ENT:ALT"}]}
+        if sym == "Found":
+            return {"status": "ok", "lookup_status": "ok", "data": [{"id": "ENT:FOUND"}]}
+        raise AssertionError(f"Unexpected fallback call for {sym}")
+
+    store = PrefetchStore()
+    summary = execute_prefetch_for_requests(
+        [req_zero, req_hit],
+        store=store,
+        runner=_fake_runner_factory({"search_entity": _search_resp}, calls),
+        registry=reg,
+        tool_policy_checker=_allow_all_policies,
+    )
+    queried_symbols = [c["kwargs"]["symbol"] for c in calls]
+    assert "full name (ALT)" in queried_symbols
+    assert "ALT" in queried_symbols
+    assert "Found" in queried_symbols
+    assert "SHOULD_NOT_RUN" not in queried_symbols
+    assert summary["coalesced_calls"] == 3
+    assert store.get("fixture_lookup_tool", {"method": "search_entity", "symbol": "ALT"}) is not None
+
+
+def test_resolve_item_match_cache_collision_directions_and_sanitized_scope_failure(monkeypatch):
+    planner = _FixturePrefetchPlanner()
+    store = PrefetchStore()
+
+    single_rec = PrefetchRecord(
+        tool_id="fixture_lookup_tool",
+        arguments={"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"},
+        payload={"status": "ok", "data": [{"id": "SINGLE"}]},
+        duration_ms=1.0,
+        is_bulk=False,
+        ok=True,
+    )
+    bulk_rec = PrefetchRecord(
+        tool_id="fixture_lookup_tool",
+        arguments={"method": "search_entity_bulk", "symbols": ["Alpha", "Beta"], "scope": "ORG_A"},
+        payload={"status": "ok", "data": [{"symbol": "Alpha"}, {"symbol": "Beta"}]},
+        duration_ms=1.0,
+        is_bulk=True,
+        ok=True,
+    )
+    store.put(single_rec)
+    store.put(bulk_rec)
+
+    # Direction 1: item WITH bulk_family prefers bulk record over colliding single record.
+    bulk_item = PrefetchPlanItem(
+        tool_id="fixture_lookup_tool",
+        arguments={"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"},
+        request_id="r1",
+        package_id=FIXTURE_PACKAGE_ID,
+        bulk_family="entity_search",
+        bulk_group="ORG_A",
+        bulk_value="Alpha",
+    )
+    rec1, used_bulk1 = store.resolve_item_match(bulk_item, planner, record_hit=False)
+    assert rec1 is bulk_rec and used_bulk1 is True
+
+    # Direction 2: item WITHOUT bulk_family prefers exact single record over colliding bulk record.
+    single_item = PrefetchPlanItem(
+        tool_id="fixture_lookup_tool",
+        arguments={"method": "search_entity", "symbol": "Alpha", "scope": "ORG_A"},
+        request_id="r1",
+        package_id=FIXTURE_PACKAGE_ID,
+    )
+    rec2, used_bulk2 = store.resolve_item_match(single_item, planner, record_hit=False)
+    assert rec2 is single_rec and used_bulk2 is False
+
+    # Sanitized reporting when scope_bulk_view raises inside _scoped_payload_for_attempt.
+    secret_token = "SECRET_SCOPE_CRASH_9911"
+    reported: list[dict[str, Any]] = []
+    import src.lib.observability.runtime as obs_runtime
+
+    monkeypatch.setattr(
+        obs_runtime,
+        "report_runtime_exception",
+        lambda exc, **kw: reported.append({"exc": str(exc), **kw}),
+    )
+
+    class _ExplodingScopePlanner(_FixturePrefetchPlanner):
+        def scope_bulk_view(self, _items, _record):
+            raise RuntimeError(f"scope boom for {secret_token}")
+
+        def plan_zero_hit_fallback(self, _request, _attempt_results):
+            raise AssertionError("Fallback must not be called when scoping failed")
+
+    reg = SimpleNamespace(
+        get_validation_prefetch_planner=lambda pkg_id: (
+            _ExplodingScopePlanner() if pkg_id == FIXTURE_PACKAGE_ID else None
+        )
+    )
+    req = _req("r_boom", "entity_lookup", {"symbol": "Alpha", "scope": "ORG_A"})
+    execute_prefetch_for_requests(
+        [req],
+        store=store,
+        runner=_fake_runner_factory({}, []),
+        registry=reg,
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert len(reported) == 1
+    assert reported[0]["operation"] == "prefetch_fallback_scope_failed"
+    assert secret_token not in str(reported[0])
+
+
+def test_zero_hit_fallback_aborts_on_partial_primary_or_failed_primary_attachment():
+    # 1. Partial primary (2 planned primary items, only 1 cached) -> Pass 2 & attach skip fallback!
+    class _TwoPrimaryPlanner(_FixturePrefetchPlanner):
+        def plan_request(self, request):
+            return [
+                PrefetchPlanItem(
+                    tool_id="fixture_lookup_tool",
+                    arguments={"method": "search_entity", "symbol": "P1"},
+                    request_id=request.request_id,
+                    package_id=FIXTURE_PACKAGE_ID,
+                ),
+                PrefetchPlanItem(
+                    tool_id="fixture_lookup_tool",
+                    arguments={"method": "search_entity", "symbol": "P2"},
+                    request_id=request.request_id,
+                    package_id=FIXTURE_PACKAGE_ID,
+                ),
+            ]
+
+        def plan_zero_hit_fallback(self, request, attempt_results):
+            return [
+                PrefetchPlanItem(
+                    tool_id="fixture_lookup_tool",
+                    arguments={"method": "search_entity", "symbol": "ALT_SYM"},
+                    request_id=request.request_id,
+                    package_id=FIXTURE_PACKAGE_ID,
+                )
+            ]
+
+    reg_two = SimpleNamespace(
+        get_validation_prefetch_planner=lambda pkg_id: (
+            _TwoPrimaryPlanner() if pkg_id == FIXTURE_PACKAGE_ID else None
+        )
+    )
+    store_partial = PrefetchStore()
+    calls_partial: list[dict[str, Any]] = []
+
+    def _partial_resp(args):
+        if args["symbol"] == "P1":
+            return {"status": "ok", "lookup_status": "not_found", "data": []}
+        if args["symbol"] == "P2":
+            # Non-cacheable transient failure -> P2 never cached in store!
+            return {"status": "error", "lookup_status": "transient", "data": []}
+        raise AssertionError(f"Fallback must not run on partial primary: {args}")
+
+    req_two = _req("r_two", "entity_lookup", {"symbol": "P1"})
+    execute_prefetch_for_requests(
+        [req_two],
+        store=store_partial,
+        runner=_fake_runner_factory({"search_entity": _partial_resp}, calls_partial),
+        registry=reg_two,
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert sorted(c["kwargs"]["symbol"] for c in calls_partial) == ["P1", "P2"]
+
+    # 2. Primary bulk lookup fails adapter ownership validation alongside a cached fallback ->
+    #    fallback MUST NOT be attached!
+    class _SinglePrimaryWithFallbackPlanner(_FixturePrefetchPlanner):
+        def plan_zero_hit_fallback(self, request, attempt_results):
+            return [
+                PrefetchPlanItem(
+                    tool_id="fixture_lookup_tool",
+                    arguments={"method": "search_entity", "symbol": "FALLBACK_ONLY"},
+                    request_id=request.request_id,
+                    package_id=FIXTURE_PACKAGE_ID,
+                )
+            ]
+
+    reg_one = SimpleNamespace(
+        get_validation_prefetch_planner=lambda pkg_id: (
+            _SinglePrimaryWithFallbackPlanner() if pkg_id == FIXTURE_PACKAGE_ID else None
+        )
+    )
+    store_fail_seed = PrefetchStore()
+    store_fail_seed.put(
+        PrefetchRecord(
+            tool_id="fixture_lookup_tool",
+            arguments={"method": "search_entity_bulk", "symbols": ["PrimarySym", "OtherSym"], "scope": "ORG_A"},
+            payload={"status": "ok", "lookup_status": "not_found", "data": []},
+            duration_ms=1.0,
+            is_bulk=True,
+            ok=True,
+        )
+    )
+    store_fail_seed.put(
+        PrefetchRecord(
+            tool_id="fixture_lookup_tool",
+            arguments={"method": "search_entity", "symbol": "FALLBACK_ONLY"},
+            payload={"status": "ok", "lookup_status": "ok", "data": [{"id": "ENT:FALLBACK"}]},
+            duration_ms=1.0,
+            is_bulk=False,
+            ok=True,
+        )
+    )
+
+    seeded_methods: list[str] = []
+
+    class _RejectBulkCompactRuntime:
+        def seed_prefetched_lookup(self, request_ids, *, tool_name, arguments, **_kw):
+            del request_ids, tool_name
+            method = arguments["method"]
+            if method == "search_entity_bulk":
+                raise ValueError("Bulk response has no input group belonging to this validator request")
+            seeded_methods.append(method)
+            return {"method": method}
+
+    req_fail = _req("r_fail_seed", "entity_lookup", {"symbol": "PrimarySym", "scope": "ORG_A"})
+    provider_payload: dict[str, Any] = {}
+    seeded_ids = attach_prefetched_lookups(
+        _RejectBulkCompactRuntime(),
+        provider_payload,
+        [req_fail],
+        store=store_fail_seed,
+        registry=reg_one,
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert seeded_ids == []
+    assert seeded_methods == []
+    assert "prefetched_lookups" not in provider_payload

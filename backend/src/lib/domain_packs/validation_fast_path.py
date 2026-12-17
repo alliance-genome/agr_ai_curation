@@ -406,13 +406,20 @@ def _sanitized_request_view(request: DomainValidationRequest) -> dict[str, Any]:
     return view
 
 
-def _candidate_view(label: str, record: CanonicalValidatorRecord) -> dict[str, Any]:
+def _candidate_view(
+    label: str,
+    record: CanonicalValidatorRecord,
+    *,
+    sanitize_record: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Build the model-facing candidate dict keyed by backend-generated ID R1..RK."""
     source_record = record.candidate.details.get("source_record")
     if isinstance(source_record, Mapping):
         facts = deepcopy(dict(source_record))
     else:
         facts = deepcopy(dict(record.values))
+    if sanitize_record is not None:
+        facts = sanitize_record(facts)
     return {
         "candidate_id": label,
         "object_type": record.candidate.object_type,
@@ -465,7 +472,10 @@ def _build_order_envelope_and_questions(
             ),
         },
         "request": _sanitized_request_view(request),
-        "candidates": [_candidate_view(label, rec) for label, rec in ordered_candidates],
+        "candidates": [
+            _candidate_view(label, rec, sanitize_record=rubric.sanitize_candidate_record)
+            for label, rec in ordered_candidates
+        ],
     }
     input_text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), default=str)
 
@@ -867,6 +877,14 @@ def _argmax_choice(probs: Mapping[str, float]) -> tuple[str, float]:
     return best_key, probs[best_key]
 
 
+def _max_tied_choices(probs: Mapping[str, float], *, eps: float = 1e-12) -> set[str]:
+    """Return every choice whose probability is within ``eps`` of the maximum."""
+    if not probs:
+        return set()
+    top_prob = max(probs.values())
+    return {key for key, prob in probs.items() if top_prob - prob <= eps}
+
+
 def _score_and_assemble_item(
     *,
     item: _PreparedItem,
@@ -1034,22 +1052,33 @@ def _score_and_assemble_item(
             if corroboration_score < thresholds.min_corroboration:
                 escalation_codes.append("insufficient_corroboration")
 
-        # Reason choice check
-        reason_argmaxes = [_argmax_choice(order_ans["reason"]) for order_ans in parsed_by_order]
-        reason_ids = {choice for choice, _ in reason_argmaxes}
+        # Reason choice check: aggregate standard reason probabilities across orders
+        # whenever every order's top/tied-top choices are valid standard reasons; still
+        # escalate if any order ties or selects needs_custom_explanation or an unrecognized reason.
+        reason_top_choices = set().union(
+            *(_max_tied_choices(order_ans["reason"]) for order_ans in parsed_by_order)
+        )
         reason_option_map = {opt.reason_id: opt for opt in rubric.reason_options}
-        if len(reason_ids) != 1:
-            order_disagreement = True
-            escalation_codes.append("reason_order_disagreement")
+        if CUSTOM_REASON_CHOICE in reason_top_choices:
+            reason_prob = min(
+                sum(order_ans["reason"].get(k, 0.0) for k in reason_option_map)
+                for order_ans in parsed_by_order
+            )
+            escalation_codes.append("custom_explanation_required")
+        elif any(choice not in reason_option_map for choice in reason_top_choices):
+            escalation_codes.append("unrecognized_reason_choice")
         else:
-            sole_reason = next(iter(reason_ids))
-            reason_prob = min(order_ans["reason"][sole_reason] for order_ans in parsed_by_order)
-            if sole_reason == CUSTOM_REASON_CHOICE or sole_reason not in reason_option_map:
-                escalation_codes.append("custom_explanation_required")
-            elif reason_prob < thresholds.min_reason_choice:
+            reason_prob = min(
+                sum(order_ans["reason"].get(k, 0.0) for k in reason_option_map)
+                for order_ans in parsed_by_order
+            )
+            if reason_prob < thresholds.min_reason_choice:
                 escalation_codes.append("low_reason_confidence")
             else:
-                reason_code = sole_reason
+                reason_code = max(
+                    sorted(reason_option_map.keys()),
+                    key=lambda k: sum(order_ans["reason"].get(k, 0.0) for order_ans in parsed_by_order),
+                )
 
         # Multi-candidate assessment checks: winner must be assessed as selected_match,
         # and every non-winner must have a clean standard exclusion reason.
@@ -1077,30 +1106,35 @@ def _score_and_assemble_item(
             for other_label in labels:
                 if other_label == chosen_label:
                     continue
-                assess_argmaxes = [
-                    _argmax_choice(order_ans[_assess_question_name(other_label)])
-                    for order_ans in parsed_by_order
-                ]
-                assess_ids = {choice for choice, _ in assess_argmaxes}
-                if len(assess_ids) != 1:
-                    order_disagreement = True
-                    escalation_codes.append("exclusion_order_disagreement")
+                assess_q = _assess_question_name(other_label)
+                assess_top_choices = set().union(
+                    *(_max_tied_choices(order_ans[assess_q]) for order_ans in parsed_by_order)
+                )
+                if ASSESS_SELECTED_MATCH_CHOICE in assess_top_choices:
+                    escalation_codes.append("multiple_selected_assessments")
                     continue
-                sole_assess = next(iter(assess_ids))
-                assess_prob = min(
-                    order_ans[_assess_question_name(other_label)][sole_assess]
+                if ASSESS_PLAUSIBLE_CHOICE in assess_top_choices:
+                    escalation_codes.append("plausible_runner_up")
+                    continue
+                if any(
+                    choice == ASSESS_CUSTOM_CHOICE or choice not in excl_option_map
+                    for choice in assess_top_choices
+                ):
+                    escalation_codes.append("custom_exclusion_reason")
+                    continue
+                total_excl_prob = min(
+                    sum(order_ans[assess_q].get(k, 0.0) for k in excl_option_map)
                     for order_ans in parsed_by_order
                 )
-                if sole_assess == ASSESS_SELECTED_MATCH_CHOICE:
-                    escalation_codes.append("multiple_selected_assessments")
-                elif sole_assess == ASSESS_PLAUSIBLE_CHOICE:
-                    escalation_codes.append("plausible_runner_up")
-                elif sole_assess == ASSESS_CUSTOM_CHOICE or sole_assess not in excl_option_map:
-                    escalation_codes.append("custom_exclusion_reason")
-                elif assess_prob < thresholds.min_reason_choice:
+                if total_excl_prob < thresholds.min_reason_choice:
                     escalation_codes.append("low_exclusion_reason_confidence")
                 else:
-                    exclusion_reasons_by_label[other_label] = excl_option_map[sole_assess]
+                    best_excl_key = max(
+                        sorted(excl_option_map.keys()),
+                        key=lambda k: sum(order_ans[assess_q].get(k, 0.0) for order_ans in parsed_by_order),
+                    )
+                    exclusion_reasons_by_label[other_label] = excl_option_map[best_excl_key]
+                    candidate_scores[item.label_to_ref[other_label]]["assessment_code"] = best_excl_key
 
     scores_summary: dict[str, float | None] = {
         "winner_match": round(winner_match, 6) if winner_match is not None else None,

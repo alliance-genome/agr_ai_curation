@@ -147,6 +147,7 @@ class FastPathRubric:
         ],
         bool,
     ] | None = None
+    sanitize_candidate_record: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
 
     def rubric_fingerprint(self) -> str:
         """Return a stable SHA-256 hex digest of this rubric's exact text and options."""
@@ -334,6 +335,10 @@ class ValidatorDecisionWorkspace:
     def lookup_attempts(self, request_id: str) -> list[ValidatorLookupAttempt]:
         self._contract(request_id)
         return [attempt.model_copy(deep=True) for _, attempt in self._lookups[request_id]]
+
+    def has_lookup_call(self, request_id: str, call_id: str) -> bool:
+        self._contract(request_id)
+        return any(existing == call_id for existing, _ in self._lookups[request_id])
 
     def lookup_attempts_for(self, request_id: str, call_ids: list[str]) -> list[ValidatorLookupAttempt]:
         self._contract(request_id)

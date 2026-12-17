@@ -90,6 +90,134 @@ def _attempts_have_failure(attempts: Any) -> bool:
     return False
 
 
+_CLEAN_ZERO_HIT_STATUSES = frozenset(
+    {"ok", "success", "resolved", "not_found", "no_matches", "ambiguous"}
+)
+
+
+def _coverage_blocks_zero_hit(coverage: Any) -> bool:
+    """Require affirmative complete zero-hit coverage before treating a lookup as cleanly empty."""
+    if not isinstance(coverage, Mapping) or not coverage:
+        return True
+    if coverage.get("complete") is not True:
+        return True
+    if (
+        coverage.get("source_failed") is True
+        or coverage.get("bulk_display_capped") is True
+        or coverage.get("result_capped") is True
+        or coverage.get("truncated") is True
+    ):
+        return True
+    returned = coverage.get("returned_count")
+    if isinstance(returned, bool) or not isinstance(returned, int) or returned != 0:
+        return True
+    missing = coverage.get("detail_missing_count", 0)
+    if isinstance(missing, bool) or not isinstance(missing, int) or missing > 0:
+        return True
+    return False
+
+
+def _attempts_are_clean(attempts: Any) -> bool:
+    if attempts is None:
+        return True
+    if not isinstance(attempts, list):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping):
+            return False
+        for key in ("lookup_status", "status", "outcome"):
+            raw = attempt.get(key)
+            if raw is None or not str(raw).strip():
+                continue
+            if str(raw).strip().lower() not in _CLEAN_ZERO_HIT_STATUSES:
+                return False
+    return True
+
+
+def _payload_result_count(payload: Mapping[str, Any]) -> int | None:
+    """Return candidate count for a cleanly completed lookup payload, or None if incomplete/failed."""
+    top_status = str(payload.get("status") or "").strip().lower()
+    lookup_status = str(payload.get("lookup_status") or "").strip().lower()
+    if not top_status and not lookup_status:
+        return None
+    if top_status and top_status not in _CLEAN_ZERO_HIT_STATUSES:
+        return None
+    if lookup_status and lookup_status not in _CLEAN_ZERO_HIT_STATUSES:
+        return None
+    if not _attempts_are_clean(payload.get("lookup_attempts")) or not _attempts_are_clean(
+        payload.get("attempts")
+    ):
+        return None
+
+    top_coverage = payload.get("coverage")
+
+    def _positive_reported_count(mapping: Mapping[str, Any]) -> bool:
+        for count_key in ("returned_count", "count"):
+            raw_count = mapping.get(count_key)
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+                return True
+        return False
+
+    data = payload.get("data")
+    if isinstance(data, list):
+        if len(data) > 0:
+            return len(data)
+        if _coverage_blocks_zero_hit(top_coverage) or _positive_reported_count(payload):
+            return None
+        return 0
+    if isinstance(data, Mapping):
+        if "items" in data:
+            items = data.get("items")
+            if not isinstance(items, list) or not items:
+                return None
+            total = 0
+            for entry in items:
+                if not isinstance(entry, Mapping):
+                    return None
+                entry_status = str(entry.get("status") or "").strip().lower()
+                entry_lookup = str(entry.get("lookup_status") or "").strip().lower()
+                if not entry_status and not entry_lookup:
+                    return None
+                if entry_status and entry_status not in _CLEAN_ZERO_HIT_STATUSES:
+                    return None
+                if entry_lookup and entry_lookup not in _CLEAN_ZERO_HIT_STATUSES:
+                    return None
+                if not _attempts_are_clean(entry.get("lookup_attempts")) or not _attempts_are_clean(
+                    entry.get("attempts")
+                ):
+                    return None
+                results = entry.get("results")
+                if not isinstance(results, list):
+                    return None
+                if len(results) == 0:
+                    entry_cov = (
+                        entry.get("coverage")
+                        if isinstance(entry.get("coverage"), Mapping)
+                        else top_coverage
+                    )
+                    if _coverage_blocks_zero_hit(entry_cov) or _positive_reported_count(entry):
+                        return None
+                total += len(results)
+            if total == 0 and (
+                (top_coverage is not None and _coverage_blocks_zero_hit(top_coverage))
+                or _positive_reported_count(payload)
+            ):
+                return None
+            return total
+        if data:
+            return 1
+        return None
+    if data is None:
+        if (
+            (lookup_status == "not_found" or top_status == "not_found")
+            and not _coverage_blocks_zero_hit(top_coverage)
+            and not _positive_reported_count(payload)
+        ):
+            return 0
+        return None
+    return None
+
+
 def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
     """Resolve an unambiguous provider filter from structured provider/taxon fields only."""
     for key in ("data_provider_hint", "data_provider", "provider_context"):
@@ -440,6 +568,49 @@ class AllianceValidationPrefetchPlanner:
                 )
 
         return items
+
+    def plan_zero_hit_fallback(
+        self,
+        request: DomainValidationRequest,
+        attempt_results: Sequence[Mapping[str, Any]],
+    ) -> list[PrefetchPlanItem]:
+        """Plan a single deterministic fallback ``search_genes`` when primary search returned 0 hits."""
+        if request.validator_agent.agent_id != "gene_validation" or not attempt_results:
+            return []
+        for result in attempt_results:
+            if not isinstance(result, Mapping):
+                return []
+            count = _payload_result_count(result)
+            if count is None or count > 0:
+                return []
+
+        inputs = {**(request.target.input_values or {}), **(request.selected_inputs or {})}
+        gene_id = str(inputs.get("proposed_gene_id") or inputs.get("gene_id") or "").strip()
+        mention = str(inputs.get("mention") or "").strip()
+        if _is_curie(gene_id) or not mention or _is_curie(mention):
+            return []
+
+        proposed_symbol = str(inputs.get("proposed_symbol") or "").strip()
+        if (
+            not proposed_symbol
+            or _is_curie(proposed_symbol)
+            or proposed_symbol.casefold() == mention.casefold()
+        ):
+            return []
+        fallback_symbol = proposed_symbol
+
+        provider = _infer_provider(inputs)
+        args: dict[str, Any] = {
+            "method": "search_genes",
+            "gene_symbol": fallback_symbol,
+            "include_synonyms": True,
+            "limit": _prefetch_search_limit(),
+        }
+        if provider:
+            args["data_provider"] = provider
+        rid = request.request_id
+        pkg = request.validator_agent.package_id or ALLIANCE_PACKAGE_ID
+        return [PrefetchPlanItem("agr_curation_query", args, rid, pkg)]
 
     def coalesce(self, items: Sequence[PrefetchPlanItem]) -> list[PrefetchCall]:
         by_bulk: dict[tuple[str, str], list[PrefetchPlanItem]] = defaultdict(list)

@@ -3322,25 +3322,25 @@ def get_validation_fast_path_dual_order_enabled() -> bool:
 def get_validation_fast_path_max_candidates() -> int:
     """Maximum candidate records eligible for validation fast-path screening.
 
-    Controlled by VALIDATION_FAST_PATH_MAX_CANDIDATES (minimum 1, default 5).
+    Controlled by VALIDATION_FAST_PATH_MAX_CANDIDATES (minimum 1, default 25).
     """
-    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_CANDIDATES", 5))
+    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_CANDIDATES", 25))
 
 
 def get_validation_fast_path_min_winner_match() -> float:
     """Minimum worst-order match probability required for fast-path acceptance.
 
-    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_MATCH (default 0.95).
+    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_MATCH (default 0.90).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_MATCH", 0.95)
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_MATCH", 0.90)
 
 
 def get_validation_fast_path_min_runner_up_margin() -> float:
     """Minimum gap between winner match and best runner-up match for multi-candidate acceptance.
 
-    Controlled by VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN (default 0.50).
+    Controlled by VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN (default 0.40).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN", 0.50)
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_RUNNER_UP_MARGIN", 0.40)
 
 
 def get_validation_fast_path_max_runner_up_match() -> float:
@@ -3354,33 +3354,33 @@ def get_validation_fast_path_max_runner_up_match() -> float:
 def get_validation_fast_path_min_winner_choice() -> float:
     """Minimum worst-order winner-choice probability required for fast-path acceptance.
 
-    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_CHOICE (default 0.90).
+    Controlled by VALIDATION_FAST_PATH_MIN_WINNER_CHOICE (default 0.85).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_CHOICE", 0.90)
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_WINNER_CHOICE", 0.85)
 
 
 def get_validation_fast_path_max_risk() -> float:
     """Maximum allowed conflict or risk predicate probability for fast-path acceptance.
 
-    Controlled by VALIDATION_FAST_PATH_MAX_RISK (default 0.05).
+    Controlled by VALIDATION_FAST_PATH_MAX_RISK (default 0.10).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MAX_RISK", 0.05)
+    return _get_env_probability("VALIDATION_FAST_PATH_MAX_RISK", 0.10)
 
 
 def get_validation_fast_path_min_corroboration() -> float:
     """Minimum worst-order corroboration probability when required by the package rubric.
 
-    Controlled by VALIDATION_FAST_PATH_MIN_CORROBORATION (default 0.90).
+    Controlled by VALIDATION_FAST_PATH_MIN_CORROBORATION (default 0.85).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MIN_CORROBORATION", 0.90)
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_CORROBORATION", 0.85)
 
 
 def get_validation_fast_path_min_reason_choice() -> float:
     """Minimum worst-order probability for the selected standard reason choice.
 
-    Controlled by VALIDATION_FAST_PATH_MIN_REASON_CHOICE (default 0.70).
+    Controlled by VALIDATION_FAST_PATH_MIN_REASON_CHOICE (default 0.60).
     """
-    return _get_env_probability("VALIDATION_FAST_PATH_MIN_REASON_CHOICE", 0.70)
+    return _get_env_probability("VALIDATION_FAST_PATH_MIN_REASON_CHOICE", 0.60)
 
 
 def get_validation_fast_path_timeout_seconds() -> float:
@@ -3419,9 +3419,9 @@ def get_validation_fast_path_max_input_chars() -> int:
     """Maximum serialized input envelope size in characters for one fast-path item.
 
     Requests exceeding this limit escalate to the full validator instead of truncating.
-    Controlled by VALIDATION_FAST_PATH_MAX_INPUT_CHARS (minimum 1, default 24000).
+    Controlled by VALIDATION_FAST_PATH_MAX_INPUT_CHARS (minimum 1, default 80000).
     """
-    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_INPUT_CHARS", 24000))
+    return max(1, _get_env_int_with_fallback("VALIDATION_FAST_PATH_MAX_INPUT_CHARS", 80000))
 
 
 # --- Structured finalization ---
