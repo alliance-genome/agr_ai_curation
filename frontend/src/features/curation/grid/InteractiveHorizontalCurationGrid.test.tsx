@@ -905,7 +905,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }
   })
 
-  it('does not falsely report Curator validated at record level for mixed resolved and ai-unconfirmed fields', async () => {
+  it('does not falsely report Agent Validated at record level for mixed resolved and ai-unconfirmed fields', async () => {
     const user = userEvent.setup()
     const mixedModel = buildModel({
       authorsValidation: validationProjection([resolvedSummary()]),
@@ -1283,7 +1283,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     renderGrid({ model: buildModel({ authorsValidation: validationProjection([summary]) }) })
 
     const authorsCell = screen.getByTestId('horizontal-grid-field-authors')
-    expect(authorsCell).toHaveAccessibleName(/Curator validated/)
+    expect(authorsCell).toHaveAccessibleName(/Agent Validated/)
     expect(screen.queryByRole('img', {
       name: /Authors were validated by the server/,
     })).not.toBeInTheDocument()
@@ -1298,7 +1298,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(within(details).getByText(/^Authors resolved to /)).toBeInTheDocument()
     expect(within(details).getByText('Validator context')).toBeInTheDocument()
     expect(within(details).getByText('Current status')).toBeInTheDocument()
-    expect(within(details).getByText('Curator validated')).toBeInTheDocument()
+    expect(within(details).getByText('Agent Validated')).toBeInTheDocument()
   })
 
   it('distinguishes a field-specific taxon result from shared gene-validator context', async () => {
@@ -1774,6 +1774,9 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(within(details).getByTestId('horizontal-grid-resolution-details')).toHaveTextContent(
       'Curator override by Pat Curator on 2026-09-23 20:00 UTC',
     )
+    expect(within(details).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Curator validated',
+    )
 
     await user.click(screen.getByRole('button', {
       name: /^Remove curator override for Subject ID: GENE:2 .*The value returns to unresolved\.$/,
@@ -1905,12 +1908,18 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }
 
     renderGrid({ model, workspace: buildWorkspace(candidate) })
+    expect(screen.getByRole('button', { name: /^Select Symbol for symbol:/ })).toHaveAccessibleName(
+      /Curator validated\.$/,
+    )
     await user.click(screen.getByRole('button', {
       name: /^Show evidence and validation details for Symbol:/,
     }))
 
     const details = screen.getByRole('dialog', { name: /Symbol:/ })
     await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(details).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Curator validated',
+    )
     const comparison = within(details).getByTestId('horizontal-grid-extractor-comparison')
     expect(within(comparison).getAllByText('Curator override')).toHaveLength(2)
     expect(within(comparison).getByText('extracted-symbol')).toBeInTheDocument()
@@ -2007,7 +2016,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
       'true',
     )
     expect(within(details).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
-      'Curator validated',
+      'Agent Validated',
     )
 
     await user.keyboard('{Escape}')
@@ -3057,5 +3066,34 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(rejectedAutosave.flush).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.getByText('This change was not saved: value is not allowed')).toBeInTheDocument()
+  })
+
+  it('shows Curator validated in grid cell and inspector once a validator-resolved record is accepted', async () => {
+    const user = userEvent.setup()
+    const acceptedModel = buildModel({
+      authorsValidation: validationProjection([resolvedSummary()]),
+    })
+    acceptedModel.rows[0]!.contextCell.value.candidateStatus = 'accepted'
+    acceptedModel.rows[0]!.cells[1]!.state = 'resolved'
+
+    renderGrid({ model: acceptedModel })
+
+    expect(screen.getByTestId('horizontal-grid-field-authors')).toHaveAccessibleName(
+      /Curator validated/,
+    )
+    await user.click(screen.getByRole('button', {
+      name: /^Show evidence and validation details for Authors:/,
+    }))
+    const fieldDetails = screen.getByRole('dialog', { name: /Authors:/ })
+    await user.click(within(fieldDetails).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(fieldDetails).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Curator validated',
+    )
+
+    // Record scope on an accepted row also reports Curator validated
+    await user.click(within(fieldDetails).getByRole('button', { name: 'Record' }))
+    expect(within(fieldDetails).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Curator validated',
+    )
   })
 })

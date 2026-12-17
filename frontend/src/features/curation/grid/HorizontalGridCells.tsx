@@ -7,6 +7,7 @@ import {
   type EvidenceNavigationCommand,
 } from '@/features/curation/evidence'
 import type {
+  CurationCandidateStatus,
   CurationDraftField,
   DomainEnvelopeEvidenceAnchorProjection,
 } from '@/features/curation/types'
@@ -25,6 +26,7 @@ import {
   HORIZONTAL_GRID_UNRESOLVED_TEXT,
   horizontalGridLookupResult,
   horizontalGridPaperWording,
+  horizontalGridResolvedStatusLabel,
   horizontalGridValidationDetails,
   horizontalGridValidatorWords,
 } from './horizontalGridFormatting'
@@ -450,6 +452,7 @@ export function HorizontalGridContextCellContent({
 
 export function HorizontalGridFieldCellContent({
   active,
+  candidateStatus,
   cell,
   field,
   onSelect,
@@ -457,6 +460,7 @@ export function HorizontalGridFieldCellContent({
   state,
 }: {
   active: boolean
+  candidateStatus?: CurationCandidateStatus
   cell: HorizontalGridFieldCell
   field: CurationDraftField | null
   onSelect: () => void
@@ -492,7 +496,11 @@ export function HorizontalGridFieldCellContent({
     ? cell.overrideDisagreements
     : comparisonMessage ? [comparisonMessage] : validationMessages
   const stateLabel = state === 'resolved'
-    ? 'Curator validated'
+    ? horizontalGridResolvedStatusLabel({
+        curatorOverride: cell.curatorOverride,
+        extractorComparisonOutcome: cell.extractorComparison?.outcome,
+        candidateStatus,
+      })
     : state === 'needs-review'
       ? 'Needs review'
       : 'Not validated'

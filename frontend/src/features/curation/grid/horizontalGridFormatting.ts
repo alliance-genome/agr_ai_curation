@@ -1,4 +1,7 @@
-import type { DomainEnvelopeReviewResolvedValue } from '@/features/curation/types'
+import type {
+  CurationCandidateStatus,
+  DomainEnvelopeReviewResolvedValue,
+} from '@/features/curation/types'
 import { formatValueWithLabels } from '@/features/curation/editor/fieldRenderers'
 
 // The cell text for a value no validator resolved (ALL-1283). The paper
@@ -222,4 +225,25 @@ export function horizontalGridValidationDetails(
     `Lookup result: ${value.lookup_result}`,
     ...horizontalGridValidatorWords([value]),
   ])
+}
+
+/**
+ * Status label for a resolved field or record:
+ * 'Curator validated' when a curator overrode/waived the field or accepted the record;
+ * 'Agent Validated' when resolved automatically before curator sign-off.
+ */
+export function horizontalGridResolvedStatusLabel({
+  curatorOverride = false,
+  extractorComparisonOutcome,
+  candidateStatus,
+}: {
+  curatorOverride?: boolean
+  extractorComparisonOutcome?: 'confirmed' | 'different' | 'overridden' | 'unresolved' | null
+  candidateStatus?: CurationCandidateStatus
+}): 'Curator validated' | 'Agent Validated' {
+  return curatorOverride
+    || extractorComparisonOutcome === 'overridden'
+    || candidateStatus === 'accepted'
+    ? 'Curator validated'
+    : 'Agent Validated'
 }

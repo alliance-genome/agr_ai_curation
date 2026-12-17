@@ -419,7 +419,7 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
 
     await user.click(within(dialog).getByRole('tab', { name: 'Validation & Edit' }))
     expect(within(dialog).getByTestId('horizontal-grid-extractor-comparison')).toBeInTheDocument()
-    expect(within(dialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
+    expect(within(dialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent('Agent Validated')
 
     await user.click(within(dialog).getByRole('button', { name: /Edit \/ override field/i }))
     expect(onEdit).toHaveBeenCalledTimes(1)
@@ -593,6 +593,87 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     expect(within(formattedDialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
       'Not validated',
     )
+  })
+
+  it('shows Agent Validated vs Curator validated across override, accepted, and record scopes', () => {
+    const baseTarget: HorizontalGridEvidencePopoverTarget = {
+      scope: 'field',
+      candidateId: 'cand-1',
+      sessionId: 'session-1',
+      canonicalFieldValue: 'XS0401',
+      extractorComparison: null,
+      fieldLabel: 'Allele',
+      fieldValue: 'XS0401',
+      onEvidence: vi.fn(),
+      projections: [],
+      resolutionValues: [],
+      sourceMention: 'XS0401',
+      state: 'resolved',
+      curatorOverride: false,
+      validatorResolved: true,
+      validationMessages: [],
+      candidateStatus: 'pending',
+      initialTab: 'validation',
+      tabRequestId: 1,
+    }
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={baseTarget}
+        />
+      </ThemeProvider>,
+    )
+
+    expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Agent Validated')
+    expect(screen.getByLabelText('Current status: Agent Validated')).toBeInTheDocument()
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{ ...baseTarget, curatorOverride: true }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
+    expect(screen.getByLabelText('Current status: Curator validated')).toBeInTheDocument()
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{ ...baseTarget, candidateStatus: 'accepted' }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{ ...baseTarget, scope: 'record', fieldLabel: 'Record', candidateStatus: 'pending' }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Agent Validated')
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{ ...baseTarget, scope: 'record', fieldLabel: 'Record', candidateStatus: 'accepted' }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
   })
 })
 

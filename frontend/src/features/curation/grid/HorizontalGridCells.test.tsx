@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
 import type {
+  CurationCandidateStatus,
   CurationDraftField,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeReviewFieldResolution,
@@ -98,10 +99,14 @@ function cell(
   }
 }
 
-function renderCell(gridCell: HorizontalGridFieldCell) {
+function renderCell(
+  gridCell: HorizontalGridFieldCell,
+  candidateStatus?: CurationCandidateStatus,
+) {
   return render(
     <HorizontalGridFieldCellContent
       active={false}
+      candidateStatus={candidateStatus}
       cell={gridCell}
       field={draftField()}
       onSelect={vi.fn()}
@@ -362,6 +367,54 @@ describe('HorizontalGridFieldCellContent', () => {
     expect(slot(container, 'field-primary-label')).toHaveTextContent('pax2atm1')
     expect(slot(container, 'field-identifier-badge')).toBeNull()
     expect(slot(container, 'field-value')).toHaveAttribute('title', 'pax2atm1 (CURIE:ALT-980203-1)')
+  })
+
+  it('announces Agent Validated for pending validator-resolved fields and Curator validated on override or accepted rows', () => {
+    const validatorResolvedCell = cell('gut (ONT:0000101)', {
+      display_text: 'gut (ONT:0000101)',
+      values: [resolvedValue()],
+    })
+
+    const { rerender } = renderCell(validatorResolvedCell, 'pending')
+    expect(screen.getByRole('button')).toHaveAccessibleName(
+      /^Select Site for site: gut \(ONT:0000101\)\. Agent Validated\.$/,
+    )
+
+    rerender(
+      <HorizontalGridFieldCellContent
+        active={false}
+        candidateStatus="accepted"
+        cell={validatorResolvedCell}
+        field={draftField()}
+        onSelect={vi.fn()}
+        state={validatorResolvedCell.state}
+      />,
+    )
+    expect(screen.getByRole('button')).toHaveAccessibleName(
+      /^Select Site for site: gut \(ONT:0000101\)\. Curator validated\.$/,
+    )
+
+    const overriddenCell = cell('ONT:0000555', {
+      display_text: 'ONT:0000555',
+      values: [resolvedValue({
+        lookup_outcome: 'curator_override',
+        lookup_result: 'Curator override',
+        curator_override: { actor_id: 'curator-1', at: '2026-09-23T20:00:00+00:00' },
+      })],
+    })
+    rerender(
+      <HorizontalGridFieldCellContent
+        active={false}
+        candidateStatus="pending"
+        cell={overriddenCell}
+        field={draftField()}
+        onSelect={vi.fn()}
+        state={overriddenCell.state}
+      />,
+    )
+    expect(screen.getByRole('button')).toHaveAccessibleName(
+      /^Select Site for site: ONT:0000555, curator override\. Curator validated\.$/,
+    )
   })
 })
 
