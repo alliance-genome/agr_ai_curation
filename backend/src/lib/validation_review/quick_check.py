@@ -4,10 +4,13 @@ Each open review packet is sent to the Decisions model with fixed questions abou
 every top-level record: is it within the request, is an identity value missing
 from or contradicted by its quotes, is it outside this study's own work, what
 should happen to it, and does each validator answer name the same entity and
-species. The packet is asked twice at the same time, with records in forward and
-in reversed order, because order shifts the answers. Code averages the two orders
-and applies each calibrated rule to compute candidate routes (skip review,
-remove, or supervisor review).
+species. Each packet (or each contiguous record-group batch when a large packet
+exceeds ``VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS`` or
+``MAX_QUESTIONS_PER_REQUEST``) is asked twice at the same time, with records in
+forward and in reversed order, because order shifts the answers. Multi-batch
+packets run batches sequentially (two concurrent orders per batch) and merge the
+results before code averages the two orders and applies each calibrated rule to
+compute candidate routes (skip review, remove, or supervisor review).
 
 In ``strict_skip`` mode (default), the check runs synchronously before the
 supervisor reviewer starts and auto-accepts only structurally eligible top-level
@@ -466,6 +469,9 @@ def _sum_usage(parts):
     return {key: sum(part[key] for part in parts) for key in parts[0]} if parts else None
 
 
+_BATCH_SKIPPED = object()
+
+
 @dataclass(frozen=True)
 class OrderCall:
     """One order's request: its shared input and every question, with what each asks about."""
@@ -474,6 +480,7 @@ class OrderCall:
     input: str
     # (question, packet record label, question key, validator index or None)
     asked: tuple
+    batch_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -484,22 +491,193 @@ class PreparedCheck:
     calls: tuple[OrderCall, ...]
 
 
+class QuickCheckBatchTooLargeError(RuntimeError):
+    """An indivisible record group exceeds the configured quick-check request char limit."""
+
+    def __init__(self, *, input_chars: int, question_count: int) -> None:
+        super().__init__("Validation review quick-check record group exceeds max request size")
+        self.code = "request_too_large"
+        self.input_chars = input_chars
+        self.question_count = question_count
+
+
+def _questions_json_chars(questions) -> int:
+    return len(json.dumps(questions, ensure_ascii=False))
+
+
+def _call_request_chars(call: OrderCall) -> int:
+    return len(call.input) + _questions_json_chars([question for question, *_ in call.asked])
+
+
+def _call_max_chunk_request_chars(call: OrderCall) -> int:
+    """Exact maximum input + serialized-questions char count across in-call 400-question chunks."""
+    input_chars = len(call.input)
+    questions = [question for question, *_ in call.asked]
+    if not questions:
+        return input_chars + 2
+    return max(input_chars + _questions_json_chars(part) for part in chunks(questions))
+
+
+def _build_order_call(records, order, *, request, definition, batch_index=None) -> OrderCall:
+    labelled = ordered(records, order)
+    return OrderCall(
+        order,
+        build_input(request, labelled, definition),
+        tuple(
+            (question, record["record"], key, index)
+            for rid, record in labelled if record["asked"]
+            for question, key, index in record_questions(rid, record, definition)
+        ),
+        batch_index=batch_index,
+    )
+
+
+def _record_groups(rendered):
+    """Partition rendered records into contiguous groups: leading sub-records plus next asked record.
+
+    Trailing unasked sub-records after the last asked record attach to the preceding group
+    so every rendered record stays in some batch. Returns [] when no record is asked.
+    """
+    groups = []
+    current = []
+    for record in rendered:
+        current.append(record)
+        if record["asked"]:
+            groups.append(current)
+            current = []
+    if current and groups:
+        groups[-1].extend(current)
+    return groups
+
+
+def _group_size_estimate(group, *, max_rid, definition):
+    """Upper-bound (input_chars, questions_chars, question_count) for one record group.
+
+    Using max_rid (e.g., ``R555``) upper-bounds both forward and reversed order renderings,
+    since every batch-local label ``R1..RK`` has length <= ``len(max_rid)``.
+    """
+    input_chars = sum(len(_record_block(max_rid, record, definition)) for record in group)
+    if len(group) > 1:
+        input_chars += 2 * (len(group) - 1)
+    questions = [
+        question
+        for record in group if record["asked"]
+        for question, *_ in record_questions(max_rid, record, definition)
+    ]
+    # Add 2 chars per question to upper-bound ", " separators between JSON array elements.
+    questions_chars = sum(len(json.dumps(question, ensure_ascii=False)) + 2 for question in questions)
+    return input_chars, questions_chars, len(questions)
+
+
+def _partition_record_batches(rendered, *, request, definition, max_request_chars):
+    """Pack consecutive record groups into batches within max_request_chars and MAX_QUESTIONS_PER_REQUEST."""
+    groups = _record_groups(rendered)
+    if len(groups) <= 1:
+        return groups
+
+    header_chars = len(build_input(request, [], definition))
+    max_rid = f"R{len(rendered)}"
+
+    batches = []
+    current_records = []
+    current_input_chars = header_chars
+    current_questions_chars = 2  # "[]" JSON array wrapper
+    current_question_count = 0
+
+    for group in groups:
+        group_input_chars, group_q_chars, group_q_count = _group_size_estimate(
+            group, max_rid=max_rid, definition=definition
+        )
+        separator_chars = 2 if current_records else 0
+        candidate_chars = (
+            current_input_chars + separator_chars + group_input_chars
+            + current_questions_chars + group_q_chars
+        )
+        candidate_questions = current_question_count + group_q_count
+        if current_records and (
+            candidate_chars > max_request_chars
+            or candidate_questions > MAX_QUESTIONS_PER_REQUEST
+        ):
+            batches.append(current_records)
+            current_records = list(group)
+            current_input_chars = header_chars + group_input_chars
+            current_questions_chars = 2 + group_q_chars
+            current_question_count = group_q_count
+        else:
+            current_records.extend(group)
+            current_input_chars += separator_chars + group_input_chars
+            current_questions_chars += group_q_chars
+            current_question_count = candidate_questions
+
+    if current_records:
+        batches.append(current_records)
+    return batches
+
+
+def _question_count_for_records(records, definition) -> int:
+    total = 0
+    for record in records:
+        if not record["asked"]:
+            continue
+        for question in definition.questions:
+            if question.per_validator_answer:
+                total += len(validator_indexes(record))
+            else:
+                total += 1
+    return total
+
+
 def prepare_check(body, *, request, definition=DEFINITION):
     """Inputs and questions for every order; no calls when no record can be asked.
 
     Every rendered record is numbered in the input; only top-level records get questions.
+    Packets that exceed ``VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS`` or
+    ``MAX_QUESTIONS_PER_REQUEST`` are split into contiguous record-group batches (keeping
+    sub-records attached to their top-level record). Packets that fit in one batch produce
+    identical single-batch calls. If an indivisible record group still exceeds the char
+    budget in either order after 400-question chunking, raises
+    ``QuickCheckBatchTooLargeError`` before any provider request is dispatched.
     """
+    from src.lib.openai_agents.config import get_validation_review_quick_check_max_request_chars
+
+    max_chars = get_validation_review_quick_check_max_request_chars()
     records = packet_records(body, definition)
     rendered = rendered_records(records)
-    calls = []
-    if any(record["asked"] for record in rendered):
-        for order in definition.orders:
-            labelled = ordered(rendered, order)
-            calls.append(OrderCall(order, build_input(request, labelled, definition), tuple(
-                (question, record["record"], key, index)
-                for rid, record in labelled if record["asked"]
-                for question, key, index in record_questions(rid, record, definition))))
-    return PreparedCheck(tuple(records), tuple(calls))
+    if not any(record["asked"] for record in rendered):
+        return PreparedCheck(tuple(records), ())
+
+    if _question_count_for_records(rendered, definition) <= MAX_QUESTIONS_PER_REQUEST:
+        single_calls = tuple(
+            _build_order_call(rendered, order, request=request, definition=definition)
+            for order in definition.orders
+        )
+        if not single_calls or max(_call_request_chars(call) for call in single_calls) <= max_chars:
+            return PreparedCheck(tuple(records), single_calls)
+
+    batches = _partition_record_batches(
+        rendered, request=request, definition=definition, max_request_chars=max_chars
+    )
+    if len(batches) == 1:
+        calls = tuple(
+            _build_order_call(batches[0], order, request=request, definition=definition)
+            for order in definition.orders
+        )
+    else:
+        calls = tuple(
+            _build_order_call(
+                batch_records, order, request=request, definition=definition, batch_index=batch_index
+            )
+            for batch_index, batch_records in enumerate(batches)
+            for order in definition.orders
+        )
+
+    for call in calls:
+        if _call_max_chunk_request_chars(call) > max_chars:
+            raise QuickCheckBatchTooLargeError(
+                input_chars=len(call.input),
+                question_count=len(call.asked),
+            )
+    return PreparedCheck(tuple(records), calls)
 
 
 async def _ask_order(client, call, cache_key):
@@ -513,6 +691,11 @@ async def _ask_order(client, call, cache_key):
 
     started = perf_counter()
     payloads, requests = [], []
+    call_cache_key = (
+        f"{cache_key}:{call.order}"
+        if call.batch_index is None
+        else f"{cache_key}:b{call.batch_index}:{call.order}"
+    )
     for part in chunks([question for question, *_ in call.asked]):
         admit_paper_run_budget()
         sent = perf_counter()
@@ -521,7 +704,7 @@ async def _ask_order(client, call, cache_key):
                 lambda questions=part: client.ask(
                     input_text=call.input,
                     questions=questions,
-                    cache_key=f"{cache_key}:{call.order}",
+                    cache_key=call_cache_key,
                 )
             )
         except QuickCheckResponseError as error:
@@ -564,17 +747,43 @@ async def _ask_order(client, call, cache_key):
 
 
 async def run_check(prepared, client, *, cache_key):
-    """Send every order's call at the same time; each outcome is its result or its failure."""
+    """Send each batch's orders concurrently; run batches sequentially to bound concurrency.
+
+    If a batch raises a provider/response error, subsequent batches are skipped so the
+    check fails open promptly without spending extra provider requests. Budget exhaustion
+    and cancellation propagate immediately.
+    """
     from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
 
-    outcomes = await asyncio.gather(*(_ask_order(client, call, cache_key) for call in prepared.calls),
-                                    return_exceptions=True)
-    for outcome in outcomes:
-        if isinstance(outcome, PaperRunBudgetExceededError):
-            raise outcome
-    for outcome in outcomes:
-        if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
-            raise outcome
+    batches: list[list[tuple[int, OrderCall]]] = []
+    by_batch: dict[int | None, list[tuple[int, OrderCall]]] = {}
+    for idx, call in enumerate(prepared.calls):
+        bucket = by_batch.get(call.batch_index)
+        if bucket is None:
+            bucket = []
+            by_batch[call.batch_index] = bucket
+            batches.append(bucket)
+        bucket.append((idx, call))
+
+    outcomes: list[Any] = [_BATCH_SKIPPED] * len(prepared.calls)
+    for batch in batches:
+        batch_outcomes = await asyncio.gather(
+            *(_ask_order(client, call, cache_key) for _, call in batch),
+            return_exceptions=True,
+        )
+        for outcome in batch_outcomes:
+            if isinstance(outcome, PaperRunBudgetExceededError):
+                raise outcome
+        for outcome in batch_outcomes:
+            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                raise outcome
+        batch_failed = False
+        for (idx, _), outcome in zip(batch, batch_outcomes):
+            outcomes[idx] = outcome
+            if isinstance(outcome, Exception):
+                batch_failed = True
+        if batch_failed:
+            break
     return outcomes
 
 
@@ -659,32 +868,87 @@ def _rules(definition):
 def summarize(prepared, outcomes, definition=DEFINITION):
     """Average the orders, apply every rule and shape the logged result.
 
-    A failed order keeps the other order's call and answers in the result, but
-    the check is failed and no record gets an averaged score or a skip or
-    removal.
+    Multi-batch calls are merged per order into the canonical ``forward`` / ``reversed``
+    call summaries. A failed order or batch keeps the completed requests' usage and the
+    other order's answers in the result, but the check is failed and no record gets an
+    averaged score or a skip or removal.
     """
-    calls, by_order, refused, missing, failures = [], {}, [], [], []
+    calls, by_order, failed_orders, refused, missing, failures = [], {}, set(), [], [], []
+    order_pairs: dict[str, list[tuple[OrderCall, Any]]] = {}
     for call, outcome in zip(prepared.calls, outcomes):
-        if isinstance(outcome, Exception):
-            failures.append(outcome)
-            entry = {"order": call.order, "questions": len(call.asked), "error": _error_summary(outcome)}
-            partial_requests = getattr(outcome, "_partial_requests", None)
-            if partial_requests:
-                entry["requests"] = partial_requests
-                entry["usage"] = _sum_usage([req["usage"] for req in partial_requests])
+        order_pairs.setdefault(call.order, []).append((call, outcome))
+
+    for order, pairs in order_pairs.items():
+        dispatched_questions = 0
+        requests: list[dict[str, Any]] = []
+        latency_ms = 0
+        has_latency = False
+        order_answers: dict[str, dict[str, Any]] = {}
+        order_refused: list[dict[str, Any]] = []
+        order_missing: list[dict[str, Any]] = []
+        order_failure: Exception | None = None
+
+        for call, outcome in pairs:
+            if outcome is _BATCH_SKIPPED:
+                continue
+            dispatched_questions += len(call.asked)
+            if isinstance(outcome, Exception):
+                failures.append(outcome)
+                if order_failure is None:
+                    order_failure = outcome
+                partial_requests = getattr(outcome, "_partial_requests", None)
+                if partial_requests:
+                    requests.extend(partial_requests)
+                continue
+            summary, payloads = outcome
+            requests.extend(summary["requests"])
+            latency_ms += summary["latency_ms"]
+            has_latency = True
+            try:
+                answers, batch_refused, batch_missing = _parse_answers(call, payloads)
+                for label, record_answers in answers.items():
+                    if label in order_answers:
+                        raise QuickCheckResponseError(
+                            "Decisions response has duplicate packet record label across batches"
+                        )
+                    order_answers[label] = record_answers
+            except QuickCheckResponseError as error:
+                failures.append(error)
+                if order_failure is None:
+                    order_failure = error
+                continue
+            order_refused.extend(batch_refused)
+            order_missing.extend(batch_missing)
+
+        if order_failure is not None:
+            failed_orders.add(order)
+            entry: dict[str, Any] = {
+                "order": order,
+                "questions": dispatched_questions,
+                "error": _error_summary(order_failure),
+            }
+            if requests:
+                entry["requests"] = requests
+                entry["usage"] = _sum_usage([req["usage"] for req in requests])
+            if has_latency:
+                entry["latency_ms"] = latency_ms
             calls.append(entry)
+            if order_answers:
+                by_order[order] = order_answers
+            refused.extend(order_refused)
+            missing.extend(order_missing)
             continue
-        summary, payloads = outcome
-        try:
-            answers, order_refused, order_missing = _parse_answers(call, payloads)
-        except QuickCheckResponseError as error:
-            failures.append(error)
-            calls.append({**summary, "error": _error_summary(error)})
-            continue
-        calls.append(summary)
-        by_order[call.order] = answers
-        refused += order_refused
-        missing += order_missing
+
+        calls.append({
+            "order": order,
+            "questions": dispatched_questions,
+            "requests": requests,
+            "latency_ms": latency_ms,
+            "usage": _sum_usage([req["usage"] for req in requests]),
+        })
+        by_order[order] = order_answers
+        refused.extend(order_refused)
+        missing.extend(order_missing)
     rows = []
     routes = {rule.name: {"skip": 0, "remove": 0, "sol": 0} for rule in definition.rules}
     for record in prepared.records:
@@ -704,7 +968,8 @@ def summarize(prepared, outcomes, definition=DEFINITION):
             row["route_reasons"] = reasons
         if record["asked"]:
             for order in by_order:
-                row[order] = _logged(answers[order], record)
+                if order not in failed_orders or label in by_order[order]:
+                    row[order] = _logged(answers[order], record)
             if not failures:
                 row["average"] = _rounded(scores)
         rows.append(row)
@@ -750,6 +1015,12 @@ def _error_summary(error):
     code = getattr(error, "code", None)
     if isinstance(code, str):
         summary["code"] = code
+    input_chars = getattr(error, "input_chars", None)
+    if isinstance(input_chars, int) and not isinstance(input_chars, bool):
+        summary["input_chars"] = input_chars
+    question_count = getattr(error, "question_count", None)
+    if isinstance(question_count, int) and not isinstance(question_count, bool):
+        summary["question_count"] = question_count
     return summary
 
 

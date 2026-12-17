@@ -55,6 +55,7 @@ write_test_env() {
       'VALIDATION_REVIEW_QUICK_CHECK_MODE=shadow' \
       'VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS=12.5' \
       'VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES=0' \
+      'VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS=200000' \
       'VALIDATION_PREFETCH_ENABLED=false' \
       'VALIDATION_FAST_PATH_MODE=shadow' \
       'VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED=false' \
@@ -423,6 +424,7 @@ for service in ("backend", "benchmark_worker"):
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "strict_skip"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"]) == "30"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"]) == "2"
+    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS"]) == "350000"
 for service in ("backend", "benchmark_worker"):
     assert str(config["services"][service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "8"
     assert str(config["services"][service]["environment"]["AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH"]) == "3"
@@ -714,6 +716,7 @@ for service in ("backend", "benchmark_worker"):
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "shadow"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"]) == "12.5"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"]) == "0"
+    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS"]) == "200000"
 for service in ("backend", "benchmark_worker"):
     assert str(config["services"][service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "3"
     assert str(config["services"][service]["environment"]["AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH"]) == "2"

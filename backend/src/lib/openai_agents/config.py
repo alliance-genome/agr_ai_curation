@@ -5396,13 +5396,23 @@ def get_validation_review_quick_check_max_retries() -> int:
     return value
 
 
+def get_validation_review_quick_check_max_request_chars() -> int:
+    """Maximum estimated serialized request size (input + questions chars) per quick-check batch."""
+    name = "VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS"
+    value = int(_get_env(name, "350000"))
+    if value < 10000:
+        raise ValueError(f"{name} must be at least 10000")
+    return value
+
+
 def validate_validation_review_quick_check_settings() -> None:
-    """Startup check: an invalid quick-check provider, mode, timeout or retry count fails the deploy."""
+    """Startup check: an invalid quick-check provider, mode, timeout, retry count or request size cap fails the deploy."""
     try:
         get_validation_review_quick_check_provider()
         get_validation_review_quick_check_mode()
         get_validation_review_quick_check_timeout_seconds()
         get_validation_review_quick_check_max_retries()
+        get_validation_review_quick_check_max_request_chars()
     except ValueError as error:
         raise RuntimeError(f"Invalid validation review quick-check setting: {error}") from error
 

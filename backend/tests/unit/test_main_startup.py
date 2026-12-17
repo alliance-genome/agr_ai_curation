@@ -112,6 +112,7 @@ async def test_startup_stops_on_invalid_model_retry_backoff(monkeypatch, key, va
     ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "on"),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "0"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "-1"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "9999"),
 ])
 async def test_startup_stops_on_invalid_quick_check_setting(monkeypatch, key, value):
     main = _main_module()

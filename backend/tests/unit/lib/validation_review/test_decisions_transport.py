@@ -543,7 +543,12 @@ async def test_gemini_does_not_retry_non_retryable_errors_and_never_leaks_unlist
     )
     assert secret_marker not in serialized
     assert "AIzaFakeSecretMarker" not in serialized
-    assert event["output_summary"]["error"] == {"type": "QuickCheckProviderError", "status_code": status_code}
+    error_summary = event["output_summary"]["error"]
+    assert error_summary["type"] == "QuickCheckProviderError"
+    assert error_summary["status_code"] == status_code
+    assert "code" not in error_summary
+    assert isinstance(error_summary["input_chars"], int) and error_summary["input_chars"] > 0
+    assert error_summary["question_count"] == 4
 
 
 @pytest.mark.asyncio
@@ -586,8 +591,21 @@ def test_missing_gemini_key_and_disabled_provider_fail_cleanly(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_404_question_late_chunk_failure_preserves_first_chunk_usage_for_both_providers():
-    packet = _single_record_packet(record_count=101, include_validator=False)
+    # Single indivisible record with 400 resolved validators -> 404 questions in one batch,
+    # exercising in-call chunks() splitting (400 + 4) and _partial_requests usage preservation.
+    packet = _single_record_packet(record_count=1, include_validator=False)
+    for idx in range(1, 401):
+        packet["records"][0]["review"].append({
+            "review": "validator_answer",
+            "handle": f"V{idx}",
+            "validator": "gene_symbol",
+            "field": f"gene_{idx}",
+            "status": "validated",
+            "values": {"symbol": f"G{idx}"},
+        })
+        packet["handles"][f"V{idx}"] = {"expected_version": 0, "decision_unit_id": f"u-val-{idx}"}
     prepared = quick_check.prepare_check(packet, request=QUESTION)
+    assert len(prepared.calls) == 2
     assert len(prepared.calls[0].asked) == 404
 
     # 1) Gemini
@@ -901,3 +919,44 @@ def test_normalize_gemini_usage_requires_nonnegative_input_and_output_and_option
     assert normalize_gemini_usage({}) is None
     with pytest.raises(QuickCheckResponseError):
         normalize_gemini_answers({"answers": []})
+
+
+@pytest.mark.asyncio
+async def test_gemini_400_invalid_request_is_not_retried_and_reports_content_free_sizing():
+    attempts = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "The input token count exceeds the maximum number of tokens allowed (262144)",
+                }
+            },
+        )
+
+    packet = _single_record_packet(record_count=1, include_validator=True)
+    prepared = quick_check.prepare_check(packet, request=QUESTION)
+    transport = GeminiDecisionsTransport(
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        api_key="test-key",
+        max_retries=2,
+        initial_delay=0.0,
+    )
+    async with transport:
+        outcomes = await quick_check.run_check(prepared, transport, cache_key="pkt-400")
+
+    summary = quick_check.summarize(prepared, outcomes)
+    # 2 concurrent orders × 1 attempt each (400 INVALID_REQUEST is never retried).
+    assert attempts == 2
+    assert summary["status"] == "failed"
+    assert summary["error"] == {
+        "type": "QuickCheckProviderError",
+        "status_code": 400,
+        "code": "INVALID_REQUEST",
+        "input_chars": len(prepared.calls[0].input),
+        "question_count": len(prepared.calls[0].asked),
+    }

@@ -336,7 +336,7 @@ async def test_check_asks_both_orders_at_once_and_logs_every_rule(decisions):
 
 
 @pytest.mark.asyncio
-async def test_more_than_400_questions_are_split_within_each_order(decisions):
+async def test_more_than_400_questions_are_split_into_record_batches(decisions):
     packet = _packet(validators=False)
     template = packet["records"][0]
     packet["records"] = [{**copy.deepcopy(template), "record": f"R{index}", "target_id": f"t{index}"}
@@ -346,11 +346,43 @@ async def test_more_than_400_questions_are_split_within_each_order(decisions):
     for order in ("forward", "reversed"):
         sent = decisions.order(order)
         assert [len(item["body"]["questions"]) for item in sent] == [400, 4]
+        # Each batch carries only its own records instead of resending all 101 records.
+        assert len({item["body"]["input"] for item in sent}) == 2
+        assert [item["body"]["prompt_cache_key"] for item in sent] == [
+            f"packet-big:b0:{order}",
+            f"packet-big:b1:{order}",
+        ]
+        assert sum(len(item["body"]["questions"]) for item in sent) == 404
+    assert [call["order"] for call in result["calls"]] == ["forward", "reversed"]
+    assert len(result["calls"][0]["requests"]) == 2
+    assert len(result["calls"][1]["requests"]) == 2
+    assert result["routes"]["balanced"] == {"skip": 101, "remove": 0, "sol": 0}
+
+
+@pytest.mark.asyncio
+async def test_single_indivisible_group_over_400_questions_chunks_within_one_call(decisions):
+    packet = _packet(validators=False)
+    record = copy.deepcopy(packet["records"][0])
+    record["review"] += [
+        {"review": "validator_answer", "handle": f"V{i}", "validator": "gene_validator",
+         "field": f"gene_{i}", "status": "resolved", "values": {"curie": f"FB:FBgn{i:07d}"}}
+        for i in range(1, 401)
+    ]
+    packet["records"] = [record]
+    result = await _check(decisions, packet, cache_key="packet-single-404")
+
+    for order in ("forward", "reversed"):
+        sent = decisions.order(order)
+        assert [len(item["body"]["questions"]) for item in sent] == [400, 4]
         assert len({item["body"]["input"] for item in sent}) == 1
+        assert [item["body"]["prompt_cache_key"] for item in sent] == [
+            f"packet-single-404:{order}",
+            f"packet-single-404:{order}",
+        ]
         names = [question["name"] for item in sent for question in item["body"]["questions"]]
         assert len(names) == len(set(names)) == 404
     assert len(result["calls"][0]["requests"]) == 2
-    assert result["routes"]["balanced"] == {"skip": 101, "remove": 0, "sol": 0}
+    assert result["routes"]["balanced"] == {"skip": 1, "remove": 0, "sol": 0}
 
 
 @pytest.mark.asyncio
@@ -1600,3 +1632,412 @@ async def test_strict_skip_expired_before_dispatch_makes_zero_provider_calls(cap
     assert post_calls == []
     assert captured.reports == []
     assert captured.events == []
+
+
+def _grouped_phenotype_packet(
+    group_count: int,
+    *,
+    sub_records_per_group: int = 4,
+    quote_chars: int = 900,
+    trailing_sub_records: int = 0,
+):
+    """Build a realistic phenotype-like packet: sub-records directly preceding each top-level object."""
+    records = []
+    evidence = {}
+    handles = {}
+    rec_idx = 0
+    for g in range(1, group_count + 1):
+        eh = f"E{g}"
+        evidence[eh] = {
+            "page": (g % 12) + 1,
+            "section": "Results",
+            "verified_quote": f"Group {g} experimental evidence: " + ("q" * quote_chars),
+        }
+        sub_labels = []
+        for s in range(1, sub_records_per_group + 1):
+            rec_idx += 1
+            rlabel = f"R{rec_idx}"
+            sub_labels.append(rlabel)
+            dhandle = f"D{rec_idx}"
+            handles[dhandle] = {
+                "record": rlabel,
+                "target_id": f"t-{rec_idx}",
+                "decision_unit_id": f"u-{rec_idx}",
+                "expected_version": 0,
+            }
+            records.append({
+                "record": rlabel,
+                "type": "PhenotypeTerm" if s == 1 else "EvidenceQuote",
+                "role": "validated_reference" if s == 1 else "metadata_only",
+                "target_id": f"t-{rec_idx}",
+                "evidence": [eh],
+                "values": {"mention": f"group-{g}-sub-{s}", "detail": "x" * 200},
+                "review": [{"handle": dhandle, "review": "record"}],
+            })
+        rec_idx += 1
+        obj_label = f"R{rec_idx}"
+        dhandle = f"D{rec_idx}"
+        vhandle = f"V{rec_idx}"
+        handles[dhandle] = {
+            "record": obj_label,
+            "target_id": f"t-{rec_idx}",
+            "decision_unit_id": f"u-{rec_idx}",
+            "expected_version": 0,
+        }
+        handles[vhandle] = {
+            "record": obj_label,
+            "target_id": f"t-{rec_idx}",
+            "decision_unit_id": f"uv-{rec_idx}",
+            "expected_version": 0,
+        }
+        records.append({
+            "record": obj_label,
+            "type": "PhenotypeAnnotation",
+            "role": "curatable_unit",
+            "target_id": f"t-{rec_idx}",
+            "evidence": [eh],
+            "object_refs": sub_labels,
+            "values": {"label": f"group-{g}-annotation", "rationale": "r" * 200},
+            "review": [
+                {"handle": dhandle, "review": "record"},
+                {
+                    "handle": vhandle,
+                    "review": "validator_answer",
+                    "validator": "condition_validator",
+                    "field": "condition",
+                    "status": "resolved",
+                    "values": {"curie": f"ZECO:{g:07d}"},
+                    "explanation": "Matched ontology term.",
+                },
+            ],
+        })
+    for t in range(1, trailing_sub_records + 1):
+        rec_idx += 1
+        rlabel = f"R{rec_idx}"
+        records.append({
+            "record": rlabel,
+            "type": "EvidenceQuote",
+            "role": "metadata_only",
+            "target_id": f"t-{rec_idx}",
+            "evidence": ["E1"],
+            "values": {"mention": f"trailing-sub-{t}"},
+            "review": [{"handle": f"D{rec_idx}", "review": "record"}],
+        })
+    return {"packet_id": "packet-grouped", "evidence": evidence, "records": records, "handles": handles}
+
+
+@pytest.mark.asyncio
+async def test_single_batch_exact_parity_when_packet_fits_under_max_request_chars(decisions):
+    golden = _golden()
+    packet = _packet()
+    prepared = quick_check.prepare_check(packet, request=QUESTION)
+    assert len(prepared.calls) == 2
+    assert all(call.batch_index is None for call in prepared.calls)
+    for call in prepared.calls:
+        assert call.input == golden[call.order]["input"]
+        assert [q for q, *_ in call.asked] == golden[call.order]["questions"]
+
+    async with decisions.client() as client:
+        outcomes = await quick_check.run_check(prepared, client, cache_key="pkt-single")
+    result = quick_check.summarize(prepared, outcomes)
+
+    assert [req["body"]["prompt_cache_key"] for req in decisions.requests] == [
+        "pkt-single:forward",
+        "pkt-single:reversed",
+    ]
+    assert [call["order"] for call in result["calls"]] == ["forward", "reversed"]
+    assert all(len(call["requests"]) == 1 for call in result["calls"])
+    assert result["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_multi_batch_contiguous_groups_preserve_sub_records_and_merge_semantics(decisions, monkeypatch):
+    # 6 groups × (2 sub-records + 1 asked object) + 2 trailing sub-records = 20 records.
+    packet = _grouped_phenotype_packet(6, sub_records_per_group=2, quote_chars=700, trailing_sub_records=2)
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "15000")
+
+    prepared = quick_check.prepare_check(packet, request=QUESTION)
+    forward_calls = [call for call in prepared.calls if call.order == "forward"]
+    reversed_calls = [call for call in prepared.calls if call.order == "reversed"]
+    assert len(forward_calls) >= 2 and len(forward_calls) == len(reversed_calls)
+    assert [call.batch_index for call in forward_calls] == list(range(len(forward_calls)))
+
+    # Every call stays within both max_request_chars and MAX_QUESTIONS_PER_REQUEST.
+    for call in prepared.calls:
+        q_chars = len(json.dumps([q for q, *_ in call.asked], ensure_ascii=False))
+        assert len(call.input) + q_chars <= 15000
+        assert len(call.asked) <= quick_check.MAX_QUESTIONS_PER_REQUEST
+
+    # Verify sub-records stay attached to their top-level group in every forward batch,
+    # and trailing unasked sub-records attach to the final batch rather than being dropped.
+    seen_groups = []
+    for call in forward_calls:
+        batch_group_ids = [
+            g for g in range(1, 7) if f'"group-{g}-annotation"' in call.input
+        ]
+        assert batch_group_ids, "every batch must contain at least one asked top-level record"
+        for g in batch_group_ids:
+            assert f'"group-{g}-sub-1"' in call.input
+            assert f'"group-{g}-sub-2"' in call.input
+        seen_groups.extend(batch_group_ids)
+    assert seen_groups == [1, 2, 3, 4, 5, 6]
+    assert '"trailing-sub-1"' in forward_calls[-1].input
+    assert '"trailing-sub-2"' in forward_calls[-1].input
+
+    # Track peak in-flight concurrency (must stay <= 2: forward + reversed of one batch at a time)
+    # and give distinct scores to group 2 (remove) and group 5 (sol) to verify canonical merging.
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def respond(body):
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            overrides = {}
+            # Find batch-local rid for group-2 and group-5 in this call's input text.
+            for block in body["input"].split("\n\nRecord "):
+                if '"group-2-annotation"' in block:
+                    rid = block.split(" ", 1)[0].removeprefix("Record ")
+                    overrides[f"scope_lenient__{rid}"] = 0.05
+                    overrides[f"choice3__{rid}"] = 0.05
+                elif '"group-5-annotation"' in block:
+                    rid = block.split(" ", 1)[0].removeprefix("Record ")
+                    overrides[f"own_neg__{rid}"] = 0.5
+            return {
+                "answers": _answers(body["questions"], overrides=overrides),
+                "usage": {"input_tokens": 2000, "output_tokens": 0},
+            }
+        finally:
+            in_flight -= 1
+
+    decisions.respond = respond
+    async with decisions.client() as client:
+        outcomes = await quick_check.run_check(prepared, client, cache_key="pkt-multi")
+    result = quick_check.summarize(prepared, outcomes)
+
+    assert peak_in_flight == 2
+    assert result["status"] == "completed"
+    assert [call["order"] for call in result["calls"]] == ["forward", "reversed"]
+    assert all(len(call["requests"]) == len(forward_calls) for call in result["calls"])
+    assert result["usage"]["input"] == 2000 * 2 * len(forward_calls)
+    for order in ("forward", "reversed"):
+        sent = decisions.order(order)
+        assert [item["body"]["prompt_cache_key"] for item in sent] == [
+            f"pkt-multi:b{idx}:{order}" for idx in range(len(forward_calls))
+        ]
+
+    # Top-level objects are R3, R6, R9, R12, R15, R18 (group 2 = R6, group 5 = R15).
+    rows = {row["record"]: row for row in result["records"]}
+    assert rows["R3"]["routes"]["strict"] == "skip"
+    assert rows["R6"]["routes"]["strict"] == "remove"
+    assert rows["R9"]["routes"]["strict"] == "skip"
+    assert rows["R12"]["routes"]["strict"] == "skip"
+    assert rows["R15"]["routes"]["strict"] == "sol"
+    assert rows["R15"]["average"]["own_neg"] == pytest.approx(0.5)
+    assert rows["R18"]["routes"]["strict"] == "skip"
+    # Sub-records and trailing sub-records stay with supervisor.
+    assert rows["R1"]["route_reasons"]["strict"] == "sub_record"
+    assert rows["R20"]["route_reasons"]["strict"] == "sub_record"
+    assert result["routes"]["strict"] == {"skip": 4, "remove": 1, "sol": 15}
+
+
+@pytest.mark.asyncio
+async def test_large_phenotype_packet_550_records_batches_under_default_350k_cap(decisions, monkeypatch):
+    # Regression for KANBAN-2348 / ALL-1967: 110 top-level objects + 440 sub-records = 550 records
+    # (>650k rendered input chars) must split into multiple batches well under 350,000 chars each.
+    monkeypatch.delenv("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", raising=False)
+    packet = _grouped_phenotype_packet(110, sub_records_per_group=4, quote_chars=900)
+    assert len(packet["records"]) == 550
+
+    prepared = quick_check.prepare_check(packet, request=QUESTION)
+    forward_calls = [call for call in prepared.calls if call.order == "forward"]
+    reversed_calls = [call for call in prepared.calls if call.order == "reversed"]
+    assert len(forward_calls) >= 3
+    assert len(forward_calls) == len(reversed_calls)
+    total_input_chars = sum(len(call.input) for call in forward_calls)
+    assert total_input_chars > 650_000
+
+    for call in prepared.calls:
+        q_chars = len(json.dumps([q for q, *_ in call.asked], ensure_ascii=False))
+        assert len(call.input) + q_chars <= 350_000
+        assert len(call.asked) <= quick_check.MAX_QUESTIONS_PER_REQUEST
+
+    # Every top-level record (110 total) is asked once per order, zero omissions or duplicates.
+    for order_calls in (forward_calls, reversed_calls):
+        asked_records = []
+        for call in order_calls:
+            asked_records.extend({label for _, label, *_ in call.asked})
+        assert len(asked_records) == len(set(asked_records)) == 110
+
+    async with decisions.client() as client:
+        outcomes = await quick_check.run_check(prepared, client, cache_key="pkt-550")
+    result = quick_check.summarize(prepared, outcomes)
+
+    assert result["status"] == "completed"
+    assert result["record_count"] == 550
+    assert result["asked_record_count"] == 110
+    assert [call["order"] for call in result["calls"]] == ["forward", "reversed"]
+    assert result["routes"]["strict"] == {"skip": 110, "remove": 0, "sol": 440}
+    assert result["usage"]["input"] == 3000 * 2 * len(forward_calls)
+
+
+@pytest.mark.asyncio
+async def test_multi_batch_partial_failure_fails_open_stops_later_batches_and_preserves_usage(
+    decisions, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "12000")
+    # Build enough groups to guarantee >= 3 batches at 12,000 chars.
+    packet = _grouped_phenotype_packet(9, sub_records_per_group=2, quote_chars=700)
+    prepared_preview = quick_check.prepare_check(packet, request=QUESTION)
+    assert len([call for call in prepared_preview.calls if call.order == "forward"]) >= 3
+
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("pkt-partial-fail", copy.deepcopy(packet), None))
+    record_spy = Mock(side_effect=AssertionError("must never auto-accept on partial batch failure"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    def fail_on_batch_1_reversed(body):
+        key = body["prompt_cache_key"]
+        if key == "pkt-partial-fail:b1:reversed":
+            return httpx2.Response(503, json={"error": {"message": "temporary outage", "code": "server_overloaded"}})
+        answers = _answers(body["questions"])
+        if key == "pkt-partial-fail:b0:reversed":
+            # Include one refusal and omit one answer in batch 0 reversed so we verify
+            # partial-failure summaries retain earlier batches' answers and diagnostics.
+            answers[0] = {"name": answers[0]["name"], "type": "refusal"}
+            answers = answers[:-1]
+        return {
+            "answers": answers,
+            "usage": {"input_tokens": 1500, "output_tokens": 0},
+        }
+
+    decisions.respond = fail_on_batch_1_reversed
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(return_value="ckpt"),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    record_spy.assert_not_called()
+    # Batch 0 (2 requests) + Batch 1 (2 requests) ran; Batch 2+ must NOT be dispatched after Batch 1 failed.
+    sent_keys = sorted(item["body"]["prompt_cache_key"] for item in decisions.requests)
+    assert sent_keys == [
+        "pkt-partial-fail:b0:forward",
+        "pkt-partial-fail:b0:reversed",
+        "pkt-partial-fail:b1:forward",
+        "pkt-partial-fail:b1:reversed",
+    ]
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["error"] == {"type": "InternalServerError", "status_code": 503, "code": "server_overloaded"}
+    assert payload["auto_accepted_record_count"] == 0
+    assert payload["skipped_reviewer"] is False
+    assert all(row["applied_route"] == "sol" for row in payload["records"])
+    assert all("average" not in row for row in payload["records"])
+    # 3 completed requests (b0:forward, b0:reversed, b1:forward) × 1500 tokens = 4500 preserved!
+    assert payload["usage"]["input"] == 4500
+    forward_call, reversed_call = payload["calls"]
+    dispatched_b0_b1_questions = sum(
+        len(call.asked)
+        for call in prepared_preview.calls
+        if call.order == "forward" and call.batch_index in {0, 1}
+    )
+    assert dispatched_b0_b1_questions < sum(
+        len(call.asked) for call in prepared_preview.calls if call.order == "forward"
+    )
+    assert "error" not in forward_call and forward_call["usage"]["input"] == 3000
+    assert forward_call["questions"] == dispatched_b0_b1_questions
+    assert reversed_call["error"] == payload["error"] and reversed_call["usage"]["input"] == 1500
+    assert reversed_call["questions"] == dispatched_b0_b1_questions
+    # Batch 0 reversed answers, refusal, and missing-question diagnostics are retained.
+    b0_asked_labels = {
+        label
+        for call in prepared_preview.calls
+        if call.order == "reversed" and call.batch_index == 0
+        for _, label, *_ in call.asked
+    }
+    rows_by_label = {row["record"]: row for row in payload["records"]}
+    for label in b0_asked_labels:
+        assert "reversed" in rows_by_label[label] and rows_by_label[label]["reversed"]
+    assert any(item["order"] == "reversed" for item in payload["refused"])
+    assert any(item["order"] == "reversed" for item in payload["missing"])
+    assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+async def test_oversized_indivisible_record_group_fails_open_without_provider_calls(
+    decisions, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "10000")
+    record_spy = Mock(side_effect=AssertionError("must never auto-accept oversized group"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    # 1) Standalone oversized indivisible group raises before dispatch and fails open with 0 calls.
+    solo_packet = _grouped_phenotype_packet(1, sub_records_per_group=8, quote_chars=1500)
+    with pytest.raises(quick_check.QuickCheckBatchTooLargeError) as solo_exc:
+        quick_check.prepare_check(solo_packet, request=QUESTION)
+    assert solo_exc.value.code == "request_too_large"
+    assert solo_exc.value.input_chars > 10000
+    assert solo_exc.value.question_count > 0
+
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("pkt-solo-huge", copy.deepcopy(solo_packet), None))
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(return_value="ckpt"),
+        advance_work=AsyncMock(),
+    )
+    assert outcome is None
+    assert decisions.requests == []
+    record_spy.assert_not_called()
+    assert captured.events[-1]["output_summary"]["status"] == "failed"
+    assert captured.events[-1]["output_summary"]["error"]["type"] == "QuickCheckBatchTooLargeError"
+    assert captured.events[-1]["output_summary"]["error"]["code"] == "request_too_large"
+    assert captured.events[-1]["output_summary"]["error"]["input_chars"] > 10000
+    assert captured.events[-1]["output_summary"]["auto_accepted_record_count"] == 0
+
+    # 2) Sandwiched [small, huge, small]: fails open before dispatching ANY batch (0 provider calls).
+    packet = _grouped_phenotype_packet(3, sub_records_per_group=1, quote_chars=200)
+    packet["evidence"]["E2"]["verified_quote"] = "q" * 1500
+    extra_subs = [
+        {
+            "record": f"R20{i}",
+            "type": "EvidenceQuote",
+            "role": "metadata_only",
+            "target_id": f"t-extra-{i}",
+            "evidence": ["E2"],
+            "values": {"mention": f"huge-sub-{i}", "detail": "z" * 500},
+            "review": [{"handle": f"DX{i}", "review": "record"}],
+        }
+        for i in range(6)
+    ]
+    packet["records"] = packet["records"][:2] + extra_subs + packet["records"][2:]
+    with pytest.raises(quick_check.QuickCheckBatchTooLargeError):
+        quick_check.prepare_check(packet, request=QUESTION)
+
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("pkt-embed-huge", copy.deepcopy(packet), None))
+    outcome2 = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(return_value="ckpt"),
+        advance_work=AsyncMock(),
+    )
+    assert outcome2 is None
+    assert decisions.requests == []
+    record_spy.assert_not_called()
+    assert captured.events[-1]["output_summary"]["status"] == "failed"
+    assert captured.events[-1]["output_summary"]["error"]["type"] == "QuickCheckBatchTooLargeError"
+    assert len(captured.reports) == 2
