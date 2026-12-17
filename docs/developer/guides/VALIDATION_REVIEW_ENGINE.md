@@ -324,8 +324,14 @@ their pinned route.
 `VALIDATION_REVIEW_QUICK_CHECK_PROVIDER` selects `openai` (`gpt-6-luna`, default) or
 `gemini` (`gemini-decision-2` via direct Google REST in `decisions_transport.py`).
 Both active and shadow modes send the review packet to the configured Decisions API
-in two concurrent calls with records in forward and reversed order because order
-shifts the answers, and average the two orders. Each top-level record gets the
+with records in forward and reversed order because order shifts the answers, and
+average the two orders. Packets that fit within `VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS`
+and `MAX_QUESTIONS_PER_REQUEST` (`400`) run as one batch of two concurrent calls
+(`forward` and `reversed`), byte-identical to the single-request format. Larger packets
+are partitioned into contiguous record-group batches (keeping leading sub-records
+attached to their owning top-level record) and executed sequentially with two
+concurrent order calls per batch; if an indivisible record group still exceeds the
+request cap, the check fails open before dispatching any provider call. Each top-level record gets the
 questions of definition
 `v6-shadow`: within the request (lenient wording), an identity value missing from or
 contradicted by its quotes, not part of this study's own work, what should happen to
@@ -349,9 +355,10 @@ top-level. A record whose values are an evidence handle (an evidence-quote recor
 whose whole payload is one saved evidence record) is rendered as one `value` line,
 as the trial did. A record with an answer missing
 or refused in either order is never skipped, and an object record without a scope
-answer is never removed; both are logged with the reason `unanswered`. If either
-order's call fails, the check is logged as failed with the surviving order's call
-and answers, and no record gets an average, a skip or a removal.
+answer is never removed; both are logged with the reason `unanswered`. If any order
+or batch fails, subsequent batches are skipped, the check is logged as failed (retaining
+completed requests' usage and earlier completed answers/diagnostics), and no record
+gets an average, a skip, or a removal.
 
 Deliberate differences from the trial's rules (`final_rules.py`):
 
@@ -405,8 +412,10 @@ texts, input caps, orders and thresholds form one versioned `Definition` in
 `quick_check.py`; changing any of them needs a new wording id and calibration.
 They are code constants rather than environment settings on purpose: every logged
 run must stay comparable with the calibration it is measured against. The provider,
-mode, request timeout and retries are environment settings, validated at backend
-startup. `VALIDATION_REVIEW_QUICK_CHECK_MODE=off` disables the check completely.
+mode, request timeout, retries, and `VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS`
+(a request-size batching limit outside `Definition` that leaves under-cap packets
+byte-identical) are environment settings, validated at backend startup.
+`VALIDATION_REVIEW_QUICK_CHECK_MODE=off` disables the check completely.
 
 Calibration status of `v6-shadow`: in the original 2026-11-07 trial, only the averaged
 lenient scope was analysed across both record orders, so the averaged scope and the

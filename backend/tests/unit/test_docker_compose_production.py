@@ -2169,6 +2169,8 @@ QUICK_CHECK_CONTRACT = [
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "get_validation_review_quick_check_timeout_seconds",
      "30", "12.5", 12.5),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "get_validation_review_quick_check_max_retries", "2", "0", 0),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "get_validation_review_quick_check_max_request_chars",
+     "350000", "200000", 200000),
 ]
 
 
@@ -2203,6 +2205,11 @@ def test_review_quick_check_settings_reach_every_review_runtime(key, getter, def
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "soon"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "-1"),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "1.5"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "9999"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "0"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "-1"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", "1.5"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MAX_REQUEST_CHARS", ""),
 ])
 def test_review_quick_check_settings_reject_invalid_values(key, value, monkeypatch):
     from src.lib.openai_agents import config

@@ -64,7 +64,7 @@ class QuickCheckResponseError(RuntimeError):
 
 
 class QuickCheckProviderError(RuntimeError):
-    """Sanitized provider HTTP failure carrying only status and safe error code."""
+    """Sanitized provider HTTP failure carrying only status, safe error code, and request sizing."""
 
     def __init__(
         self,
@@ -72,11 +72,15 @@ class QuickCheckProviderError(RuntimeError):
         *,
         status_code: int | None = None,
         code: str | None = None,
+        input_chars: int | None = None,
+        question_count: int | None = None,
     ) -> None:
         super().__init__(f"{provider} Decisions API request failed")
         self.provider = provider
         self.status_code = status_code
         self.code = code
+        self.input_chars = input_chars
+        self.question_count = question_count
 
 
 @dataclass(frozen=True)
@@ -554,6 +558,8 @@ class GeminiDecisionsTransport:
         cache_key: str | None = None,
     ) -> DecisionsCallResult:
         del cache_key  # Direct Google Decisions API does not accept OpenAI prompt_cache_key.
+        input_chars = len(input_text)
+        question_count = len(questions)
         request_body = {
             "model": self.model,
             "input": input_text,
@@ -574,7 +580,10 @@ class GeminiDecisionsTransport:
             except (httpx.TimeoutException, httpx.TransportError) as error:
                 if attempt + 1 >= total_attempts:
                     raise QuickCheckProviderError(
-                        self.provider, code=type(error).__name__
+                        self.provider,
+                        code=type(error).__name__,
+                        input_chars=input_chars,
+                        question_count=question_count,
                     ) from None
                 delay = _retry_delay_seconds(
                     attempt,
@@ -585,7 +594,10 @@ class GeminiDecisionsTransport:
                 )
                 if delay is None:
                     raise QuickCheckProviderError(
-                        self.provider, code=type(error).__name__
+                        self.provider,
+                        code=type(error).__name__,
+                        input_chars=input_chars,
+                        question_count=question_count,
                     ) from None
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -635,9 +647,16 @@ class GeminiDecisionsTransport:
                 self.provider,
                 status_code=response.status_code,
                 code=code,
+                input_chars=input_chars,
+                question_count=question_count,
             )
 
-        raise QuickCheckProviderError(self.provider, code="retries_exhausted")
+        raise QuickCheckProviderError(
+            self.provider,
+            code="retries_exhausted",
+            input_chars=input_chars,
+            question_count=question_count,
+        )
 
 
 def _build_openai_transport(model: str) -> OpenAIDecisionsTransport:
