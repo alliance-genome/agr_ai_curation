@@ -1,5 +1,7 @@
 """Unit tests for evidence registry canonicalization helpers."""
 
+import pytest
+
 from src.lib.openai_agents.evidence_summary import (
     build_record_evidence_summary_record,
     canonicalize_structured_result_payload,
@@ -1732,39 +1734,47 @@ def test_canonicalize_prunes_all_evidence_when_all_extracted_objects_retired():
         ) == []
 
 
-def test_canonicalize_preserves_evidence_for_legacy_items_without_evidence_record_ids():
-    evidence_record = {
-        **_record(
-            entity="TP53",
-            quote="TP53 expression increased.",
-            page=4,
-            section="Results",
-            chunk_id="chunk-tp53",
-        ),
-        "evidence_record_id": "evidence-tp53",
-    }
-    legacy_payload = {
-        "items": [{"label": "TP53"}],
-        "evidence_records": [dict(evidence_record)],
+@pytest.mark.parametrize(
+    "references, expected_ids",
+    [
+        pytest.param({}, [], id="omitted"),
+        pytest.param({"evidence_record_ids": []}, [], id="empty"),
+        pytest.param({"evidence_record_ids": ["EV1"]}, ["EV1"], id="referenced"),
+    ],
+)
+def test_item_evidence_pruning_is_idempotent(references, expected_ids):
+    recorded = _recorded_record(evidence_record_id="EV1")
+    recorded.pop("span_ids")  # Stored records use source_span_ids.
+    unused = {**_record(entity="other"), "evidence_record_id": "EV2"}
+    payload = {
+        "items": [{"label": "abc-1", **references}],
+        "evidence_records": [recorded, unused],
         "run_summary": {"kept_count": 1},
     }
 
-    canonical = canonicalize_structured_result_payload(
-        legacy_payload,
-        payload_evidence="persisted",
+    first = canonicalize_structured_result_payload(payload, payload_evidence="persisted")
+    second = canonicalize_structured_result_payload(first, payload_evidence="persisted")
+    staged = canonicalize_structured_result_payload(
+        {**payload, "evidence_records": []},
+        preferred_evidence_records=[recorded, unused],
+        payload_evidence="model_written",
     )
-    assert canonical["evidence_records"] == [evidence_record]
-    assert extract_evidence_records_from_structured_result(
-        legacy_payload,
-        payload_evidence="persisted",
-    ) == [evidence_record]
 
-    empty_items_payload = {
-        "items": [],
-        "evidence_records": [dict(evidence_record)],
-        "run_summary": {"kept_count": 0},
-    }
+    assert staged == first == second
+    assert first["items"][0]["evidence_record_ids"] == expected_ids
+    expected_records = [recorded] if expected_ids else []
+    assert first["evidence_records"] == expected_records
+    for value in (payload, first):
+        assert extract_evidence_records_from_structured_result(
+            value, payload_evidence="persisted",
+        ) == expected_records
+
+
+def test_canonicalize_distinguishes_empty_items_from_a_standalone_registry():
+    evidence_record = {**_record(entity="TP53"), "evidence_record_id": "evidence-tp53"}
+    registry = {"evidence_records": [evidence_record]}
+    assert canonicalize_structured_result_payload(registry, payload_evidence="persisted") == registry
     assert canonicalize_structured_result_payload(
-        empty_items_payload,
+        {**registry, "items": []},
         payload_evidence="persisted",
     )["evidence_records"] == []
