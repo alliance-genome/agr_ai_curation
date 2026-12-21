@@ -16,6 +16,7 @@ from jwt.exceptions import PyJWKClientConnectionError
 
 from auth_runtime.oidc import OIDCAuthProvider
 
+from src import observability
 from src.api import auth
 from src.services import feedback_artifacts
 
@@ -194,20 +195,28 @@ async def test_provider_outage_is_unavailable(provider, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_fails", [False, True])
 @pytest.mark.parametrize("operation", ["auth_callback", "auth_proactive_refresh"])
-async def test_malformed_refresh_token_preserves_auth_outcome(
-    provider, monkeypatch, caplog, report_fails, operation,
+@pytest.mark.parametrize("status", [200, 404, 405])
+async def test_token_endpoint_failure_preserves_auth_outcome(
+    provider, monkeypatch, caplog, report_fails, operation, status,
 ):
     p, token, _ = provider
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
     monkeypatch.setenv("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "600")
-    exchange = Mock(return_value=httpx.Response(200, json={
-        "id_token": token, "refresh_token": {"value": "private-rotated"},
-    }))
+    body = (
+        {"id_token": token, "refresh_token": {"value": "private-rotated"}}
+        if status == 200 else {"error": "invalid_grant", "error_description": "private-body"}
+    )
+    exchange = Mock(return_value=httpx.Response(status, json=body))
     client = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
     validate = AsyncMock(wraps=p.validate_token)
     monkeypatch.setattr(p, "validate_token", validate)
-    report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
+    reporter = Mock()
+    monkeypatch.setattr(observability, "_client", reporter)
+    report = Mock(
+        wraps=auth.report_failure,
+        side_effect=RuntimeError("private-reporter") if report_fails else None,
+    )
     monkeypatch.setattr(auth, "report_failure", report)
 
     if operation == "auth_callback":
@@ -226,6 +235,15 @@ async def test_malformed_refresh_token_preserves_auth_outcome(
 
     exchange.assert_called_once()
     report.assert_called_once_with(operation)
+    if report_fails:
+        reporter.capture_event.assert_not_called()
+    else:
+        reporter.capture_event.assert_called_once()
+        event, = reporter.capture_event.call_args.args
+        assert event["tags"]["operation"] == operation
+        assert "request" not in event
+        assert "private-" not in repr(event)
+        assert token not in repr(event)
     assert "private-" not in caplog.text
     assert token not in caplog.text
 

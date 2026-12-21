@@ -219,12 +219,15 @@ def test_transient_503_preserves_refresh_cookie_while_invalid_grant_clears_it(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_fails", [False, True])
 @pytest.mark.parametrize("status,body,failure_type,clear_refresh", [
+    (404, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
+    (405, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
     (503, {"error": "invalid_grant"}, "HTTPStatusError", False),
     (200, {"id_token": None}, "OIDCProviderResponseError", False),
     (200, {"id_token": "private-id", "refresh_token": {"key": "private-value"}}, "OIDCProviderResponseError", False),
     (200, {"id_token": "private-id", "refresh_token": False}, "OIDCProviderResponseError", False),
     (401, {"error": "invalid_client"}, "OIDCClientAuthenticationError", False),
     (400, {"error": "invalid_grant"}, None, True),
+    (401, {"error": "invalid_token"}, None, True),
     (403, {"error": "access_denied"}, None, False),
 ])
 async def test_main_proactive_refresh_failure(
