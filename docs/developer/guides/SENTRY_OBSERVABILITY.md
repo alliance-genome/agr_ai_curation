@@ -817,6 +817,12 @@ in `runtime_exception.type`. Lookup budget timeouts, owner changes, ordinary
 misses and expected policy denials stay quiet. Failed prefetch work leaves the
 lookup to the live validator even if reporting fails.
 
+A database outage during validator fast-path authorization triggers one
+`validator_fast_path_authorization_failed` warning under `validation_fast_path`.
+The report uses a fixed, chain-free error and omits request data, SQL and
+identifiers. Dispatch still runs the ordinary validator if reporting fails.
+Eligibility and prompt provenance denials stay quiet.
+
 A failed shadow quick check reports once with component `validation_review` and
 operation `quick_check_failed`, even when both order requests fail. Provider,
 credential and response-format failures use a fixed, chain-free exception with

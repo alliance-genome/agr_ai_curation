@@ -2714,6 +2714,21 @@ def resolve_system_validator_fast_path_authorization(
             },
         )
     except AgentRuntimeUnavailable:
+        try:
+            from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
+
+            report_runtime_exception(
+                sanitized_runtime_error("Validator fast-path authorization database lookup failed"),
+                component="validation_fast_path",
+                operation="validator_fast_path_authorization_failed",
+                level="warning",
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report validator fast-path authorization database outage",
+                extra={"sentry_skip_event": True},
+            )
         return False, frozenset(), "agent_runtime_unavailable"
 
     if db_agent is None:
