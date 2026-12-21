@@ -49,6 +49,7 @@ _OutageReason = Literal[
     "timeout", "transport_error", "upstream_http_error", "invalid_json", "invalid_body",
     "missing_tag_id", "invalid_tag_id", "unexpected_success_status",
 ]
+_ConfigurationReason = Literal["missing_base_url", "invalid_base_url", "invalid_source_ids"]
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _AGRKB_CURIE_RE = re.compile(r"^AGRKB:[A-Za-z0-9._-]+$")
@@ -66,7 +67,9 @@ _TAG_METADATA_SCALAR_KEYS = (
 )
 
 
-def _report_abc_failure(phase: Literal["preflight", "write"], reason: _OutageReason) -> None:
+def _report_abc_failure(
+    phase: Literal["preflight", "write"], reason: _OutageReason | _ConfigurationReason
+) -> None:
     try:
         report_runtime_exception(
             sanitized_runtime_error("ABC topic entity tag submission operation failed."),
@@ -132,6 +135,10 @@ def abc_topic_tag_submission_timeout_seconds() -> float:
     return value
 
 
+class _SourceIdConfigError(ValueError):
+    """Invalid deployment configuration encountered while preparing a valid tag."""
+
+
 def _topic_tag_source_ids() -> dict[str, int]:
     raw = os.getenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", "").strip()
     if not raw:
@@ -141,20 +148,20 @@ def _topic_tag_source_ids() -> dict[str, int]:
         # Keep object pairs distinct from JSON arrays and preserve duplicate keys.
         pairs = json.loads(raw, object_pairs_hook=tuple)
     except (ValueError, RecursionError) as exc:
-        raise ValueError("expected a valid JSON object mapping MODs to positive integers.") from exc
+        raise _SourceIdConfigError("expected a valid JSON object mapping MODs to positive integers.") from exc
     if not isinstance(pairs, tuple):
-        raise ValueError("expected a JSON object mapping MODs to positive integers.")
+        raise _SourceIdConfigError("expected a JSON object mapping MODs to positive integers.")
 
     source_ids: dict[str, int] = {}
     valid_mods = _valid_topic_tag_mods()
     for key, source_id in pairs:
         mod = key.strip().upper()
         if mod not in valid_mods:
-            raise ValueError(f"MOD keys must be one of {', '.join(sorted(valid_mods))}.")
+            raise _SourceIdConfigError(f"MOD keys must be one of {', '.join(sorted(valid_mods))}.")
         if mod in source_ids:
-            raise ValueError(f"duplicate MOD key for {mod}.")
+            raise _SourceIdConfigError(f"duplicate MOD key for {mod}.")
         if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id <= 0:
-            raise ValueError(f"source ID for {mod} must be a positive integer.")
+            raise _SourceIdConfigError(f"source ID for {mod} must be a positive integer.")
         source_ids[mod] = source_id
     return source_ids
 
@@ -385,8 +392,11 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         local_errors: list[str] = []
-        base_url = _validated_base_url(abc_topic_tag_submission_base_url())
+        config_failure: _ConfigurationReason | None = None
+        configured_url = abc_topic_tag_submission_base_url()
+        base_url = _validated_base_url(configured_url)
         if base_url is None:
+            config_failure = "invalid_base_url" if configured_url else "missing_base_url"
             local_errors.append(
                 "ABC submission base URL is not configured "
                 "(set ABC_TOPIC_TAG_SUBMISSION_BASE_URL or ABC_LITERATURE_API_BASE_URL)."
@@ -403,8 +413,18 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 "Please sign in again and retry."
             )
 
-        canonical, payload_errors = _extract_canonical_submission(payload)
-        local_errors.extend(payload_errors)
+        try:
+            canonical, payload_errors = _extract_canonical_submission(payload)
+        except _SourceIdConfigError as exc:
+            canonical = None
+            local_errors.append(f"Invalid ABC_TOPIC_TAG_SOURCE_IDS_JSON: {exc}")
+            if config_failure is None:
+                config_failure = "invalid_source_ids"
+        else:
+            local_errors.extend(payload_errors)
+
+        if config_failure is not None:
+            _report_abc_failure("preflight", config_failure)
 
         authorized_groups = (
             frozenset(auth_context.authorized_group_ids)
@@ -855,8 +875,13 @@ def _validated_base_url(raw_url: str) -> str | None:
         return None
     if any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
         return None
-    parsed = urlparse(raw_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urlparse(raw_url)
+        # urllib validates port syntax and range only on access.
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
@@ -961,11 +986,7 @@ def _extract_canonical_submission(
     if errors or reference_curie is None or topic is None or mod_abbreviation is None:
         return None, errors
 
-    try:
-        source_ids = _topic_tag_source_ids()
-    except ValueError as exc:
-        return None, [f"Invalid ABC_TOPIC_TAG_SOURCE_IDS_JSON: {exc}"]
-
+    source_ids = _topic_tag_source_ids()
     assert isinstance(raw_negated, bool)
     return (
         _CanonicalTopicTagSubmission(

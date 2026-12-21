@@ -325,9 +325,10 @@ def test_topic_tag_export_adapter_enforces_mode_target_boundaries():
 # ---------------------------------------------------------------------------
 
 
-def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypatch):
+def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypatch, runtime_capture):
     monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_ENABLED", "false")
-    monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", ABC_BASE_URL)
+    monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", "ftp://example.org")
+    monkeypatch.setenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", "{")
     called = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -343,11 +344,25 @@ def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypat
     assert readiness.ready is False
     assert any("disabled" in err.lower() for err in readiness.validation_errors)
     assert called == []
+    runtime_capture.assert_not_called()
 
 
-def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
-    monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_ENABLED", "true")
-    monkeypatch.delenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", raising=False)
+@pytest.mark.parametrize(
+    ("base_url", "reason"),
+    [
+        ("", "missing_base_url"),
+        ("ftp://example.org", "invalid_base_url"),
+        (f"https://example.org?token={SECRET_TOKEN}", "invalid_base_url"),
+        ("https://example.org#frag", "invalid_base_url"),
+        ("https://example.org/has space", "invalid_base_url"),
+        ("https://private-user@private-host.invalid", "invalid_base_url"),
+        ("https://[private-host.invalid", "invalid_base_url"),
+        ("https://private-host.invalid:bad-port", "invalid_base_url"),
+        ("https://:8080", "invalid_base_url"),
+    ],
+)
+def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch, sentry_events, base_url, reason):
+    _enable_abc_env(monkeypatch, base_url=base_url)
     monkeypatch.delenv("ABC_LITERATURE_API_BASE_URL", raising=False)
 
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
@@ -356,22 +371,40 @@ def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
         auth_context=_wb_auth_context(),
     )
     assert readiness.ready is False
-    assert any("base url" in err.lower() for err in readiness.validation_errors)
+    assert readiness.validation_errors == (
+        "ABC submission base URL is not configured "
+        "(set ABC_TOPIC_TAG_SUBMISSION_BASE_URL or ABC_LITERATURE_API_BASE_URL).",
+    )
+    assert readiness.response_message == readiness.validation_errors[0]
+    _assert_one_sanitized_event(sentry_events, "preflight", reason)
+    if base_url:
+        assert base_url not in json.dumps(sentry_events)
 
-    # Non-HTTP schemes, query/fragment, and whitespace base URLs are also rejected.
-    for invalid_url in (
-        "ftp://example.org",
-        "https://example.org?bad=1",
-        "https://example.org#frag",
-        "https://example.org/has space",
-    ):
-        monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", invalid_url)
-        invalid_readiness = adapter.check_readiness(
-            payload=_canonical_payload(),
-            auth_context=_wb_auth_context(),
-        )
-        assert invalid_readiness.ready is False
-        assert any("base url" in err.lower() for err in invalid_readiness.validation_errors)
+
+@pytest.mark.parametrize(
+    ("base_url", "reason", "error_count"),
+    [
+        (ABC_BASE_URL, "invalid_source_ids", 1),
+        ("ftp://private-host.invalid", "invalid_base_url", 2),
+    ],
+)
+def test_preflight_source_config_reports_once_even_with_invalid_url(
+    monkeypatch, sentry_events, base_url, reason, error_count
+):
+    _enable_abc_env(monkeypatch, base_url=base_url)
+    monkeypatch.setenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", '{"WB": "private-source"')
+    adapter = _mock_adapter(lambda request: pytest.fail(f"Unexpected {request.method} to ABC"))
+
+    readiness = adapter.check_readiness(payload=_canonical_payload(), auth_context=_wb_auth_context())
+
+    assert not readiness.ready
+    assert len(readiness.validation_errors) == error_count
+    assert readiness.validation_errors[-1] == (
+        "Invalid ABC_TOPIC_TAG_SOURCE_IDS_JSON: "
+        "expected a valid JSON object mapping MODs to positive integers."
+    )
+    assert readiness.response_message == readiness.validation_errors[0]
+    _assert_one_sanitized_event(sentry_events, "preflight", reason)
 
 
 @pytest.mark.parametrize(
@@ -391,7 +424,7 @@ def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
         ('{"WB": 242, "WB": 243}', "duplicate MOD"),
     ],
 )
-def test_invalid_source_map_blocks_preflight_and_submit(monkeypatch, config, reason):
+def test_invalid_source_map_blocks_preflight_and_submit(monkeypatch, runtime_capture, config, reason):
     _enable_abc_env(monkeypatch)
     monkeypatch.setenv("ABC_TOPIC_TAG_SOURCE_IDS_JSON", config)
     adapter = _mock_adapter(lambda request: pytest.fail(f"Unexpected {request.method} to ABC"))
@@ -399,11 +432,23 @@ def test_invalid_source_map_blocks_preflight_and_submit(monkeypatch, config, rea
     auth = _wb_auth_context()
 
     readiness = adapter.check_readiness(payload=payload, auth_context=auth)
+    runtime_capture.assert_called_once()
+    runtime_capture.reset_mock()
+    runtime_capture.side_effect = RuntimeError("capture unavailable")
     result = adapter.submit(payload=payload, auth_context=auth, idempotency_key=str(uuid4()))
 
+    runtime_capture.assert_called_once()
+    (error,) = runtime_capture.call_args.args
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    assert runtime_capture.call_args.kwargs["include_request"] is False
+    assert runtime_capture.call_args.kwargs["tags"] == {
+        "phase": "preflight", "failure_type": "invalid_source_ids"
+    }
     assert not readiness.ready
     assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
     assert result.validation_errors == readiness.validation_errors
+    assert result.response_message == readiness.response_message
     assert any("ABC_TOPIC_TAG_SOURCE_IDS_JSON" in err and reason in err for err in result.validation_errors)
 
 
@@ -431,7 +476,7 @@ def test_preflight_blocks_when_curator_token_missing(monkeypatch, runtime_captur
     ],
 )
 def test_preflight_blocks_missing_or_invalid_reference_curie(
-    monkeypatch, reference_curie, expected_fragment
+    monkeypatch, runtime_capture, reference_curie, expected_fragment
 ):
     _enable_abc_env(monkeypatch)
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
@@ -443,6 +488,7 @@ def test_preflight_blocks_missing_or_invalid_reference_curie(
 
     assert readiness.ready is False
     assert any(expected_fragment in err.lower() for err in readiness.validation_errors)
+    runtime_capture.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -467,7 +513,7 @@ def test_preflight_blocks_missing_or_invalid_reference_curie(
     ],
 )
 def test_preflight_blocks_invalid_tag_cardinality_and_fields(
-    monkeypatch, tags, expected_fragment
+    monkeypatch, runtime_capture, tags, expected_fragment
 ):
     _enable_abc_env(monkeypatch)
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
@@ -479,6 +525,7 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
 
     assert readiness.ready is False
     assert any(expected_fragment in err.lower() for err in readiness.validation_errors)
+    runtime_capture.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1092,6 +1139,7 @@ def _assert_one_sanitized_event(events, phase, reason):
         "private note", "Confirmed expression in body wall muscle.", "ATP:0000041",
         "private transport details", "private upstream message", "private non-JSON body",
         "private response data", "private tag ID",
+        "private-user", "private-host", "private-source",
     ):
         assert private_value not in serialized
 
@@ -1704,7 +1752,7 @@ def test_preflight_evaluation_repr_and_str_never_expose_raw_bearer_token(monkeyp
 
 
 def test_preflight_and_execute_reject_cross_mod_curator_before_any_abc_http_call(
-    db_session, monkeypatch
+    db_session, monkeypatch, runtime_capture
 ):
     _enable_abc_env(monkeypatch)
     seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
@@ -1761,6 +1809,7 @@ def test_preflight_and_execute_reject_cross_mod_curator_before_any_abc_http_call
     assert "not authorized to submit wb" in exc.value.detail["message"].lower()
     assert db_session.scalars(select(SubmissionModel)).all() == []
     assert http_calls == []
+    runtime_capture.assert_not_called()
 
 
 def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
