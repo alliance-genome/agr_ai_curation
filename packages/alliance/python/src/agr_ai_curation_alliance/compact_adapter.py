@@ -12,7 +12,7 @@ from src.schemas.domain_validator import DomainValidationRequest, ValidatorCandi
 from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord
 
 from .compact_validation import canonical_record, source_record_entries
-from .tools.agr_lookup import allele_bulk_lookup_status
+from .tools.agr_lookup import allele_bulk_lookup_status, gene_bulk_lookup_status
 
 
 LOOKUP_TOOLS = frozenset({"agr_curation_query", "agr_literature_reference_lookup", "go_api_call",
@@ -109,9 +109,13 @@ def capture_lookup(contract, tool_name, arguments, payload):
                 "ambiguous": "ambiguous", "conflict": "conflict", "blocked": "blocked",
                 "error": "error", "transient": "error", "upstream_error": "error",
                 "invalid_input": "blocked", "unsupported_identifier": "blocked"}
-    if status not in outcomes:
-        raise ValueError(f"Unsupported lookup outcome from {tool_name}: {status}")
-    outcome = outcomes[status]
+
+    def lookup_outcome(status):
+        if status not in outcomes:
+            raise ValueError(f"Unsupported lookup outcome from {tool_name}: {status}")
+        return outcomes[status]
+
+    outcome = lookup_outcome(status)
     method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
     data = payload.get("data")
     items = data.get("items") if isinstance(data, dict) else None
@@ -124,8 +128,6 @@ def capture_lookup(contract, tool_name, arguments, payload):
     count = payload.get("returned_count", len(entries))
     if type(count) is not int or count < len(entries):
         raise ValueError("Lookup returned_count must be a nonnegative count of returned records")
-    if count == 0 and outcome == "success":
-        outcome = "not_found"
     coverage = deepcopy(payload.get("coverage"))
     if tool_name == "go_api_call":
         coverage = {key: deepcopy(payload[key]) for key in (
@@ -144,10 +146,10 @@ def capture_lookup(contract, tool_name, arguments, payload):
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
+        scoped_items = [items[index] for index in matching]
+        count = len(entries)
         if allele_groups:
-            scoped_items = [items[index] for index in matching]
             outcome = outcomes[allele_bulk_lookup_status(scoped_items, inputs_skipped=bool(skipped))]
-            count = len(entries)
             coverage = {"items": [
                 {"input": item["input"], "outcome": outcomes[item["lookup_status"]],
                  "coverage": deepcopy(item.get("coverage")), "returned_count": len(item["results"])}
@@ -159,8 +161,8 @@ def capture_lookup(contract, tool_name, arguments, payload):
                 note = f"The bulk input cap skipped {len(skipped)} input(s) for this request."
                 message = f"{message} {note}" if message else note
         else:
-            scoped_items = [items[index] for index in matching]
-            count = len(entries)
+            if method == "search_genes_bulk":
+                outcome = lookup_outcome(gene_bulk_lookup_status(scoped_items, total_results=count))
             if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), dict):
                 coverage = deepcopy(scoped_items[0]["coverage"])
             elif scoped_items and all(isinstance(item.get("coverage"), dict) for item in scoped_items):
@@ -176,6 +178,8 @@ def capture_lookup(contract, tool_name, arguments, payload):
                     "complete": all(bool(item["coverage"].get("complete")) for item in scoped_items),
                     "result_capped": any(bool(item["coverage"].get("result_capped")) for item in scoped_items),
                 }
+    if count == 0 and outcome == "success":
+        outcome = "not_found"
     attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
                                      result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema

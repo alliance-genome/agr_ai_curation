@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -399,6 +400,98 @@ def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejecti
     assert scoped_a2_view is not None
     assert scoped_a2_view["lookup_status"] == "not_found"
     assert scoped_a2_view["failure_classification"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_live_bulk_gene_audit_matches_scoped_prefetch():
+    from agents import function_tool
+    from agents.tool_context import ToolContext
+    from src.lib.config.schema_discovery import discover_agent_schemas
+
+    items: list[dict[str, Any]] = [
+        {
+            "input": "Missing", "lookup_status": "not_found", "results": [],
+            "coverage": {"returned_count": 0, "complete": True},
+        },
+        {
+            "input": "Unavailable", "lookup_status": "transient", "results": [],
+            "coverage": {"returned_count": 0, "complete": False, "source_failed": True},
+        },
+        {
+            "input": "GeneB", "lookup_status": "success", "results": [{"curie": "MGI:200000", "symbol": "GeneB"}],
+            "coverage": {"returned_count": 1, "complete": True},
+        },
+    ]
+    symbols = [item["input"] for item in items]
+    request_ids = ["r_miss", "r_error", "r_hit"]
+    requests = [
+        _req(rid, "gene_validation", selected_inputs={"mention": symbol})
+        for rid, symbol in zip(request_ids, symbols, strict=True)
+    ]
+    schema = discover_agent_schemas()["GeneResultEnvelope"]
+    live = build_compact_validator_runtime(requests, result_schema=schema)
+    prefetched = build_compact_validator_runtime(requests, result_schema=schema)
+    record = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": symbols},
+        payload={"status": "ok", "lookup_status": "success", "count": 1,
+                 "data": {"resolved_count": 1, "items": items}},
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+
+    @function_tool(strict_mode=False)
+    async def agr_curation_query(method: str, gene_symbols: list[str]) -> dict:
+        return record.payload
+
+    lookup = live.wrap_lookup_tool(agr_curation_query)
+    arguments = json.dumps({**record.arguments, "validator_request_ids": request_ids})
+    context = ToolContext(context=None, tool_name=lookup.name, tool_call_id="call_live", tool_arguments=arguments)
+    view = json.loads(await lookup.on_invoke_tool(context, arguments))
+    assert [(ref["request_id"], ref["source_path"]) for ref in view["validator_record_refs"]] == [
+        ("r_hit", "/data/items/2/results/0")
+    ]
+
+    # Compare capture directly because the cache must reject transient inputs for reuse.
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    scoped, remaps = {}, {}
+    for request, item in zip(requests, items, strict=True):
+        plan = planner.plan_request(request)
+        if request.request_id == "r_error":
+            assert not planner.matches_bulk_record(plan[0], record)
+        result = planner.scope_bulk_record_for_request(plan, record)
+        assert result is not None
+        scoped[request.request_id], remaps[request.request_id], _ = result
+        assert scoped[request.request_id]["lookup_status"] == item["lookup_status"]
+    prefetched.seed_prefetched_lookup(
+        request_ids, tool_name=record.tool_id, arguments=record.arguments, payload=record.payload,
+        call_id=record.prefetch_id, per_request_payloads=scoped, per_request_ledger_path_remaps=remaps,
+    )
+
+    for rid, item, expected in zip(request_ids, items, ["not_found", "error", "success"], strict=True):
+        [attempt] = live.workspace.lookup_attempts_for(rid, ["call_live"])
+        assert (attempt.outcome, attempt.result_count, attempt.coverage) == (
+            expected, len(item["results"]), item["coverage"]
+        )
+        assert prefetched.workspace.lookup_attempts_for(rid, [record.prefetch_id]) == [attempt]
+        for runtime in (live, prefetched):
+            assert [row.source_path for row in runtime.workspace.records(rid)] == (
+                ["/data/items/2/results/0"] if rid == "r_hit" else []
+            )
+
+
+def test_bulk_gene_scope_rejects_missing_input_status():
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    plan = planner.plan_request(_req("r_a", "gene_validation", selected_inputs={"mention": "GeneA"}))
+    record = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["GeneA"]},
+        payload={"status": "ok", "data": {"items": [{"input": "GeneA", "results": []}]}},
+        duration_ms=5.0,
+        is_bulk=True,
+    )
+    with pytest.raises(ValueError, match="lookup_status"):
+        planner.scope_bulk_record_for_request(plan, record)
 
 
 def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
