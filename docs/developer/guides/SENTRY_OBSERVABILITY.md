@@ -1358,6 +1358,8 @@ uses `manual_supplement_conversion_poll_unavailable` with phase
 `reference_lookup`, `conversion_status`, or `artifact_listing`. Both warnings
 omit the request and use a fixed message. Recovered reads, expired logins,
 and ordinary file refusals stay quiet.
+If the wait expires during retry sleep, the poll reports the last unresolved
+outage phase once and keeps the `not_converted_in_time` reason even if reporting fails.
 
 For provider-converted manual PDF uploads, the worker checks the stored copy
 against the original byte count and SHA-256 before indexing. A mismatch rolls
