@@ -32,6 +32,7 @@ from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileCheckLimits
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
+    DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceUnavailable,
     DocumentSourceUploadRejected,
@@ -984,8 +985,17 @@ async def test_conversion_outage_with_failing_reporter_preserves_reason(provider
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("recovered", "reporter_fails"), [(False, False), (False, True), (True, False)])
-async def test_poll_retry_expiry_preserves_timeout(provider_upload, monkeypatch, caplog, recovered, reporter_fails):
+@pytest.mark.parametrize(("listing_error", "listing_seconds", "reporter_fails", "expected_phase"), [
+    pytest.param(None, 0, False, None, id="recovered"),
+    pytest.param(None, 0, False, "conversion_status", id="status-outage"),
+    pytest.param(None, 0, True, "conversion_status", id="reporter-fails"),
+    pytest.param(DocumentSourceError, 0, False, "conversion_status", id="listing-error-before-sleep"),
+    pytest.param(DocumentSourceError, 2, True, "conversion_status", id="listing-error-at-deadline"),
+    pytest.param(DocumentSourceUnavailable, 0, False, "artifact_listing", id="newer-listing-outage"),
+])
+async def test_poll_retry_expiry_preserves_timeout(
+    provider_upload, monkeypatch, caplog, listing_error, listing_seconds, reporter_fails, expected_phase,
+):
     monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3")
     monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "5")
     provider = provider_upload.provider
@@ -994,7 +1004,7 @@ async def test_poll_retry_expiry_preserves_timeout(provider_upload, monkeypatch,
     private = "private-provider-response"
     lookup = AsyncMock(side_effect=[DocumentSourceUnavailable(private), reference])
     monkeypatch.setattr(provider, "resolve_reference", lookup)
-    if not recovered:
+    if expected_phase is not None:
         provider.status = DocumentSourceUnavailable(private)
 
     def report(exc, **event):
@@ -1009,27 +1019,39 @@ async def test_poll_retry_expiry_preserves_timeout(provider_upload, monkeypatch,
         nonlocal now
         now += seconds
 
+    if listing_error is not None:
+        async def fail_listing(*args, **kwargs):
+            provider.list_calls += 1
+            await advance(listing_seconds)
+            raise listing_error("private listing error")
+
+        monkeypatch.setattr(provider, "list_artifacts", fail_listing)
+
     await provider_upload.run(clock=lambda: now, sleep=advance, lifetime_ends_at=7)
 
     assert now == 7
     assert (lookup.await_count, provider.status_calls, provider.list_calls) == (2, 1, 1)
     (failure,) = provider_upload.failures
-    assert failure["message"] == "The supplement wait expired."
+    assert failure["message"] == (
+        "The uploaded supplement was not converted before the wait limit elapsed."
+        if listing_seconds else "The supplement wait expired."
+    )
     assert failure["metadata"]["error_code"] == "not_converted_in_time"
     assert failure["metadata"]["supplements"][0]["reason_code"] == "not_converted_in_time"
     assert not provider_upload.marked_ready
-    if recovered:
+    if expected_phase is None:
         assert not provider_upload.reports
         return
 
     ((error, event),) = provider_upload.reports
     assert event["operation"] == "manual_supplement_conversion_poll_unavailable"
     assert event["level"] == "warning"
-    assert event["tags"] == {"phase": "conversion_status"}
+    assert event["tags"] == {"phase": expected_phase}
     assert event["context"] == {"exception_type": "DocumentSourceUnavailable"}
     assert event["include_request"] is False
     assert error.__context__ is None and error.__cause__ is None
-    for sensitive in (private, "private reporter failure", provider.expected_token, provider_upload.request.display_name):
+    for sensitive in (private, "private listing error", "private reporter failure",
+                      provider.expected_token, provider_upload.request.display_name):
         assert sensitive not in repr(provider_upload.reports) + caplog.text
 
 

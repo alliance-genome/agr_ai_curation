@@ -2521,7 +2521,10 @@ async def run_provider_uploaded_supplement_job(
                         provider, resolved_reference, request_bearer_token=token,
                         job_id=str(job_id), document_id=str(document_id),
                     )
-                    if not isinstance(poll_answer, DocumentSourceUnavailable):
+                    if isinstance(poll_answer, DocumentSourceUnavailable):
+                        # The listing can fail before we raise the deferred status outage.
+                        pending_outage_phase = read_phase
+                    else:
                         conversion_answer = poll_answer
                 poll_status = True
                 # The fresh listing confirms availability for this upload, including a just-published file.
@@ -2548,8 +2551,11 @@ async def run_provider_uploaded_supplement_job(
                     return
                 failed_reads += 1
                 remaining = deadline - clock()
-                if isinstance(exc, DocumentSourceUnavailable) and (failed_reads >= max_failed_reads or remaining <= 0):
-                    _report_manual_poll_outage(exc, phase=read_phase)
+                if isinstance(exc, DocumentSourceUnavailable):
+                    pending_outage_phase = read_phase
+                if pending_outage_phase is not None and (failed_reads >= max_failed_reads or remaining <= 0):
+                    outage = exc if isinstance(exc, DocumentSourceUnavailable) else DocumentSourceUnavailable()
+                    _report_manual_poll_outage(outage, phase=pending_outage_phase)
                 if failed_reads >= max_failed_reads:
                     await fail_with_reason(
                         FileReason.SOURCE_UNAVAILABLE,
@@ -2562,7 +2568,6 @@ async def run_provider_uploaded_supplement_job(
                         "The uploaded supplement was not converted before the wait limit elapsed.",
                     )
                     return
-                pending_outage_phase = read_phase if isinstance(exc, DocumentSourceUnavailable) else None
                 await sleep(min(poll_seconds, remaining))
                 continue
 
