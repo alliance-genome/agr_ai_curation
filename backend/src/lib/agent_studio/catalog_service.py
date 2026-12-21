@@ -2672,7 +2672,9 @@ def resolve_system_validator_fast_path_authorization(
     authenticated_groups: Optional[Sequence[str]] = None,
     user_id: Any = None,
     supported_prompt_source_file: Optional[str] = None,
+    supported_prompt_content_hash: Optional[str] = None,
     supported_group_rule_source_files: Optional[Mapping[str, str]] = None,
+    supported_group_rule_content_hashes: Optional[Mapping[str, str]] = None,
 ) -> tuple[bool, frozenset[str], Optional[str]]:
     """Verify runtime DB authorization, active status, canonical prompt provenance, and allowed tools.
 
@@ -2754,6 +2756,11 @@ def resolve_system_validator_fast_path_authorization(
         and bundle_prompt.source_file != supported_prompt_source_file
     ):
         return False, frozenset(), "unsupported_prompt_source_active"
+    if (
+        supported_prompt_content_hash is not None
+        and bundle_prompt.content_hash != supported_prompt_content_hash
+    ):
+        return False, frozenset(), "prompt_provenance_mismatch"
 
     sys_prompt = prompt_cache.get_prompt_optional(agent_key, prompt_type="system")
     if sys_prompt is None:
@@ -2778,6 +2785,15 @@ def resolve_system_validator_fast_path_authorization(
             if str(group).strip()
         }
         if supported_group_rule_source_files is not None
+        else None
+    )
+    supported_group_hash_map = (
+        {
+            str(group).strip().upper(): str(content_hash)
+            for group, content_hash in supported_group_rule_content_hashes.items()
+            if str(group).strip()
+        }
+        if supported_group_rule_content_hashes is not None
         else None
     )
     group_rules_enabled = bool(getattr(db_agent, "group_rules_enabled", False))
@@ -2814,6 +2830,11 @@ def resolve_system_validator_fast_path_authorization(
                 and supported_group_map.get(group) != bundle_grp.source_file
             ):
                 return False, frozenset(), "unsupported_group_rule_source_active"
+            if (
+                supported_group_hash_map is not None
+                and supported_group_hash_map.get(group) != bundle_grp.content_hash
+            ):
+                return False, frozenset(), "group_rule_provenance_mismatch"
             if grp_prompt is None:
                 return False, frozenset(), "group_rule_provenance_mismatch"
             cached_grp_source = getattr(grp_prompt, "source_file", None)

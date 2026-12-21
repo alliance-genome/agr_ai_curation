@@ -1654,6 +1654,15 @@ def _try_validation_fast_path(
     if not supported_prompt_source_file:
         return None
 
+    supported_prompt_hashes = {
+        rubric.supported_prompt_content_hash for rubric in active_rubrics
+    }
+    if len(supported_prompt_hashes) != 1:
+        return None
+    supported_prompt_content_hash = next(iter(supported_prompt_hashes))
+    if not supported_prompt_content_hash:
+        return None
+
     supported_group_rule_sets = {
         tuple(
             sorted(
@@ -1670,6 +1679,24 @@ def _try_validation_fast_path(
         return None
     supported_group_rule_source_files = dict(next(iter(supported_group_rule_sets)))
 
+    supported_group_rule_hash_sets = {
+        tuple(
+            sorted(
+                (str(group).strip().upper(), str(content_hash))
+                for group, content_hash in (
+                    rubric.supported_group_rule_content_hashes or {}
+                ).items()
+                if str(group).strip()
+            )
+        )
+        for rubric in active_rubrics
+    }
+    if len(supported_group_rule_hash_sets) != 1:
+        return None
+    supported_group_rule_content_hashes = dict(next(iter(supported_group_rule_hash_sets)))
+    if set(supported_group_rule_source_files) != set(supported_group_rule_content_hashes):
+        return None
+
     if not has_fast_path_credentials():
         return None
 
@@ -1683,7 +1710,9 @@ def _try_validation_fast_path(
         authenticated_groups=authenticated_groups,
         user_id=runtime_context.user_id if runtime_context is not None else None,
         supported_prompt_source_file=supported_prompt_source_file,
+        supported_prompt_content_hash=supported_prompt_content_hash,
         supported_group_rule_source_files=supported_group_rule_source_files,
+        supported_group_rule_content_hashes=supported_group_rule_content_hashes,
     )
     if not authorized:
         return None

@@ -4378,3 +4378,200 @@ def test_allele_bundled_group_rules_reject_filename_group_id_mismatch_and_tolera
     finally:
         cc._load_bundled_group_rule_assets.cache_clear()
         cc._load_allele_group_rule_content.cache_clear()
+
+
+def test_compact_contracts_rejects_in_package_rule_symlink_redirect_and_supports_symlinked_root(
+    monkeypatch, tmp_path
+):
+    """In-package symlink from gene/group_rules/wb.yaml -> gene_extractor/group_rules/wb.yaml is denied; symlinked root still works."""
+    import agr_ai_curation_alliance.compact_contracts as cc
+
+    real_pkg = tmp_path / "real_alliance_pkg"
+    gene_rules = real_pkg / "agents" / "gene" / "group_rules"
+    extractor_rules = real_pkg / "agents" / "gene_extractor" / "group_rules"
+    gene_rules.mkdir(parents=True)
+    extractor_rules.mkdir(parents=True)
+
+    (gene_rules / "mgi.yaml").write_text(
+        "group_id: MGI\ncontent: Canonical gene MGI rules.\n",
+        encoding="utf-8",
+    )
+    extractor_wb = extractor_rules / "wb.yaml"
+    extractor_wb.write_text(
+        "group_id: WB\ncontent: Extractor WB rules.\n",
+        encoding="utf-8",
+    )
+    (gene_rules / "wb.yaml").symlink_to(extractor_wb)
+
+    # Also test via a symlinked package root.
+    symlinked_pkg = tmp_path / "symlink_alliance_pkg"
+    symlinked_pkg.symlink_to(real_pkg)
+
+    monkeypatch.setattr(cc, "_ALLIANCE_PACKAGE_ROOT", symlinked_pkg)
+    cc._load_bundled_group_rule_assets.cache_clear()
+    try:
+        sources, hashes = cc._bundled_group_rule_provenance("gene")
+        assert dict(sources) == {
+            "MGI": "packages/agr.alliance/agents/gene/group_rules/mgi.yaml"
+        }
+        assert set(hashes) == {"MGI"}
+        assert "WB" not in sources
+        assert "WB" not in hashes
+    finally:
+        cc._load_bundled_group_rule_assets.cache_clear()
+
+
+def test_rubric_disk_content_drift_after_cache_init_fails_closed(monkeypatch, tmp_path):
+    """If bundled allele rule content on disk changes after cache init, rubric content hash mismatch bypasses fast-path."""
+    import agr_ai_curation_alliance.compact_contracts as cc
+    import src.lib.agent_studio.catalog_service as cat_mod
+    import src.lib.domain_packs.validation_prefetch as vp_mod
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+
+    saved_active = dict(prompt_cache._active_cache)
+    saved_version = dict(prompt_cache._version_cache)
+    saved_initialized = prompt_cache._initialized
+    try:
+        _capture_trace_events(monkeypatch)
+        monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
+        monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "false")
+        monkeypatch.setattr(vp_mod, "_default_tool_policy_checker", lambda _tools: None)
+
+        clean_config = tmp_path / "clean_drift_config"
+        clean_config.mkdir()
+        _load_real_bundles_and_prompt_cache(monkeypatch, clean_config)
+
+        fake_allele_agent = SimpleNamespace(
+            agent_key="allele_validation",
+            visibility="system",
+            group_prompt_overrides={},
+            group_rules_enabled=True,
+            tool_ids=["agr_curation_query"],
+            group_tool_policy={},
+        )
+        monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda _k, _kw: fake_allele_agent)
+
+        # Simulate disk YAML changing after agent_loader + prompt_cache were initialized:
+        # point compact_contracts at a mutated copy of the package containing modified allele/mgi.yaml.
+        mutated_pkg = tmp_path / "mutated_alliance"
+        allele_dir = mutated_pkg / "agents" / "allele"
+        allele_rules_dir = allele_dir / "group_rules"
+        allele_rules_dir.mkdir(parents=True)
+        canonical_sys = prompt_cache._active_cache["allele_validation:system:base"]
+        (allele_dir / "prompt.yaml").write_text(
+            f"agent_id: allele_validation\nsystem_agent_key: allele_validation\ncontent: {json.dumps(canonical_sys.content)}\n",
+            encoding="utf-8",
+        )
+        (allele_rules_dir / "mgi.yaml").write_text(
+            "group_id: MGI\ncontent: Mutated MGI allele rules written to disk after startup.\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(cc, "_ALLIANCE_PACKAGE_ROOT", mutated_pkg)
+        monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", allele_rules_dir)
+        cc._load_bundled_prompt_asset.cache_clear()
+        cc._load_bundled_group_rule_assets.cache_clear()
+        cc._load_allele_group_rule_content.cache_clear()
+
+        transport = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        allele_job = _make_allele_job("disk-drift-1", "Arntl<tm1Bra>", data_provider="MGI")
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[allele_job]],
+                agent_runner=lambda req, *, binding: _terra_allele_result(req, "MGI:ORDINARY_DISK_DRIFT"),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("MGI",)),
+            )
+        assert len(transport.calls) == 0
+        assert res.validator_agent_run_count == 1
+        assert res.dedupe_group_results[0][0].resolved_values["allele_id"] == "MGI:ORDINARY_DISK_DRIFT"
+    finally:
+        cc._load_bundled_prompt_asset.cache_clear()
+        cc._load_bundled_group_rule_assets.cache_clear()
+        cc._load_allele_group_rule_content.cache_clear()
+        prompt_cache._active_cache = saved_active
+        prompt_cache._version_cache = saved_version
+        prompt_cache._initialized = saved_initialized
+        agent_loader.reset_cache()
+        prompt_loader.reset_cache()
+
+
+def test_admin_custom_prompt_with_identical_content_is_not_promoted_to_file_backed_provenance(
+    monkeypatch, tmp_path
+):
+    """An admin-created DB prompt (source_file=None) with identical bundled content stays custom and denied."""
+    from pathlib import Path
+    import yaml
+
+    import src.lib.agent_studio.catalog_service as cat_mod
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+    from src.models.sql.prompts import PromptTemplate
+
+    saved_active = dict(prompt_cache._active_cache)
+    saved_version = dict(prompt_cache._version_cache)
+    saved_initialized = prompt_cache._initialized
+    try:
+        repo_root = Path(__file__).resolve().parents[5]
+        packages_dir = repo_root / "packages"
+        clean_config = tmp_path / "clean_admin_custom_config"
+        clean_config.mkdir()
+        monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(packages_dir))
+        monkeypatch.setenv("AGR_RUNTIME_CONFIG_DIR", str(clean_config))
+
+        canonical_gene_content = yaml.safe_load(
+            (packages_dir / "alliance" / "agents" / "gene" / "prompt.yaml").read_text(
+                encoding="utf-8"
+            )
+        )["content"]
+
+        session = _InMemoryPromptSession()
+        admin_custom_row = PromptTemplate(
+            agent_name="gene_validation",
+            prompt_type="system",
+            group_id=None,
+            content=canonical_gene_content,
+            version=2,
+            is_active=True,
+            source_file=None,
+        )
+        session.add(admin_custom_row)
+
+        agent_loader.load_agent_definitions(force_reload=True)
+        prompt_loader.load_prompts(db=session, force_reload=True)
+        prompt_cache.initialize(session)
+
+        # Admin custom row must NOT have source_file promoted!
+        assert admin_custom_row.source_file is None
+        assert admin_custom_row.version == 2
+
+        fake_gene_agent = SimpleNamespace(
+            agent_key="gene_validation",
+            visibility="system",
+            group_prompt_overrides={},
+            group_rules_enabled=True,
+            tool_ids=["agr_curation_query"],
+            group_tool_policy={},
+        )
+        monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda _k, _kw: fake_gene_agent)
+
+        authorized, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "gene_validation",
+            authenticated_groups=("WB",),
+        )
+        assert (authorized, tools, reason) == (
+            False,
+            frozenset(),
+            "custom_prompt_template_active",
+        )
+    finally:
+        prompt_cache._active_cache = saved_active
+        prompt_cache._version_cache = saved_version
+        prompt_cache._initialized = saved_initialized
+        agent_loader.reset_cache()
+        prompt_loader.reset_cache()

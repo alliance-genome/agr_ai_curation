@@ -80,6 +80,12 @@ def _content_hash(content: str) -> str:
     return prompt_content_hash(content)
 
 
+def _is_refreshable_legacy_source_file(source_file: str) -> bool:
+    """Return True only for recognized legacy file-backed prompt provenance paths."""
+    normalized = source_file.strip()
+    return normalized.startswith(("config/agents/", "packages/"))
+
+
 def _upsert_prompt(
     db: Session,
     agent_name: str,
@@ -133,7 +139,13 @@ def _upsert_prompt(
         existing_hash = _content_hash(existing.content)
 
         if new_hash == existing_hash:
-            if source_file and getattr(existing, "source_file", None) != source_file:
+            existing_source = getattr(existing, "source_file", None)
+            if (
+                source_file
+                and isinstance(existing_source, str)
+                and existing_source != source_file
+                and _is_refreshable_legacy_source_file(existing_source)
+            ):
                 existing.source_file = source_file
                 logger.info(
                     f"Prompt provenance refreshed: {agent_name}:{prompt_type}"

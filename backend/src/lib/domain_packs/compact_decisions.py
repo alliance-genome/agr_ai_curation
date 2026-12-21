@@ -121,7 +121,9 @@ class FastPathRubric:
     scientific_resolved_defaults: Mapping[str, Any] = field(default_factory=dict)
     group_rules_context: str | None = None
     supported_prompt_source_file: str | None = None
+    supported_prompt_content_hash: str | None = None
     supported_group_rule_source_files: Mapping[str, str] = field(default_factory=dict)
+    supported_group_rule_content_hashes: Mapping[str, str] = field(default_factory=dict)
     check_eligibility: Callable[
         [
             DomainValidationRequest,
@@ -206,10 +208,17 @@ class FastPathRubric:
                 "scientific_resolved_defaults": dict(self.scientific_resolved_defaults),
                 "group_rules_context": self.group_rules_context,
                 "supported_prompt_source_file": self.supported_prompt_source_file,
+                "supported_prompt_content_hash": self.supported_prompt_content_hash,
                 "supported_group_rule_source_files": {
                     str(group).strip().upper(): str(source_file)
                     for group, source_file in sorted(
                         self.supported_group_rule_source_files.items()
+                    )
+                },
+                "supported_group_rule_content_hashes": {
+                    str(group).strip().upper(): str(content_hash)
+                    for group, content_hash in sorted(
+                        self.supported_group_rule_content_hashes.items()
                     )
                 },
             },
