@@ -35,3 +35,4 @@ limitations:
   - "Gene ID must be in Alliance format with prefix (e.g., WB:WBGene00000898, not just WBGene00000898)"
   - "Needs a gene ID, not just a symbol."
   - "Some genes have no orthologs in certain species (this is valid biological data, not an error)"
+  - "Looks up one gene at a time. In a flow, if the extraction step just before it saved more than one result, this step receives none of them and says so."

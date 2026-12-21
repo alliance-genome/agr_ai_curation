@@ -53,7 +53,16 @@ Each step receives the flow task, loaded document context, selected agent, and
 that node's custom instructions. Do not recommend custom input templates or
 previous-step output prompts; earlier structured artifacts are preserved by the
 runtime for review/export lookup instead of being pasted into later step
-prompts.
+prompts. An immediately-following standalone non-document validation/lookup step
+is the one automatic runtime handoff: it receives the preceding extraction
+step's saved candidates in `selected_inputs` (using its accepted projection when
+reviewed, bounded by `FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES`, and broken by
+any intervening step). Single-target (`batchable=false`) lookup steps accept at
+most one target per invocation and withhold multi-candidate inputs
+(`single_target_step_multiple_candidates`). Partial or withheld handoffs are
+recorded in `saved_artifact_input_coverage` on the step receipt (readable via
+`get_tool_call_detail`) and surfaced as `Input coverage: ...` in
+`get_tool_calls_summary`.
 
 **Initial Instructions should specify:**
 - What to extract (e.g., "Extract all alleles mentioned in this paper")

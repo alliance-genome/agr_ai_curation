@@ -582,3 +582,48 @@ def test_v0150_release_guidance_covers_review_pickers_conflicts_evidence_and_abc
     assert "ALL-1923" in audit_doc
     assert "ALL-1932" in audit_doc
     assert "required on guided file exports" in audit_doc
+
+
+def test_v0153_studio_readiness_covers_saved_artifact_handoff_single_target_and_warning_recheck():
+    import yaml
+
+    expected_flow_design_phrases = (
+        "immediately-following standalone non-document validation/lookup step",
+        "`selected_inputs`",
+        "`FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES`",
+        "broken by any intervening step",
+        "`batchable=false`",
+        "`single_target_step_multiple_candidates`",
+        "`saved_artifact_input_coverage` on the step receipt (readable via `get_tool_call_detail`)",
+        "surfaced as `Input coverage: ...` in `get_tool_calls_summary`",
+    )
+
+    for package in ("core", "alliance"):
+        template = (ROOT / f"packages/{package}/config/agent_studio_system_prompt.md").read_text(
+            encoding="utf-8"
+        )
+        result = read_studio_guide(
+            template=template, render_diagnostic_tools=str, topic="flow_design"
+        )
+        assert result["success"] and result["complete"]
+        always_sent, _ = prepare_studio_prompt_template(template)
+        assert result["content"] not in always_sent
+        flow_design = " ".join(result["content"].split())
+        for phrase in expected_flow_design_phrases:
+            assert phrase in flow_design
+
+    domain_workflows = _alliance_guide("domain_workflows")
+    assert (
+        "if the paper is relinked, the reviewed tag changes after preview, "
+        "a new unconfirmed submission warning appears, or an HTTP 409 conflict occurs"
+    ) in domain_workflows
+
+    expected_limitation = (
+        "Looks up one gene at a time. In a flow, if the extraction step just before it "
+        "saved more than one result, this step receives none of them and says so."
+    )
+    for agent_dir in ("go_annotations", "orthologs"):
+        docs = yaml.safe_load(
+            (ROOT / f"packages/alliance/agents/{agent_dir}/docs.yaml").read_text(encoding="utf-8")
+        )
+        assert expected_limitation in docs["limitations"]
