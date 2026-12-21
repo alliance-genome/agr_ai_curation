@@ -1506,13 +1506,18 @@ own reporting for outages they classify and return as results.
 
 ### ABC topic-tag direct submission
 
-The Alliance adapter reports `abc_direct_submission` under `topic_entity_tag`
-when an ABC corpus check encounters an outage or a direct write has an
-uncertain outcome. The `phase` tag identifies `preflight` or `write`, and
-`failure_type` records a fixed transport, HTTP or response-format reason.
-Events omit request data and upstream details. Corpus, credential and ordinary
-validation refusals stay quiet. After an uncertain write, the attempt stays
-pending for the curator to verify in ABC, even if reporting fails.
+The Alliance adapter reports `abc_direct_submission` under `topic_entity_tag`.
+Each enabled preflight that detects a configuration failure reports once with
+`phase=preflight` and a fixed `failure_type` of `missing_base_url`,
+`invalid_base_url` or `invalid_source_ids`. If both settings fail, the event
+identifies the URL problem and the validation response retains both errors.
+
+Corpus check outages and uncertain writes use `preflight` and `write`
+respectively, with a fixed transport, HTTP or response-format reason. Events
+omit request data, configuration values and upstream details. Disabled
+submission, corpus refusals, authorization failures and ordinary validation
+errors stay quiet. Reporting failures leave validation results unchanged and
+uncertain writes pending for the curator to verify in ABC.
 
 ## Sensitive Database Wrappers
 
