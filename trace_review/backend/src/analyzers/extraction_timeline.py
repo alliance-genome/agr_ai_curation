@@ -21,7 +21,8 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 # v4: document_hierarchy counts each parent once and retains unnamed files (ALL-1697).
 # v6: review_quick_check strict_skip note is provider-neutral across Decisions models (ALL-1964).
 # v7: document_search.rerank metadata is visible in the timeline and diagnostics (ALL-1987).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v7"
+# v8: fast-path usage requires complete counts for every eligible item (ALL-1990).
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v8"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500
@@ -1094,8 +1095,9 @@ class ExtractionTimelineAnalyzer:
             shadow_disagreement_count = 0
             escalation_reason_counts: Dict[str, int] = {}
             candidate_count_dist: Dict[str, int] = {}
-            usage_totals = {"input": 0, "cached_input": 0, "cache_write_input": 0, "output": 0}
-            has_usage = False
+            usage_totals: dict[str, int] | None = {
+                "input": 0, "cached_input": 0, "cache_write_input": 0, "output": 0,
+            }
             exec_decisions: Dict[str, set[str]] = {}
             deduped_fp_timeline: List[Dict[str, Any]] = []
 
@@ -1150,14 +1152,6 @@ class ExtractionTimelineAnalyzer:
                 if isinstance(lat, (int, float)) and not isinstance(lat, bool):
                     latency_ms_total += int(lat)
 
-                usage = payload.get("usage")
-                if isinstance(usage, Mapping):
-                    has_usage = True
-                    for ukey in usage_totals:
-                        uval = usage.get(ukey)
-                        if isinstance(uval, int) and not isinstance(uval, bool):
-                            usage_totals[ukey] += uval
-
                 exec_id = payload.get("execution_id")
                 if isinstance(exec_id, str) and exec_id:
                     exec_decisions.setdefault(exec_id, set()).add(decision_val)
@@ -1167,6 +1161,20 @@ class ExtractionTimelineAnalyzer:
                     shadow_agreement_count += 1
                 elif agreed is False:
                     shadow_disagreement_count += 1
+
+                # Ineligible items make no provider calls. Any other missing usage invalidates the total.
+                if decision_val == "ineligible" or usage_totals is None:
+                    continue
+                usage = payload.get("usage")
+                if not isinstance(usage, Mapping):
+                    usage_totals = None
+                    continue
+                for key in usage_totals:
+                    value = usage.get(key)
+                    if not isinstance(value, int) or isinstance(value, bool):
+                        usage_totals = None
+                        break
+                    usage_totals[key] += value
 
             mixed_batch_execution_count = sum(
                 1
@@ -1184,7 +1192,7 @@ class ExtractionTimelineAnalyzer:
                 "candidate_count_distribution": candidate_count_dist,
                 "order_disagreement_count": order_disagreement_count,
                 "latency_ms_total": latency_ms_total,
-                "usage": usage_totals if has_usage else None,
+                "usage": usage_totals if eligible_count else None,
                 "mixed_batch_execution_count": mixed_batch_execution_count,
                 **(
                     {

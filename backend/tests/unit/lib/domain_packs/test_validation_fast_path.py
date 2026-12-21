@@ -6,6 +6,7 @@ All Decisions model responses are mocked; zero coded scientific oracles.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
@@ -22,6 +23,7 @@ from src.lib.domain_packs.validation_fast_path import (
     CUSTOM_REASON_CHOICE,
     ESCALATE_WINNER_CHOICE,
     FAST_PATH_EVENT_TYPE,
+    _sum_usage,
     load_fast_path_thresholds,
     screen_fast_path_requests,
 )
@@ -1505,7 +1507,90 @@ def test_mixed_batch_single_remainder_uses_single_runner_and_records_receipt(mon
     assert receipts[0]["provider"] == "gemini"
     assert receipts[0]["model"] == "gemini-decision-2"
     assert receipts[0]["request_ids"] == ["sreq-0", "sreq-1", "sreq-2"]
-    assert receipts[0]["usage"]["input"] == 2400
+    assert receipts[0]["usage"] == {"input": 2400, "cached_input": 600, "cache_write_input": 0, "output": 240}
+
+
+@pytest.mark.parametrize("fields", [{}, {"output": "40"}, {"output": 40.5}, {"output": True}])
+def test_fast_path_usage_requires_every_integer_field(fields):
+    inputs = {"input": 400, "cached_input": 100, "cache_write_input": 0}
+    assert _sum_usage([{**inputs, "output": 40}, {**inputs, **fields}]) is None
+
+
+def test_fast_path_partial_usage_preserves_reported_calls_and_complete_rubrics(monkeypatch):
+    events = _capture_trace_events(monkeypatch)
+    respond = _clear_winner_responder()
+
+    def _respond(input_text, questions):
+        result = respond(input_text, questions)
+        label = json.loads(input_text)["request"]["selected_inputs"]["label"]
+        winner = next(q for q in questions if q["name"] == "winner")
+        order = "reversed" if winner["choices"][0]["value"] == ESCALATE_WINNER_CHOICE else "forward"
+        return replace(
+            result,
+            request_id=f"{label}-{order}",
+            usage=None if label == "division" and order == "reversed" else result.usage,
+        )
+
+    _patch_transport(monkeypatch, _FakeDecisionsTransport(_respond))
+    requests = [
+        _make_request(
+            request_id=label,
+            agent_id="ontology_term_validation",
+            selected_inputs={"label": label, "ontology_family": family},
+            expected_result_fields={"term_curie": "curie"},
+        )
+        for label, family in [("division", "go"), ("growth", "go"), ("diabetes", "disease")]
+    ]
+    runtime = runtime_for_schema(requests, result_schema=get_agent_schema("OntologyTermValidationResult"))
+    assert runtime is not None
+    for req, curie in zip(requests, ["GO:0051301", "GO:0040007", "DOID:9351"], strict=True):
+        runtime.seed_prefetched_lookup(
+            [req.request_id],
+            tool_name="agr_curation_query",
+            arguments={"method": "search_ontology_terms", "term": req.request_id},
+            payload={
+                "status": "ok",
+                "lookup_status": "success",
+                "data": [{"curie": curie, "name": req.request_id}],
+                "coverage": {"returned_count": 1, "result_capped": False, "complete": True},
+            },
+        )
+
+    bindings = {req.request_id: SimpleNamespace(route_value=None) for req in requests}
+    with (
+        patch("src.lib.validation_history.runtime.record_fast_path_runner_receipt") as record_receipt,
+        patch("src.lib.openai_agents.paper_run_budget.record_paper_run_quick_check_usage") as record_usage,
+    ):
+        outcomes = screen_fast_path_requests(
+            requests=requests,
+            bindings_by_request_id=bindings,
+            compact_runtime=runtime,
+            seeded_ids=set(bindings),
+            finalization_checker=_validator_result_finalization_feedback,
+            mode="enforce",
+        )
+
+    reported = {"input": 400, "cached_input": 100, "cache_write_input": 0, "output": 40}
+    assert record_usage.call_count == 5
+    budget_calls = [call.kwargs for call in record_usage.call_args_list]
+    assert {call["request_id"]: call["usage_totals"] for call in budget_calls} == {
+        "division-forward": reported,
+        "growth-forward": reported,
+        "growth-reversed": reported,
+        "diabetes-forward": reported,
+        "diabetes-reversed": reported,
+    }
+    complete = {"input": 800, "cached_input": 200, "cache_write_input": 0, "output": 80}
+    expected = {"division": None, "growth": complete, "diabetes": complete}
+    assert all(outcome.accepted for outcome in outcomes.values())
+    assert {key: outcome.usage for key, outcome in outcomes.items()} == expected
+    traces = [event["output_summary"] for event in events]
+    assert {trace["request_id"]: trace["usage"] for trace in traces} == expected
+    receipts = [call.kwargs for call in record_receipt.call_args_list]
+    assert {tuple(receipt["request_ids"]): receipt["usage"] for receipt in receipts} == {
+        ("division", "growth"): None,
+        ("diabetes",): complete,
+    }
 
 
 def test_review_and_paper_run_budget_integration(monkeypatch):
