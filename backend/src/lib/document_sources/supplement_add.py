@@ -2348,7 +2348,14 @@ async def run_supplement_add_job(request: SupplementAddJobRequest) -> None:
                     )
                 )
             return
-        except DocumentSourceLoginExpired:
+        except DocumentSourceLoginExpired as exc:
+            if request.context.bearer_kind is ProviderBearerKind.SERVICE:
+                _report_supplement_failure(
+                    exc,
+                    operation="supplement_add_service_bearer_rejected",
+                    message="Document-source service bearer was rejected",
+                    extra_context={"bearer_kind": request.context.bearer_kind.value},
+                )
             if not commit_state.committed:
                 _write_job_terminal_state(
                     lambda: pdf_job_service.mark_failed(
