@@ -69,6 +69,14 @@ def _optional_refresh_token(payload: Dict[str, Any]) -> Optional[str]:
     return refresh_token
 
 
+def _token_endpoint_payload(response: httpx.Response) -> Dict[str, Any]:
+    # A missing route or unsupported POST is a provider failure for either grant.
+    if response.status_code in (404, 405):
+        raise OIDCProviderResponseError("OIDC token endpoint unavailable")
+    response.raise_for_status()
+    return _response_object(response)
+
+
 def _code_exchange_payload(response: httpx.Response) -> Dict[str, Any]:
     if response.status_code in (400, 401):
         error = _response_object(response).get("error")
@@ -78,8 +86,7 @@ def _code_exchange_payload(response: httpx.Response) -> Dict[str, Any]:
             raise OIDCInvalidGrantError("OIDC authorization code rejected")
     if response.status_code == 429 or response.is_server_error:
         raise OIDCProviderResponseError("OIDC token endpoint unavailable")
-    response.raise_for_status()
-    return _response_object(response)
+    return _token_endpoint_payload(response)
 
 
 class OIDCAuthProvider(AuthProvider):
@@ -279,8 +286,7 @@ class OIDCAuthProvider(AuthProvider):
             if error_code in ("invalid_grant", "invalid_token"):
                 raise OIDCRefreshRejectedError(f"Refresh token rejected: {error_code}")
 
-        response.raise_for_status()
-        payload = _response_object(response)
+        payload = _token_endpoint_payload(response)
 
         id_token = payload.get("id_token")
         if not isinstance(id_token, str) or not id_token:

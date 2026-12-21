@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import httpx
 import pytest
@@ -219,12 +219,15 @@ def test_transient_503_preserves_refresh_cookie_while_invalid_grant_clears_it(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_fails", [False, True])
 @pytest.mark.parametrize("status,body,failure_type,clear_refresh", [
+    (404, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
+    (405, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
     (503, {"error": "invalid_grant"}, "HTTPStatusError", False),
     (200, {"id_token": None}, "OIDCProviderResponseError", False),
     (200, {"id_token": "private-id", "refresh_token": {"key": "private-value"}}, "OIDCProviderResponseError", False),
     (200, {"id_token": "private-id", "refresh_token": False}, "OIDCProviderResponseError", False),
     (401, {"error": "invalid_client"}, "OIDCClientAuthenticationError", False),
     (400, {"error": "invalid_grant"}, None, True),
+    (401, {"error": "invalid_token"}, None, True),
     (403, {"error": "access_denied"}, None, False),
 ])
 async def test_main_proactive_refresh_failure(
@@ -247,17 +250,19 @@ async def test_main_proactive_refresh_failure(
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
     report = Mock(side_effect=RuntimeError("private-reporter") if report_fails else None)
     monkeypatch.setattr(auth, "report_runtime_exception", report)
-    request = SimpleNamespace(
-        cookies={SESSION_COOKIE_NAME: "private-token", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")},
-        headers={"Authorization": "private-header"}, state=SimpleNamespace(),
-    )
+    cookies = {SESSION_COOKIE_NAME: "private-token", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")}
+    requests = [
+        SimpleNamespace(cookies=cookies, headers={"Authorization": "private-header"}, state=SimpleNamespace())
+        for _ in range(2)
+    ]
 
-    user = await auth._get_user_from_cookie_impl(request)
+    users = await asyncio.gather(*(auth._get_user_from_cookie_impl(req) for req in requests))
 
-    assert (user["sub"], user["exp"]) == ("curator", exp)
-    provider.validate_token.assert_awaited_once_with("private-token")
+    assert [(user["sub"], user["exp"]) for user in users] == [("curator", exp)] * 2
+    assert provider.validate_token.await_args_list == [call("private-token")] * 2
     exchange.assert_called_once()
-    assert vars(request.state) == ({"_clear_auth_refresh": True} if clear_refresh else {})
+    for req in requests:
+        assert vars(req.state) == ({"_clear_auth_refresh": True} if clear_refresh else {})
     if failure_type is None:
         report.assert_not_called()
     else:
@@ -270,6 +275,31 @@ async def test_main_proactive_refresh_failure(
             "context": {"type": failure_type}, "include_request": False,
         }
     assert "private-" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_proactive_report_claim_is_per_exchange(monkeypatch):
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-key")
+    cookies = {SESSION_COOKIE_NAME: "current", REFRESH_COOKIE_NAME: encrypt_refresh_token("private-refresh")}
+    refresh = AsyncMock(side_effect=RuntimeError("private-provider"))
+    provider = _StubProvider(
+        validate_fn=AsyncMock(return_value={"sub": "curator", "exp": int(time.time()) + 60}),
+        refresh_fn=refresh,
+    )
+    report = Mock(side_effect=RuntimeError("private-reporter"))
+
+    async def authenticate(reporter):
+        req = SimpleNamespace(cookies=cookies, headers={}, state=SimpleNamespace())
+        return await validate_or_refresh_browser_session(
+            req, provider, proactive_window_seconds=300, report_proactive_failure=reporter,
+        )
+
+    # A waiter without a reporter must leave the shared failure available to the others.
+    for attempt in (1, 2):
+        users = await asyncio.gather(authenticate(None), authenticate(report), authenticate(report))
+        assert all(principal.subject == "curator" for _, principal in users)
+        assert refresh.await_count == attempt
+        assert report.call_args_list == [call("RuntimeError")] * attempt
 
 
 @pytest.mark.asyncio
