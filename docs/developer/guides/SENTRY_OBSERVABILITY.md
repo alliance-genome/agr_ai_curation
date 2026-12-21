@@ -1358,6 +1358,10 @@ uses `manual_supplement_conversion_poll_unavailable` with phase
 `reference_lookup`, `conversion_status`, or `artifact_listing`. Both warnings
 omit the request and use a fixed message. Recovered reads, expired logins,
 and ordinary file refusals stay quiet.
+A failed artifact listing leaves a status outage pending unless the listing
+itself reports a newer outage. A successful poll clears the pending phase.
+If the wait expires during a read or retry sleep, the poll reports the last
+unresolved outage once and keeps the `not_converted_in_time` reason even if reporting fails.
 
 For provider-converted manual PDF uploads, the worker checks the stored copy
 against the original byte count and SHA-256 before indexing. A mismatch rolls

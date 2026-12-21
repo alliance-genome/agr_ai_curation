@@ -2358,6 +2358,16 @@ def _report_manual_provider_outage(exc: DocumentSourceUnavailable, *, phase: str
     )
 
 
+def _report_manual_poll_outage(exc: DocumentSourceUnavailable, *, phase: str) -> None:
+    _report_supplement_failure(
+        exc,
+        operation="manual_supplement_conversion_poll_unavailable",
+        message="Provider unavailable while checking uploaded supplement conversion",
+        level="warning",
+        phase=phase,
+    )
+
+
 def _clean_provider_upload_spool(job_id: UUID) -> None:
     with SessionLocal() as session:
         pdf_job_service.clean_terminal_wait_spool(session, job_id)
@@ -2492,9 +2502,12 @@ async def run_provider_uploaded_supplement_job(
         deadline = min(deadline, lifetime_ends_at)
         poll_status = resumed
         confirming = False
+        pending_outage_phase: str | None = None
         while True:
             await checkpoint(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE)
             if clock() >= lifetime_ends_at:
+                if pending_outage_phase is not None:
+                    _report_manual_poll_outage(DocumentSourceUnavailable(), phase=pending_outage_phase)
                 await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
                 return
             read_phase = "reference_lookup"
@@ -2508,7 +2521,10 @@ async def run_provider_uploaded_supplement_job(
                         provider, resolved_reference, request_bearer_token=token,
                         job_id=str(job_id), document_id=str(document_id),
                     )
-                    if not isinstance(poll_answer, DocumentSourceUnavailable):
+                    if isinstance(poll_answer, DocumentSourceUnavailable):
+                        # The listing can fail before we raise the deferred status outage.
+                        pending_outage_phase = read_phase
+                    else:
                         conversion_answer = poll_answer
                 poll_status = True
                 # The fresh listing confirms availability for this upload, including a just-published file.
@@ -2526,6 +2542,7 @@ async def run_provider_uploaded_supplement_job(
                     read_phase = "conversion_status"
                     raise poll_answer
                 failed_reads = 0
+                pending_outage_phase = None
             except DocumentSourceLoginExpired:
                 raise
             except DocumentSourceError as exc:
@@ -2534,13 +2551,11 @@ async def run_provider_uploaded_supplement_job(
                     return
                 failed_reads += 1
                 remaining = deadline - clock()
-                if isinstance(exc, DocumentSourceUnavailable) and (failed_reads >= max_failed_reads or remaining <= 0):
-                    _report_supplement_failure(
-                        exc, operation="manual_supplement_conversion_poll_unavailable",
-                        message="Provider unavailable while checking uploaded supplement conversion",
-                        level="warning",
-                        phase=read_phase,
-                    )
+                if isinstance(exc, DocumentSourceUnavailable):
+                    pending_outage_phase = read_phase
+                if pending_outage_phase is not None and (failed_reads >= max_failed_reads or remaining <= 0):
+                    outage = exc if isinstance(exc, DocumentSourceUnavailable) else DocumentSourceUnavailable()
+                    _report_manual_poll_outage(outage, phase=pending_outage_phase)
                 if failed_reads >= max_failed_reads:
                     await fail_with_reason(
                         FileReason.SOURCE_UNAVAILABLE,
