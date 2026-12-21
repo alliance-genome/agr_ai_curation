@@ -3722,6 +3722,19 @@ def get_flow_step_evidence_preview_limit() -> int:
     return max(1, _get_env_int_with_fallback("FLOW_STEP_EVIDENCE_PREVIEW_LIMIT", 10))
 
 
+def get_flow_step_saved_artifact_max_candidates() -> int:
+    """Max saved candidates bound from a preceding extraction step into a
+    standalone validation/lookup flow step (FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES).
+
+    Bounds how many saved candidate objects are serialized into ``selected_inputs``
+    for one standalone validation/lookup step. Default 100.
+    """
+    return max(
+        1,
+        _get_env_int_with_fallback("FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES", 100),
+    )
+
+
 def get_flow_output_projection_preview_limit() -> int:
     """Rows previewed by flow/formatter projection tools (FLOW_OUTPUT_PROJECTION_PREVIEW_LIMIT).
 

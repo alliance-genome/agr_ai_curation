@@ -1498,5 +1498,69 @@ class TraceSummaryFilesReadTests(unittest.TestCase):
         self.assertIsNone(summary["selected_file_ids"])
 
 
+class ValidatorReceiptToolResultTests(unittest.TestCase):
+    """Validator receipt header+JSON outputs parse cleanly with input-coverage metadata."""
+
+    def test_truncated_go_validator_receipt_parses_structured_coverage(self):
+        receipt_body = {
+            "unit": "validator_decision",
+            "status": "resolved",
+            "output_complete": True,
+            "result_ref": "validator-result:go-1",
+            "candidate_count": 2,
+            "lookup_attempt_count": 2,
+            "saved_artifact_input_coverage": {
+                "total_candidate_count": 4,
+                "returned_candidate_count": 2,
+                "candidates_truncated": True,
+            },
+        }
+        raw = (
+            "GOTermResultEnvelope validator result: status=resolved.\n"
+            + json.dumps(receipt_body)
+        )
+        result = ToolResultParser.parse(raw, tool_name="ask_gene_ontology_specialist")
+        self.assertEqual(result["parse_status"], "full")
+        self.assertEqual(result["raw"], raw)
+        self.assertEqual(
+            result["parsed"]["header"],
+            "GOTermResultEnvelope validator result: status=resolved.",
+        )
+        self.assertEqual(result["parsed"]["json_data"], receipt_body)
+        self.assertEqual(
+            result["parsed"]["saved_artifact_input_coverage"],
+            receipt_body["saved_artifact_input_coverage"],
+        )
+        self.assertIn("2/4 (truncated)", result["summary"])
+
+    def test_withheld_ortholog_validator_receipt_parses_structured_coverage(self):
+        receipt_body = {
+            "unit": "validator_decision",
+            "status": "unresolved",
+            "output_complete": True,
+            "result_ref": "validator-result:orth-1",
+            "candidate_count": 0,
+            "lookup_attempt_count": 0,
+            "saved_artifact_input_coverage": {
+                "total_candidate_count": 3,
+                "returned_candidate_count": 0,
+                "candidates_truncated": True,
+                "candidates_withheld_reason": "single_target_step_multiple_candidates",
+            },
+        }
+        raw = (
+            "OrthologsResult validator result: status=unresolved.\n"
+            + json.dumps(receipt_body)
+        )
+        result = ToolResultParser.parse(raw, tool_name="ask_orthologs_specialist")
+        self.assertEqual(result["parse_status"], "full")
+        self.assertEqual(result["parsed"]["json_data"], receipt_body)
+        self.assertEqual(
+            result["parsed"]["saved_artifact_input_coverage"],
+            receipt_body["saved_artifact_input_coverage"],
+        )
+        self.assertIn("0/3 (single_target_step_multiple_candidates)", result["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()

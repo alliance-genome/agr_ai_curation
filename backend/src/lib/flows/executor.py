@@ -139,8 +139,10 @@ from src.lib.openai_agents.config import (
     get_flow_supervisor_parallel_tool_calls_enabled,
     get_flow_step_evidence_preview_limit,
     get_flow_step_output_preview_chars,
+    get_flow_step_saved_artifact_max_candidates,
     resolve_model_provider,
 )
+from src.schemas.domain_validator import is_domain_validator_result_schema
 from src.lib.openai_agents.evidence_summary import _EvidenceRegistry, coerce_tool_event_dict
 from src.lib.openai_agents.models import missing_file_download_fields
 from src.lib.openai_agents.event_types import INTERNAL_EXTRACTION_RESULT_EVENT_TYPE
@@ -684,6 +686,249 @@ def _append_flow_query_section(
         sections.append(f"{heading}:\n{normalized}")
 
 
+def _is_standalone_validation_flow_step(entry: Mapping[str, Any] | None) -> bool:
+    """Return whether a flow step is a non-document typed validation/lookup step.
+
+    These steps do not attach document tools and instead operate on saved
+    candidates from the preceding extraction step via runtime artifact handoff.
+    """
+
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("requires_document", False):
+        return False
+    output_schema_key = str(entry.get("output_schema_key") or "").strip()
+    if not output_schema_key:
+        return False
+    schema = resolve_output_schema(output_schema_key)
+    return schema is not None and is_domain_validator_result_schema(schema)
+
+
+def _standalone_validation_step_allows_multiple_candidates(
+    entry: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether a standalone validation step supports multi-candidate calls."""
+
+    if not isinstance(entry, Mapping):
+        return False
+    supervisor = entry.get("supervisor")
+    return isinstance(supervisor, Mapping) and bool(supervisor.get("batchable", False))
+
+
+def _select_handoff_candidate_objects(envelope: DomainEnvelope) -> list[Any]:
+    """Return candidate objects from a canonical envelope, excluding quote/metadata rows."""
+
+    curatable_objects = [
+        obj
+        for obj in envelope.extracted_objects
+        if obj.object_role == "curatable_unit"
+    ]
+    if curatable_objects:
+        return curatable_objects
+    return [
+        obj
+        for obj in envelope.extracted_objects
+        if obj.object_role not in {"evidence_quote", "metadata_only"}
+    ]
+
+
+def _resolve_completed_step_envelope_payload(
+    step: Mapping[str, Any],
+    *,
+    user_id: str | None,
+    document_id: str | None,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Return the authoritative canonical domain-envelope payload for one step."""
+
+    candidate = step.get("validated_candidate") or step.get("candidate")
+    if candidate is None:
+        return None
+    payload_json = (
+        candidate.get("payload_json")
+        if isinstance(candidate, Mapping)
+        else getattr(candidate, "payload_json", None)
+    )
+    if not isinstance(payload_json, Mapping) or not is_canonical_domain_envelope_payload(
+        payload_json
+    ):
+        return None
+
+    source_metadata = payload_json.get("metadata")
+    if isinstance(source_metadata, Mapping) and isinstance(
+        source_metadata.get("validation_history"), Mapping
+    ):
+        from src.lib.openai_agents.result_inspection_views import (
+            InspectionViewUnavailable,
+            accepted_view,
+        )
+
+        if not user_id or not document_id:
+            raise InspectionViewUnavailable(
+                "Accepted projection requires owner and document identity."
+            )
+        try:
+            accepted = accepted_view(
+                {"payload_json": payload_json, "document_id": document_id},
+                user_id=user_id,
+            )
+        except InspectionViewUnavailable as exc:
+            validation_review = step.get("validation_review")
+            review_ready = (
+                isinstance(validation_review, Mapping)
+                and validation_review.get("ready") is True
+            )
+            if exc.__cause__ is None and review_ready:
+                candidate_envelope = DomainEnvelope.model_validate(payload_json)
+                if not _select_handoff_candidate_objects(candidate_envelope):
+                    return candidate, deepcopy(dict(payload_json))
+            raise
+        return candidate, deepcopy(dict(accepted["payload_json"]))
+
+    return candidate, deepcopy(dict(payload_json))
+
+
+def _build_flow_step_saved_artifact_handoff(
+    *,
+    completed_steps: Sequence[Mapping[str, Any]],
+    user_id: str | None,
+    document_id: str | None,
+    allow_multiple_candidates: bool = True,
+) -> dict[str, Any] | None:
+    """Build structured saved-artifact inputs from the immediately preceding step."""
+
+    if not completed_steps:
+        return None
+    preceding_step = completed_steps[-1]
+    resolved = _resolve_completed_step_envelope_payload(
+        preceding_step,
+        user_id=user_id,
+        document_id=document_id,
+    )
+    if resolved is None:
+        return None
+    resolved_candidate, resolved_payload = resolved
+
+    envelope = DomainEnvelope.model_validate(resolved_payload)
+    selected_objects = _select_handoff_candidate_objects(envelope)
+    candidates_withheld_reason: str | None = None
+    if not allow_multiple_candidates and len(selected_objects) > 1:
+        capped_objects: list[Any] = []
+        candidates_withheld_reason = "single_target_step_multiple_candidates"
+    else:
+        max_candidates = get_flow_step_saved_artifact_max_candidates()
+        capped_objects = selected_objects[:max_candidates]
+
+    candidates_payload: list[dict[str, Any]] = []
+    for obj in capped_objects:
+        item: dict[str, Any] = {
+            "object_ref": obj.object_id or obj.pending_ref_id,
+            "object_type": obj.object_type,
+            "status": obj.status.value,
+            "payload": deepcopy(obj.payload),
+        }
+        if obj.validation_guidance:
+            item["validation_guidance"] = obj.validation_guidance
+        if isinstance(obj.metadata, Mapping) and obj.metadata.get("review_status"):
+            item["review_status"] = str(obj.metadata["review_status"])
+        candidates_payload.append(item)
+
+    adapter_key = (
+        resolved_candidate.get("adapter_key")
+        if isinstance(resolved_candidate, Mapping)
+        else getattr(resolved_candidate, "adapter_key", None)
+    )
+    candidates_truncated = len(selected_objects) > len(candidates_payload)
+    handoff: dict[str, Any] = {
+        "source_step": preceding_step.get("step"),
+        "source_node_id": preceding_step.get("node_id"),
+        "source_agent_id": preceding_step.get("agent_id"),
+        "source_agent_name": preceding_step.get("agent_name"),
+        "adapter_key": adapter_key or envelope.domain_pack_id,
+        "domain_pack_id": envelope.domain_pack_id,
+        "total_candidate_count": len(selected_objects),
+        "returned_candidate_count": len(candidates_payload),
+        "candidates_truncated": candidates_truncated,
+        **(
+            {"candidates_withheld_reason": candidates_withheld_reason}
+            if candidates_withheld_reason is not None
+            else {}
+        ),
+        "candidates": candidates_payload,
+    }
+    if preceding_step.get("extraction_result_id"):
+        handoff["extraction_result_id"] = str(preceding_step["extraction_result_id"])
+    if preceding_step.get("inspection_result_ref"):
+        handoff["result_ref"] = str(preceding_step["inspection_result_ref"])
+    if (
+        envelope.specialist_explanation
+        and not candidates_truncated
+        and candidates_withheld_reason is None
+    ):
+        handoff["specialist_explanation"] = envelope.specialist_explanation
+    return handoff
+
+
+def _saved_artifact_input_coverage(
+    handoff: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return runtime-owned input-coverage metadata when handoff inputs were truncated or withheld."""
+
+    if not isinstance(handoff, Mapping):
+        return None
+    truncated = bool(handoff.get("candidates_truncated"))
+    withheld_reason = handoff.get("candidates_withheld_reason")
+    if not truncated and not withheld_reason:
+        return None
+    coverage: dict[str, Any] = {
+        "total_candidate_count": int(handoff.get("total_candidate_count") or 0),
+        "returned_candidate_count": int(handoff.get("returned_candidate_count") or 0),
+        "candidates_truncated": truncated,
+    }
+    if withheld_reason:
+        coverage["candidates_withheld_reason"] = str(withheld_reason)
+    return coverage
+
+
+def _attach_saved_artifact_input_coverage_to_result(
+    result: Any,
+    coverage: Mapping[str, Any] | None,
+) -> Any:
+    """Expose runtime-owned partial/withheld input coverage on the supervisor-facing step receipt."""
+
+    if coverage is None or not isinstance(result, str):
+        return result
+    coverage_dict = dict(coverage)
+    try:
+        parsed = json.loads(result)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        return json.dumps(
+            {**parsed, "saved_artifact_input_coverage": coverage_dict},
+            ensure_ascii=False,
+        )
+    head, sep, tail = result.partition("\n")
+    if sep:
+        try:
+            tail_parsed = json.loads(tail)
+        except (TypeError, ValueError):
+            tail_parsed = None
+        if isinstance(tail_parsed, dict):
+            return (
+                head
+                + "\n"
+                + json.dumps(
+                    {**tail_parsed, "saved_artifact_input_coverage": coverage_dict},
+                    ensure_ascii=False,
+                )
+            )
+    return (
+        result
+        + "\nSaved artifact input coverage: "
+        + json.dumps(coverage_dict, ensure_ascii=False)
+    )
+
+
 def _build_flow_step_query(
     *,
     flow: CurationFlow,
@@ -693,12 +938,15 @@ def _build_flow_step_query(
     user_query: Optional[str],
     document_id: Optional[str],
     document_name: Optional[str],
+    requires_document: bool = True,
+    saved_artifact_handoff: Mapping[str, Any] | None = None,
 ) -> str:
     """Build the bounded prompt passed to one configured flow step.
 
     The supervisor's tool-call argument is intentionally ignored. Flow step input
-    comes from the authored task, loaded document identity, and step-local
-    configuration; completed step artifacts remain in runtime state.
+    comes from the authored task, loaded document identity, step-local
+    configuration, and any runtime-bound saved artifact handoff; completed step
+    artifacts remain owned by runtime state.
     """
 
     sections: list[str] = []
@@ -715,11 +963,12 @@ def _build_flow_step_query(
     if document_id:
         document_bits.append(f"id={document_id}")
     if document_bits:
-        sections.append(
-            "Loaded document:\n"
-            + ", ".join(document_bits)
-            + "\nUse the document context and document tools already attached to this specialist."
-        )
+        document_section = "Loaded document:\n" + ", ".join(document_bits)
+        if requires_document:
+            document_section += (
+                "\nUse the document context and document tools already attached to this specialist."
+            )
+        sections.append(document_section)
 
     _append_flow_query_section(sections, "Configured step", f"{step_number}. {agent_name}")
     _append_flow_query_section(sections, "Step goal", node_data.get("step_goal"))
@@ -729,12 +978,45 @@ def _build_flow_step_query(
         node_data.get("custom_instructions"),
     )
 
-    sections.append(
-        "Runtime artifact policy:\n"
-        "Run only this configured step. Do not rely on, request, or receive full "
-        "previous-step output in this prompt. The flow runtime stores completed "
-        "artifacts separately for review, validation, export, and final handoff."
-    )
+    if saved_artifact_handoff is not None:
+        if (
+            saved_artifact_handoff.get("candidates_withheld_reason")
+            == "single_target_step_multiple_candidates"
+        ):
+            total_count = saved_artifact_handoff.get("total_candidate_count")
+            artifact_policy = (
+                "Runtime artifact policy:\n"
+                f"Run only this configured step. The preceding extraction step saved "
+                f"{total_count} candidates, but this step accepts at most one target per "
+                "invocation, so no multi-candidate batch was supplied in `selected_inputs`. "
+                "Do not invent targets or claim all preceding candidates were checked; "
+                "report this single-target cardinality limitation explicitly."
+            )
+        else:
+            artifact_policy = (
+                "Runtime artifact policy:\n"
+                "Run only this configured step. Use the structured saved artifact bound in "
+                "`selected_inputs` from the preceding extraction step; check each supplied "
+                "candidate without inventing extra candidates, preserve ambiguous or "
+                "unresolved outcomes, and keep lookup/validation separate from upstream "
+                "curation approval."
+            )
+            if saved_artifact_handoff.get("candidates_truncated"):
+                returned_count = saved_artifact_handoff.get("returned_candidate_count")
+                total_count = saved_artifact_handoff.get("total_candidate_count")
+                artifact_policy += (
+                    f" Only {returned_count} of {total_count} saved candidates were supplied "
+                    "due to the step handoff limit; report partial coverage rather than "
+                    "claiming all preceding candidates were checked."
+                )
+        sections.append(artifact_policy)
+    else:
+        sections.append(
+            "Runtime artifact policy:\n"
+            "Run only this configured step. Do not rely on, request, or receive full "
+            "previous-step output in this prompt. The flow runtime stores completed "
+            "artifacts separately for review, validation, export, and final handoff."
+        )
 
     if not sections:
         return f"Run step {step_number} of the '{flow.name}' curation flow."
@@ -2238,6 +2520,9 @@ def get_all_agent_tools(
         execution_receipt: dict[str, Any] | None,
         node_data: dict[str, Any],
         node_id: str,
+        requires_document: bool = True,
+        binds_preceding_saved_artifact: bool = False,
+        allows_multiple_handoff_candidates: bool = False,
     ):
         """Enforce strict flow step ordering at runtime."""
 
@@ -2258,7 +2543,18 @@ def get_all_agent_tools(
                 flow_run_id=flow_run_id,
                 timestamp=template_timestamp,
             )
-            resolved_query = _build_flow_step_query(
+            saved_artifact_handoff = (
+                await asyncio.to_thread(
+                    _build_flow_step_saved_artifact_handoff,
+                    completed_steps=list(execution_state["completed_steps"]),
+                    user_id=user_id,
+                    document_id=document_id,
+                    allow_multiple_candidates=allows_multiple_handoff_candidates,
+                )
+                if binds_preceding_saved_artifact
+                else None
+            )
+            step_prompt = _build_flow_step_query(
                 flow=flow,
                 node_data=node_data,
                 step_number=step_number,
@@ -2266,6 +2562,19 @@ def get_all_agent_tools(
                 user_query=user_query,
                 document_id=document_id,
                 document_name=document_name,
+                requires_document=requires_document,
+                saved_artifact_handoff=saved_artifact_handoff,
+            )
+            resolved_query = (
+                json.dumps(
+                    {
+                        "query": step_prompt,
+                        "selected_inputs": saved_artifact_handoff,
+                    },
+                    ensure_ascii=False,
+                )
+                if saved_artifact_handoff is not None
+                else step_prompt
             )
             execution_context = ExtractionExecutionContext(
                 captured_at=datetime.now(timezone.utc),
@@ -2645,6 +2954,17 @@ def get_all_agent_tools(
                 **validation_group_metadata,
                 **step_evidence,
             }
+            saved_artifact_input_coverage = _saved_artifact_input_coverage(
+                saved_artifact_handoff
+            )
+            if saved_artifact_input_coverage is not None:
+                completed_step["saved_artifact_input_coverage"] = (
+                    saved_artifact_input_coverage
+                )
+                result = _attach_saved_artifact_input_coverage_to_result(
+                    result,
+                    saved_artifact_input_coverage,
+                )
             if output_source_node_ids:
                 file_receipt = coerce_tool_event_dict(save_result)
                 completed_step["output_delivered"] = projected_chat_output is not None or (
@@ -3278,6 +3598,9 @@ def get_all_agent_tools(
             candidate_expected_from=candidate_expected_from,
             execution_receipt=entry.get("execution_receipt"),
             node_id=node_id,
+            requires_document=bool(entry.get("requires_document", False)),
+            binds_preceding_saved_artifact=_is_standalone_validation_flow_step(entry),
+            allows_multiple_handoff_candidates=_standalone_validation_step_allows_multiple_candidates(entry),
         )
 
         logger.info('[Flow Executor] Created streaming tool: %s (%s)', tool_name, specialist_name)

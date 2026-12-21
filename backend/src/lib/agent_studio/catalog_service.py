@@ -3017,6 +3017,7 @@ def get_agent_metadata(agent_id: str, **kwargs: Any) -> Dict[str, Any]:
             "curation": curation_metadata,
             "supervisor": {
                 "enabled": bool(getattr(db_agent, "supervisor_enabled", False)),
+                "batchable": bool(getattr(db_agent, "supervisor_batchable", False)),
             },
             "frontend": {
                 "show_in_palette": bool(getattr(db_agent, "show_in_palette", True)),
@@ -3041,7 +3042,7 @@ def get_agent_metadata(agent_id: str, **kwargs: Any) -> Dict[str, Any]:
             "is_active": True,
             "visibility": "system",
             "curation": None,
-            "supervisor": {"enabled": False},
+            "supervisor": {"enabled": False, "batchable": False},
             "frontend": {"show_in_palette": False},
             "package_id": None,
         }
@@ -3061,6 +3062,7 @@ def get_agent_metadata(agent_id: str, **kwargs: Any) -> Dict[str, Any]:
             "curation": curation_metadata,
             "supervisor": {
                 "enabled": bool(agent_definition.supervisor_routing.enabled),
+                "batchable": bool(agent_definition.supervisor_routing.batchable),
             },
             "frontend": {
                 "show_in_palette": bool(agent_definition.frontend.show_in_palette),
