@@ -2691,9 +2691,27 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
             {"20": ("added", None), "30": ("left_out", IN_TIME)},
         ),
         (
+            "listing_deadline_502",
+            "poll_exhausted",
+            {"chosen_count": 2, "added_count": 1, "unavailable_count": 1, "failed_read_count": 1},
+            {"20": ("added", None), "30": ("left_out", IN_TIME)},
+        ),
+        (
+            "status_request_budget_503",
+            "poll_exhausted",
+            {"chosen_count": 2, "added_count": 1, "unavailable_count": 1, "failed_read_count": 2},
+            {"20": ("added", None), "30": ("left_out", IN_TIME)},
+        ),
+        (
             "pre_add_revalidation_503",
             "pre_add_revalidation",
             {"chosen_count": 2, "added_count": 0, "unavailable_count": 1, "failed_read_count": 1},
+            {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
+        ),
+        (
+            "status_and_revalidation_deadline_503",
+            "pre_add_revalidation",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 2},
             {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
         ),
         (
@@ -2770,14 +2788,20 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         last_answer = None
         conversion_requested = False
         login_expires_in = 86400
-    elif scenario in ("poll_exhausted_502", "status_exhausted_503"):
+    elif scenario in (
+        "poll_exhausted_502", "status_exhausted_503", "listing_deadline_502", "status_request_budget_503",
+    ):
+        if scenario == "listing_deadline_502":
+            monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "90")
+        elif scenario == "status_request_budget_503":
+            monkeypatch.setenv("DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT", "4")
         client = _HttpAbc(
             ids=[],
             extension="xlsx",
             converts_at=lambda _n: None,
             fails=(
                 (lambda kind, _n, _in_listing: 503 if kind == "status" else False)
-                if scenario == "status_exhausted_503" else
+                if scenario in ("status_exhausted_503", "status_request_budget_503") else
                 (lambda kind, n, _in_listing: 502 if kind == "show_all" and n >= 2 else False)
             ),
         )
@@ -2790,12 +2814,17 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
         conversion_requested = True
         login_expires_in = 86400
-    elif scenario == "pre_add_revalidation_503":
+    elif scenario in ("pre_add_revalidation_503", "status_and_revalidation_deadline_503"):
+        def deadline_failure(kind, n, _in_listing):
+            if kind == "status" and scenario == "status_and_revalidation_deadline_503":
+                return 503
+            return 503 if kind == "reference" and n >= 2 else False
+
         client = _HttpAbc(
             ids=[],
             extension="xlsx",
             converts_at=lambda _n: None,
-            fails=lambda kind, n, _in_listing: 503 if kind == "reference" and n >= 2 else False,
+            fails=deadline_failure,
         )
         client.show_reference_payload = _abc_reference_record(
             copyright_license_open_access=True,
@@ -2906,7 +2935,7 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
     serialized = json.dumps(events)
     formatter = JsonFormatter()
     formatted_logs = "\n".join(formatter.format(rec) for rec in caplog.records)
-    for private_value in (DOCUMENT_ID, JOB_ID, secret_token, secret_filename, secret_curie):
+    for private_value in (DOCUMENT_ID, JOB_ID, secret_token, secret_filename, secret_curie, "made-up failure"):
         assert private_value not in serialized
         assert private_value not in formatted_logs
 
@@ -2917,6 +2946,7 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
     [
         "recovered_retry_then_converted",
         "recovered_retry_then_wait_timeout",
+        "recovered_status_then_request_budget",
         "expected_non_conversion_final_answer",
         "expected_non_conversion_wait_limit",
         "expired_login_initial_listing",
@@ -2966,6 +2996,18 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
             login_expires_in=86400,  # 3 polls total: 2 failed + 1 recovered, then wait ends normally
         )
         assert client.reads == 3
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
+    elif case == "recovered_status_then_request_budget":
+        monkeypatch.setenv("DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT", "4")
+        client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=_Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")]),
+            last_answer_payload=RUNNING,
+            clock=clock,
+            abc_answers=[_http(503), RUNNING],
+        )
+        assert client.status_reads == client.reads == 2
         assert outcomes.ended == ["completed"]
         assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
     elif case == "expected_non_conversion_final_answer":
@@ -3082,10 +3124,12 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("poll_cap, expected_reads", [(8, 3), (2, 1)], ids=["failure-limit", "request-budget"])
 async def test_listing_outage_reporting_failure_preserves_completed_job_outcome(
-    job, monkeypatch, caplog,
+    job, monkeypatch, caplog, poll_cap, expected_reads,
 ):
     """ALL-1787: a Sentry delivery exception never breaks the completed supplement stage outcome."""
+    monkeypatch.setenv("DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT", str(poll_cap))
     secret_reporter_detail = "private-sentry-transport-secret-42"
 
     def _broken_reporter(*_args, **_kwargs):
@@ -3107,10 +3151,11 @@ async def test_listing_outage_reporting_failure_preserves_completed_job_outcome(
             read_error=_http(502),
         )
 
-    assert client.reads == 3
+    assert client.reads == expected_reads
     assert [file.provider_file_id for file in add.calls[0]] == ["20"]
     assert outcomes.ended == ["completed"]
     assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
+    assert caplog.messages.count("Supplement listing outage reporting unavailable") == 1
     assert secret_reporter_detail not in caplog.text
 
 
