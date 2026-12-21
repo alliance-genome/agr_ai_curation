@@ -1094,11 +1094,9 @@ class _DirectBuilderChatContext:
 
 def _chat_review_terminal(event, status):
     """A current ledger notice is never replayed from an older model response."""
-    note = ""
-    if status["pending_count"]:
-        note = ("\n\nValidation review is still pending for "
-            f"{status['pending_count']} saved result(s). These results are inspectable "
-            "but are not ready for final export or curation preparation.")
+    from src.lib.validation_review.chat import pending_review_notice
+
+    note = pending_review_notice(int(status["pending_count"]))
     response = event["data"]["response"] + note
     return {**event, "data": {**event["data"], "validation_review": status,
         "response": response, "response_length": len(response)}}, note
