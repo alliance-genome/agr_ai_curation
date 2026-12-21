@@ -93,9 +93,8 @@ const handleUnauthorizedResponse = (url: string, method: string, action: string)
 
   // Clear auth-bound browser state before redirecting to login.
   clearAllNamespacedChatLocalStorage();
-  const intendedPath = saveIntendedPath(
-    window.location.pathname + window.location.search + window.location.hash,
-  );
+  const intendedPath = window.location.pathname + window.location.search + window.location.hash;
+  saveIntendedPath(intendedPath);
 
   // Redirect to login endpoint (backend will redirect to Cognito)
   window.location.href = buildLoginUrl(intendedPath);
