@@ -1117,3 +1117,246 @@ def test_shared_call_id_primary_and_fallback_merge_paged_view_without_duplicates
         tool_policy_checker=_allow_all_policies,
     )
     assert second_seeded == []
+
+
+def test_xenbase_provider_and_taxon_preserve_scope_in_primary_coalescing_and_fallback(monkeypatch):
+    monkeypatch.setenv("VALIDATION_PREFETCH_SEARCH_LIMIT", "15")
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    registry = load_curation_adapter_registry()
+
+    # Initial gene planning: XB provider hint and NCBITaxon:8355 both scope to XB;
+    # free-text Xenopus species and unknown taxon controls remain unscoped.
+    g_xb_provider = planner.plan_request(
+        _req("xb-g1", "gene_validation", selected_inputs={"mention": "pax6", "data_provider_hint": "xb"})
+    )
+    g_xb_taxon = planner.plan_request(
+        _req("xb-g2", "gene_validation", selected_inputs={"mention": "sox2", "taxon_id": "NCBITaxon:8355"})
+    )
+    g_free_text = planner.plan_request(
+        _req("xb-g3", "gene_validation", selected_inputs={"mention": "noggin", "species": "Xenopus laevis"})
+    )
+    g_unknown_taxon = planner.plan_request(
+        _req(
+            "xb-g4",
+            "gene_validation",
+            selected_inputs={"mention": "bmp4", "taxon_id": "NCBITaxon:999999", "species": "Xenopus laevis"},
+        )
+    )
+    assert g_xb_provider[0].arguments["data_provider"] == "XB"
+    assert g_xb_provider[0].bulk_group == "XB"
+    assert g_xb_taxon[0].arguments["data_provider"] == "XB"
+    assert g_xb_taxon[0].bulk_group == "XB"
+    assert "data_provider" not in g_free_text[0].arguments and g_free_text[0].bulk_group == ""
+    assert "data_provider" not in g_unknown_taxon[0].arguments and g_unknown_taxon[0].bulk_group == ""
+
+    # Allele planning with XB and NCBITaxon:8355 plus controls.
+    a_xb_provider = planner.plan_request(
+        _req("xb-a1", "allele_validation", selected_inputs={"mention": "pax6[tm1]", "data_provider": "XB"})
+    )
+    a_xb_taxon = planner.plan_request(
+        _req("xb-a2", "allele_validation", selected_inputs={"mention": "sox2[cr1]", "taxon_hint": "NCBITaxon:8355"})
+    )
+    a_free_text = planner.plan_request(
+        _req("xb-a3", "allele_validation", selected_inputs={"mention": "nog[1]", "species": "Xenopus laevis"})
+    )
+    a_unknown_taxon = planner.plan_request(
+        _req("xb-a4", "allele_validation", selected_inputs={"mention": "bmp4[1]", "taxon_id": "NCBITaxon:999999"})
+    )
+    assert a_xb_provider[0].arguments["data_provider"] == "XB"
+    assert a_xb_provider[0].bulk_group == "XB"
+    assert a_xb_taxon[0].arguments["data_provider"] == "XB"
+    assert a_xb_taxon[0].bulk_group == "XB"
+    assert "data_provider" not in a_free_text[0].arguments and a_free_text[0].bulk_group == ""
+    assert "data_provider" not in a_unknown_taxon[0].arguments and a_unknown_taxon[0].bulk_group == ""
+
+    # Ontology anatomy/life_stage and AGM lookups also preserve XB from provider or taxon.
+    o_anat = planner.plan_request(
+        _req(
+            "xb-o1",
+            "ontology_term_validation",
+            selected_inputs={"label": "neural plate", "ontology_family": "anatomy", "taxon_id": "NCBITaxon:8355"},
+        )
+    )
+    o_stage = planner.plan_request(
+        _req(
+            "xb-o2",
+            "ontology_term_validation",
+            selected_inputs={"label": "NF stage 10", "ontology_family": "life_stage", "data_provider": "XB"},
+        )
+    )
+    agm_xb = planner.plan_request(
+        _req("xb-agm1", "agm_validation", selected_inputs={"subject_label": "J-strain", "data_provider": "XB"})
+    )
+    assert o_anat[0].arguments["method"] == "search_anatomy_terms"
+    assert o_anat[0].arguments["data_provider"] == "XB"
+    assert o_stage[0].arguments["method"] == "search_life_stage_terms"
+    assert o_stage[0].arguments["data_provider"] == "XB"
+    assert agm_xb[0].arguments["method"] == "map_entity_names_to_curies"
+    assert agm_xb[0].arguments["data_provider"] == "XB"
+
+    # Coalescing keeps XB-scoped searches separate from unscoped free-text/unknown-taxon controls.
+    coalesced = planner.coalesce(
+        g_xb_provider
+        + g_xb_taxon
+        + g_free_text
+        + g_unknown_taxon
+        + a_xb_provider
+        + a_xb_taxon
+        + a_free_text
+        + a_unknown_taxon
+    )
+    gene_bulks = [c for c in coalesced if c.is_bulk and c.arguments["method"] == "search_genes_bulk"]
+    allele_bulks = [c for c in coalesced if c.is_bulk and c.arguments["method"] == "search_alleles_bulk"]
+    assert len(gene_bulks) == 2
+    gene_bulk_by_provider = {c.arguments.get("data_provider"): c.arguments["gene_symbols"] for c in gene_bulks}
+    assert gene_bulk_by_provider == {
+        "XB": ["pax6", "sox2"],
+        None: ["noggin", "bmp4"],
+    }
+    assert len(allele_bulks) == 2
+    allele_bulk_by_provider = {c.arguments.get("data_provider"): c.arguments["allele_symbols"] for c in allele_bulks}
+    assert allele_bulk_by_provider == {
+        "XB": ["pax6[tm1]", "sox2[cr1]"],
+        None: ["nog[1]", "bmp4[1]"],
+    }
+
+    # End-to-end primary + zero-hit secondary symbol search preserves data_provider="XB"
+    # for XB and NCBITaxon:8355, and omits data_provider for free-text / unknown-taxon controls.
+    req_xb_provider = _req(
+        "fb-xb-p",
+        "gene_validation",
+        selected_inputs={
+            "mention": "Xenopus paired box 6",
+            "proposed_symbol": "pax6",
+            "data_provider_hint": "XB",
+        },
+    )
+    req_xb_taxon = _req(
+        "fb-xb-t",
+        "gene_validation",
+        selected_inputs={
+            "mention": "Xenopus SRY-box 2",
+            "proposed_symbol": "sox2",
+            "taxon_id": "NCBITaxon:8355",
+        },
+    )
+    req_free_text = _req(
+        "fb-free",
+        "gene_validation",
+        selected_inputs={
+            "mention": "Xenopus noggin",
+            "proposed_symbol": "nog",
+            "species": "Xenopus laevis",
+        },
+    )
+    req_unknown_taxon = _req(
+        "fb-unk",
+        "gene_validation",
+        selected_inputs={
+            "mention": "Xenopus bmp4",
+            "proposed_symbol": "bmp4",
+            "taxon_id": "NCBITaxon:999999",
+            "species": "Xenopus laevis",
+        },
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    def _zero_hit_bulk(args):
+        return {
+            "status": "ok",
+            "lookup_status": "ok",
+            "data": {
+                "items": [
+                    {
+                        "input": sym,
+                        "status": "no_matches",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {
+                            "returned_count": 0,
+                            "complete": True,
+                            "result_capped": False,
+                            "source_failed": False,
+                        },
+                    }
+                    for sym in args["gene_symbols"]
+                ]
+            },
+        }
+
+    def _fallback_single(args):
+        return {
+            "status": "ok",
+            "lookup_status": "ok",
+            "data": [],
+            "coverage": {
+                "returned_count": 0,
+                "complete": True,
+                "result_capped": False,
+                "source_failed": False,
+            },
+        }
+
+    store = PrefetchStore()
+    execute_prefetch_for_requests(
+        [req_xb_provider, req_xb_taxon, req_free_text, req_unknown_taxon],
+        store=store,
+        runner=_fake_runner_factory(
+            {"search_genes_bulk": _zero_hit_bulk, "search_genes": _fallback_single},
+            calls,
+        ),
+        registry=registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+
+    primary_bulks = [c["kwargs"] for c in calls if c["kwargs"].get("method") == "search_genes_bulk"]
+    assert {c.get("data_provider"): c["gene_symbols"] for c in primary_bulks} == {
+        "XB": ["Xenopus paired box 6", "Xenopus SRY-box 2"],
+        None: ["Xenopus noggin", "Xenopus bmp4"],
+    }
+
+    secondary_singles = {
+        c["kwargs"]["gene_symbol"]: c["kwargs"].get("data_provider")
+        for c in calls
+        if c["kwargs"].get("method") == "search_genes"
+    }
+    assert secondary_singles == {
+        "pax6": "XB",
+        "sox2": "XB",
+        "nog": None,
+        "bmp4": None,
+    }
+
+
+def test_prefetch_provider_inference_follows_configured_groups(monkeypatch):
+    from agr_ai_curation_alliance import provider_mappings
+
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    monkeypatch.setattr(
+        provider_mappings,
+        "list_groups",
+        lambda: [
+            SimpleNamespace(group_id="XB", taxon="NCBITaxon:8355", name="Xenbase", species="Xenopus laevis"),
+            SimpleNamespace(group_id="CUSTOM", taxon="NCBITaxon:424242", name="Custom", species="Custom sp."),
+            SimpleNamespace(group_id="NOTAXON", taxon=None, name="No Taxon", species=None),
+        ],
+    )
+
+    custom_by_provider = planner.plan_request(
+        _req("c1", "gene_validation", selected_inputs={"mention": "foo", "data_provider_hint": "custom"})
+    )
+    custom_by_taxon = planner.plan_request(
+        _req("c2", "gene_validation", selected_inputs={"mention": "bar", "taxon_id": "NCBITaxon:424242"})
+    )
+    no_taxon_group = planner.plan_request(
+        _req("c3", "gene_validation", selected_inputs={"mention": "baz", "data_provider": "NOTAXON"})
+    )
+    unconfigured = planner.plan_request(
+        _req("c4", "gene_validation", selected_inputs={"mention": "qux", "data_provider": "MGI"})
+    )
+
+    assert custom_by_provider[0].arguments["data_provider"] == "CUSTOM"
+    assert custom_by_taxon[0].arguments["data_provider"] == "CUSTOM"
+    assert "data_provider" not in no_taxon_group[0].arguments
+    assert "data_provider" not in unconfigured[0].arguments

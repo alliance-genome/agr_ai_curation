@@ -72,6 +72,12 @@ from agr_ai_curation_alliance.domain_packs._resolvable_payloads import (
     CONDITION_TERM_COMPONENTS,
     CONDITION_TEXT_FIELDS,
 )
+from agr_ai_curation_alliance.provider_mappings import (
+    load_group_provider_metadata as _shared_load_group_provider_metadata,
+    load_provider_mapping_state as _shared_load_provider_mapping_state,
+    provider_taxon_mapping as _provider_taxon_mapping,
+    taxon_provider_mapping as _taxon_provider_mapping,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -539,40 +545,17 @@ class GeneExpressionFinalizeInput(_StrictToolModel):
 # Group-to-taxon mapping — loaded from config/groups.yaml via groups_loader
 def _load_group_provider_metadata() -> dict:
     """Build provider metadata from config/groups.yaml."""
-    mapping = {}
-    for group in list_groups():
-        group_id = group.group_id
-        mapping[group_id] = {
-            "abbreviation": group_id,
-            "taxon_id": group.taxon,
-            "display_name": getattr(group, "name", None) or getattr(group, "display_name", None),
-            "species": getattr(group, "species", None),
-        }
-    return mapping
-
-
-def _provider_taxon_mapping(provider_metadata: Dict[str, Dict[str, Any]]) -> dict:
-    mapping = {}
-    for group_id, metadata in provider_metadata.items():
-        taxon = metadata.get("taxon_id")
-        if taxon:
-            mapping[group_id] = taxon
-    return mapping
+    return _shared_load_group_provider_metadata(groups_loader=list_groups)
 
 
 def _load_provider_mapping_state() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], Optional[str]]:
-    try:
-        provider_metadata = _load_group_provider_metadata()
-    except Exception as exc:
-        logger.error("Failed to load group-to-taxon mappings: %s", exc)
-        return {}, {}, str(exc)
-    return provider_metadata, _provider_taxon_mapping(provider_metadata), None
+    return _shared_load_provider_mapping_state(groups_loader=list_groups)
 
 
 PROVIDER_METADATA, PROVIDER_TO_TAXON, _GROUP_MAPPING_LOAD_ERROR = _load_provider_mapping_state()
 
 # Reverse mapping: taxon to group abbreviation
-TAXON_TO_PROVIDER = {v: k for k, v in PROVIDER_TO_TAXON.items()}
+TAXON_TO_PROVIDER = _taxon_provider_mapping(PROVIDER_TO_TAXON)
 
 # MODs with useful creator/institution info in allele fullnames
 MODS_WITH_FULLNAME_ATTRIBUTION = {'MGI', 'RGD'}
