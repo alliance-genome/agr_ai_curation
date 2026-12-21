@@ -517,25 +517,69 @@ def run_config_for_tool_surface(run_config: Any, surface: ToolSurface) -> Any:
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
 
 
+def _tool_search_output_function_namespaces(item: Any) -> list[tuple[str, str | None]]:
+    """Extract ``(function_name, namespace)`` pairs declared by a tool_search_output."""
+    mapping = _mapping(item)
+    raw_tools = mapping.get("tools")
+    if not isinstance(raw_tools, list):
+        return []
+    declared: list[tuple[str, str | None]] = []
+    for raw_entry in raw_tools:
+        entry = _mapping(raw_entry)
+        entry_type = entry.get("type")
+        if entry_type == "namespace":
+            namespace_name = entry.get("name")
+            members = entry.get("tools")
+            if isinstance(namespace_name, str) and namespace_name and isinstance(members, list):
+                for raw_member in members:
+                    member = _mapping(raw_member)
+                    if member.get("type") not in (None, "function"):
+                        continue
+                    member_name = member.get("name")
+                    if isinstance(member_name, str) and member_name:
+                        declared.append((member_name, namespace_name))
+        elif entry_type == "function":
+            tool_name = entry.get("name")
+            if isinstance(tool_name, str) and tool_name:
+                declared.append((tool_name, None))
+    return declared
+
+
 def align_history_tool_namespaces(items: Sequence[Any], tools: Sequence[Any]) -> list[Any]:
-    """Project prior calls onto the current authorized function-tool surface.
+    """Project prior calls onto the effective function-tool declarations.
 
     A forced tool can move out of its namespace for one turn and back on the
-    next. Responses requires historical calls to match the current declaration.
-    Only unambiguous, exact function names are eligible; unknown or ambiguous
-    names retain their original routing. This copy never changes saved history,
-    call identities, arguments, results, or the available tools.
+    next. Responses requires historical calls to match the current declaration,
+    including namespaces loaded by preceding ``tool_search_output`` items when
+    a previously used tool is absent from the current ``tools`` list (such as
+    switching from Agent Workshop to Flows). Only unambiguous, exact function
+    names are eligible; unknown or ambiguous names retain their original
+    routing. This copy never changes saved history, call identities, arguments,
+    results, or the available tools.
     """
-    namespaces: dict[str, set[str | None]] = {}
+    declared_namespaces: dict[str, set[str | None]] = {}
     for tool in tools:
         if isinstance(tool, FunctionTool):
-            namespaces.setdefault(tool.name, set()).add(getattr(tool, "_tool_namespace", None))
+            declared_namespaces.setdefault(tool.name, set()).add(
+                getattr(tool, "_tool_namespace", None)
+            )
+    loaded_namespaces: dict[str, set[str | None]] = {}
     projected = copy.deepcopy(list(items))
     for item in projected:
-        if not isinstance(item, dict) or item.get("type") != "function_call":
+        item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+        if item_type == "tool_search_output":
+            for tool_name, namespace_name in _tool_search_output_function_namespaces(item):
+                loaded_namespaces.setdefault(tool_name, set()).add(namespace_name)
             continue
-        choices = namespaces.get(item.get("name"), set())
-        if len(choices) != 1:
+        if not isinstance(item, dict) or item_type != "function_call":
+            continue
+        name = item.get("name")
+        if not isinstance(name, str):
+            continue
+        choices = declared_namespaces.get(name)
+        if choices is None:
+            choices = loaded_namespaces.get(name)
+        if not choices or len(choices) != 1:
             continue
         namespace = next(iter(choices))
         if namespace is None:
