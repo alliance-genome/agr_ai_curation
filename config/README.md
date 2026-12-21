@@ -150,6 +150,9 @@ The internal group ID key (for example, `FB`) is used to match group-specific
 rules in agent bundles, whether they live in a runtime package
 (`runtime/packages/<package>/agents/<agent>/group_rules/[group_id].yaml`) or an
 explicit runtime override (`runtime/config/agents/<agent>/group_rules/`).
+File-backed runtime prompt overrides or active group-rule overrides
+automatically bypass validation fast-path screening and route to the ordinary
+validator.
 
 ### connections.yaml
 

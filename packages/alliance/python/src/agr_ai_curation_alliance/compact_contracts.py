@@ -2,7 +2,10 @@
 
 from copy import deepcopy
 from functools import lru_cache
+import hashlib
+import os
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 import yaml
@@ -141,29 +144,162 @@ _COMMON_EXCLUSION_REASONS: tuple[FastPathReasonOption, ...] = (
     ),
 )
 
-_ALLELE_GROUP_RULES_DIR = (
-    Path(__file__).resolve().parents[3] / "agents" / "allele" / "group_rules"
-)
+_ALLIANCE_PACKAGE_ID = "agr.alliance"
+_ALLIANCE_PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+_ALLELE_GROUP_RULES_DIR = _ALLIANCE_PACKAGE_ROOT / "agents" / "allele" / "group_rules"
+
+
+def _prompt_content_hash(content: str) -> str:
+    """Return the canonical SHA-256 prefix hash matching prompt_loader/agent_sources."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+
+def _bundled_relative_path(path: Path, package_root: Path) -> Path | None:
+    """Return resolved ``path`` relative to ``package_root`` only when lexically and canonically inside it."""
+    try:
+        lexical_path = Path(os.path.abspath(path))
+        lexical_root = Path(os.path.abspath(package_root))
+        if not lexical_path.is_relative_to(lexical_root):
+            return None
+        resolved_path = path.resolve(strict=False)
+        resolved_root = package_root.resolve(strict=False)
+        if not resolved_path.is_relative_to(resolved_root):
+            return None
+        return resolved_path.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=32)
+def _load_bundled_prompt_asset(
+    agent_folder: str,
+    package_root: Path,
+) -> tuple[str | None, str | None]:
+    """Load verified bundled base prompt ``(source_file, content_hash)`` for ``agent_folder``."""
+    prompt_path = package_root / "agents" / agent_folder / "prompt.yaml"
+    if not prompt_path.is_file():
+        return None, None
+    expected_relative = Path("agents") / agent_folder / "prompt.yaml"
+    relative_path = _bundled_relative_path(prompt_path, package_root)
+    if relative_path is None or relative_path != expected_relative:
+        return None, None
+    try:
+        data = yaml.safe_load(prompt_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None, None
+    if not isinstance(data, Mapping):
+        return None, None
+    raw_content = data.get("content")
+    if not isinstance(raw_content, str) or not raw_content:
+        return None, None
+    return (
+        f"packages/{_ALLIANCE_PACKAGE_ID}/{relative_path.as_posix()}",
+        _prompt_content_hash(raw_content),
+    )
+
+
+def _bundled_prompt_provenance(agent_folder: str) -> tuple[str | None, str | None]:
+    """Return canonical ``(source_file, content_hash)`` for one bundled agent prompt."""
+    return _load_bundled_prompt_asset(agent_folder, _ALLIANCE_PACKAGE_ROOT)
+
+
+@lru_cache(maxsize=32)
+def _load_bundled_group_rule_assets(
+    agent_folder: str,
+    rules_dir: Path,
+    package_root: Path,
+    *,
+    require_dir: bool = False,
+) -> Mapping[str, tuple[str, str, str]]:
+    """Load verified bundled group-rule ``(source_file, content, content_hash)`` keyed by group ID.
+
+    Enforces exact canonical agent-relative path, filename-stem vs YAML
+    ``group_id`` agreement, package containment (preserving symlinked package
+    roots), and ignores malformed YAML files so an invalid inactive rule never
+    aborts rubric construction for unrelated active groups.
+    """
+    if not rules_dir.is_dir():
+        if require_dir:
+            raise FileNotFoundError(
+                f"Allele group rules directory not found: {rules_dir}"
+            )
+        return MappingProxyType({})
+    assets: dict[str, tuple[str, str, str]] = {}
+    for rule_path in sorted(rules_dir.glob("*.yaml")):
+        if rule_path.name == "example.yaml" or rule_path.name.startswith("_"):
+            continue
+        if not rule_path.is_file():
+            continue
+        expected_relative = Path("agents") / agent_folder / "group_rules" / rule_path.name
+        relative_path = _bundled_relative_path(rule_path, package_root)
+        if relative_path is None or relative_path != expected_relative:
+            continue
+        try:
+            data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        filename_group = rule_path.stem.strip().upper()
+        if not filename_group:
+            continue
+        if "group_id" in data:
+            configured_group = data.get("group_id")
+            if not isinstance(configured_group, str):
+                continue
+            normalized_configured = configured_group.strip().upper()
+            if not normalized_configured or normalized_configured != filename_group:
+                continue
+        raw_content = data.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        content = raw_content.strip()
+        if not content:
+            continue
+        source_file = f"packages/{_ALLIANCE_PACKAGE_ID}/{relative_path.as_posix()}"
+        assets[filename_group] = (source_file, content, _prompt_content_hash(raw_content))
+    return MappingProxyType(assets)
+
+
+def _bundled_group_rule_provenance(
+    agent_folder: str,
+) -> tuple[Mapping[str, str], Mapping[str, str]]:
+    """Return canonical ``(source_files, content_hashes)`` maps for an agent's bundled group rules."""
+    rules_dir = (
+        _ALLELE_GROUP_RULES_DIR
+        if agent_folder == "allele"
+        else _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
+    )
+    assets = _load_bundled_group_rule_assets(
+        agent_folder, rules_dir, _ALLIANCE_PACKAGE_ROOT, require_dir=False
+    )
+    return (
+        MappingProxyType(
+            {group_id: source_file for group_id, (source_file, _c, _h) in assets.items()}
+        ),
+        MappingProxyType(
+            {group_id: content_hash for group_id, (_s, _c, content_hash) in assets.items()}
+        ),
+    )
+
+
+def _bundled_group_rule_source_files(agent_folder: str) -> Mapping[str, str]:
+    """Return canonical package provenance strings for an agent's bundled group rules."""
+    source_files, _ = _bundled_group_rule_provenance(agent_folder)
+    return source_files
 
 
 @lru_cache(maxsize=16)
 def _load_allele_group_rule_content(group_id: str) -> str | None:
     """Load the authoritative allele group-rule YAML content used by the allele agent."""
-    if not _ALLELE_GROUP_RULES_DIR.is_dir():
-        raise FileNotFoundError(
-            f"Allele group rules directory not found: {_ALLELE_GROUP_RULES_DIR}"
-        )
-    normalized = str(group_id or "").strip().lower()
+    assets = _load_bundled_group_rule_assets(
+        "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=True
+    )
+    normalized = str(group_id or "").strip().upper()
     if not normalized or "/" in normalized or "\\" in normalized or ".." in normalized:
         return None
-    rule_path = _ALLELE_GROUP_RULES_DIR / f"{normalized}.yaml"
-    if not rule_path.is_file():
-        return None
-    data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
-    if not isinstance(data, Mapping):
-        return None
-    content = str(data.get("content") or "").strip()
-    return content or None
+    entry = assets.get(normalized)
+    return entry[1] if entry is not None else None
 
 _GO_ASPECT_TO_NAMESPACE = {
     "p": "biological_process",
@@ -567,6 +703,9 @@ def _build_fast_path_rubric(
     inputs = _merged_request_inputs(request)
 
     if name == "ControlledVocabularyValidationResult":
+        cv_prompt_source, cv_prompt_hash = _bundled_prompt_provenance("controlled_vocabulary")
+        if not cv_prompt_source or not cv_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.controlled_vocabulary",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -628,10 +767,15 @@ def _build_fast_path_rubric(
             ),
             exclusion_reason_options=_COMMON_EXCLUSION_REASONS,
             eligible_lookup_methods=frozenset({"get_vocabulary_term", "search_vocabulary_terms"}),
+            supported_prompt_source_file=cv_prompt_source,
+            supported_prompt_content_hash=cv_prompt_hash,
             check_eligibility=_check_cv_eligibility,
         )
 
     if name == "DataProviderValidationResult":
+        dp_prompt_source, dp_prompt_hash = _bundled_prompt_provenance("data_provider")
+        if not dp_prompt_source or not dp_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.data_provider",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -679,10 +823,15 @@ def _build_fast_path_rubric(
             eligible_lookup_methods=frozenset({"get_data_provider"}),
             max_candidates_override=1,
             scientific_resolved_defaults={"mismatch_explanations": []},
+            supported_prompt_source_file=dp_prompt_source,
+            supported_prompt_content_hash=dp_prompt_hash,
             check_eligibility=_check_data_provider_eligibility,
         )
 
     if name == "ReferenceValidationResult":
+        ref_prompt_source, ref_prompt_hash = _bundled_prompt_provenance("reference")
+        if not ref_prompt_source or not ref_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.reference",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -733,6 +882,8 @@ def _build_fast_path_rubric(
             exclusion_reason_options=_COMMON_EXCLUSION_REASONS,
             eligible_lookup_methods=frozenset({"get_literature_reference"}),
             max_candidates_override=1,
+            supported_prompt_source_file=ref_prompt_source,
+            supported_prompt_content_hash=ref_prompt_hash,
             check_eligibility=_check_reference_eligibility,
         )
 
@@ -764,6 +915,9 @@ def _build_fast_path_rubric(
                     ),
                 )
             )
+        ont_prompt_source, ont_prompt_hash = _bundled_prompt_provenance("ontology_term")
+        if not ont_prompt_source or not ont_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id=(
                 "alliance.ontology_term.disease"
@@ -826,11 +980,17 @@ def _build_fast_path_rubric(
                     "search_go_terms",
                 }
             ),
+            supported_prompt_source_file=ont_prompt_source,
+            supported_prompt_content_hash=ont_prompt_hash,
             check_eligibility=_check_ontology_eligibility,
             validate_selection=_validate_ontology_selection,
         )
 
     if name == "GeneResultEnvelope":
+        gene_prompt_source, gene_prompt_hash = _bundled_prompt_provenance("gene")
+        if not gene_prompt_source or not gene_prompt_hash:
+            return None
+        gene_group_sources, gene_group_hashes = _bundled_group_rule_provenance("gene")
         return FastPathRubric(
             rubric_id="alliance.gene",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -903,15 +1063,39 @@ def _build_fast_path_rubric(
                     "search_genes_bulk",
                 }
             ),
+            supported_prompt_source_file=gene_prompt_source,
+            supported_prompt_content_hash=gene_prompt_hash,
+            supported_group_rule_source_files=gene_group_sources,
+            supported_group_rule_content_hashes=gene_group_hashes,
             check_eligibility=_check_gene_eligibility,
         )
 
     if name == "AlleleResultEnvelope":
+        allele_prompt_source, allele_prompt_hash = _bundled_prompt_provenance("allele")
+        if not allele_prompt_source or not allele_prompt_hash or not _ALLELE_GROUP_RULES_DIR.is_dir():
+            return None
+        allele_assets = _load_bundled_group_rule_assets(
+            "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=False
+        )
+        allele_group_sources = MappingProxyType(
+            {gid: src for gid, (src, _c, _h) in allele_assets.items()}
+        )
+        allele_group_hashes = MappingProxyType(
+            {gid: chash for gid, (_s, _c, chash) in allele_assets.items()}
+        )
         active_group_notes: list[str] = []
         for group in authenticated_groups or ():
-            content = _load_allele_group_rule_content(group)
-            if content:
-                active_group_notes.append(content)
+            normalized_group = str(group or "").strip().upper()
+            if (
+                not normalized_group
+                or "/" in normalized_group
+                or "\\" in normalized_group
+                or ".." in normalized_group
+            ):
+                continue
+            entry = allele_assets.get(normalized_group)
+            if entry is not None and entry[1]:
+                active_group_notes.append(entry[1])
         group_rules_context = "\n\n".join(active_group_notes) if active_group_notes else None
         return FastPathRubric(
             rubric_id="alliance.allele",
@@ -1010,12 +1194,19 @@ def _build_fast_path_rubric(
                 {"get_allele_by_id", "search_alleles", "search_alleles_bulk"}
             ),
             group_rules_context=group_rules_context,
+            supported_prompt_source_file=allele_prompt_source,
+            supported_prompt_content_hash=allele_prompt_hash,
+            supported_group_rule_source_files=allele_group_sources,
+            supported_group_rule_content_hashes=allele_group_hashes,
             check_eligibility=_check_allele_eligibility,
             corroboration_required=_allele_corroboration_required,
             sanitize_candidate_record=_sanitize_allele_candidate_record,
         )
 
     if name == "AgmValidationResult":
+        agm_prompt_source, agm_prompt_hash = _bundled_prompt_provenance("agm")
+        if not agm_prompt_source or not agm_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.agm",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -1063,6 +1254,8 @@ def _build_fast_path_rubric(
             eligible_lookup_methods=frozenset({"map_entity_curies_to_info"}),
             max_candidates_override=1,
             scientific_resolved_defaults={"unresolved_explanations": []},
+            supported_prompt_source_file=agm_prompt_source,
+            supported_prompt_content_hash=agm_prompt_hash,
             check_eligibility=_check_agm_eligibility,
         )
 

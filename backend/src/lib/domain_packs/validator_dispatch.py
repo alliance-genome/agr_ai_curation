@@ -1637,10 +1637,64 @@ def _try_validation_fast_path(
     if compact_runtime is None:
         return None
     # Check rubric eligibility BEFORE probing provider credentials or DB auth.
-    if not any(
-        contract.fast_path_rubric is not None
+    active_rubrics = [
+        contract.fast_path_rubric
         for contract in compact_runtime.contracts.values()
-    ):
+        if contract.fast_path_rubric is not None
+    ]
+    if not active_rubrics:
+        return None
+
+    supported_prompt_sources = {
+        rubric.supported_prompt_source_file for rubric in active_rubrics
+    }
+    if len(supported_prompt_sources) != 1:
+        return None
+    supported_prompt_source_file = next(iter(supported_prompt_sources))
+    if not supported_prompt_source_file:
+        return None
+
+    supported_prompt_hashes = {
+        rubric.supported_prompt_content_hash for rubric in active_rubrics
+    }
+    if len(supported_prompt_hashes) != 1:
+        return None
+    supported_prompt_content_hash = next(iter(supported_prompt_hashes))
+    if not supported_prompt_content_hash:
+        return None
+
+    supported_group_rule_sets = {
+        tuple(
+            sorted(
+                (str(group).strip().upper(), str(source_file))
+                for group, source_file in (
+                    rubric.supported_group_rule_source_files or {}
+                ).items()
+                if str(group).strip()
+            )
+        )
+        for rubric in active_rubrics
+    }
+    if len(supported_group_rule_sets) != 1:
+        return None
+    supported_group_rule_source_files = dict(next(iter(supported_group_rule_sets)))
+
+    supported_group_rule_hash_sets = {
+        tuple(
+            sorted(
+                (str(group).strip().upper(), str(content_hash))
+                for group, content_hash in (
+                    rubric.supported_group_rule_content_hashes or {}
+                ).items()
+                if str(group).strip()
+            )
+        )
+        for rubric in active_rubrics
+    }
+    if len(supported_group_rule_hash_sets) != 1:
+        return None
+    supported_group_rule_content_hashes = dict(next(iter(supported_group_rule_hash_sets)))
+    if set(supported_group_rule_source_files) != set(supported_group_rule_content_hashes):
         return None
 
     if not has_fast_path_credentials():
@@ -1655,6 +1709,10 @@ def _try_validation_fast_path(
         agent_key,
         authenticated_groups=authenticated_groups,
         user_id=runtime_context.user_id if runtime_context is not None else None,
+        supported_prompt_source_file=supported_prompt_source_file,
+        supported_prompt_content_hash=supported_prompt_content_hash,
+        supported_group_rule_source_files=supported_group_rule_source_files,
+        supported_group_rule_content_hashes=supported_group_rule_content_hashes,
     )
     if not authorized:
         return None
@@ -2340,7 +2398,10 @@ def run_package_scoped_validator_agent(
             canonical_system_agent_key(agent_definition),
             **benchmark_route_kwargs(benchmark_slot),
             **(
-                {"authenticated_groups": list(authenticated_groups)}
+                {
+                    "authenticated_groups": list(authenticated_groups),
+                    "active_groups": list(authenticated_groups),
+                }
                 if authenticated_groups is not None
                 else {}
             ),
@@ -2617,7 +2678,10 @@ def run_package_scoped_validator_agent_batch(
         canonical_system_agent_key(agent_definition),
         **benchmark_kwargs,
         **(
-            {"authenticated_groups": list(authenticated_groups)}
+            {
+                "authenticated_groups": list(authenticated_groups),
+                "active_groups": list(authenticated_groups),
+            }
             if authenticated_groups is not None
             else {}
         ),

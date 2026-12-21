@@ -25,7 +25,7 @@ from pathlib import Path
 from functools import lru_cache
 from threading import Lock
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from datetime import datetime
 from dataclasses import dataclass, replace
 from uuid import uuid4
@@ -2649,25 +2649,49 @@ def _get_db_agent_row(agent_id: str, kwargs: Dict[str, Any]) -> Optional[Any]:
         db.close()
 
 
+def _resolve_system_agent_definition(agent_key: str) -> Optional[Any]:
+    """Return the loaded AgentDefinition whose canonical system key matches ``agent_key``."""
+    from src.lib.config.agent_loader import load_agent_definitions
+
+    normalized_key = str(agent_key or "").strip()
+    if not normalized_key:
+        return None
+    try:
+        definitions = load_agent_definitions()
+    except Exception:
+        return None
+    for agent_def in definitions.values():
+        if canonical_system_agent_key(agent_def) == normalized_key:
+            return agent_def
+    return None
+
+
 def resolve_system_validator_fast_path_authorization(
     agent_key: str,
     *,
     authenticated_groups: Optional[Sequence[str]] = None,
     user_id: Any = None,
+    supported_prompt_source_file: Optional[str] = None,
+    supported_prompt_content_hash: Optional[str] = None,
+    supported_group_rule_source_files: Optional[Mapping[str, str]] = None,
+    supported_group_rule_content_hashes: Optional[Mapping[str, str]] = None,
 ) -> tuple[bool, frozenset[str], Optional[str]]:
-    """Verify runtime DB authorization, active status, prompt-override absence, and allowed tools.
+    """Verify runtime DB authorization, active status, canonical prompt provenance, and allowed tools.
 
     Returns ``(authorized, allowed_tool_ids, deny_reason)``. Any unauthorized,
-    inactive, non-system, or prompt-overridden validator returns
-    ``(False, frozenset(), reason)`` so the caller bypasses fast-path cleanly
-    without running on-demand prefetch or screening.
+    inactive, non-system, prompt-overridden, file-backed-overridden, or
+    unproven-provenance validator returns ``(False, frozenset(), reason)`` so
+    the caller bypasses fast-path cleanly without running on-demand prefetch
+    or screening.
     """
     from src.lib.prompts.context import get_prompt_override
 
     active_groups = tuple(
-        str(group).strip().upper()
-        for group in (authenticated_groups or ())
-        if isinstance(group, str) and group.strip()
+        dict.fromkeys(
+            str(group).strip().upper()
+            for group in (authenticated_groups or ())
+            if isinstance(group, str) and group.strip()
+        )
     )
 
     override = get_prompt_override()
@@ -2707,21 +2731,124 @@ def resolve_system_validator_fast_path_authorization(
         ):
             return False, frozenset(), "active_group_prompt_override"
 
+    from src.lib.config.agent_sources import prompt_content_hash
     from src.lib.prompts import cache as prompt_cache
 
     if not prompt_cache.is_initialized():
         return False, frozenset(), "prompt_cache_unavailable"
 
+    agent_def = _resolve_system_agent_definition(agent_key)
+    owner_package_id = getattr(agent_def, "package_id", None) if agent_def is not None else None
+    if agent_def is None or not owner_package_id:
+        return False, frozenset(), "agent_provenance_unavailable"
+
+    bundle_prompt = getattr(agent_def, "prompt_provenance", None)
+    if (
+        bundle_prompt is None
+        or not getattr(bundle_prompt, "source_file", None)
+        or not getattr(bundle_prompt, "content_hash", None)
+    ):
+        return False, frozenset(), "prompt_provenance_unavailable"
+    if getattr(bundle_prompt, "package_id", None) != owner_package_id:
+        return False, frozenset(), "file_backed_prompt_override_active"
+    if (
+        supported_prompt_source_file is not None
+        and bundle_prompt.source_file != supported_prompt_source_file
+    ):
+        return False, frozenset(), "unsupported_prompt_source_active"
+    if (
+        supported_prompt_content_hash is not None
+        and bundle_prompt.content_hash != supported_prompt_content_hash
+    ):
+        return False, frozenset(), "prompt_provenance_mismatch"
+
     sys_prompt = prompt_cache.get_prompt_optional(agent_key, prompt_type="system")
-    if sys_prompt is not None and not getattr(sys_prompt, "source_file", None):
+    if sys_prompt is None:
+        return False, frozenset(), "system_prompt_template_missing"
+    cached_sys_source = getattr(sys_prompt, "source_file", None)
+    if not cached_sys_source:
         return False, frozenset(), "custom_prompt_template_active"
-    if bool(getattr(db_agent, "group_rules_enabled", False)):
+    if cached_sys_source != bundle_prompt.source_file:
+        return False, frozenset(), "prompt_provenance_mismatch"
+    cached_sys_content = getattr(sys_prompt, "content", None)
+    if (
+        not isinstance(cached_sys_content, str)
+        or not cached_sys_content
+        or prompt_content_hash(cached_sys_content) != bundle_prompt.content_hash
+    ):
+        return False, frozenset(), "prompt_provenance_mismatch"
+
+    supported_group_map = (
+        {
+            str(group).strip().upper(): str(source_file)
+            for group, source_file in supported_group_rule_source_files.items()
+            if str(group).strip()
+        }
+        if supported_group_rule_source_files is not None
+        else None
+    )
+    supported_group_hash_map = (
+        {
+            str(group).strip().upper(): str(content_hash)
+            for group, content_hash in supported_group_rule_content_hashes.items()
+            if str(group).strip()
+        }
+        if supported_group_rule_content_hashes is not None
+        else None
+    )
+    group_rules_enabled = bool(getattr(db_agent, "group_rules_enabled", False))
+    if not group_rules_enabled:
+        if supported_group_map is not None and any(
+            group in supported_group_map for group in active_groups
+        ):
+            return False, frozenset(), "group_rules_setting_mismatch"
+    else:
+        bundle_group_provenances = getattr(agent_def, "group_rule_provenances", None) or {}
         for group in active_groups:
+            bundle_grp = bundle_group_provenances.get(group)
             grp_prompt = prompt_cache.get_prompt_optional(
                 agent_key, prompt_type="group_rules", group_id=group
             )
-            if grp_prompt is not None and not getattr(grp_prompt, "source_file", None):
+            if bundle_grp is None:
+                if grp_prompt is not None:
+                    if not getattr(grp_prompt, "source_file", None):
+                        return False, frozenset(), "custom_group_prompt_template_active"
+                    return False, frozenset(), "group_rule_provenance_mismatch"
+                if supported_group_map is not None and group in supported_group_map:
+                    return False, frozenset(), "group_rule_provenance_mismatch"
+                continue
+
+            if (
+                not getattr(bundle_grp, "source_file", None)
+                or not getattr(bundle_grp, "content_hash", None)
+            ):
+                return False, frozenset(), "group_rule_provenance_unavailable"
+            if getattr(bundle_grp, "package_id", None) != owner_package_id:
+                return False, frozenset(), "file_backed_group_rule_override_active"
+            if (
+                supported_group_map is not None
+                and supported_group_map.get(group) != bundle_grp.source_file
+            ):
+                return False, frozenset(), "unsupported_group_rule_source_active"
+            if (
+                supported_group_hash_map is not None
+                and supported_group_hash_map.get(group) != bundle_grp.content_hash
+            ):
+                return False, frozenset(), "group_rule_provenance_mismatch"
+            if grp_prompt is None:
+                return False, frozenset(), "group_rule_provenance_mismatch"
+            cached_grp_source = getattr(grp_prompt, "source_file", None)
+            if not cached_grp_source:
                 return False, frozenset(), "custom_group_prompt_template_active"
+            if cached_grp_source != bundle_grp.source_file:
+                return False, frozenset(), "group_rule_provenance_mismatch"
+            cached_grp_content = getattr(grp_prompt, "content", None)
+            if (
+                not isinstance(cached_grp_content, str)
+                or not cached_grp_content
+                or prompt_content_hash(cached_grp_content) != bundle_grp.content_hash
+            ):
+                return False, frozenset(), "group_rule_provenance_mismatch"
 
     base_tool_ids = [
         str(tool_id).strip()

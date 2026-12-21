@@ -36,7 +36,7 @@ from src.schemas.domain_validator import (
     ValidatorOutputProjection,
 )
 
-from .agent_sources import resolve_agent_config_sources
+from .agent_sources import PromptAssetProvenance, resolve_agent_config_sources
 from .tool_loading_loader import ToolLoadingPolicy, parse_tool_loading_policy
 
 logger = logging.getLogger(__name__)
@@ -167,6 +167,8 @@ class AgentDefinition:
     name: str
     package_id: Optional[str] = None
     package_path: Optional[Path] = None
+    prompt_provenance: Optional[PromptAssetProvenance] = None
+    group_rule_provenances: Dict[str, PromptAssetProvenance] = field(default_factory=dict)
     system_agent_key: Optional[str] = None
     retired_agent_ids: List[str] = field(default_factory=list)
     description: str = ""
@@ -507,6 +509,8 @@ def _load_agent_definition_indexes(
                 package_id=source.package_id,
                 package_path=source.package_path,
             )
+            agent.prompt_provenance = source.prompt_provenance()
+            agent.group_rule_provenances = source.group_rule_provenances()
             _validate_output_projection_contract(agent, output_schema_resolver)
             if docs_data is not None:
                 agent.documentation = docs_data
