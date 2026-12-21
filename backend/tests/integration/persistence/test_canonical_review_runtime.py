@@ -35,6 +35,10 @@ def _ready_with_one_piece(document) -> None:
 @pytest.fixture
 def canonical_models(monkeypatch, tmp_path):
     from src.lib.agent_studio.catalog_service import get_agent_by_id as real_get_agent_by_id
+    monkeypatch.setattr(
+        "src.lib.validation_review.quick_check._decisions_client",
+        lambda *args, **kwargs: pytest.fail("Canonical review must not open a live quick-check client"),
+    )
     provider = get_trace_provider()
     monkeypatch.setattr(provider, "_manual_disabled", True)
     monkeypatch.setattr(provider, "_disabled", True)

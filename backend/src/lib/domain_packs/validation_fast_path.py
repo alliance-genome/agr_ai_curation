@@ -300,15 +300,18 @@ _build_fast_path_transport: Callable[..., Any] = _default_build_fast_path_transp
 
 
 def _sum_usage(usages: Sequence[Mapping[str, int] | None]) -> dict[str, int] | None:
-    valid = [item for item in usages if isinstance(item, Mapping)]
-    if not valid:
+    """Receipt totals require complete usage. Paper-run accounting records each call separately."""
+    if not usages:
         return None
     totals = {"input": 0, "cached_input": 0, "cache_write_input": 0, "output": 0}
-    for item in valid:
+    for item in usages:
+        if not isinstance(item, Mapping):
+            return None
         for key in totals:
             val = item.get(key)
-            if isinstance(val, int) and not isinstance(val, bool):
-                totals[key] += val
+            if not isinstance(val, int) or isinstance(val, bool):
+                return None
+            totals[key] += val
     return totals
 
 

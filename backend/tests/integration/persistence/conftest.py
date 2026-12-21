@@ -31,6 +31,9 @@ os.environ.setdefault("COST_LEDGER_DEPLOYMENT_ID", "persistence-test")
 os.environ.setdefault("COST_LEDGER_BENCHMARK_SOURCE_NAMESPACE", "synthetic-benchmark")
 os.environ.setdefault("WEAVIATE_BATCH_REQUESTS_PER_MINUTE", "5000")
 os.environ["EMBEDDING_TOKEN_PREFLIGHT_ENABLED"] = "false"
+# --confcutdir excludes tests/conftest.py. Keep fixture reviews offline here too.
+# Quick-check tests opt in explicitly with a mock transport.
+os.environ["VALIDATION_REVIEW_QUICK_CHECK_MODE"] = "off"
 
 default_weaviate_host = "weaviate-test" if os.path.exists("/.dockerenv") else "127.0.0.1"
 TEST_WEAVIATE_HOST = os.environ.get("WEAVIATE_HOST", default_weaviate_host)
