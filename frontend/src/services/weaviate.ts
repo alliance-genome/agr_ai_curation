@@ -676,14 +676,28 @@ interface RawDocumentSourceProviderConfiguration {
 }
 
 interface RawDocumentReferenceLookupResponse {
-  found?: boolean;
-  reference?: string;
+  found: boolean;
+  reference: string;
   normalized_reference?: string | null;
   document_id?: string | null;
   filename?: string | null;
   title?: string | null;
   status?: string | null;
 }
+
+const isValidRawDocumentReferenceLookupResponse = (
+  value: unknown,
+): value is RawDocumentReferenceLookupResponse => {
+  const record = toRecordOrNull(value);
+  if (!record) {
+    return false;
+  }
+  return (
+    typeof record.found === 'boolean'
+    && typeof record.reference === 'string'
+    && record.reference.trim().length > 0
+  );
+};
 
 const toStringOrNull = (value: unknown): string | null => {
   if (typeof value === 'string') {
@@ -1282,13 +1296,21 @@ export const lookupDocumentByReference = async (
   reference: string,
   options?: RequestInit,
 ): Promise<DocumentReferenceLookupResult> => {
-  const response = await fetchApi<RawDocumentReferenceLookupResponse>(
+  const response = await fetchApi<unknown>(
     `/documents/lookup-by-reference?reference=${encodeURIComponent(reference)}`,
     options,
   );
+  // Backend DocumentReferenceLookupResponse always emits required boolean `found`
+  // and non-empty string `reference`; reject malformed payloads instead of
+  // falling back to `found: false` or substituting the input reference.
+  if (!isValidRawDocumentReferenceLookupResponse(response)) {
+    throw new Error(
+      `Library lookup for ${reference} returned an invalid response. Try again or continue to Add Literature.`,
+    );
+  }
   return {
-    found: response.found === true,
-    reference: toStringOrNull(response.reference) ?? reference,
+    found: response.found,
+    reference: response.reference,
     normalizedReference: toStringOrNull(response.normalized_reference),
     documentId: toStringOrNull(response.document_id),
     filename: toStringOrNull(response.filename),
