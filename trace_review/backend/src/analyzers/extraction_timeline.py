@@ -20,7 +20,8 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 #     and the section answer codes (ALL-1460, P8c).
 # v4: document_hierarchy counts each parent once and retains unnamed files (ALL-1697).
 # v6: review_quick_check strict_skip note is provider-neutral across Decisions models (ALL-1964).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v6"
+# v7: document_search.rerank metadata is visible in the timeline and diagnostics (ALL-1987).
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v7"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500
@@ -60,6 +61,25 @@ def _bounded_summary_text(value: Any) -> str:
     if len(text) <= SUMMARY_TEXT_LIMIT:
         return text
     return f"{text[: SUMMARY_TEXT_LIMIT - 3]}..."
+
+
+def _rerank_summary(metadata: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep only bounded labels and scalar metrics recorded by the reranker."""
+    summary: Dict[str, Any] = {}
+    for key in ("provider", "model", "rubric_version", "outcome"):
+        value = metadata.get(key)
+        if isinstance(value, str):
+            summary[key] = _bounded_summary_text(value)
+    if isinstance(metadata.get("apply_relevance_filter"), bool):
+        summary["apply_relevance_filter"] = metadata["apply_relevance_filter"]
+    for key in (
+        "candidate_count", "scored_count", "kept_count", "filtered_out_count",
+        "min_relevance", "top_rerank_score", "duration_ms",
+        "input_tokens", "cached_input_tokens", "output_tokens",
+    ):
+        if key in metadata and (metadata[key] is None or type(metadata[key]) in (int, float)):
+            summary[key] = metadata[key]
+    return summary
 
 
 def _estimated_tokens(char_count: int) -> int:
@@ -1000,7 +1020,10 @@ class ExtractionTimelineAnalyzer:
             reasoning_status = "unavailable"
 
         timeline = []
+        rerank_events = []
         for index, event in enumerate(filtered, start=1):
+            metadata = event.get("metadata") or {}
+            is_rerank = event.get("event_type") == "document_search.rerank"
             input_size = _summary_payload_size(event.get("input_summary"))
             output_size = _summary_payload_size(event.get("output_summary"))
             event_size = _event_payload_size(event)
@@ -1017,8 +1040,8 @@ class ExtractionTimelineAnalyzer:
                 "observation_id": event.get("observation_id"),
                 "tool_call_id": event.get("tool_call_id"),
                 "domain_pack_id": event.get("domain_pack_id"),
-                "tool_name": (event.get("metadata") or {}).get("tool_name"),
-                "agent": (event.get("metadata") or {}).get("agent"),
+                "tool_name": None if is_rerank else metadata.get("tool_name"),
+                "agent": None if is_rerank else metadata.get("agent"),
                 "input": event.get("input_summary") if include_raw_args else _summary_text(event.get("input_summary")),
                 "output": event.get("output_summary") if include_raw_outputs else _summary_text(event.get("output_summary")),
                 "input_size": input_size,
@@ -1032,6 +1055,9 @@ class ExtractionTimelineAnalyzer:
                 ),
                 "validation": event.get("validation") or {},
             }
+            if is_rerank:
+                item["rerank"] = _rerank_summary(metadata)
+                rerank_events.append(item)
             timeline.append(item)
 
         counts: Dict[str, int] = {}
@@ -1248,6 +1274,7 @@ class ExtractionTimelineAnalyzer:
                 "events": quick_check_events,
                 "note": quick_check_note,
             }} if quick_check_events else {}),
+            **({"document_search_rerank": {"events": rerank_events}} if rerank_events else {}),
             **({"validation_fast_path": fast_path_summary} if fast_path_summary else {}),
             "workspace_validation_review": {
                 "events": [item for item in timeline if str(item.get("event_type", "")) in {
@@ -1303,6 +1330,8 @@ class ExtractionTimelineAnalyzer:
             "validation_failures": validation_failures,
             **({"review_quick_check": timeline["review_quick_check"]}
                if "review_quick_check" in timeline else {}),
+            **({"document_search_rerank": timeline["document_search_rerank"]}
+               if "document_search_rerank" in timeline else {}),
             **({"validation_fast_path": timeline["validation_fast_path"]}
                if "validation_fast_path" in timeline else {}),
             "timeline": timeline.get("timeline", []),

@@ -212,6 +212,52 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[0] for call in analyze.call_args_list], ["trace-extraction-123", "allowed-sibling"])
                 client.capture_event.assert_not_called()
 
+    @patch("src.api.claude._ensure_trace_analyzed", new_callable=AsyncMock)
+    @patch.object(ExtractionTimelineAnalyzer, "load_durable_events")
+    async def test_claude_extraction_views_page_reranks_in_timeline_order(self, events, analyze):
+        analyze.return_value = self._make_trace_data()
+        events.return_value = [
+            {"event_id": "last", "sequence": 3, "event_type": "document_search.rerank",
+             "metadata": {"outcome": "provider_failure", "input_tokens": None}},
+            {"event_id": "other", "sequence": 2, "event_type": "tool_call.completed"},
+            {"event_id": "first", "sequence": 1, "event_type": "document_search.rerank",
+             "metadata": {"outcome": "completed", "kept_count": 0, "request_id": "private-id"}},
+        ]
+        context = dict(request=self._make_request(), source="local", user={"sub": "user-1"})
+        query: dict[str, Any] = dict(
+            trace_id="trace-extraction-123", session_id=None, feedback_id=None,
+            include_sibling_traces=False, refresh=False, include_raw_args=False,
+            include_raw_outputs=False, tool_name=None, candidate_id=None, limit=1,
+        )
+        section = "document_search_rerank"
+        for endpoint in (claude.get_extraction_timeline, claude.get_extraction_diagnostic_report):
+            with self.subTest(endpoint=endpoint.__name__):
+                inventory = await endpoint(**context, **query, event_type="document_search.rerank")
+                self.assertIsNone(inventory.data["page"])
+                self.assertNotIn(section, inventory.data["summary"])
+                collections = {item["section"]: item for item in inventory.data["collections"]}
+                self.assertEqual(collections[section]["total_items"], 2)
+
+                first = await endpoint(**context, **collections[section]["next_call"])
+                self.assertNotIn(section, first.data["summary"])
+                page = first.data["page"]
+                self.assertEqual(page["section"], section)
+                self.assertEqual(len(page["items"]), 1)
+                self.assertEqual(page["items"][0]["rerank"], {"outcome": "completed", "kept_count": 0})
+                self.assertEqual(page["next_call"]["event_type"], "document_search.rerank")
+                last = await endpoint(**context, **page["next_call"])
+                self.assertEqual(
+                    last.data["page"]["items"][0]["rerank"],
+                    {"outcome": "provider_failure", "input_tokens": None},
+                )
+                self.assertIsNone(last.data["page"]["next_call"])
+
+                timeline = await endpoint(**context, **query, event_type=None, section="timeline")
+                self.assertEqual(timeline.data["page"]["items"], page["items"])
+                self.assertNotIn(section, timeline.data["summary"])
+                other = await endpoint(**context, **query, event_type="tool_call.completed")
+                self.assertNotIn(section, [item["section"] for item in other.data["collections"]])
+
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events", return_value=[])
     async def test_both_apis_honor_transient_ttl_without_changing_stable_cache(self, _events):
         for configured, transient_seconds in ((None, 15), ("47", 47), ("0", 1)):
@@ -424,7 +470,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         extractor_cls.assert_called_with(source="local")
         self.assertEqual(analyze_response["status"], "success")
         self.assertEqual(view_response["view"], "extraction_timeline")
-        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v6")
+        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v7")
         self.assertEqual(view_response["data"]["reasoning_summary"]["status"], "unavailable")
 
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events")
