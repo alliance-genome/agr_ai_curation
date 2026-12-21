@@ -2331,12 +2331,14 @@ def test_uninitialized_prompt_cache_fails_closed_and_group_tool_policy_parity(mo
     assert tools == frozenset()
     assert reason == "prompt_cache_unavailable"
 
-    # 2. Initialized prompt cache with package source_file applies resolve_group_tool_policy!
+    # 2. Initialized prompt cache with canonical package source_file applies resolve_group_tool_policy!
     monkeypatch.setattr(prompt_cache, "is_initialized", lambda: True)
     monkeypatch.setattr(
         prompt_cache,
         "get_prompt_optional",
-        lambda *_a, **_kw: SimpleNamespace(source_file="packages/alliance/agents/gene/prompt.yaml"),
+        lambda *_a, **_kw: SimpleNamespace(
+            source_file="packages/agr.alliance/agents/gene/prompt.yaml"
+        ),
     )
 
     # Group WB is denied agr_curation_query -> empty authorized_tools!
@@ -3392,3 +3394,579 @@ def test_two_pass_zero_hit_background_prefetch_triggers_on_demand_fallback_and_f
     assert resolved.resolved_values["gene_id"] == "WB:WBGene00000999"
     assert len(resolved.lookup_attempts) == 2
     assert len(resolved.candidates) == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. File-backed prompt & group-rule override provenance (ALL-1974)
+# ---------------------------------------------------------------------------
+
+
+class _InMemoryPromptQuery:
+    def __init__(self, rows: list[Any]):
+        self._rows = rows
+
+    def filter(self, *_args, **_kwargs):
+        return self
+
+    def first(self):
+        return None
+
+    def all(self):
+        return list(self._rows)
+
+
+class _InMemoryPromptSession:
+    """Minimal DB session stub driving real prompt_loader + prompt_cache init."""
+
+    def __init__(self):
+        self.rows: list[Any] = []
+
+    def query(self, _model):
+        return _InMemoryPromptQuery(self.rows)
+
+    def add(self, row: Any):
+        self.rows.append(row)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
+    def execute(self, *_args, **_kwargs):
+        raise RuntimeError("non-PostgreSQL test session")
+
+
+def _make_allele_job(
+    req_id: str,
+    symbol: str,
+    *,
+    data_provider: str = "MGI",
+    extra_inputs: dict[str, Any] | None = None,
+) -> ValidatorDispatchJob:
+    inputs = {
+        "mention": symbol,
+        "allele_symbol": symbol,
+        "gene_symbol": "Arntl",
+        "data_provider": data_provider,
+        **(extra_inputs or {}),
+    }
+    req = _make_request(
+        request_id=req_id,
+        binding_id="allele.symbol",
+        agent_id="allele_validation",
+        selected_inputs=inputs,
+        expected_result_fields={"allele_id": "allele_id"},
+    )
+    agent_binding_ref = SimpleNamespace(
+        package_id=req.validator_agent.package_id,
+        agent_id=req.validator_agent.agent_id,
+        to_dict=lambda: req.validator_agent.model_dump(mode="json"),
+    )
+    binding = SimpleNamespace(
+        binding_id="allele.symbol",
+        route_value=None,
+        raw={},
+        batch_enabled=True,
+        batch_max_size=8,
+        batch_family="allele",
+        validator_agent=agent_binding_ref,
+        preflight_policy=None,
+    )
+    match = SimpleNamespace(binding=binding)
+    return ValidatorDispatchJob(match=match, request=req, dispatch_context={})
+
+
+def _terra_allele_result(
+    req: DomainValidationRequest, curie: str
+) -> DomainValidatorResultBase:
+    schema = get_agent_schema("AlleleResultEnvelope")
+    return schema.model_validate(
+        {
+            "status": "resolved",
+            "request_id": req.request_id,
+            "validator_binding_id": req.validator_binding_id,
+            "validator_agent": req.validator_agent.model_dump(mode="json"),
+            "target": req.target.model_dump(mode="json"),
+            "resolved_values": {"allele_id": curie},
+            "resolved_objects": [],
+            "missing_expected_fields": [],
+            "candidates": [],
+            "lookup_attempts": [],
+            "search_summary": {
+                "discovered_count": 0,
+                "displayed_count": 0,
+                "assessed_count": 0,
+                "retained_count": 0,
+                "resolved_count": 0,
+                "search_incomplete": False,
+            },
+            "allele_candidates": [],
+            "explanation": "Terra resolved allele.",
+            "curator_message": "Terra resolved allele.",
+        },
+        context={"domain_validation_request": req},
+    )
+
+
+def _load_real_bundles_and_prompt_cache(monkeypatch, runtime_config_dir):
+    """Run real agent_loader + prompt_loader + prompt_cache against ``runtime_config_dir``."""
+    from pathlib import Path
+
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+
+    repo_root = Path(__file__).resolve().parents[5]
+    packages_dir = repo_root / "packages"
+    monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(packages_dir))
+    monkeypatch.setenv("AGR_RUNTIME_CONFIG_DIR", str(runtime_config_dir))
+
+    agent_loader.load_agent_definitions(force_reload=True)
+    session = _InMemoryPromptSession()
+    prompt_loader.load_prompts(db=session, force_reload=True)
+    prompt_cache.initialize(session)
+    return session
+
+
+def _seed_gene_prefetch_store(symbol: str = "daf-16", provider: str = "WB") -> PrefetchStore:
+    store = PrefetchStore()
+    store.put(
+        PrefetchRecord(
+            tool_id="agr_curation_query",
+            arguments={
+                "method": "search_genes",
+                "gene_symbol": symbol,
+                "include_synonyms": True,
+                "limit": 20,
+                "data_provider": provider,
+            },
+            payload={
+                "status": "ok",
+                "lookup_status": "success",
+                "data": [
+                    {
+                        "curie": "WB:WBGene00000912",
+                        "symbol": symbol,
+                        "taxon": "NCBITaxon:6239",
+                    }
+                ],
+                "coverage": {
+                    "returned_count": 1,
+                    "result_capped": False,
+                    "complete": True,
+                },
+            },
+            duration_ms=1.0,
+            ok=True,
+        )
+    )
+    return store
+
+
+def _seed_allele_prefetch_store(
+    symbol: str = "Arntl<tm1Bra>",
+    curie: str = "MGI:3718499",
+    provider: str = "MGI",
+) -> PrefetchStore:
+    store = PrefetchStore()
+    store.put(
+        PrefetchRecord(
+            tool_id="agr_curation_query",
+            arguments={
+                "method": "search_alleles",
+                "allele_symbol": symbol,
+                "data_provider": provider,
+            },
+            payload={
+                "status": "ok",
+                "lookup_status": "success",
+                "data": [
+                    {
+                        "curie": curie,
+                        "symbol": symbol,
+                        "associated_gene_symbol": "Arntl",
+                        "taxon": "NCBITaxon:10090",
+                    }
+                ],
+                "coverage": {
+                    "returned_count": 1,
+                    "discovered_count": 1,
+                    "discovery_capped": False,
+                    "display_capped": False,
+                    "result_capped": False,
+                    "complete": True,
+                },
+            },
+            duration_ms=1.0,
+            ok=True,
+        )
+    )
+    return store
+
+
+def test_file_backed_base_prompt_override_bypasses_fast_path_and_runs_ordinary_validator(
+    monkeypatch, tmp_path
+):
+    """A real runtime/config/agents/<agent>/prompt.yaml override bypasses fast-path screening."""
+    import src.lib.agent_studio.catalog_service as cat_mod
+    import src.lib.domain_packs.validation_prefetch as vp_mod
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+
+    saved_active = dict(prompt_cache._active_cache)
+    saved_version = dict(prompt_cache._version_cache)
+    saved_initialized = prompt_cache._initialized
+    try:
+        _capture_trace_events(monkeypatch)
+        monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
+        monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "false")
+        monkeypatch.setattr(vp_mod, "_default_tool_policy_checker", lambda _tools: None)
+
+        fake_gene_agent = SimpleNamespace(
+            agent_key="gene_validation",
+            visibility="system",
+            group_prompt_overrides={},
+            group_rules_enabled=True,
+            tool_ids=["agr_curation_query"],
+            group_tool_policy={},
+        )
+        monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda _k, _kw: fake_gene_agent)
+
+        # 1. Baseline: no file-backed overrides -> canonical bundled prompt + WB group rule runs fast-path.
+        clean_config = tmp_path / "clean_runtime_config"
+        clean_config.mkdir()
+        _load_real_bundles_and_prompt_cache(monkeypatch, clean_config)
+
+        transport_clean = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        job = _make_gene_job("ovr-base-1", "daf-16")
+        with active_prefetch_store(_seed_gene_prefetch_store()):
+            res_clean = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[job]],
+                agent_runner=lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("Ordinary validator must not run when canonical fast-path accepts")
+                ),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("WB",)),
+            )
+        assert res_clean.validator_agent_run_count == 0
+        assert res_clean.dedupe_group_results[0][0].resolved_values["gene_id"] == "WB:WBGene00000912"
+        assert len(transport_clean.calls) > 0
+
+        # 2. Add a real file-backed base prompt override -> fast-path must bypass completely.
+        override_config = tmp_path / "override_base_config"
+        gene_override_dir = override_config / "agents" / "gene"
+        gene_override_dir.mkdir(parents=True)
+        (gene_override_dir / "prompt.yaml").write_text(
+            "agent_id: gene_validation\n"
+            "system_agent_key: gene_validation\n"
+            "content: |\n"
+            "  Deployment-specific gene validation instructions that override bundled policy.\n",
+            encoding="utf-8",
+        )
+        _load_real_bundles_and_prompt_cache(monkeypatch, override_config)
+
+        authorized, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "gene_validation",
+            authenticated_groups=("WB",),
+            supported_prompt_source_file="packages/agr.alliance/agents/gene/prompt.yaml",
+        )
+        assert authorized is False
+        assert tools == frozenset()
+        assert reason == "file_backed_prompt_override_active"
+
+        transport_override = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_gene_prefetch_store()):
+            res_override = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[job]],
+                agent_runner=lambda req, *, binding: _terra_gene_result(req, "WB:ORDINARY_BASE_OVERRIDE"),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("WB",)),
+            )
+        assert len(transport_override.calls) == 0
+        assert res_override.validator_agent_run_count == 1
+        assert (
+            res_override.dedupe_group_results[0][0].resolved_values["gene_id"]
+            == "WB:ORDINARY_BASE_OVERRIDE"
+        )
+    finally:
+        prompt_cache._active_cache = saved_active
+        prompt_cache._version_cache = saved_version
+        prompt_cache._initialized = saved_initialized
+        agent_loader.reset_cache()
+        prompt_loader.reset_cache()
+
+
+def test_file_backed_group_rule_override_bypasses_fast_path_only_for_active_overridden_group(
+    monkeypatch, tmp_path
+):
+    """File-backed group-rule overrides bypass fast-path when active while canonical rules still run."""
+    import src.lib.agent_studio.catalog_service as cat_mod
+    import src.lib.domain_packs.validation_prefetch as vp_mod
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+
+    saved_active = dict(prompt_cache._active_cache)
+    saved_version = dict(prompt_cache._version_cache)
+    saved_initialized = prompt_cache._initialized
+    try:
+        _capture_trace_events(monkeypatch)
+        monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
+        monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "false")
+        monkeypatch.setattr(vp_mod, "_default_tool_policy_checker", lambda _tools: None)
+
+        fake_agents = {
+            "allele_validation": SimpleNamespace(
+                agent_key="allele_validation",
+                visibility="system",
+                group_prompt_overrides={},
+                group_rules_enabled=True,
+                tool_ids=["agr_curation_query"],
+                group_tool_policy={},
+            ),
+            "gene_validation": SimpleNamespace(
+                agent_key="gene_validation",
+                visibility="system",
+                group_prompt_overrides={},
+                group_rules_enabled=True,
+                tool_ids=["agr_curation_query"],
+                group_tool_policy={},
+            ),
+        }
+        monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda key, _kw: fake_agents.get(key))
+
+        # 1. Canonical bundled allele MGI group rule runs fast-path cleanly.
+        clean_config = tmp_path / "clean_group_config"
+        clean_config.mkdir()
+        _load_real_bundles_and_prompt_cache(monkeypatch, clean_config)
+
+        allele_job_mgi = _make_allele_job("ovr-grp-mgi-clean", "Arntl<tm1Bra>", data_provider="MGI")
+        transport_clean = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res_clean = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[allele_job_mgi]],
+                agent_runner=lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("Ordinary validator must not run for canonical bundled MGI rules")
+                ),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("MGI",)),
+            )
+        assert res_clean.validator_agent_run_count == 0
+        assert res_clean.dedupe_group_results[0][0].resolved_values["allele_id"] == "MGI:3718499"
+        assert len(transport_clean.calls) > 0
+
+        # 2. Override bundled allele MGI group rule AND add a new allele WB group rule + override gene WB rule.
+        override_config = tmp_path / "override_group_config"
+        allele_rules_dir = override_config / "agents" / "allele" / "group_rules"
+        allele_rules_dir.mkdir(parents=True)
+        (allele_rules_dir / "mgi.yaml").write_text(
+            "group_id: MGI\n"
+            "content: |\n"
+            "  Deployment-specific MGI allele curation policy override.\n",
+            encoding="utf-8",
+        )
+        (allele_rules_dir / "wb.yaml").write_text(
+            "group_id: WB\n"
+            "content: |\n"
+            "  Deployment-specific WB allele curation policy not bundled in agr.alliance.\n",
+            encoding="utf-8",
+        )
+        gene_rules_dir = override_config / "agents" / "gene" / "group_rules"
+        gene_rules_dir.mkdir(parents=True)
+        (gene_rules_dir / "wb.yaml").write_text(
+            "group_id: WB\n"
+            "content: |\n"
+            "  Deployment-specific WB gene curation policy override.\n",
+            encoding="utf-8",
+        )
+        _load_real_bundles_and_prompt_cache(monkeypatch, override_config)
+
+        # 2a. Active MGI group on allele_validation -> bypassed, zero fast-path calls, ordinary validator runs.
+        transport_mgi = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res_mgi = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[allele_job_mgi]],
+                agent_runner=lambda req, *, binding: _terra_allele_result(req, "MGI:ORDINARY_OVERRIDE"),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("MGI",)),
+            )
+        assert len(transport_mgi.calls) == 0
+        assert res_mgi.validator_agent_run_count == 1
+        assert res_mgi.dedupe_group_results[0][0].resolved_values["allele_id"] == "MGI:ORDINARY_OVERRIDE"
+
+        # 2b. Active WB group on allele_validation (newly added file-backed rule) -> bypassed!
+        allele_job_wb = _make_allele_job("ovr-grp-wb-new", "Arntl<tm1Bra>", data_provider="MGI")
+        transport_wb_allele = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res_wb_allele = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[allele_job_wb]],
+                agent_runner=lambda req, *, binding: _terra_allele_result(req, "WB:ORDINARY_NEW_RULE"),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("WB",)),
+            )
+        assert len(transport_wb_allele.calls) == 0
+        assert res_wb_allele.validator_agent_run_count == 1
+        assert res_wb_allele.dedupe_group_results[0][0].resolved_values["allele_id"] == "WB:ORDINARY_NEW_RULE"
+
+        # 2c. Active WB group on gene_validation (overridden bundled WB rule) -> bypassed!
+        gene_job_wb = _make_gene_job("ovr-grp-gene-wb", "daf-16")
+        transport_wb_gene = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_gene_prefetch_store()):
+            res_wb_gene = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[gene_job_wb]],
+                agent_runner=lambda req, *, binding: _terra_gene_result(req, "WB:ORDINARY_GENE_GROUP_OVERRIDE"),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("WB",)),
+            )
+        assert len(transport_wb_gene.calls) == 0
+        assert res_wb_gene.validator_agent_run_count == 1
+        assert (
+            res_wb_gene.dedupe_group_results[0][0].resolved_values["gene_id"]
+            == "WB:ORDINARY_GENE_GROUP_OVERRIDE"
+        )
+
+        # 2d. Active RGD group on allele_validation (NOT overridden; canonical bundled RGD rule) -> fast-path runs!
+        allele_job_rgd = _make_allele_job("ovr-grp-rgd-ok", "Arntl<tm1Bra>", data_provider="MGI")
+        transport_rgd = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res_rgd = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[allele_job_rgd]],
+                agent_runner=lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("Ordinary validator must not run when only inactive groups are overridden")
+                ),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=("RGD",)),
+            )
+        assert res_rgd.validator_agent_run_count == 0
+        assert res_rgd.dedupe_group_results[0][0].resolved_values["allele_id"] == "MGI:3718499"
+        assert len(transport_rgd.calls) > 0
+    finally:
+        prompt_cache._active_cache = saved_active
+        prompt_cache._version_cache = saved_version
+        prompt_cache._initialized = saved_initialized
+        agent_loader.reset_cache()
+        prompt_loader.reset_cache()
+
+
+def test_unproven_or_mismatched_prompt_provenance_fails_closed(monkeypatch, tmp_path):
+    """Unproven bundle provenance, missing cache templates, and stale/mismatched cache entries fail closed."""
+    import src.lib.agent_studio.catalog_service as cat_mod
+    from src.lib.config import agent_loader, prompt_loader
+    from src.lib.prompts import cache as prompt_cache
+
+    saved_active = dict(prompt_cache._active_cache)
+    saved_version = dict(prompt_cache._version_cache)
+    saved_initialized = prompt_cache._initialized
+    try:
+        clean_config = tmp_path / "clean_unproven_config"
+        clean_config.mkdir()
+        _load_real_bundles_and_prompt_cache(monkeypatch, clean_config)
+
+        fake_allele_agent = SimpleNamespace(
+            agent_key="allele_validation",
+            visibility="system",
+            group_prompt_overrides={},
+            group_rules_enabled=True,
+            tool_ids=["agr_curation_query"],
+            group_tool_policy={},
+        )
+        monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda _k, _kw: fake_allele_agent)
+
+        # 1. Missing active system template in prompt cache -> fail closed.
+        monkeypatch.setattr(prompt_cache, "get_prompt_optional", lambda *_a, **_kw: None)
+        auth, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "allele_validation",
+            authenticated_groups=("MGI",),
+        )
+        assert (auth, tools, reason) == (False, frozenset(), "system_prompt_template_missing")
+
+        # 2. Cached system prompt source_file disagrees with canonical bundle -> fail closed.
+        monkeypatch.setattr(
+            prompt_cache,
+            "get_prompt_optional",
+            lambda _agent, prompt_type="system", group_id=None: SimpleNamespace(
+                source_file="config/agents/allele/prompt.yaml"
+                if prompt_type == "system"
+                else "packages/agr.alliance/agents/allele/group_rules/mgi.yaml"
+            ),
+        )
+        auth, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "allele_validation",
+            authenticated_groups=("MGI",),
+        )
+        assert (auth, tools, reason) == (False, frozenset(), "prompt_provenance_mismatch")
+
+        # 3. Cached group rule source_file disagrees with canonical bundle -> fail closed.
+        monkeypatch.setattr(
+            prompt_cache,
+            "get_prompt_optional",
+            lambda _agent, prompt_type="system", group_id=None: SimpleNamespace(
+                source_file="packages/agr.alliance/agents/allele/prompt.yaml"
+                if prompt_type == "system"
+                else "config/agents/allele/group_rules/mgi.yaml"
+            ),
+        )
+        auth, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "allele_validation",
+            authenticated_groups=("MGI",),
+        )
+        assert (auth, tools, reason) == (False, frozenset(), "group_rule_provenance_mismatch")
+
+        # 4. Active DB group rule for unbundled group WB -> fail closed.
+        monkeypatch.setattr(
+            prompt_cache,
+            "get_prompt_optional",
+            lambda _agent, prompt_type="system", group_id=None: (
+                SimpleNamespace(source_file="packages/agr.alliance/agents/allele/prompt.yaml")
+                if prompt_type == "system"
+                else SimpleNamespace(source_file="config/agents/allele/group_rules/wb.yaml")
+                if group_id == "WB"
+                else None
+            ),
+        )
+        auth, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "allele_validation",
+            authenticated_groups=("WB",),
+        )
+        assert (auth, tools, reason) == (False, frozenset(), "group_rule_provenance_mismatch")
+
+        # 5. Missing AgentDefinition (unproven bundle provenance) -> fail closed.
+        monkeypatch.setattr(cat_mod, "_resolve_system_agent_definition", lambda _k: None)
+        auth, tools, reason = cat_mod.resolve_system_validator_fast_path_authorization(
+            "allele_validation",
+            authenticated_groups=("MGI",),
+        )
+        assert (auth, tools, reason) == (False, frozenset(), "agent_provenance_unavailable")
+    finally:
+        prompt_cache._active_cache = saved_active
+        prompt_cache._version_cache = saved_version
+        prompt_cache._initialized = saved_initialized
+        agent_loader.reset_cache()
+        prompt_loader.reset_cache()

@@ -100,6 +100,22 @@ def _resolve_search_paths(
 # package/config search through _resolve_search_paths is canonical.
 
 
+def _path_is_within(path: Path, root: Path) -> bool:
+    """Return True when ``path`` resolves inside ``root``."""
+    try:
+        return path.resolve(strict=False).is_relative_to(root.resolve(strict=False))
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class PromptAssetProvenance:
+    """Resolved provenance for a single prompt or group-rule YAML file."""
+
+    source_file: str
+    package_id: str | None = None
+
+
 @dataclass(frozen=True)
 class GroupRuleSource:
     """Package provenance for one contributed or locally owned group rule."""
@@ -123,6 +139,47 @@ class AgentConfigSource:
     package_id: str | None = None
     package_path: Path | None = None
     group_rule_sources: tuple[GroupRuleSource, ...] = ()
+
+    def prompt_provenance(self) -> PromptAssetProvenance | None:
+        """Return resolved provenance for the effective base ``prompt.yaml``."""
+        if self.prompt_yaml is None or not self.prompt_yaml.exists():
+            return None
+        owner_package_id = (
+            self.package_id
+            if (
+                self.package_id
+                and self.package_path is not None
+                and _path_is_within(self.prompt_yaml, self.package_path)
+            )
+            else None
+        )
+        return PromptAssetProvenance(
+            source_file=self.source_file_display(self.prompt_yaml),
+            package_id=owner_package_id,
+        )
+
+    def group_rule_provenances(self) -> dict[str, PromptAssetProvenance]:
+        """Return resolved provenance keyed by normalized group ID."""
+        sources_by_path = {item.path: item for item in self.group_rule_sources}
+        provenances: dict[str, PromptAssetProvenance] = {}
+        for rule_path in self.group_rule_files:
+            if not rule_path.exists():
+                continue
+            group_id = resolve_group_rule_id(rule_path)
+            rule_source = sources_by_path.get(rule_path)
+            owner_package_id = (
+                rule_source.package_id
+                if (
+                    rule_source is not None
+                    and _path_is_within(rule_path, rule_source.package_path)
+                )
+                else None
+            )
+            provenances[group_id] = PromptAssetProvenance(
+                source_file=self.source_file_display(rule_path),
+                package_id=owner_package_id,
+            )
+        return provenances
 
     def source_file_display(self, path: Path) -> str:
         """Return a stable provenance string for an asset path."""

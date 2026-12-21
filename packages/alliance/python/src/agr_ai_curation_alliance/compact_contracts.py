@@ -3,6 +3,7 @@
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 import yaml
@@ -141,9 +142,40 @@ _COMMON_EXCLUSION_REASONS: tuple[FastPathReasonOption, ...] = (
     ),
 )
 
-_ALLELE_GROUP_RULES_DIR = (
-    Path(__file__).resolve().parents[3] / "agents" / "allele" / "group_rules"
-)
+_ALLIANCE_PACKAGE_ID = "agr.alliance"
+_ALLIANCE_PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+_ALLELE_GROUP_RULES_DIR = _ALLIANCE_PACKAGE_ROOT / "agents" / "allele" / "group_rules"
+
+
+def _bundled_prompt_source_file(agent_folder: str) -> str:
+    """Return the canonical package provenance string for one bundled agent prompt."""
+    return f"packages/{_ALLIANCE_PACKAGE_ID}/agents/{agent_folder}/prompt.yaml"
+
+
+@lru_cache(maxsize=16)
+def _bundled_group_rule_source_files(agent_folder: str) -> Mapping[str, str]:
+    """Return canonical package provenance strings for an agent's bundled group rules."""
+    rules_dir = _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
+    if not rules_dir.is_dir():
+        return MappingProxyType({})
+    sources: dict[str, str] = {}
+    for rule_path in sorted(rules_dir.glob("*.yaml")):
+        if rule_path.name == "example.yaml" or rule_path.name.startswith("_"):
+            continue
+        data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
+        if not isinstance(data, Mapping) or not str(data.get("content") or "").strip():
+            continue
+        configured_group = data.get("group_id")
+        group_id = (
+            str(configured_group).strip().upper()
+            if isinstance(configured_group, str) and configured_group.strip()
+            else rule_path.stem.upper()
+        )
+        if not group_id:
+            continue
+        relative_path = rule_path.relative_to(_ALLIANCE_PACKAGE_ROOT).as_posix()
+        sources[group_id] = f"packages/{_ALLIANCE_PACKAGE_ID}/{relative_path}"
+    return MappingProxyType(sources)
 
 
 @lru_cache(maxsize=16)
@@ -628,6 +660,7 @@ def _build_fast_path_rubric(
             ),
             exclusion_reason_options=_COMMON_EXCLUSION_REASONS,
             eligible_lookup_methods=frozenset({"get_vocabulary_term", "search_vocabulary_terms"}),
+            supported_prompt_source_file=_bundled_prompt_source_file("controlled_vocabulary"),
             check_eligibility=_check_cv_eligibility,
         )
 
@@ -679,6 +712,7 @@ def _build_fast_path_rubric(
             eligible_lookup_methods=frozenset({"get_data_provider"}),
             max_candidates_override=1,
             scientific_resolved_defaults={"mismatch_explanations": []},
+            supported_prompt_source_file=_bundled_prompt_source_file("data_provider"),
             check_eligibility=_check_data_provider_eligibility,
         )
 
@@ -733,6 +767,7 @@ def _build_fast_path_rubric(
             exclusion_reason_options=_COMMON_EXCLUSION_REASONS,
             eligible_lookup_methods=frozenset({"get_literature_reference"}),
             max_candidates_override=1,
+            supported_prompt_source_file=_bundled_prompt_source_file("reference"),
             check_eligibility=_check_reference_eligibility,
         )
 
@@ -826,6 +861,7 @@ def _build_fast_path_rubric(
                     "search_go_terms",
                 }
             ),
+            supported_prompt_source_file=_bundled_prompt_source_file("ontology_term"),
             check_eligibility=_check_ontology_eligibility,
             validate_selection=_validate_ontology_selection,
         )
@@ -903,6 +939,8 @@ def _build_fast_path_rubric(
                     "search_genes_bulk",
                 }
             ),
+            supported_prompt_source_file=_bundled_prompt_source_file("gene"),
+            supported_group_rule_source_files=_bundled_group_rule_source_files("gene"),
             check_eligibility=_check_gene_eligibility,
         )
 
@@ -1010,6 +1048,8 @@ def _build_fast_path_rubric(
                 {"get_allele_by_id", "search_alleles", "search_alleles_bulk"}
             ),
             group_rules_context=group_rules_context,
+            supported_prompt_source_file=_bundled_prompt_source_file("allele"),
+            supported_group_rule_source_files=_bundled_group_rule_source_files("allele"),
             check_eligibility=_check_allele_eligibility,
             corroboration_required=_allele_corroboration_required,
             sanitize_candidate_record=_sanitize_allele_candidate_record,
@@ -1063,6 +1103,7 @@ def _build_fast_path_rubric(
             eligible_lookup_methods=frozenset({"map_entity_curies_to_info"}),
             max_candidates_override=1,
             scientific_resolved_defaults={"unresolved_explanations": []},
+            supported_prompt_source_file=_bundled_prompt_source_file("agm"),
             check_eligibility=_check_agm_eligibility,
         )
 

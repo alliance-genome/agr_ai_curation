@@ -1637,11 +1637,38 @@ def _try_validation_fast_path(
     if compact_runtime is None:
         return None
     # Check rubric eligibility BEFORE probing provider credentials or DB auth.
-    if not any(
-        contract.fast_path_rubric is not None
+    active_rubrics = [
+        contract.fast_path_rubric
         for contract in compact_runtime.contracts.values()
-    ):
+        if contract.fast_path_rubric is not None
+    ]
+    if not active_rubrics:
         return None
+
+    supported_prompt_sources = {
+        rubric.supported_prompt_source_file for rubric in active_rubrics
+    }
+    if len(supported_prompt_sources) != 1:
+        return None
+    supported_prompt_source_file = next(iter(supported_prompt_sources))
+    if not supported_prompt_source_file:
+        return None
+
+    supported_group_rule_sets = {
+        tuple(
+            sorted(
+                (str(group).strip().upper(), str(source_file))
+                for group, source_file in (
+                    rubric.supported_group_rule_source_files or {}
+                ).items()
+                if str(group).strip()
+            )
+        )
+        for rubric in active_rubrics
+    }
+    if len(supported_group_rule_sets) != 1:
+        return None
+    supported_group_rule_source_files = dict(next(iter(supported_group_rule_sets)))
 
     if not has_fast_path_credentials():
         return None
@@ -1655,6 +1682,8 @@ def _try_validation_fast_path(
         agent_key,
         authenticated_groups=authenticated_groups,
         user_id=runtime_context.user_id if runtime_context is not None else None,
+        supported_prompt_source_file=supported_prompt_source_file,
+        supported_group_rule_source_files=supported_group_rule_source_files,
     )
     if not authorized:
         return None
