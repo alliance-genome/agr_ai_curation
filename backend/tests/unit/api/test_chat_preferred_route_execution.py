@@ -2,18 +2,21 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 from uuid import uuid4
 
 import pytest
 
 from src.api import chat_common
 from src.api.chat_models import ResolvedChatRoute
-from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.chat_history_repository import (
     ASSISTANT_CHAT_KIND,
     AppendMessageResult,
+    ChatHistoryRepository,
     ChatMessageRecord,
 )
+from src.lib.flows.outcome import FlowRunOutcome
+from src.services import chat_route_preference_service
 from src.services.chat_route_preference_service import (
     ChatRoutePreferenceState,
     ChatRouteTarget,
@@ -77,6 +80,40 @@ class _TurnRepository:
             payload_json=payload_json,
         )
         return AppendMessageResult(message=self.user_turn, created=True)
+
+
+def test_flow_follow_up_pins_automatic_for_new_turn_and_retry(monkeypatch):
+    preference = SimpleNamespace(
+        mode="agent", agent_id=uuid4(), flow_id=None, target_public_id="extractor",
+        target_display_name="Extractor", updated_at=datetime.now(timezone.utc),
+    )
+    monkeypatch.setattr(
+        chat_route_preference_service,
+        "resolve_chat_route_selection",
+        lambda *_args, **_kwargs: pytest.fail("flow follow-up must not resolve the old agent pin"),
+    )
+    db = SimpleNamespace(
+        get=lambda *_args: preference,
+        scalar=lambda _query: True,  # An explicit flow summary follows the pin.
+        commit=lambda: None,
+    )
+    turns = _TurnRepository()
+    repository = create_autospec(ChatHistoryRepository, instance=True)
+    repository.get_or_create_session.return_value = None
+    repository.get_message_by_turn_id.side_effect = turns.get_message_by_turn_id
+    repository.append_message.side_effect = turns.append_message
+
+    def prepare():
+        return chat_common._prepare_chat_stream_turn(
+            repository=repository, db=db, session_id="session-1", user_id="auth-sub",
+            user_message="Explain this result", requested_turn_id="follow-up",
+            active_document_id=None, db_user_id=7, active_groups=[],
+        )
+
+    assert prepare().route == ResolvedChatRoute(mode="automatic")
+    assert turns.appended_payload == {"chat_route": {"mode": "automatic"}}
+    db.get = lambda *_args: pytest.fail("retry must reuse the stored route")
+    assert prepare().route == ResolvedChatRoute(mode="automatic")
 
 
 def test_completed_legacy_turn_replays_before_strict_route_parsing(monkeypatch):

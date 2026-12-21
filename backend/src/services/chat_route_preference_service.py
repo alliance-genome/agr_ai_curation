@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable, Literal
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -16,9 +17,14 @@ from src.lib.agent_studio.agent_service import (
     is_agent_visible_to_user,
     list_agents_visible_to_user,
 )
+from src.lib.chat_history_repository import ASSISTANT_CHAT_KIND
+from src.lib.chat_transcript import FLOW_SUMMARY_MESSAGE_TYPE
 from src.models.sql.agent import Agent
+from src.models.sql.chat_message import ChatMessage
 from src.models.sql.chat_route_preference import ChatRoutePreference
+from src.models.sql.chat_session import ChatSession
 from src.models.sql.curation_flow import CurationFlow
+from src.models.sql.user import User
 
 
 class ChatRouteTargetUnavailableError(ValueError):
@@ -129,12 +135,34 @@ def get_chat_route_preference(
     *,
     user_id: int,
     active_group_ids: Iterable[str],
+    session_id: str | None = None,
 ) -> ChatRoutePreferenceState:
-    """Read routing intent and re-authorize its target under current claims."""
+    """Read the account default, applying the flow override only for a new chat turn."""
 
     preference = db.get(ChatRoutePreference, user_id)
     if preference is None or preference.mode == "automatic":
         return ChatRoutePreferenceState("automatic", None, None, True, None)
+
+    if session_id is not None and preference.mode == "agent":
+        # Explicit flow runs write a summary. Keep subsequent turns on the
+        # Supervisor until the user deliberately saves an agent again.
+        later_flow = (
+            select(ChatMessage.message_id)
+            .join(ChatSession, ChatSession.session_id == ChatMessage.session_id)
+            .join(User, User.auth_sub == ChatSession.user_auth_sub)
+            .where(
+                User.id == user_id,
+                ChatSession.deleted_at.is_(None),
+                ChatMessage.session_id == session_id,
+                ChatMessage.chat_kind == ASSISTANT_CHAT_KIND,
+                ChatMessage.role == "flow",
+                ChatMessage.message_type == FLOW_SUMMARY_MESSAGE_TYPE,
+                ChatMessage.created_at > preference.updated_at,
+            )
+            .exists()
+        )
+        if db.scalar(select(later_flow)):
+            return ChatRoutePreferenceState("automatic", None, None, True, None)
 
     return resolve_chat_route_selection(
         db,

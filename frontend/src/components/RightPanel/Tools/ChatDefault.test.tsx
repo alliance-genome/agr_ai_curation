@@ -1,12 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import ChatComposer from '@/components/Chat/ChatComposer'
 import ChatDefault from './ChatDefault'
 import {
   ChatRoutePreferenceApiError,
   type ChatRoutePreference,
   type ChatRouteTarget,
 } from '@/services/chatRoutePreferenceService'
+
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ user: { uid: 'user-1' } }),
+}))
 
 const service = vi.hoisted(() => ({
   fetchChatRoutePreference: vi.fn(),
@@ -48,6 +54,24 @@ const flowPreference: ChatRoutePreference = {
   mode: 'flow', agent_id: null, flow_id: flow.id, status: 'available', target: flow,
 }
 
+function renderPreferences(withComposer = false) {
+  return render(
+    <QueryClientProvider client={new QueryClient()}>
+      {withComposer && (
+        <ChatComposer
+          textareaRef={{ current: null }}
+          inputMessage="My draft"
+          isLoading={false}
+          onInputChange={vi.fn()}
+          onKeyPress={vi.fn()}
+          onSendMessage={vi.fn()}
+        />
+      )}
+      <ChatDefault />
+    </QueryClientProvider>,
+  )
+}
+
 async function chooseMode(name: 'Agent' | 'Flow') {
   await userEvent.click(await screen.findByRole('button', { name }))
 }
@@ -70,17 +94,44 @@ describe('ChatDefault', () => {
     service.clearChatRoutePreference.mockResolvedValue(automatic)
   })
 
+  it('shows the saved agent above the input and clears both views with one click', async () => {
+    service.fetchChatRoutePreference.mockResolvedValue(agentPreference)
+    renderPreferences(true)
+    expect(await screen.findByText('Agent · Ontology Curator')).toBeInTheDocument()
+    expect(service.fetchChatRoutePreference).toHaveBeenCalledTimes(1)
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+    expect(service.clearChatRoutePreference).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByText('Agent · Ontology Curator')).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('My draft')).toBeInTheDocument()
+  })
+
+  it('reflects confirmed Tools changes in the composer and keeps a failed reset visible', async () => {
+    renderPreferences(true)
+    await chooseMode('Flow')
+    expect(screen.queryByText('Switch to Automatic')).not.toBeInTheDocument()
+    await chooseTarget('Paper Review')
+    expect(await screen.findByText('Flow · Paper Review')).toBeInTheDocument()
+    service.clearChatRoutePreference.mockRejectedValueOnce(new Error('server error'))
+    await userEvent.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+    expect(await screen.findByText(/couldn't clear your chat default/i)).toBeInTheDocument()
+    expect(screen.getByText('Flow · Paper Review')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Automatic' }))
+    await waitFor(() => expect(screen.queryByText('Switch to Automatic')).not.toBeInTheDocument())
+  })
+
   it('shows initial loading and the confirmed summary', async () => {
     let resolve!: (value: ChatRoutePreference) => void
     service.fetchChatRoutePreference.mockReturnValue(new Promise((done) => { resolve = done }))
-    render(<ChatDefault />)
+    renderPreferences()
     expect(screen.getByLabelText('Loading chat default')).toBeInTheDocument()
     resolve(automatic)
     expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
   })
 
   it('keeps modes exclusive and does not persist Agent before a target is selected', async () => {
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'false')
@@ -89,7 +140,7 @@ describe('ChatDefault', () => {
   })
 
   it('searches safe summary fields and saves one complete agent preference atomically', async () => {
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     await chooseTarget('Ontology Curator')
     await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith({
@@ -100,7 +151,7 @@ describe('ChatDefault', () => {
   })
 
   it('reveals only flow targets in Flow mode and persists a complete flow preference', async () => {
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Flow')
     const input = await screen.findByRole('combobox')
     await userEvent.click(input)
@@ -113,7 +164,7 @@ describe('ChatDefault', () => {
 
   it('clears a confirmed selection back to Automatic', async () => {
     service.fetchChatRoutePreference.mockResolvedValue(agentPreference)
-    render(<ChatDefault />)
+    renderPreferences()
     await userEvent.click(await screen.findByRole('button', { name: 'Automatic' }))
     await waitFor(() => expect(service.clearChatRoutePreference).toHaveBeenCalledTimes(1))
     expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
@@ -122,7 +173,7 @@ describe('ChatDefault', () => {
   it('prevents double submission while a save is in progress', async () => {
     service.clearChatRoutePreference.mockReturnValue(new Promise(() => {}))
     service.fetchChatRoutePreference.mockResolvedValue(agentPreference)
-    render(<ChatDefault />)
+    renderPreferences()
     const automaticButton = await screen.findByRole('button', { name: 'Automatic' })
     await userEvent.click(automaticButton)
     expect(screen.getByText('Saving chat default…')).toBeInTheDocument()
@@ -133,7 +184,7 @@ describe('ChatDefault', () => {
   it('restores confirmed state on save failure and offers a retry', async () => {
     service.saveChatRoutePreference.mockRejectedValueOnce(new Error('server error'))
       .mockResolvedValueOnce(agentPreference)
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     await chooseTarget('Ontology Curator')
     expect(await screen.findByRole('alert')).toHaveTextContent('previous selection is still active')
@@ -147,7 +198,7 @@ describe('ChatDefault', () => {
     service.saveChatRoutePreference.mockRejectedValue(
       new ChatRoutePreferenceApiError('unavailable', 404),
     )
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     await chooseTarget('Ontology Curator')
     expect(await screen.findByRole('alert')).toHaveTextContent('selection is no longer available')
@@ -164,7 +215,7 @@ describe('ChatDefault', () => {
       status: 'unavailable',
       target: { ...flow, available: false },
     })
-    render(<ChatDefault />)
+    renderPreferences()
     expect(await screen.findByText(/saved flow is no longer available/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Automatic' })).toBeEnabled()
     expect(screen.getByLabelText('Choose flow')).toBeInTheDocument()
@@ -172,7 +223,7 @@ describe('ChatDefault', () => {
 
   it('handles an empty authorized list and a search with no matches', async () => {
     service.fetchChatRouteTargets.mockResolvedValue([agent])
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Flow')
     await userEvent.click(await screen.findByRole('combobox'))
     expect(await screen.findByText(/No flows are available to you yet.*Agent Studio/)).toBeInTheDocument()
@@ -186,7 +237,7 @@ describe('ChatDefault', () => {
   it('announces picker errors and retries loading choices', async () => {
     service.fetchChatRouteTargets.mockRejectedValueOnce(new Error('Could not load chat default choices.'))
       .mockResolvedValueOnce([agent])
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load chat default choices.')
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
@@ -196,7 +247,7 @@ describe('ChatDefault', () => {
 
   it('shows picker loading without implying that a save is underway', async () => {
     service.fetchChatRouteTargets.mockReturnValue(new Promise(() => {}))
-    render(<ChatDefault />)
+    renderPreferences()
     await chooseMode('Agent')
     expect(await screen.findByRole('progressbar')).toBeInTheDocument()
     expect(screen.queryByText('Saving chat default…')).not.toBeInTheDocument()
@@ -205,14 +256,14 @@ describe('ChatDefault', () => {
   it('offers a retry when the confirmed preference cannot be loaded', async () => {
     service.fetchChatRoutePreference.mockRejectedValueOnce(new Error('Could not load your chat default.'))
       .mockResolvedValueOnce(automatic)
-    render(<ChatDefault />)
+    renderPreferences()
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your chat default.')
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
   })
 
   it('opens keyboard-accessible durable help with all required guidance', async () => {
-    render(<ChatDefault />)
+    renderPreferences()
     const help = await screen.findByRole('button', { name: 'About chat default' })
     help.focus()
     await userEvent.keyboard('{Enter}')

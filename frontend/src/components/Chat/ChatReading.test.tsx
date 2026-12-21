@@ -84,6 +84,10 @@ function setupFetchMocks(options?: {
   vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
 
+    if (url === '/api/users/me/chat-route-preference') {
+      return Response.json({ mode: 'automatic', agent_id: null, flow_id: null, status: 'available', target: null })
+    }
+
     if (url === '/health/deep') {
       return new Response(
         JSON.stringify({ services: { weaviate: 'connected', curation_db: 'connected' } }),
