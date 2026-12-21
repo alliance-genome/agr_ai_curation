@@ -30,3 +30,4 @@ avoid_when:
 limitations:
   - "Gene IDs must be in Alliance format (e.g., WB:WBGene00000898, HGNC:11998)"
   - "The adapter makes one bounded request to the Gene Ontology Consortium API and does not fall back to another source"
+  - "Each invocation handles a single gene target, so in a flow immediately after a multi-gene extraction, candidates are withheld rather than batched"

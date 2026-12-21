@@ -2451,6 +2451,24 @@ def _get_flow_templates_handler():
     return handler
 
 
+def _agent_is_batchable(config: Mapping[str, Any]) -> bool:
+    """Return whether an agent supports multi-target batching.
+
+    Prefers ``supervisor.batchable`` from live catalog metadata (populated by
+    ``get_agent_metadata``) and falls back to ``supervisor_batchable``,
+    ``batchable``, or registry ``batching`` metadata when older metadata shapes
+    omit ``supervisor.batchable``.
+    """
+    supervisor = config.get("supervisor")
+    if isinstance(supervisor, Mapping) and "batchable" in supervisor:
+        return bool(supervisor["batchable"])
+    if "supervisor_batchable" in config:
+        return bool(config["supervisor_batchable"])
+    if "batchable" in config:
+        return bool(config["batchable"])
+    return bool(config.get("batching"))
+
+
 def _get_available_agents_handler():
     """Create handler for the get_available_agents tool.
 
@@ -2502,6 +2520,7 @@ def _get_available_agents_handler():
                     "description": description,
                     "category": agent_category,
                     "requires_document": config.get("requires_document", False),
+                    "batchable": _agent_is_batchable(config),
                 }
             )
 
@@ -2598,6 +2617,7 @@ def _get_available_agents_handler():
                         "name": agent_info["name"],
                         "description": agent_info["description"],
                         "requires_document": agent_info["requires_document"],
+                        "batchable": agent_info["batchable"],
                     }
                 )
                 if agent_category == "Output":

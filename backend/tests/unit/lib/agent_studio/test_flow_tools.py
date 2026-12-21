@@ -2087,6 +2087,7 @@ def test_get_available_agents_recovers_oversized_escape_heavy_record(monkeypatch
         "description": description,
         "category": "Extraction",
         "requires_document": False,
+        "batchable": False,
     }
     normal_agents = {
         "first_agent": {
@@ -2135,6 +2136,91 @@ def test_get_available_agents_recovers_oversized_escape_heavy_record(monkeypatch
     detail = handler(detail_index=0)
     assert json.loads(detail["content"]) == expected
     assert hashlib.sha256(detail["content"].encode()).hexdigest() == detail["sha256"]
+
+
+def test_get_available_agents_reports_batchable_from_supervisor_and_registry(monkeypatch):
+    monkeypatch.setattr(
+        flow_tools,
+        "AGENT_REGISTRY",
+        {
+            "batchable_lookup": {
+                "name": "Batchable Lookup",
+                "description": "Accepts multiple targets",
+                "category": "Validation",
+                "batching": {"entity": "genes", "example": "example"},
+            },
+            "single_target_override": {
+                "name": "Single Target Override",
+                "description": "Registry had batching, live metadata says false",
+                "category": "Validation",
+                "batching": {"entity": "genes", "example": "example"},
+            },
+            "single_target_lookup": {
+                "name": "Single Target Lookup",
+                "description": "One gene per call",
+                "category": "Validation",
+                "batching": None,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        catalog_service,
+        "list_available_agents",
+        lambda **_kwargs: [
+            {
+                "agent_id": "batchable_lookup",
+                "display_name": "Batchable Lookup",
+                "description": "Accepts multiple targets",
+                "category": "Validation",
+                "requires_document": False,
+                "supervisor": {"enabled": True},
+                "frontend": {"show_in_palette": True},
+            },
+            {
+                "agent_id": "single_target_override",
+                "display_name": "Single Target Override",
+                "description": "Registry had batching, live metadata says false",
+                "category": "Validation",
+                "requires_document": False,
+                "supervisor": {"enabled": True, "batchable": False},
+                "frontend": {"show_in_palette": True},
+            },
+            {
+                "agent_id": "single_target_lookup",
+                "display_name": "Single Target Lookup",
+                "description": "One gene per call",
+                "category": "Validation",
+                "requires_document": False,
+                "supervisor": {"enabled": True, "batchable": False},
+                "frontend": {"show_in_palette": True},
+            },
+            {
+                "agent_id": "ca_custom_validator",
+                "display_name": "Custom Validator",
+                "description": "Custom single-target",
+                "category": "Validation",
+                "requires_document": False,
+                "supervisor": {"enabled": True, "batchable": True},
+                "frontend": {"show_in_palette": True},
+            },
+        ],
+    )
+
+    handler = flow_tools._get_available_agents_handler()
+    result = handler(category="Validation")
+    by_id = {
+        agent["agent_id"]: agent
+        for agent in result["categories"]["Validation"]
+    }
+    assert by_id["batchable_lookup"]["batchable"] is True
+    assert by_id["single_target_override"]["batchable"] is False
+    assert by_id["single_target_lookup"]["batchable"] is False
+    assert by_id["ca_custom_validator"]["batchable"] is True
+
+    detail = handler(category="Validation", detail_index=0)
+    detail_record = json.loads(detail["content"])
+    assert detail_record["agent_id"] == "batchable_lookup"
+    assert detail_record["batchable"] is True
 
 
 def test_get_flow_templates_handler_filters_by_query(monkeypatch):

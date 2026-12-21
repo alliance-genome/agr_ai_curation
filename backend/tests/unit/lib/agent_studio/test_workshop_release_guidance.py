@@ -582,3 +582,35 @@ def test_v0150_release_guidance_covers_review_pickers_conflicts_evidence_and_abc
     assert "ALL-1923" in audit_doc
     assert "ALL-1932" in audit_doc
     assert "required on guided file exports" in audit_doc
+
+
+def test_v0153_studio_readiness_covers_saved_artifact_handoff_single_target_and_warning_recheck():
+    import yaml
+
+    flow_design = " ".join(_alliance_guide("flow_design").split())
+    for phrase in (
+        "immediately-following standalone non-document validation/lookup step",
+        "`selected_inputs`",
+        "`FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES`",
+        "broken by any intervening step",
+        "`batchable=false`",
+        "`single_target_step_multiple_candidates`",
+        "`saved_artifact_input_coverage`",
+        "`Input coverage: ...`",
+        "`get_tool_calls_summary` / `get_tool_call_detail`",
+    ):
+        assert phrase in flow_design
+
+    domain_workflows = _alliance_guide("domain_workflows")
+    assert (
+        "if the paper is relinked, the reviewed tag changes after preview, "
+        "submission warnings change, or an HTTP 409 conflict occurs"
+    ) in domain_workflows
+
+    for agent_dir in ("go_annotations", "orthologs"):
+        docs = yaml.safe_load(
+            (ROOT / f"packages/alliance/agents/{agent_dir}/docs.yaml").read_text(encoding="utf-8")
+        )
+        limitations_text = "\n".join(docs["limitations"])
+        assert "single gene target" in limitations_text
+        assert "withheld rather than batched" in limitations_text
