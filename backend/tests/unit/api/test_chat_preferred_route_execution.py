@@ -1120,56 +1120,8 @@ async def test_preferred_flow_review_stop_is_not_reported_as_server_failure(monk
     assert events[-1]["data"]["flow_status"] == status
 
 
-@pytest.mark.parametrize(
-    "preference_state",
-    [
-        ChatRoutePreferenceState(
-            "agent",
-            "allele_extractor",
-            None,
-            True,
-            ChatRouteTarget(
-                id="allele_extractor",
-                kind="agent",
-                display_name="Allele/Variant Extraction Agent",
-                description=None,
-                category="Extraction",
-                available=True,
-            ),
-        ),
-        ChatRoutePreferenceState(
-            "flow",
-            None,
-            uuid4(),
-            True,
-            ChatRouteTarget(
-                id=str(uuid4()),
-                kind="flow",
-                display_name="Unrelated Saved Flow",
-                description=None,
-                category=None,
-                available=True,
-            ),
-        ),
-        ChatRoutePreferenceState(
-            "agent",
-            "removed_agent",
-            None,
-            False,
-            ChatRouteTarget(
-                id="removed_agent",
-                kind="agent",
-                display_name="Removed Agent",
-                description=None,
-                category=None,
-                available=False,
-            ),
-        ),
-    ],
-)
 def test_explicit_flow_session_follow_up_uses_automatic_supervisor_over_pinned_preference(
     monkeypatch,
-    preference_state,
 ):
     repository = _TurnRepository(has_flow_summary=True)
     db = SimpleNamespace(commit=lambda: None)
@@ -1186,7 +1138,7 @@ def test_explicit_flow_session_follow_up_uses_automatic_supervisor_over_pinned_p
         lambda *_args, mode, **_kwargs: (
             ChatRoutePreferenceState("automatic", None, None, True, None)
             if mode == "automatic"
-            else preference_state
+            else pytest.fail(f"unexpected route authorization mode: {mode}")
         ),
     )
 
@@ -1199,7 +1151,7 @@ def test_explicit_flow_session_follow_up_uses_automatic_supervisor_over_pinned_p
         requested_turn_id="turn-followup",
         active_document_id=None,
         db_user_id=27,
-        active_groups=["MGI"],
+        active_groups=["GROUP_A"],
     )
 
     assert repository.checked_message_types == [chat_common.FLOW_SUMMARY_MESSAGE_TYPE]

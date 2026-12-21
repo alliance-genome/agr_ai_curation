@@ -13,8 +13,11 @@ interface ChatComposerProps {
   isReadingSelectionEmpty?: boolean
   readingFilesError?: string | null
   chatRoutePreference?: ChatRoutePreference | null
+  chatRouteLoadError?: string | null
+  hasExplicitFlowRunInSession?: boolean
   isResettingChatRoute?: boolean
   onResetChatRoute?: () => void
+  onRetryChatRouteLoad?: () => void
   onInputChange: (event: ChangeEvent<HTMLTextAreaElement>) => void
   onKeyPress: (event: KeyboardEvent<HTMLTextAreaElement>) => void
   onSendMessage: () => void
@@ -27,14 +30,17 @@ function ChatComposer({
   isReadingSelectionEmpty = false,
   readingFilesError = null,
   chatRoutePreference = null,
+  chatRouteLoadError = null,
+  hasExplicitFlowRunInSession = false,
   isResettingChatRoute = false,
   onResetChatRoute,
+  onRetryChatRouteLoad,
   onInputChange,
   onKeyPress,
   onSendMessage,
 }: ChatComposerProps) {
   const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
-  const isSendDisabled = isLoading || isReadingBlocked || !inputMessage.trim()
+  const isSendDisabled = isLoading || isReadingBlocked || isResettingChatRoute || !inputMessage.trim()
   const readingWarningMessage = isReadingSelectionEmpty
     ? 'Select at least one file in Reading to continue.'
     : readingFilesError
@@ -114,6 +120,60 @@ function ChatComposer({
           <strong>
             {pinnedRouteKindLabel} · {pinnedRouteDisplayName}
           </strong>
+          {hasExplicitFlowRunInSession
+            ? ' — follow-ups in this flow chat use Automatic'
+            : null}
+        </Alert>
+      ) : chatRouteLoadError ? (
+        <Alert
+          severity="warning"
+          role="alert"
+          data-testid="chat-route-load-error"
+          action={onRetryChatRouteLoad ? (
+            <Button
+              type="button"
+              size="small"
+              color="inherit"
+              variant="outlined"
+              onClick={onRetryChatRouteLoad}
+              sx={{
+                whiteSpace: 'nowrap',
+                textTransform: 'none',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                py: 0.25,
+                px: 1,
+                minHeight: 28,
+                borderColor: 'currentColor',
+                '@media (hover: none)': {
+                  minHeight: 40,
+                },
+              }}
+            >
+              Retry
+            </Button>
+          ) : undefined}
+          sx={(theme) => ({
+            borderRadius: 0,
+            py: 0.375,
+            px: 2,
+            alignItems: 'center',
+            borderTop: `1px solid ${alpha(theme.palette.warning.main, 0.35)}`,
+            backgroundColor: alpha(
+              theme.palette.warning.main,
+              theme.palette.mode === 'dark' ? 0.14 : 0.1,
+            ),
+            color: theme.palette.mode === 'dark'
+              ? theme.palette.warning.light
+              : theme.palette.warning.dark,
+            fontSize: '0.8125rem',
+            fontWeight: 500,
+            '& .MuiAlert-icon': { fontSize: 18, py: 0.25, mr: 1 },
+            '& .MuiAlert-message': { py: 0.25, minWidth: 0 },
+            '& .MuiAlert-action': { pt: 0, alignItems: 'center' },
+          })}
+        >
+          {chatRouteLoadError}
         </Alert>
       ) : null}
 

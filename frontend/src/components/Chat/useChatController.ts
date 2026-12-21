@@ -29,7 +29,6 @@ import {
   clearChatRoutePreference,
   fetchChatRoutePreference,
   getChatRoutePreferenceVersion,
-  publishChatRoutePreference,
   subscribeChatRoutePreference,
   type ChatRoutePreference,
 } from '@/services/chatRoutePreferenceService'
@@ -189,8 +188,11 @@ export function useChatController({
   ))
   const [inputMessage, setInputMessage] = useState('')
   const [chatRoutePreference, setChatRoutePreference] = useState<ChatRoutePreference | null>(null)
+  const [chatRouteLoadError, setChatRouteLoadError] = useState<string | null>(null)
   const [isResettingChatRoute, setIsResettingChatRoute] = useState(false)
+  const [liveExplicitFlowSessionId, setLiveExplicitFlowSessionId] = useState<string | null>(null)
   const resettingChatRouteRef = useRef(false)
+  const chatRouteLoadRequestSeqRef = useRef(0)
   const [progressMessage, setProgressMessage] = useState<string>('')
   const flowProgress = useMemo(
     () => deriveFlowRunProgress(events, propSessionId),
@@ -2233,6 +2235,7 @@ export function useChatController({
     if (
       isLoadingRef.current
       || pendingSubmissionRef.current
+      || resettingChatRouteRef.current
       || isReadingSendBlocked
       || documentUnloadInFlightRef.current
       || (canStartChatTurn && !canStartChatTurn())
@@ -2257,6 +2260,7 @@ export function useChatController({
         || documentUnloadInFlightRef.current
         || documentMutationEpochRef.current !== expectedDocEpoch
         || isLoadingRef.current
+        || resettingChatRouteRef.current
         || (canStartChatTurn && !canStartChatTurn())
       ) {
         return
@@ -2313,6 +2317,7 @@ export function useChatController({
     if (
       isLoadingRef.current
       || pendingSubmissionRef.current
+      || resettingChatRouteRef.current
       || isReadingSendBlocked
       || documentUnloadInFlightRef.current
       || (canStartChatTurn && !canStartChatTurn())
@@ -2337,6 +2342,7 @@ export function useChatController({
         || documentUnloadInFlightRef.current
         || documentMutationEpochRef.current !== expectedDocEpoch
         || isLoadingRef.current
+        || resettingChatRouteRef.current
         || (canStartChatTurn && !canStartChatTurn())
       ) {
         return false
@@ -2483,42 +2489,87 @@ export function useChatController({
     setRefinePrompt(null)
   }, [])
 
+  useEffect(() => {
+    if (!propSessionId) {
+      return
+    }
+    const sawExplicitFlowFinish = events.some((event) => {
+      if (event.type !== 'FLOW_FINISHED') {
+        return false
+      }
+      const eventSessionId = getStreamEventSessionId(event as ChatStreamEvent)
+      return !eventSessionId || eventSessionId === propSessionId
+    })
+    if (sawExplicitFlowFinish) {
+      setLiveExplicitFlowSessionId(propSessionId)
+    }
+  }, [events, propSessionId])
+
+  const hasExplicitFlowRunInSession = useMemo(
+    () => (
+      Boolean(propSessionId && liveExplicitFlowSessionId === propSessionId)
+      || messages.some((message) => message.isExplicitFlowSummary === true)
+    ),
+    [liveExplicitFlowSessionId, messages, propSessionId],
+  )
+
+  const loadChatRoutePreference = useCallback(async () => {
+    if (!storageUserId) {
+      setChatRoutePreference(null)
+      setChatRouteLoadError(null)
+      return
+    }
+
+    const requestSeq = chatRouteLoadRequestSeqRef.current + 1
+    chatRouteLoadRequestSeqRef.current = requestSeq
+    const requestVersion = getChatRoutePreferenceVersion()
+    setChatRouteLoadError(null)
+
+    try {
+      const result = await fetchChatRoutePreference()
+      if (
+        !mountedRef.current
+        || chatRouteLoadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion() !== requestVersion
+      ) {
+        return
+      }
+      if (
+        result
+        && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
+      ) {
+        setChatRoutePreference(result)
+      }
+      setChatRouteLoadError(null)
+    } catch {
+      if (
+        !mountedRef.current
+        || chatRouteLoadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion() !== requestVersion
+      ) {
+        return
+      }
+      setChatRouteLoadError(
+        'Could not check your chat default. Retry to see whether a saved agent or flow is active.',
+      )
+    }
+  }, [storageUserId])
+
   useEffect(() => (
     subscribeChatRoutePreference((nextPreference) => {
       setChatRoutePreference(nextPreference)
+      setChatRouteLoadError(null)
     })
   ), [])
 
   useEffect(() => {
-    if (!storageUserId) {
-      setChatRoutePreference(null)
-      return
-    }
-
-    let active = true
-    const requestVersion = getChatRoutePreferenceVersion()
     setChatRoutePreference(null)
+    void loadChatRoutePreference()
+  }, [loadChatRoutePreference])
 
-    void fetchChatRoutePreference()
-      .then((result) => {
-        if (!active || getChatRoutePreferenceVersion() !== requestVersion) {
-          return
-        }
-        if (
-          result
-          && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
-        ) {
-          setChatRoutePreference(result)
-        }
-      })
-      .catch(() => {
-        // Leave chat usable if preference check fails; Tools -> Chat default surfaces load errors.
-      })
-
-    return () => {
-      active = false
-    }
-  }, [storageUserId])
+  const handleRetryChatRouteLoad = useCallback(() => {
+    void loadChatRoutePreference()
+  }, [loadChatRoutePreference])
 
   const handleResetChatRoutePreference = useCallback(async () => {
     if (resettingChatRouteRef.current) {
@@ -2527,12 +2578,9 @@ export function useChatController({
     resettingChatRouteRef.current = true
     setIsResettingChatRoute(true)
     try {
-      const versionBeforeReset = getChatRoutePreferenceVersion()
       const result = await clearChatRoutePreference()
-      if (getChatRoutePreferenceVersion() === versionBeforeReset) {
-        publishChatRoutePreference(result)
-      }
       setChatRoutePreference(result)
+      setChatRouteLoadError(null)
     } catch (error) {
       emitGlobalToast({
         message: error instanceof Error
@@ -2548,6 +2596,7 @@ export function useChatController({
 
   return {
     activeDocument,
+    chatRouteLoadError,
     chatRoutePreference,
     conversationStatus,
     effectivePrepPreview,
@@ -2555,6 +2604,7 @@ export function useChatController({
     feedbackMessageData,
     feedbackSessionId,
     flowProgress,
+    hasExplicitFlowRunInSession,
     headerReadingControl,
     inputMessage,
     isLoading,
@@ -2602,6 +2652,7 @@ export function useChatController({
     handleRefineSubmit,
     handleResetChatRoutePreference,
     handleResetConversation,
+    handleRetryChatRouteLoad,
     handleReviewAndCurateOpened,
     handleSendMessage,
     handleSendQuickMessage,

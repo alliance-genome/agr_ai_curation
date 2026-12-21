@@ -71,6 +71,7 @@ export interface Message {
   /** Chat tables of a flow run whose sources hold records the review set aside (ALL-1561). */
   setAsideNotices?: OutputSetAsideNotice[]
   curationHandoff?: CurationHandoffInfo
+  isExplicitFlowSummary?: boolean
 }
 
 export interface SerializedMessage extends Omit<RestorableChatMessage, 'terminalState' | 'terminalMessage'> {

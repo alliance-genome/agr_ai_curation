@@ -24,7 +24,6 @@ import {
   fetchChatRoutePreference,
   fetchChatRouteTargets,
   getChatRoutePreferenceVersion,
-  publishChatRoutePreference,
   saveChatRoutePreference,
   subscribeChatRoutePreference,
   type ChatRouteMode,
@@ -129,13 +128,9 @@ const ChatDefault: React.FC = () => {
     setSaveError(null)
     setSavedMessage('')
     try {
-      const versionBeforeSave = getChatRoutePreferenceVersion()
       const result = update === 'automatic'
         ? await clearChatRoutePreference()
         : await saveChatRoutePreference(update)
-      if (getChatRoutePreferenceVersion() === versionBeforeSave) {
-        publishChatRoutePreference(result)
-      }
       setConfirmed(result)
       setDraftMode(result.mode)
       setPickerQuery('')
@@ -374,7 +369,9 @@ const ChatDefault: React.FC = () => {
         <DialogContent>
           <Typography>
             Your typed chat message remains the request. This setting only chooses who handles future chat requests.
-            You can change or clear it at any time. Selecting an agent or flow does not grant access.
+            Follow-up questions in a chat where you ran a saved flow from Tools always use Automatic routing so you
+            can ask about that flow&apos;s results. You can change or clear it at any time. Selecting an agent or flow
+            does not grant access.
           </Typography>
         </DialogContent>
         <DialogActions>

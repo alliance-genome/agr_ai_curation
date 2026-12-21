@@ -181,7 +181,7 @@ The agent's prompt, group instructions, flow instructions, and custom field guid
 
 ### What's the difference between AI Chat and the main chat?
 
-Studio AI Chat helps configure and explain agents and flows. The main chat is where you ask about papers, run flows, and receive extraction or lookup results.
+Studio AI Chat helps configure and explain agents and flows. The main chat is where you ask about papers, run flows, and receive extraction or lookup results. If you set a non-Automatic **Tools → Chat default** in the main chat, a banner above the chat box shows the active agent or flow with a one-click **Switch to Automatic** button, while follow-ups in a chat where you ran a saved flow via **Tools → Run** automatically use general routing.
 
 ## Choose consistent file output
 

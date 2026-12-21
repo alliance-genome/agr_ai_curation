@@ -79,6 +79,7 @@ function mockChatFetch(options?: {
   }
   prepRunResponse?: Response
   chatRoutePreference?: ChatRoutePreference
+  chatRoutePreferenceResponse?: Response
   clearChatRouteResponse?: Response
   activeDocument?: {
     id: string
@@ -93,6 +94,7 @@ function mockChatFetch(options?: {
     prepRun,
     prepRunResponse,
     chatRoutePreference,
+    chatRoutePreferenceResponse,
     clearChatRouteResponse,
     activeDocument,
   } = options ?? {}
@@ -169,6 +171,9 @@ function mockChatFetch(options?: {
             target: null,
           }),
         } as Response
+      }
+      if (chatRoutePreferenceResponse) {
+        return chatRoutePreferenceResponse
       }
       return {
         ok: true,
@@ -3821,5 +3826,182 @@ describe('Chat route preference indicator', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
     })
+  })
+
+  it('surfaces a retryable warning when loading the chat default fails and recovers on Retry', async () => {
+    const user = userEvent.setup()
+    let preferenceCalls = 0
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        preferenceCalls += 1
+        if (preferenceCalls === 1) {
+          return { ok: false, status: 500, json: async () => ({}) } as Response
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'agent',
+            agent_id: 'allele_extractor',
+            flow_id: null,
+            status: 'available',
+            target: {
+              id: 'allele_extractor',
+              kind: 'agent',
+              display_name: 'Allele/Variant Extraction Agent',
+              description: null,
+              category: 'Extraction',
+              available: true,
+            },
+          }),
+        } as Response
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    renderChat({ sessionId: 'session-route-load-error' })
+
+    const loadWarning = await screen.findByTestId('chat-route-load-error')
+    expect(loadWarning).toHaveAttribute('role', 'alert')
+    expect(loadWarning).toHaveTextContent('Could not check your chat default')
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Agent · Allele/Variant Extraction Agent')
+    expect(screen.queryByTestId('chat-route-load-error')).not.toBeInTheDocument()
+  })
+
+  it('blocks message submission while Switch to Automatic is in flight', async () => {
+    const user = userEvent.setup()
+    const deferredDelete = createDeferredResponse()
+    const sendMessage = vi.fn().mockResolvedValue(undefined)
+
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        if (init?.method === 'DELETE') {
+          return deferredDelete.promise
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'agent',
+            agent_id: 'allele_extractor',
+            flow_id: null,
+            status: 'available',
+            target: {
+              id: 'allele_extractor',
+              kind: 'agent',
+              display_name: 'Allele/Variant Extraction Agent',
+              description: null,
+              category: 'Extraction',
+              available: true,
+            },
+          }),
+        } as Response
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    renderChat({ sessionId: 'session-route-reset-race', sendMessage })
+
+    await screen.findByTestId('chat-route-indicator')
+    const input = screen.getByPlaceholderText('Type your message...')
+    await user.type(input, 'Why was this term omitted?')
+    const sendButton = screen.getByRole('button', { name: 'Send message' })
+    expect(sendButton).toBeEnabled()
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+
+    expect(screen.getByRole('button', { name: 'Switching…' })).toBeDisabled()
+    expect(sendButton).toBeDisabled()
+
+    fireEvent.keyPress(input, { key: 'Enter', code: 'Enter', charCode: 13 })
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      deferredDelete.resolve({
+        ok: true,
+        json: async () => ({
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
+        }),
+      } as Response)
+      await deferredDelete.promise
+    })
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+      expect(sendButton).toBeEnabled()
+    })
+  })
+
+  it('notes that follow-ups use Automatic in sessions with an explicit flow run', async () => {
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'agent',
+        agent_id: 'allele_extractor',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'allele_extractor',
+          kind: 'agent',
+          display_name: 'Allele/Variant Extraction Agent',
+          description: null,
+          category: 'Extraction',
+          available: true,
+        },
+      },
+    })
+
+    const restoredMessages = buildRestorableChatMessages([
+      {
+        message_id: 'msg-flow-summary-1',
+        session_id: 'session-route-explicit-flow',
+        chat_kind: 'assistant_chat',
+        role: 'flow',
+        message_type: 'flow_summary',
+        turn_id: 'turn-flow-1',
+        trace_id: 'trace-flow-1',
+        created_at: '2026-12-21T16:00:00Z',
+        content: 'Flow completed.',
+      },
+    ])
+
+    renderChat({
+      sessionId: 'session-route-explicit-flow',
+      restoredTranscript: {
+        sessionId: 'session-route-explicit-flow',
+        messages: restoredMessages,
+      },
+    })
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent — follow-ups in this flow chat use Automatic',
+    )
+    expect(screen.getByRole('button', { name: 'Switch to Automatic' })).toBeInTheDocument()
   })
 })

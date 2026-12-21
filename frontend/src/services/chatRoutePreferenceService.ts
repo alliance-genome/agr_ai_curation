@@ -46,11 +46,15 @@ export function subscribeChatRoutePreference(
   }
 }
 
-export function publishChatRoutePreference(preference: ChatRoutePreference): void {
-  preferenceVersion += 1
+function notifyChatRoutePreferenceListeners(preference: ChatRoutePreference): void {
   for (const listener of preferenceListeners) {
     listener(preference)
   }
+}
+
+export function publishChatRoutePreference(preference: ChatRoutePreference): void {
+  preferenceVersion += 1
+  notifyChatRoutePreferenceListeners(preference)
 }
 
 export class ChatRoutePreferenceApiError extends Error {
@@ -68,8 +72,19 @@ async function readResponse<T>(response: Response, message: string): Promise<T> 
 }
 
 export async function fetchChatRoutePreference(): Promise<ChatRoutePreference> {
+  const requestVersion = preferenceVersion
   const response = await fetch(PREFERENCE_URL, { credentials: 'include' })
-  return readResponse(response, 'Could not load your chat default.')
+  const result = await readResponse<ChatRoutePreference>(
+    response,
+    'Could not load your chat default.',
+  )
+  if (
+    preferenceVersion === requestVersion
+    && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
+  ) {
+    notifyChatRoutePreferenceListeners(result)
+  }
+  return result
 }
 
 export async function fetchChatRouteTargets(): Promise<ChatRouteTarget[]> {

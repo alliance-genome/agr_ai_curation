@@ -98,4 +98,44 @@ describe('chatRoutePreferenceService', () => {
     await clearChatRoutePreference()
     expect(listener).toHaveBeenCalledTimes(2)
   })
+
+  it('shares confirmed reads with subscribers without letting stale GETs overwrite newer mutations', async () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatRoutePreference(listener)
+    const agentPreference = {
+      mode: 'agent' as const,
+      agent_id: 'agent-1',
+      flow_id: null,
+      status: 'available' as const,
+      target: {
+        id: 'agent-1',
+        kind: 'agent' as const,
+        display_name: 'Agent One',
+        description: null,
+        category: null,
+        available: true,
+      },
+    }
+
+    try {
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
+      await fetchChatRoutePreference()
+      expect(listener).toHaveBeenCalledWith(agentPreference)
+
+      let resolveStaleGet!: (value: Response) => void
+      mockFetch.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveStaleGet = resolve }))
+      const staleReadPromise = fetchChatRoutePreference()
+
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(automatic), { status: 200 }))
+      await clearChatRoutePreference()
+      expect(listener).toHaveBeenLastCalledWith(automatic)
+
+      resolveStaleGet(new Response(JSON.stringify(agentPreference), { status: 200 }))
+      await staleReadPromise
+      expect(listener).toHaveBeenCalledTimes(2)
+      expect(listener).toHaveBeenLastCalledWith(automatic)
+    } finally {
+      unsubscribe()
+    }
+  })
 })
