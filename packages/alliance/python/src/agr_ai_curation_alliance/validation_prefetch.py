@@ -15,6 +15,11 @@ import os
 import re
 from typing import Any, Mapping, Sequence
 
+from agr_ai_curation_alliance.provider_mappings import (
+    load_group_provider_metadata,
+    provider_taxon_mapping,
+    taxon_provider_mapping,
+)
 from src.lib.domain_packs.validation_prefetch import (
     PrefetchCall,
     PrefetchPlanItem,
@@ -26,19 +31,6 @@ from src.schemas.domain_validator import DomainValidationRequest
 ALLIANCE_PACKAGE_ID = "agr.alliance"
 
 _CURIE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9_.:-]+$")
-
-_KNOWN_PROVIDERS = frozenset({"MGI", "FB", "WB", "HGNC", "ZFIN", "RGD", "SGD"})
-
-_TAXON_TO_PROVIDER = {
-    "NCBITaxon:10090": "MGI",
-    "NCBITaxon:7227": "FB",
-    "NCBITaxon:6239": "WB",
-    "NCBITaxon:9606": "HGNC",
-    "NCBITaxon:7955": "ZFIN",
-    "NCBITaxon:10116": "RGD",
-    "NCBITaxon:559292": "SGD",
-    "NCBITaxon:4932": "SGD",
-}
 
 _FAILED_ITEM_STATUSES = frozenset(
     {
@@ -218,16 +210,29 @@ def _payload_result_count(payload: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _configured_provider_mappings() -> tuple[dict[str, str], dict[str, str]]:
+    """Return configured ``(provider_by_upper, taxon_to_provider)`` mappings."""
+    provider_to_taxon = provider_taxon_mapping(load_group_provider_metadata())
+    provider_by_upper = {
+        str(provider).strip().upper(): provider
+        for provider in provider_to_taxon
+        if str(provider).strip()
+    }
+    taxon_to_provider = taxon_provider_mapping(provider_to_taxon, include_aliases=True)
+    return provider_by_upper, taxon_to_provider
+
+
 def _infer_provider(inputs: Mapping[str, Any]) -> str | None:
     """Resolve an unambiguous provider filter from structured provider/taxon fields only."""
+    provider_by_upper, taxon_to_provider = _configured_provider_mappings()
     for key in ("data_provider_hint", "data_provider", "provider_context"):
         val = str(inputs.get(key) or "").strip().upper()
         if val:
-            return val if val in _KNOWN_PROVIDERS else None
+            return provider_by_upper.get(val)
     for key in ("taxon_hint", "taxon_id", "taxon", "proposed_taxon", "subject_taxon", "term_taxon_id"):
         val = str(inputs.get(key) or "").strip()
         if val:
-            return _TAXON_TO_PROVIDER.get(val)
+            return taxon_to_provider.get(val)
     return None
 
 
