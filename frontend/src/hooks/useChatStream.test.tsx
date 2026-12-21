@@ -1173,4 +1173,51 @@ describe('useChatStream shared lifecycle', () => {
     result.current.clearEvents()
     unmount()
   })
+
+  it.each([
+    { runKind: 'flow' as const, sessionId: 'session-stop-flow' },
+    { runKind: 'chat' as const, sessionId: 'session-stop-chat' },
+  ])('tags STOP_CONFIRMED with originating run_kind=$runKind when stopStream aborts a run', async ({ runKind, sessionId }) => {
+    const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = []
+    vi.mocked(global.fetch).mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === '/api/chat/stop') {
+        return new Response(JSON.stringify({ stopped: true }), { status: 200 })
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamControllers.push(controller)
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    })
+
+    const { result, unmount } = renderHook(() => useChatStream())
+    let activeRun!: Promise<void>
+    act(() => {
+      activeRun = runKind === 'flow'
+        ? result.current.executeFlow('flow-1', sessionId)
+        : result.current.sendMessage('hello', sessionId)
+    })
+    await waitFor(() => expect(streamControllers).toHaveLength(1))
+
+    await act(async () => {
+      await result.current.stopStream(sessionId)
+    })
+
+    expect(result.current.events).toContainEqual(expect.objectContaining({
+      type: 'STOP_CONFIRMED',
+      session_id: sessionId,
+      details: expect.objectContaining({ run_kind: runKind }),
+    }))
+
+    act(() => streamControllers[0].close())
+    await act(async () => {
+      await activeRun
+    })
+    result.current.clearEvents()
+    unmount()
+  })
 })

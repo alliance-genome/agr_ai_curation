@@ -2511,6 +2511,26 @@ export function useChatController({
     }
   }, [normalizedSessionId])
 
+  useEffect(() => {
+    if (!normalizedSessionId) {
+      return
+    }
+    const sawStoppedExplicitFlow = events.some((event) => {
+      if (event.type !== 'STOP_CONFIRMED') {
+        return false
+      }
+      const details = event.details as { run_kind?: unknown } | undefined
+      if (details?.run_kind !== 'flow') {
+        return false
+      }
+      const eventSessionId = getStreamEventSessionId(event as ChatStreamEvent)
+      return !eventSessionId || eventSessionId === normalizedSessionId
+    })
+    if (sawStoppedExplicitFlow) {
+      setLiveExplicitFlowSessionId(normalizedSessionId)
+    }
+  }, [events, normalizedSessionId])
+
   const hasExplicitFlowRunInSession = useMemo(
     () => (
       Boolean(normalizedSessionId && liveExplicitFlowSessionId === normalizedSessionId)

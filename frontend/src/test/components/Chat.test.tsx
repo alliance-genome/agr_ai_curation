@@ -4146,4 +4146,81 @@ describe('Chat route preference indicator', () => {
     expect(await screen.findByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
     expect(preferenceGetCount).toBe(1)
   })
+
+  it('shows the Automatic follow-up note when an explicit flow run is stopped, not when a chat run is stopped', async () => {
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'flow',
+        agent_id: null,
+        flow_id: 'flow-paper-review',
+        status: 'available',
+        target: {
+          id: 'flow-paper-review',
+          kind: 'flow',
+          display_name: 'Paper Review',
+          description: null,
+          category: null,
+          available: true,
+        },
+      },
+    })
+
+    const { rerender } = render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-stop-route"
+            events={[
+              {
+                type: 'STOP_CONFIRMED',
+                session_id: 'session-stop-route',
+                details: { message: 'Interaction stopped by user', run_kind: 'chat' },
+                timestamp: '2026-12-21T16:00:00Z',
+              },
+            ]}
+            eventStreamVersion={1}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Flow · Paper Review')
+    expect(indicator).not.toHaveTextContent('follow-ups in this flow chat use Automatic')
+
+    rerender(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-stop-route"
+            events={[
+              {
+                type: 'STOP_CONFIRMED',
+                session_id: 'session-stop-route',
+                details: { message: 'Interaction stopped by user', run_kind: 'flow' },
+                timestamp: '2026-12-21T16:01:00Z',
+              },
+            ]}
+            eventStreamVersion={2}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
+        'Chat default: Flow · Paper Review — follow-ups in this flow chat use Automatic',
+      )
+    })
+  })
 })
