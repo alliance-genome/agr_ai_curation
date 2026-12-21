@@ -55,15 +55,17 @@ class SupervisorRoutingAnalyzer:
         """Return True when parsed JSON matches a supervisor routing decision shape."""
         if not isinstance(decision, dict):
             return False
+        if "actor" in decision and not isinstance(decision["actor"], str):
+            return False
+        if "destination" in decision and not isinstance(decision["destination"], str):
+            return False
+        if "routing_plan" in decision and not isinstance(decision["routing_plan"], dict):
+            return False
         actor = decision.get("actor")
         destination = decision.get("destination")
         has_str_actor = isinstance(actor, str) and bool(actor.strip())
         has_str_destination = isinstance(destination, str) and bool(destination.strip())
         if not (has_str_actor or has_str_destination):
-            return False
-        if actor is not None and not isinstance(actor, str):
-            return False
-        if destination is not None and not isinstance(destination, str):
             return False
         for optional_str_field in ("reasoning", "final_response"):
             value = decision.get(optional_str_field)
@@ -327,17 +329,20 @@ class SupervisorRoutingAnalyzer:
                 direct_continue_responses.append(decision)
                 continue
 
-            actor = decision.get("actor", "")
-            destination = decision.get("destination", "")
+            actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
+            destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
+            timestamp = decision.get("timestamp") if isinstance(decision.get("timestamp"), str) else ""
 
             # Initial routing: supervisor actor
             if "supervisor" in actor.lower():
-                if not initial_routing or decision.get("timestamp", "") < initial_routing.get("timestamp", ""):
+                initial_ts = initial_routing.get("timestamp") if isinstance((initial_routing or {}).get("timestamp"), str) else ""
+                if not initial_routing or timestamp < initial_ts:
                     initial_routing = decision
 
             # Final synthesis: synthesis_agent with direct_response destination
             elif actor == "synthesis_agent" and destination == "direct_response":
-                if not final_synthesis or decision.get("timestamp", "") > final_synthesis.get("timestamp", ""):
+                final_ts = final_synthesis.get("timestamp") if isinstance((final_synthesis or {}).get("timestamp"), str) else ""
+                if not final_synthesis or timestamp > final_ts:
                     final_synthesis = decision
 
             # Sub-supervisor routing: pdf_specialist, internal_db, external_db, etc.
@@ -397,7 +402,8 @@ class SupervisorRoutingAnalyzer:
 
         # If we have initial routing, extract its fields
         if initial:
-            routing_plan = initial.get("routing_plan", {})
+            raw_routing_plan = initial.get("routing_plan")
+            routing_plan = raw_routing_plan if isinstance(raw_routing_plan, dict) else {}
 
             result = {
                 "found": True,

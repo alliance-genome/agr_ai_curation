@@ -254,3 +254,59 @@ def test_supervisor_routing_ignores_non_routing_json_with_dict_actor():
         effective_source="local",
     )
     assert cache_entry["analysis"]["supervisor_routing"]["found"] is False
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"actor": None, "destination": "direct_response"},
+        {"actor": "supervisor", "routing_plan": None},
+    ],
+)
+def test_supervisor_routing_rejects_null_actor_and_null_routing_plan_without_crashing(
+    payload,
+):
+    observations = [
+        {
+            "id": "obs-null-fields",
+            "type": "GENERATION",
+            "name": "response",
+            "startTime": "2026-12-21T10:00:00Z",
+            "endTime": "2026-12-21T10:00:01Z",
+            "model": "gpt-test",
+            "output": _direct_continue_message_items(payload),
+        }
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+    assert result["found"] is False
+
+    trace_data = {
+        "trace_id_short": "tracenull",
+        "raw_trace": {
+            "id": "tracenull000111",
+            "name": "null-field-check",
+            "input": {"query": "check"},
+            "output": {"response": "ok"},
+            "metadata": {},
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+        "observations": observations,
+        "scores": [],
+        "domain_envelope_analysis": {"present": False, "envelopes": []},
+        "metadata": {
+            "trace_name": "null-field-check",
+            "duration_seconds": 1.0,
+            "total_cost": 0.001,
+            "total_tokens": 50,
+            "observation_count": 1,
+            "score_count": 0,
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+    }
+    cache_entry = build_trace_cache_entry(
+        "tracenull000111",
+        trace_data,
+        effective_source="local",
+    )
+    assert cache_entry["analysis"]["supervisor_routing"]["found"] is False
