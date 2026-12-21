@@ -22,10 +22,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import json
 import logging
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Collection, Iterator, Mapping, Protocol, Sequence
 from uuid import uuid4
+
+from pydantic import ValidationError
 
 from src.lib.openai_agents.config import (
     get_validation_prefetch_coalesce_ms,
@@ -34,6 +37,7 @@ from src.lib.openai_agents.config import (
     get_validation_prefetch_max_concurrency,
     get_validation_prefetch_timeout_seconds,
 )
+from src.lib.packages.worker_pool import WorkerExecutionAborted
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
 from src.schemas.domain_envelope import DomainEnvelope, DomainEnvelopeStatus
 from src.schemas.domain_validator import DomainValidationRequest
@@ -45,6 +49,15 @@ _ACTIVE_PREFETCH_STORE: ContextVar["PrefetchStore | None"] = ContextVar(
     "active_validation_prefetch_store",
     default=None,
 )
+
+_PREFETCH_RUNNER_FAILURE_CODES = frozenset({
+    "bad_runner_response", "bootstrap_failure", "execution_failure",
+    "import_failure", "invalid_request", "tool_not_found",
+})
+_PREFETCH_EXCEPTION_TYPES = frozenset({
+    "ConnectionError", "DatabaseError", "DBAPIError", "OperationalError", "OSError",
+    "RuntimeError", "SQLAlchemyError", "TimeoutError", "TypeError", "ValueError",
+})
 
 _NON_CACHEABLE_LOOKUP_STATUSES = frozenset(
     {
@@ -348,8 +361,16 @@ def _resolve_planner(
     return registry.get_validation_prefetch_planner(package_id)
 
 
-def _report_unexpected_prefetch_error(exc: Exception, *, operation: str) -> None:
+def _report_unexpected_prefetch_error(failure: Exception | str, *, operation: str) -> None:
     try:
+        if isinstance(failure, str):
+            if failure not in _PREFETCH_RUNNER_FAILURE_CODES:
+                return
+            failure_type = failure
+        else:
+            name = type(failure).__name__
+            failure_type = name if name in _PREFETCH_EXCEPTION_TYPES else "Exception"
+
         from src.lib.observability.runtime import (
             report_runtime_exception,
             sanitized_runtime_error,
@@ -358,10 +379,11 @@ def _report_unexpected_prefetch_error(exc: Exception, *, operation: str) -> None
             sanitized_runtime_error(f"Background validation prefetch failed ({operation})"),
             component="validation_prefetch",
             operation=operation,
-            context={"error_type": type(exc).__name__},
+            context={"type": failure_type},
+            include_request=False,
         )
     except Exception:
-        LOGGER.debug("Background validation prefetch %s failed (%s)", operation, type(exc).__name__)
+        LOGGER.debug("Failed to report background validation prefetch error (%s)", operation)
 
 
 def _default_tool_policy_checker(tool_ids: Collection[str]) -> None:
@@ -492,11 +514,16 @@ def _execute_single_prefetch_call(
                         lambda c=active_call: is_call_unchanged_and_live(c)
                     )
             res = runner.execute_tool(active_call.tool_id, **exec_kwargs)
-            if (
-                not getattr(res, "ok", False)
-                and getattr(getattr(res, "error", None), "code", None) == "execution_aborted"
-            ):
+            if not res.ok and res.error is not None and res.error.code == "execution_aborted":
                 aborted_for_owner_change = True
+            elif not res.ok:
+                store.record_transient_skip()
+                error = res.error
+                # PackageToolRunner marks an expired lookup budget in the error details.
+                if error is not None and not (
+                    error.code == "execution_failure" and "timeout_seconds" in error.details
+                ):
+                    _report_unexpected_prefetch_error(error.code, operation="prefetch_worker_failed")
             else:
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 payload = res.result
@@ -505,7 +532,7 @@ def _execute_single_prefetch_call(
                         payload = json.loads(payload)
                     except ValueError:
                         payload = None
-                if res.ok and isinstance(payload, dict):
+                if isinstance(payload, dict):
                     if _is_cacheable_lookup_payload(payload):
                         store.put(
                             PrefetchRecord(
@@ -527,20 +554,13 @@ def _execute_single_prefetch_call(
                         )
                 else:
                     store.record_transient_skip()
-                    LOGGER.debug(
-                        "Prefetch %s(%s) did not succeed (ok=%s); skipped cache",
-                        active_call.tool_id,
-                        active_call.arguments.get("method"),
-                        getattr(res, "ok", False),
-                    )
-        except Exception:
+        except WorkerExecutionAborted:
+            aborted_for_owner_change = True
+        except (TimeoutError, subprocess.TimeoutExpired):
             store.record_transient_skip()
-            LOGGER.debug(
-                "Prefetch %s(%s) raised unexpectedly; skipped cache",
-                active_call.tool_id,
-                active_call.arguments.get("method"),
-                exc_info=True,
-            )
+        except Exception as exc:
+            store.record_transient_skip()
+            _report_unexpected_prefetch_error(exc, operation="prefetch_worker_failed")
         finally:
             store.release_in_flight(active_call.tool_id, active_call.arguments)
 
@@ -837,7 +857,10 @@ def _coerce_execution_receipt(raw_receipt: Any) -> AgentExecutionReceipt | None:
     if isinstance(raw_receipt, AgentExecutionReceipt):
         return raw_receipt
     if isinstance(raw_receipt, Mapping):
-        return AgentExecutionReceipt.model_validate(raw_receipt)
+        try:
+            return AgentExecutionReceipt.model_validate(raw_receipt)
+        except ValidationError:
+            return None
     return None
 
 
@@ -852,6 +875,7 @@ def _plan_requests_for_staged_candidates(
     flow_selections: Mapping[str, Any] | None = None,
 ) -> list[tuple[DomainValidationRequest, tuple[str, int]]]:
     """Materialize staged candidates purely in memory and derive their validator requests."""
+    from src.lib.agent_studio.profile_conformance import ProfileIdentityError
     from src.lib.domain_packs.input_selectors import build_domain_validation_request
     from src.lib.domain_packs.validation_registry import (
         DomainPackValidationRegistry,
@@ -933,13 +957,11 @@ def _plan_requests_for_staged_candidates(
                         active_group_ids=authenticated_groups or (),
                         user_id=user_id,
                     )
-            except Exception:
-                LOGGER.debug(
-                    "Prefetch skipped closed profile candidate %s: profile resolution failed",
-                    candidate_id,
-                    exc_info=True,
-                )
-                profile_context = None
+            except ProfileIdentityError:
+                continue
+            except Exception as exc:
+                _report_unexpected_prefetch_error(exc, operation="prefetch_profile_resolution_failed")
+                continue
 
             if profile_context is None:
                 continue
