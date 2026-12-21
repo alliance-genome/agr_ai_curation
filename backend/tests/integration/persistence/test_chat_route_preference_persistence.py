@@ -13,6 +13,8 @@ from alembic.config import Config  # pyright: ignore[reportMissingImports]
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from src.api.chat_common import _prepare_chat_stream_turn
+from src.api.chat_models import ResolvedChatRoute
 from src.lib.chat_history_repository import ASSISTANT_CHAT_KIND, ChatHistoryRepository
 from src.lib.chat_transcript import FLOW_SUMMARY_MESSAGE_TYPE
 from src.lib.config.groups_loader import get_valid_group_ids
@@ -196,6 +198,19 @@ def test_preference_constraints_authorization_stale_reads_and_atomic_replacement
             )
 
         assert route_for(owner.auth_sub).mode == "automatic"
+        # History resolves the padded request to the same owned conversation.
+        follow_up = _prepare_chat_stream_turn(
+            repository=history,
+            db=db,
+            session_id=f" {owner.auth_sub} ",
+            user_id=owner.auth_sub,
+            user_message="Explain this result",
+            requested_turn_id=None,
+            active_document_id=None,
+            db_user_id=owner.id,
+            active_groups=[matching_group_id],
+        )
+        assert follow_up.route == ResolvedChatRoute(mode="automatic")
         history.append_message(
             session_id=owner.auth_sub, user_auth_sub=owner.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
             role="assistant", content="First follow-up answer",

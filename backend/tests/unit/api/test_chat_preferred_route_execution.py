@@ -67,7 +67,7 @@ class _TurnRepository:
         self.appended_payload: dict | None = None
 
     def get_or_create_session(self, **_kwargs):
-        return None
+        return SimpleNamespace(session_id="session-1")
 
     def get_message_by_turn_id(self, *, role: str, **_kwargs):
         return self.user_turn if role == "user" else None
@@ -99,7 +99,7 @@ def test_flow_follow_up_pins_automatic_for_new_turn_and_retry(monkeypatch):
     )
     turns = _TurnRepository()
     repository = create_autospec(ChatHistoryRepository, instance=True)
-    repository.get_or_create_session.return_value = None
+    repository.get_or_create_session.side_effect = turns.get_or_create_session
     repository.get_message_by_turn_id.side_effect = turns.get_message_by_turn_id
     repository.append_message.side_effect = turns.append_message
 
