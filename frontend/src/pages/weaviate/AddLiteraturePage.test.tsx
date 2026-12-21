@@ -2315,9 +2315,9 @@ describe('AddLiteraturePage', () => {
       const warningRow = screen.getByTestId('scope-warning-row-0');
       expect(within(warningRow).getByRole('alert')).toHaveTextContent(warningMessage);
 
-      // Resolve summary banner notes the out-of-scope count cleanly.
+      // Resolve summary banner notes the scope warning count neutrally.
       expect(screen.getByRole('status')).toHaveTextContent(
-        'Resolved 1 of 1 identifier. 1 result is outside your scope — review warnings in Identifier Results; no imports were started.',
+        'Resolved 1 of 1 identifier. 1 result has a scope warning — review warnings in Identifier Results; no imports were started.',
       );
 
       // Import stays completely non-blocking.
@@ -2327,11 +2327,332 @@ describe('AddLiteraturePage', () => {
 
       await waitFor(() => {
         expect(screen.getByRole('status')).toHaveTextContent(
-          'Started 1 import job. 1 result is outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+          'Started 1 import job. 1 result has a scope warning — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
         );
       });
       expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Outside GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(warningMessage);
+    });
+
+    it('keeps unconfirmed corpus membership warnings neutral in Resolve and Import summaries', async () => {
+      const user = userEvent.setup();
+      const unconfirmedMessage = (
+        'This reference is not yet confirmed in the ZFIN corpus (currently in: FB, SGD). '
+        + 'Saving topic tags in ABC will add it to the ZFIN corpus.'
+      );
+      stubRoutedFetch([
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'AGRKB:101',
+              normalized_identifier: 'AGRKB:101',
+              status: 'resolved',
+              message: 'Ready to import.',
+              filename: 'unconfirmed.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB', 'SGD'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '501',
+                converted_artifact_id: '502',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+        {
+          imported_count: 1,
+          results: [
+            {
+              identifier: 'AGRKB:101',
+              normalized_identifier: 'AGRKB:101',
+              status: 'imported',
+              message: 'Import queued for background processing.',
+              document_id: 'doc-unconfirmed-1',
+              job_id: 'job-unconfirmed-1',
+              filename: 'unconfirmed.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB', 'SGD'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '501',
+                converted_artifact_id: '502',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+      ]);
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'AGRKB:101' },
+      });
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+
+      expect(await screen.findByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
+      const resolveBanner = screen.getByRole('status');
+      expect(resolveBanner).toHaveTextContent(
+        'Resolved 1 of 1 identifier. 1 result has a scope warning — review warnings in Identifier Results; no imports were started.',
+      );
+      expect(resolveBanner).not.toHaveTextContent(/outside your scope/i);
+
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Started 1 import job. 1 result has a scope warning — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+        );
+      });
+      expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
+    });
+
+    it('keeps duplicate-only and mixed duplicate/import summaries neutral for unconfirmed corpus warnings', async () => {
+      const user = userEvent.setup();
+      const unconfirmedMessage = (
+        'This reference is not yet confirmed in the ZFIN corpus (currently in: FB). '
+        + 'Saving topic tags in ABC will add it to the ZFIN corpus.'
+      );
+      const outsideMessage = (
+        'This reference is marked outside the ZFIN corpus (currently in: SGD). '
+        + 'Saving topic tags in ABC will move it into the ZFIN corpus.'
+      );
+      stubRoutedFetch([
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'AGRKB:201',
+              normalized_identifier: 'AGRKB:201',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-unconfirmed',
+              filename: 'dup-unconfirmed.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '201',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'AGRKB:202',
+              normalized_identifier: 'AGRKB:202',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-in-scope',
+              filename: 'dup-in-scope.pdf',
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '202',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'AGRKB:201',
+              normalized_identifier: 'AGRKB:201',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-unconfirmed',
+              filename: 'dup-unconfirmed.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '201',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'AGRKB:202',
+              normalized_identifier: 'AGRKB:202',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-in-scope',
+              filename: 'dup-in-scope.pdf',
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '202',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+        {
+          imported_count: 0,
+          results: [
+            {
+              identifier: 'AGRKB:201',
+              normalized_identifier: 'AGRKB:201',
+              status: 'resolved',
+              message: 'Ready to import.',
+              filename: 'unconfirmed-ready.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '201',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'AGRKB:202',
+              normalized_identifier: 'AGRKB:202',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-outside',
+              filename: 'dup-outside.pdf',
+              scope_warning: {
+                code: 'outside_corpus',
+                label: 'Outside ZFIN corpus',
+                message: outsideMessage,
+                member_groups: ['SGD'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '202',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+        {
+          imported_count: 1,
+          results: [
+            {
+              identifier: 'AGRKB:201',
+              normalized_identifier: 'AGRKB:201',
+              status: 'imported',
+              message: 'Import queued for background processing.',
+              document_id: 'doc-imported-unconfirmed',
+              job_id: 'job-imported-unconfirmed',
+              filename: 'unconfirmed-ready.pdf',
+              scope_warning: {
+                code: 'unconfirmed_corpus',
+                label: 'Not confirmed in ZFIN corpus',
+                message: unconfirmedMessage,
+                member_groups: ['FB'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '201',
+                source_md5: SOURCE_MD5,
+              },
+            },
+            {
+              identifier: 'AGRKB:202',
+              normalized_identifier: 'AGRKB:202',
+              status: 'duplicate',
+              message: 'This provider document has already been imported.',
+              existing_document_id: 'doc-dup-outside',
+              filename: 'dup-outside.pdf',
+              scope_warning: {
+                code: 'outside_corpus',
+                label: 'Outside ZFIN corpus',
+                message: outsideMessage,
+                member_groups: ['SGD'],
+              },
+              source_provenance: {
+                provider: 'abc_literature',
+                viewer_mode: 'local_pdf',
+                pdf_artifact_id: '202',
+                source_md5: SOURCE_MD5,
+              },
+            },
+          ],
+        },
+      ]);
+
+      render(<AddLiteraturePage />);
+      fireEvent.change(screen.getByLabelText('Source identifiers'), {
+        target: { value: 'AGRKB:201\nAGRKB:202' },
+      });
+
+      // Duplicate-only Resolve uses the neutral warning count without claiming outside scope.
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          '2 identifiers are already in your library. 1 result has a scope warning — open them or review warnings in Identifier Results.',
+        );
+      });
+      expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
+      expect(screen.queryByTestId('scope-warning-chip-1')).not.toBeInTheDocument();
+
+      // Duplicate-only Import uses the same neutral warning count.
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          '2 identifiers are already in your library. 1 result has a scope warning — open them or review warnings in Identifier Results.',
+        );
+      });
+      expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
+
+      // Mixed Resolve (resolved unconfirmed + duplicate outside) preserves distinct row warnings.
+      await user.click(screen.getByRole('button', { name: 'Resolve' }));
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Resolved 1 of 2 identifiers (1 already in your library). 2 results have scope warnings — review warnings in Identifier Results; no imports were started.',
+        );
+      });
+      expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
+      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-1')).getByRole('alert')).toHaveTextContent(outsideMessage);
+
+      // Mixed Import (imported unconfirmed + duplicate outside) keeps the summary neutral and row details intact.
+      await user.click(screen.getByRole('button', { name: 'Resolve and Import' }));
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          'Started 1 import job; 1 identifier is already in your library. 2 results have scope warnings — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+        );
+      });
+      expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
+      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside ZFIN corpus');
+      expect(within(screen.getByTestId('scope-warning-row-1')).getByRole('alert')).toHaveTextContent(outsideMessage);
     });
 
     it('keeps mixed-batch import summary wording accurate when imported and duplicate rows have scope warnings', async () => {
@@ -2403,7 +2724,7 @@ describe('AddLiteraturePage', () => {
 
       await waitFor(() => {
         expect(screen.getByRole('status')).toHaveTextContent(
-          'Started 1 import job; 1 identifier is already in your library. 2 results are outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
+          'Started 1 import job; 1 identifier is already in your library. 2 results have scope warnings — review warnings in Identifier Results; progress remains visible in PDF Jobs.',
         );
       });
       expect(screen.queryByTestId('scope-warning-chip-0')).not.toBeInTheDocument();
