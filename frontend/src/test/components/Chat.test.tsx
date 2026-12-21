@@ -4147,7 +4147,7 @@ describe('Chat route preference indicator', () => {
     expect(preferenceGetCount).toBe(1)
   })
 
-  it('shows the Automatic follow-up note when an explicit flow run is stopped, not when a chat run is stopped', async () => {
+  it('shows the Automatic follow-up note only when a server-accepted explicit flow run is stopped', async () => {
     mockChatFetch({
       chatRoutePreference: {
         mode: 'flow',
@@ -4174,8 +4174,22 @@ describe('Chat route preference indicator', () => {
               {
                 type: 'STOP_CONFIRMED',
                 session_id: 'session-stop-route',
-                details: { message: 'Interaction stopped by user', run_kind: 'chat' },
+                details: {
+                  message: 'Interaction stopped by user',
+                  run_kind: 'flow',
+                  server_accepted: false,
+                },
                 timestamp: '2026-12-21T16:00:00Z',
+              },
+              {
+                type: 'STOP_CONFIRMED',
+                session_id: 'session-stop-route',
+                details: {
+                  message: 'Interaction stopped by user',
+                  run_kind: 'chat',
+                  server_accepted: true,
+                },
+                timestamp: '2026-12-21T16:00:30Z',
               },
             ]}
             eventStreamVersion={1}
@@ -4202,7 +4216,11 @@ describe('Chat route preference indicator', () => {
               {
                 type: 'STOP_CONFIRMED',
                 session_id: 'session-stop-route',
-                details: { message: 'Interaction stopped by user', run_kind: 'flow' },
+                details: {
+                  message: 'Interaction stopped by user',
+                  run_kind: 'flow',
+                  server_accepted: true,
+                },
                 timestamp: '2026-12-21T16:01:00Z',
               },
             ]}

@@ -591,7 +591,11 @@ export function useChatStream(activeSessionId?: string | null): UseChatStreamRet
       {
         type: 'STOP_CONFIRMED',
         session_id: sessionId,
-        details: { message: 'Interaction stopped by user', run_kind: run.runKind },
+        details: {
+          message: 'Interaction stopped by user',
+          run_kind: run.runKind,
+          server_accepted: run.observedEventCount > 0,
+        },
         timestamp: new Date().toISOString()
       }
     ])

@@ -2519,8 +2519,8 @@ export function useChatController({
       if (event.type !== 'STOP_CONFIRMED') {
         return false
       }
-      const details = event.details as { run_kind?: unknown } | undefined
-      if (details?.run_kind !== 'flow') {
+      const details = event.details as { run_kind?: unknown; server_accepted?: unknown } | undefined
+      if (details?.run_kind !== 'flow' || details?.server_accepted !== true) {
         return false
       }
       const eventSessionId = getStreamEventSessionId(event as ChatStreamEvent)

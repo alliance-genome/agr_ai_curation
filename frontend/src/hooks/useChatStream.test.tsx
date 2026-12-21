@@ -1175,9 +1175,11 @@ describe('useChatStream shared lifecycle', () => {
   })
 
   it.each([
-    { runKind: 'flow' as const, sessionId: 'session-stop-flow' },
-    { runKind: 'chat' as const, sessionId: 'session-stop-chat' },
-  ])('tags STOP_CONFIRMED with originating run_kind=$runKind when stopStream aborts a run', async ({ runKind, sessionId }) => {
+    { runKind: 'flow' as const, sessionId: 'session-stop-flow-early', serverAccepted: false },
+    { runKind: 'flow' as const, sessionId: 'session-stop-flow-accepted', serverAccepted: true },
+    { runKind: 'chat' as const, sessionId: 'session-stop-chat-accepted', serverAccepted: true },
+  ])('tags STOP_CONFIRMED with run_kind=$runKind and server_accepted=$serverAccepted when stopStream aborts a run', async ({ runKind, sessionId, serverAccepted }) => {
+    const encoder = new TextEncoder()
     const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = []
     vi.mocked(global.fetch).mockImplementation(async (input) => {
       const url = String(input)
@@ -1203,6 +1205,20 @@ describe('useChatStream shared lifecycle', () => {
     })
     await waitFor(() => expect(streamControllers).toHaveLength(1))
 
+    if (serverAccepted) {
+      act(() => {
+        streamControllers[0].enqueue(
+          encoder.encode(`data: {"type":"RUN_STARTED","session_id":"${sessionId}"}\n\n`),
+        )
+      })
+      await waitFor(() => {
+        expect(result.current.events).toContainEqual(expect.objectContaining({
+          type: 'RUN_STARTED',
+          session_id: sessionId,
+        }))
+      })
+    }
+
     await act(async () => {
       await result.current.stopStream(sessionId)
     })
@@ -1210,7 +1226,10 @@ describe('useChatStream shared lifecycle', () => {
     expect(result.current.events).toContainEqual(expect.objectContaining({
       type: 'STOP_CONFIRMED',
       session_id: sessionId,
-      details: expect.objectContaining({ run_kind: runKind }),
+      details: expect.objectContaining({
+        run_kind: runKind,
+        server_accepted: serverAccepted,
+      }),
     }))
 
     act(() => streamControllers[0].close())
