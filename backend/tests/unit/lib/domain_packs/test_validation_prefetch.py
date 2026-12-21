@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Sequence
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import OperationalError, TimeoutError as DatabaseTimeoutError
 
+from src.lib.agent_studio.profile_conformance import ProfileIdentityError
 from src.lib.curation_workspace.adapter_registry import CurationAdapterRegistry
 from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord, DecisionContract
 from src.lib.domain_packs.compact_runtime import CapturedValidatorLookup, CompactValidatorRuntime
@@ -19,6 +25,7 @@ from src.lib.domain_packs.validation_prefetch import (
     PrefetchRecord,
     PrefetchStore,
     ValidationPrefetchCoordinator,
+    _execute_single_prefetch_call,
     _plan_requests_for_staged_candidates,
     active_prefetch_store,
     attach_prefetched_lookups,
@@ -43,11 +50,14 @@ from src.lib.openai_agents.extraction_builder_workspace import (
     reset_staging_owner,
     set_staging_owner,
 )
+from src.lib.packages.package_runner import PackageRunnerError, PackageToolExecutionResult
+from src.lib.packages.worker_pool import WorkerExecutionAborted
 from src.schemas.domain_validator import (
     DomainValidationRequest,
     ValidatorCandidate,
     ValidatorLookupAttempt,
 )
+from tests.sdk_tool_context_support import tool_context
 
 FIXTURE_PACKAGE_ID = "org.fixture"
 
@@ -396,7 +406,113 @@ def test_non_cacheable_error_blocked_source_failed_partial_attempts_and_all_tran
     assert store.snapshot_stats()["executed_calls"] == 0
 
 
-def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_boundaries():
+@pytest.fixture
+def prefetch_report(monkeypatch):
+    report = Mock()
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    return report
+
+
+def _assert_prefetch_report(report, operation, failure_type):
+    report.assert_called_once()
+    (exc,) = report.call_args.args
+    assert exc.__traceback__ is not None
+    assert exc.__cause__ is exc.__context__ is None
+    assert str(exc) == f"Background validation prefetch failed ({operation})"
+    assert report.call_args.kwargs == {
+        "component": "validation_prefetch",
+        "operation": operation,
+        "context": {"type": failure_type},
+        "include_request": False,
+    }
+
+
+@pytest.mark.parametrize("code", [
+    "bootstrap_failure", "bad_runner_response", "import_failure", "invalid_request",
+    "tool_not_found", "execution_failure",
+])
+def test_prefetch_worker_failure_reports_only_runner_code(code, prefetch_report):
+    result = PackageToolExecutionResult(
+        ok=False, error=PackageRunnerError(code, "private message", {"traceback": "private trace"}),
+        stdout="private stdout", stderr="private stderr",
+    )
+    store = PrefetchStore()
+    _execute_single_prefetch_call(
+        PrefetchCall("private_tool", {"method": "private_method"}, FIXTURE_PACKAGE_ID),
+        store=store, runner=SimpleNamespace(execute_tool=Mock(return_value=result)),
+        timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+    )
+    _assert_prefetch_report(prefetch_report, "prefetch_worker_failed", code)
+    assert store.snapshot_stats()["skipped_transient"] == 1
+    assert store.snapshot_stats()["executed_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_prefetch_worker_exception_allows_live_lookup_even_if_reporting_fails(prefetch_report, caplog):
+    prefetch_report.side_effect = RuntimeError("private reporter failure")
+    store = PrefetchStore()
+    registry = _registry_with_fixture_planner()
+    request = _req("private_request", "scope_lookup", {"scope": "private argument"})
+    arguments = {"method": "get_scope", "scope": "private argument"}
+
+    class PrivateWorkerName(Exception):
+        pass
+
+    runner = _fake_runner_factory({"get_scope": PrivateWorkerName("private worker output")}, [])
+    with caplog.at_level("DEBUG", logger="src.lib.domain_packs.validation_prefetch"):
+        _execute_single_prefetch_call(
+            PrefetchCall("fixture_lookup_tool", arguments, FIXTURE_PACKAGE_ID),
+            store=store, runner=runner, timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+        )
+    _assert_prefetch_report(prefetch_report, "prefetch_worker_failed", "Exception")
+    assert "private" not in caplog.text.lower()
+    assert store.snapshot_stats()["skipped_transient"] == 1
+    assert store.try_claim_in_flight("fixture_lookup_tool", arguments)
+    store.release_in_flight("fixture_lookup_tool", arguments)
+
+    attempt = ValidatorLookupAttempt(
+        provider="fixture_lookup_tool", method="get_scope", query=arguments, result_count=0, outcome="success",
+    )
+    runtime = CompactValidatorRuntime(
+        [DecisionContract(request, profile_mapped=True)],
+        Mock(return_value=CapturedValidatorLookup(attempt=attempt, records=[])),
+    )
+    payload = {}
+    assert attach_prefetched_lookups(
+        runtime, payload, [request], store=store, registry=registry, tool_policy_checker=_allow_all_policies,
+    ) == []
+    assert "prefetched_lookups" not in payload
+    tool = runtime.wrap_lookup_tool(SimpleNamespace(
+        name="fixture_lookup_tool", params_json_schema={"type": "object"},
+        on_invoke_tool=AsyncMock(return_value={"status": "ok", "data": []}),
+    ))
+    await tool.on_invoke_tool(tool_context(tool.name), json.dumps(arguments))
+    assert runtime.workspace.lookup_attempts(request.request_id) == [attempt]
+
+
+@pytest.mark.parametrize("outcome, skips", [
+    (PackageToolExecutionResult(ok=False, error=PackageRunnerError(
+        "execution_failure", "private", {"timeout_seconds": 1})), 1),
+    (TimeoutError("private"), 1),
+    (subprocess.TimeoutExpired("private", 1), 1),
+    (WorkerExecutionAborted("private"), 0),
+    (PackageToolExecutionResult(ok=False, error=PackageRunnerError("execution_aborted", "private")), 0),
+    (PackageToolExecutionResult(ok=False, error=PackageRunnerError("private_unknown_code", "private")), 1),
+    (PackageToolExecutionResult(ok=True, result={"status": "ok", "data": []}), 0),
+])
+def test_prefetch_worker_expected_outcomes_stay_quiet(outcome, skips, prefetch_report):
+    store = PrefetchStore()
+    _execute_single_prefetch_call(
+        PrefetchCall("tool", {}, FIXTURE_PACKAGE_ID),
+        store=store, runner=SimpleNamespace(execute_tool=Mock(side_effect=[outcome])),
+        timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+    )
+    prefetch_report.assert_not_called()
+    assert store.snapshot_stats()["skipped_transient"] == skips
+    assert store.snapshot_stats()["executed_calls"] == int(getattr(outcome, "ok", False))
+
+
+def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_boundaries(prefetch_report):
     calls: list[dict[str, Any]] = []
     runner = _fake_runner_factory({"get_scope": {"status": "ok", "data": [{"scope": "ORG_A"}]}}, calls)
     store = PrefetchStore()
@@ -462,6 +578,7 @@ def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_bounda
         == []
     )
     assert "prefetched_lookups" not in payload
+    prefetch_report.assert_not_called()
 
 
 def test_attach_prefetched_lookups_does_not_duplicate_instructions_and_scopes_partial_batches():
@@ -627,7 +744,6 @@ def test_drain_in_flight_cancels_queued_unstarted_futures_and_bounds_wait():
         # Submit 2 calls to a 1-worker executor: First starts running, Second stays queued.
         with coord._lock:
             ex = coord._get_executor_locked()
-            from src.lib.domain_packs.validation_prefetch import _execute_single_prefetch_call
             f1 = ex.submit(
                 _execute_single_prefetch_call,
                 PrefetchCall("fixture_lookup_tool", {"method": "search_entity", "symbol": "First"}),
@@ -659,7 +775,17 @@ def test_drain_in_flight_cancels_queued_unstarted_futures_and_bounds_wait():
         coord.close()
 
 
-def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_open_registry(monkeypatch):
+@pytest.mark.parametrize("failure, expected_type", [
+    (None, None),
+    (ProfileIdentityError("private profile mismatch"), None),
+    (OperationalError("SELECT private_sql", {"id": "private param"}, RuntimeError("private")), "OperationalError"),
+    (DatabaseTimeoutError("private pool timeout"), "TimeoutError"),
+    (TimeoutError("private connection timeout"), "TimeoutError"),
+    (RuntimeError("private resolution failure"), "RuntimeError"),
+])
+def test_closed_profile_resolution_skips_without_open_registry(
+    monkeypatch, prefetch_report, caplog, failure, expected_type,
+):
     from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
 
     open_fallback_called = False
@@ -671,10 +797,25 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
 
     monkeypatch.setattr(DomainPackValidationRegistry, "from_domain_pack", classmethod(_forbid_open_registry))
 
+    load_profile = Mock(side_effect=failure)
+    monkeypatch.setattr("src.lib.curation_workspace.execution_contracts.load_receipt_profile", load_profile)
+    prefetch_report.side_effect = RuntimeError("private reporter failure")
+    caplog.set_level("DEBUG", logger="src.lib.domain_packs.validation_prefetch")
+    receipt = {
+        "agent_id": uuid4(), "agent_key": "ca_private", "agent_revision_id": uuid4(),
+        "revision": 1, "fingerprint": "sha256:" + "a" * 64,
+        "output_contract": {
+            "output_state": "structured_extraction", "output_mode": "profile_bound_generic",
+            "generic_profile_ref": {
+                "profile_id": uuid4(), "profile_revision_id": uuid4(),
+                "revision": 1, "fingerprint": "sha256:" + "b" * 64,
+            },
+        },
+    }
     ws = ExtractionBuilderWorkspace(
         run_id="closed-profile-run",
         generic_profile=SimpleNamespace(profile_id="prof-1", require_candidate=lambda *a, **kw: None),
-        execution_receipt={"invalid": "receipt"},
+        execution_receipt=receipt if failure is not None else {"invalid": "receipt"},
     )
     c = ws.stage_candidate(
         id_prefix="rec",
@@ -683,32 +824,11 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
         status=CANDIDATE_STATUS_VALID,
     )
 
-    class _FakePack:
-        pack_id = "generic"
-        version = "1.0.0"
-
-    class _FakeRegistry:
-        def get_builder_candidate_materializer_by_id(self, pack_id):
-            def _mat(**kwargs):
-                return SimpleNamespace(
-                    ok=True,
-                    payload={
-                        "domain_envelope": {
-                            "envelope_id": "env-1",
-                            "domain_pack_id": "generic",
-                            "domain_pack_version": "1.0.0",
-                            "status": "extracted",
-                            "schema_ref": {"schema_id": "s", "schema_version": "1.0.0"},
-                            "extracted_objects": [],
-                            "history": [],
-                            "metadata": {},
-                        }
-                    },
-                )
-            return _mat
-
-        def get_domain_pack_by_id(self, pack_id):
-            return _FakePack()
+    registry = Mock()
+    registry.get_domain_pack_by_id.return_value = SimpleNamespace(pack_id="generic")
+    registry.get_builder_candidate_materializer_by_id.return_value.return_value = SimpleNamespace(
+        ok=True, payload={"domain_envelope": {"envelope_id": "env-1", "domain_pack_id": "generic"}},
+    )
 
     planned = _plan_requests_for_staged_candidates(
         workspace=ws,
@@ -716,10 +836,16 @@ def test_closed_generic_profile_without_resolvable_receipt_never_falls_back_to_o
         evidence_records_provider=lambda: [],
         authenticated_groups=None,
         user_id=None,
-        adapter_registry=_FakeRegistry(),
+        adapter_registry=registry,
     )
     assert planned == []
     assert open_fallback_called is False
+    assert load_profile.call_count == int(failure is not None)
+    if expected_type is None:
+        prefetch_report.assert_not_called()
+    else:
+        _assert_prefetch_report(prefetch_report, "prefetch_profile_resolution_failed", expected_type)
+    assert "private" not in caplog.text.lower()
 
 
 def test_discarding_one_owner_narrows_queued_bulk_call_to_surviving_live_input():
@@ -777,8 +903,6 @@ def test_discarding_one_owner_narrows_queued_bulk_call_to_surviving_live_input()
 
 
 def test_discard_during_policy_check_narrows_call_before_runner_executes():
-    from src.lib.domain_packs.validation_prefetch import _execute_single_prefetch_call
-
     registry = _registry_with_fixture_planner()
     ws = ExtractionBuilderWorkspace(run_id="policy-race-run")
     coord = ValidationPrefetchCoordinator(

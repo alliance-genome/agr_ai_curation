@@ -808,6 +808,15 @@ Identifier-like runtime context is hashed by the global Sentry hook when it uses
 recognized keys such as `artifact_id`, `batch_id`, `document_id`, `episode_id`,
 `flow_id`, `flow_run_id`, `job_id`, `run_id`, `session_id`, `trace_id`, or `turn_id`.
 
+Background validation prefetch reports package infrastructure failures under
+`validation_prefetch` as `prefetch_worker_failed`. Unexpected closed-profile
+resolution failures, including database timeouts, use
+`prefetch_profile_resolution_failed`. Both omit request data and use fixed,
+chain-free messages. Only an allowlisted runner code or exception class appears
+in `runtime_exception.type`. Lookup budget timeouts, owner changes, ordinary
+misses and expected policy denials stay quiet. Failed prefetch work leaves the
+lookup to the live validator even if reporting fails.
+
 A failed shadow quick check reports once with component `validation_review` and
 operation `quick_check_failed`, even when both order requests fail. Provider,
 credential and response-format failures use a fixed, chain-free exception with
