@@ -9363,6 +9363,10 @@ def test_go_lookup_step_receives_preceding_saved_candidates_and_resolves_compact
     assert selected_inputs["total_candidate_count"] == 4
     assert selected_inputs["returned_candidate_count"] == 4
     assert selected_inputs["candidates_truncated"] is False
+    assert (
+        selected_inputs["specialist_explanation"]
+        == "Staged exploratory GO candidates for separate term lookup."
+    )
     assert "UNRELATED_GENE" not in json.dumps(selected_inputs)
     assert "Metadata-only supporting quote" not in json.dumps(selected_inputs)
     assert [
@@ -9583,6 +9587,7 @@ def test_saved_artifact_handoff_respects_empty_preceding_extraction_and_page_lim
     assert capped_handoff["total_candidate_count"] == 4
     assert capped_handoff["returned_candidate_count"] == 2
     assert capped_handoff["candidates_truncated"] is True
+    assert "specialist_explanation" not in capped_handoff
     assert len(capped_handoff["candidates"]) == 2
     truncation_prompt = executor._build_flow_step_query(
         flow=_make_flow([_agent_node("n_go", "gene_ontology")]),
@@ -9606,6 +9611,7 @@ def test_saved_artifact_handoff_binds_only_immediate_predecessor_and_guards_non_
         "envelope_id": "env-two-genes",
         "domain_pack_id": "gene",
         "status": "extracted",
+        "specialist_explanation": "Staged alpha1 and beta2 genes from experimental assays.",
         "extracted_objects": [
             {
                 "object_id": "gene-1",
@@ -9674,6 +9680,9 @@ def test_saved_artifact_handoff_binds_only_immediate_predecessor_and_guards_non_
     assert withheld_handoff["candidates_truncated"] is True
     assert withheld_handoff["candidates_withheld_reason"] == "single_target_step_multiple_candidates"
     assert withheld_handoff["candidates"] == []
+    assert "specialist_explanation" not in withheld_handoff
+    assert "alpha1" not in json.dumps(withheld_handoff)
+    assert "beta2" not in json.dumps(withheld_handoff)
     withheld_prompt = executor._build_flow_step_query(
         flow=_make_flow([_agent_node("n_go_ann", "go_annotations")]),
         node_data={"step_goal": "Look up GO annotations."},

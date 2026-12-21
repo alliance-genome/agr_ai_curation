@@ -99,6 +99,27 @@ class ToolResultParser:
                 result["parse_status"] = "full"
                 return result
 
+            # Validator tool receipts arrive as a status header line followed by JSON.
+            validator_receipt = cls._parse_validator_receipt(raw_result)
+            if validator_receipt is not None:
+                header_line, json_data = validator_receipt
+                result["parsed"] = {
+                    "header": header_line,
+                    "json_data": json_data,
+                }
+                warnings = cls._text_warnings(json_data)
+                if warnings:
+                    result["parsed"]["warnings"] = warnings
+                coverage = json_data.get("saved_artifact_input_coverage")
+                if isinstance(coverage, Mapping):
+                    result["parsed"]["saved_artifact_input_coverage"] = dict(coverage)
+                result["summary"] = cls._generate_validator_receipt_summary(
+                    header_line,
+                    json_data,
+                )
+                result["parse_status"] = "full"
+                return result
+
             # AgrQueryResult is a Pydantic model whose SDK string has literal
             # field values separated by whitespace. Parse every field exactly.
             if re.match(r"\s*status=", raw_result):
@@ -121,6 +142,46 @@ class ToolResultParser:
             result["parse_status"] = "unparsed"
 
         return result
+
+    _VALIDATOR_RECEIPT_HEADER_RE = re.compile(
+        r"^(?P<schema>[A-Za-z_][A-Za-z0-9_]*)\s+validator result:\s+status=(?P<status>[^\s.]+)\.?\s*$"
+    )
+
+    @classmethod
+    def _parse_validator_receipt(cls, raw_result: str) -> Optional[tuple[str, Dict[str, Any]]]:
+        """Parse '<Schema> validator result: status=...\\n{...json...}' receipts."""
+        head, sep, tail = raw_result.strip().partition("\n")
+        if not sep:
+            return None
+        header_line = head.strip()
+        if not cls._VALIDATOR_RECEIPT_HEADER_RE.match(header_line):
+            return None
+        body = tail.strip()
+        if not body.startswith("{"):
+            return None
+        json_data = json.loads(body)
+        if not isinstance(json_data, dict):
+            return None
+        return header_line, json_data
+
+    @classmethod
+    def _generate_validator_receipt_summary(
+        cls,
+        header_line: str,
+        json_data: Mapping[str, Any],
+    ) -> str:
+        parts = [header_line]
+        coverage = json_data.get("saved_artifact_input_coverage")
+        if isinstance(coverage, Mapping):
+            returned = coverage.get("returned_candidate_count")
+            total = coverage.get("total_candidate_count")
+            withheld_reason = coverage.get("candidates_withheld_reason")
+            if withheld_reason:
+                parts.append(f"Input coverage: {returned}/{total} ({withheld_reason})")
+            elif coverage.get("candidates_truncated"):
+                parts.append(f"Input coverage: {returned}/{total} (truncated)")
+        parts.extend(cls._warning_summaries(cls._text_warnings(json_data)))
+        return " | ".join(parts)
 
     @classmethod
     def _section_answer(cls, tool_name: Optional[str], json_data: Any) -> Optional[Dict[str, Any]]:

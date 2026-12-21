@@ -837,6 +837,7 @@ def _build_flow_step_saved_artifact_handoff(
         if isinstance(resolved_candidate, Mapping)
         else getattr(resolved_candidate, "adapter_key", None)
     )
+    candidates_truncated = len(selected_objects) > len(candidates_payload)
     handoff: dict[str, Any] = {
         "source_step": preceding_step.get("step"),
         "source_node_id": preceding_step.get("node_id"),
@@ -846,7 +847,7 @@ def _build_flow_step_saved_artifact_handoff(
         "domain_pack_id": envelope.domain_pack_id,
         "total_candidate_count": len(selected_objects),
         "returned_candidate_count": len(candidates_payload),
-        "candidates_truncated": len(selected_objects) > len(candidates_payload),
+        "candidates_truncated": candidates_truncated,
         **(
             {"candidates_withheld_reason": candidates_withheld_reason}
             if candidates_withheld_reason is not None
@@ -858,7 +859,11 @@ def _build_flow_step_saved_artifact_handoff(
         handoff["extraction_result_id"] = str(preceding_step["extraction_result_id"])
     if preceding_step.get("inspection_result_ref"):
         handoff["result_ref"] = str(preceding_step["inspection_result_ref"])
-    if envelope.specialist_explanation:
+    if (
+        envelope.specialist_explanation
+        and not candidates_truncated
+        and candidates_withheld_reason is None
+    ):
         handoff["specialist_explanation"] = envelope.specialist_explanation
     return handoff
 
