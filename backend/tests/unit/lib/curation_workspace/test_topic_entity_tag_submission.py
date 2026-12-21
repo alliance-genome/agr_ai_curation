@@ -1257,18 +1257,19 @@ def test_execute_submission_requires_recheck_when_new_corpus_warning_appears_aft
     assert in_corpus_preview.submission.warnings == []
 
     in_corpus = False
+    stale_request = CurationSubmissionExecuteRequest(
+        session_id=seeded["session_id"],
+        mode=SubmissionMode.DIRECT_SUBMIT,
+        target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        candidate_ids=[seeded["first_candidate_id"]],
+        idempotency_key=in_corpus_preview.submission.submission_id,
+        preview_proof=in_corpus_preview.preview_proof,
+    )
     with pytest.raises(HTTPException) as exc_info:
         submission_module.execute_submission(
             db_session,
             seeded["session_id"],
-            CurationSubmissionExecuteRequest(
-                session_id=seeded["session_id"],
-                mode=SubmissionMode.DIRECT_SUBMIT,
-                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-                candidate_ids=[seeded["first_candidate_id"]],
-                idempotency_key=in_corpus_preview.submission.submission_id,
-                preview_proof=in_corpus_preview.preview_proof,
-            ),
+            stale_request,
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),
         )
@@ -1277,7 +1278,22 @@ def test_execute_submission_requires_recheck_when_new_corpus_warning_appears_aft
     assert exc_info.value.detail["error"] == "submission_preview_conflict"
     assert post_calls == 0
 
-    # 2) Re-preview shows the out-of-corpus warning; confirming that preview succeeds cleanly.
+    # Even if corpus membership is restored, the invalidated preview key stays rejected until re-previewed.
+    in_corpus = True
+    with pytest.raises(HTTPException) as replay_exc_info:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            stale_request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert replay_exc_info.value.status_code == 409
+    assert replay_exc_info.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
+
+    # 2) Re-preview while outside corpus shows the warning; confirming that preview succeeds cleanly.
+    in_corpus = False
     warned_preview = submission_module.submission_preview(
         db_session,
         seeded["session_id"],
@@ -2655,3 +2671,130 @@ def test_retry_submission_blocks_before_post_when_final_prepost_check_finds_new_
     assert executed.submission.status is CurationSubmissionStatus.ACCEPTED
     assert executed.submission.external_reference == "55513"
     assert post_calls == 2
+
+
+def test_concurrent_reconcile_raises_409_without_duplicate_audit_when_peer_commits_preview_conflict(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+            )
+        post_calls += 1
+        return httpx.Response(201, json=_abc_validate_response_body(tag_id=55516))
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    request = _preview_request(db_session, seeded)
+
+    # First request transitions row to SENDING and pauses before submit completes.
+    real_submit = adapter.submit
+
+    def raise_base_after_sending(*, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        _ = payload, idempotency_key, auth_context, confirmed_warnings
+        raise KeyboardInterrupt("Pause owner while row is SENDING")
+
+    monkeypatch.setattr(adapter, "submit", raise_base_after_sending)
+    with pytest.raises(KeyboardInterrupt, match="Pause owner"):
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    monkeypatch.setattr(adapter, "submit", real_submit)
+
+    db_session.rollback()
+    db_session.expire_all()
+    in_flight = db_session.scalar(
+        select(SubmissionModel).where(
+            SubmissionModel.idempotency_key == request.idempotency_key
+        )
+    )
+    assert in_flight is not None
+    assert in_flight.attempt_state is CurationSubmissionAttemptState.SENDING
+
+    # While concurrent request runs reconcile(), the owner finishes and commits a preview conflict.
+    real_reconcile = adapter.reconcile
+
+    def reconcile_while_peer_commits_conflict(*, payload, idempotency_key, auth_context=None):
+        reconcile_result = real_reconcile(
+            payload=payload,
+            idempotency_key=idempotency_key,
+            auth_context=auth_context,
+        )
+        owner_row = db_session.scalar(
+            select(SubmissionModel).where(
+                SubmissionModel.idempotency_key == idempotency_key
+            )
+        )
+        session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
+        assert owner_row is not None
+        assert session_row is not None
+        conflict_result = submission_module._build_preview_conflict_result(
+            idempotency_key=idempotency_key,
+            target_key=payload.target_key,
+            transport_key=adapter.transport_key,
+            readiness_result=None,
+            unconfirmed_warnings=(
+                "This paper is marked outside the WB corpus in ABC. "
+                "Submitting this topic tag will move it into the WB corpus in ABC.",
+            ),
+            occurred_at=seeds._now(),
+        )
+        submission_module._commit_preview_conflict_no_write(
+            db=db_session,
+            session_row=session_row,
+            submission_row=owner_row,
+            payload=payload,
+            result=conflict_result,
+            domain_context=None,
+            actor_claims=ACTOR_CLAIMS,
+            action_type=CurationActionType.SUBMISSION_EXECUTED,
+            target_key=payload.target_key,
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            idempotency_key=idempotency_key,
+            action_metadata=None,
+            occurred_at=seeds._now(),
+        )
+        return reconcile_result
+
+    monkeypatch.setattr(adapter, "reconcile", reconcile_while_peer_commits_conflict)
+
+    with pytest.raises(HTTPException) as exc_info:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
+
+    db_session.rollback()
+    db_session.expire_all()
+    executed_logs = db_session.scalars(
+        select(ActionLogModel).where(
+            ActionLogModel.session_id == UUID(seeded["session_id"]),
+            ActionLogModel.action_type == CurationActionType.SUBMISSION_EXECUTED,
+        )
+    ).all()
+    assert len(executed_logs) == 1
+    assert executed_logs[0].action_metadata["submission_status"] == "conflict"
+    assert executed_logs[0].action_metadata["idempotent_replay"] is False

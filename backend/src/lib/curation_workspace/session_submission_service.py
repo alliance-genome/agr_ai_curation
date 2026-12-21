@@ -2585,13 +2585,14 @@ def _apply_preview_conflict_no_write(
     return finalized_result, completed_at
 
 
-def _commit_preview_conflict_no_write(
+def _record_preview_conflict_audit_and_commit(
     *,
     db: Session,
     session_row: ReviewSessionModel,
     submission_row: SubmissionModel,
     payload: SubmissionPayloadContract,
-    result: SubmissionTransportResult,
+    finalized_result: SubmissionTransportResult,
+    completed_at: datetime,
     domain_context: _DomainEnvelopeSubmissionContext | None,
     actor_claims: dict[str, Any],
     action_type: CurationActionType,
@@ -2599,14 +2600,7 @@ def _commit_preview_conflict_no_write(
     mode: SubmissionMode,
     idempotency_key: str,
     action_metadata: Mapping[str, Any] | None,
-    occurred_at: datetime,
 ) -> None:
-    finalized_result, completed_at = _apply_preview_conflict_no_write(
-        submission_row=submission_row,
-        payload=payload,
-        result=result,
-        occurred_at=occurred_at,
-    )
     session_row.updated_at = completed_at
     session_row.last_worked_at = completed_at
     session_row.session_version += 1
@@ -2656,6 +2650,45 @@ def _commit_preview_conflict_no_write(
         completed_at=completed_at,
     )
     db.commit()
+
+
+def _commit_preview_conflict_no_write(
+    *,
+    db: Session,
+    session_row: ReviewSessionModel,
+    submission_row: SubmissionModel,
+    payload: SubmissionPayloadContract,
+    result: SubmissionTransportResult,
+    domain_context: _DomainEnvelopeSubmissionContext | None,
+    actor_claims: dict[str, Any],
+    action_type: CurationActionType,
+    target_key: str,
+    mode: SubmissionMode,
+    idempotency_key: str,
+    action_metadata: Mapping[str, Any] | None,
+    occurred_at: datetime,
+) -> None:
+    finalized_result, completed_at = _apply_preview_conflict_no_write(
+        submission_row=submission_row,
+        payload=payload,
+        result=result,
+        occurred_at=occurred_at,
+    )
+    _record_preview_conflict_audit_and_commit(
+        db=db,
+        session_row=session_row,
+        submission_row=submission_row,
+        payload=payload,
+        finalized_result=finalized_result,
+        completed_at=completed_at,
+        domain_context=domain_context,
+        actor_claims=actor_claims,
+        action_type=action_type,
+        target_key=target_key,
+        mode=mode,
+        idempotency_key=idempotency_key,
+        action_metadata=action_metadata,
+    )
 
 
 def _finalize_pre_claim_preview_conflict(
@@ -2752,17 +2785,18 @@ def _execute_direct_submission_attempt(
     effective_confirmed_warnings = preview_transport_warnings
 
     if submission_row is None:
+        initial_readiness_result: SubmissionReadinessResult | None = None
+        initial_unconfirmed_warnings: tuple[str, ...] = ()
         if hasattr(transport_adapter, "check_readiness"):
-            readiness_result = transport_adapter.check_readiness(
+            initial_readiness_result = transport_adapter.check_readiness(
                 payload=payload,
                 auth_context=auth_context,
             )
-            _raise_for_unready_transport(readiness_result)
-            if find_unconfirmed_submission_warnings(
-                readiness_result.warnings,
+            _raise_for_unready_transport(initial_readiness_result)
+            initial_unconfirmed_warnings = find_unconfirmed_submission_warnings(
+                initial_readiness_result.warnings,
                 effective_confirmed_warnings,
-            ):
-                raise _preview_conflict()
+            )
         if requires_preview_confirmation:
             if preview_digest != _reviewed_payload_digest(payload):
                 raise _preview_conflict()
@@ -2797,26 +2831,72 @@ def _execute_direct_submission_attempt(
             requested_at=requested_at,
             completed_at=None,
         )
-        _set_attempt_state(
-            submission_row,
-            CurationSubmissionAttemptState.PENDING,
-            occurred_at=requested_at,
-            message="Submission intent committed before external delivery.",
-        )
-        db.add(submission_row)
-        try:
-            db.flush()
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            created_attempt = False
-            submission_row = db.scalar(
-                select(SubmissionModel).where(
-                    SubmissionModel.idempotency_key == idempotency_key
-                )
+        if initial_unconfirmed_warnings:
+            conflict_result = _build_preview_conflict_result(
+                idempotency_key=idempotency_key,
+                target_key=target_key,
+                transport_key=transport_adapter.transport_key,
+                readiness_result=initial_readiness_result,
+                unconfirmed_warnings=initial_unconfirmed_warnings,
+                occurred_at=requested_at,
             )
-            if submission_row is None:
-                raise
+            finalized_result, completed_at = _apply_preview_conflict_no_write(
+                submission_row=submission_row,
+                payload=payload,
+                result=conflict_result,
+                occurred_at=requested_at,
+            )
+            db.add(submission_row)
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                created_attempt = False
+                submission_row = db.scalar(
+                    select(SubmissionModel).where(
+                        SubmissionModel.idempotency_key == idempotency_key
+                    )
+                )
+                if submission_row is None:
+                    raise
+            else:
+                _record_preview_conflict_audit_and_commit(
+                    db=db,
+                    session_row=session_row,
+                    submission_row=submission_row,
+                    payload=payload,
+                    finalized_result=finalized_result,
+                    completed_at=completed_at,
+                    domain_context=domain_context,
+                    actor_claims=actor_claims,
+                    action_type=action_type,
+                    target_key=target_key,
+                    mode=mode,
+                    idempotency_key=idempotency_key,
+                    action_metadata=action_metadata,
+                )
+                raise _preview_conflict()
+        else:
+            _set_attempt_state(
+                submission_row,
+                CurationSubmissionAttemptState.PENDING,
+                occurred_at=requested_at,
+                message="Submission intent committed before external delivery.",
+            )
+            db.add(submission_row)
+            try:
+                db.flush()
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                created_attempt = False
+                submission_row = db.scalar(
+                    select(SubmissionModel).where(
+                        SubmissionModel.idempotency_key == idempotency_key
+                    )
+                )
+                if submission_row is None:
+                    raise
 
     if (
         not created_attempt
@@ -3080,6 +3160,9 @@ def _execute_direct_submission_attempt(
             raise _preview_conflict()
         if submission_row.attempt_state != CurationSubmissionAttemptState.SUCCEEDED:
             raise _preview_conflict()
+
+    if replayed_terminal_attempt and _is_preview_conflict_blocked(submission_row):
+        raise _preview_conflict()
 
     if result.status not in DIRECT_SUBMISSION_RESULT_STATUSES and result.status != CurationSubmissionStatus.PENDING:
         result = normalize_submission_transport_result(
