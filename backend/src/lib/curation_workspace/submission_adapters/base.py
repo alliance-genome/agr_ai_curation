@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from src.schemas.curation_workspace import (
     CurationSubmissionStatus,
@@ -132,6 +133,32 @@ class SubmissionTransportError(Exception):
         )
 
 
+class SubmissionPreviewConflictError(SubmissionTransportError):
+    """Raised before external mutation when unconfirmed warnings require a fresh preview."""
+
+    def __init__(
+        self,
+        message: str = (
+            "Refresh the submission preview and confirm the current details before sending."
+        ),
+        *,
+        warnings: Sequence[str] = (),
+        unconfirmed_warnings: Sequence[str] = (),
+        completed_at: datetime | None = None,
+        submission_state: Mapping[str, Any] | None = None,
+        target_result_history: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        super().__init__(
+            message,
+            status=CurationSubmissionStatus.CONFLICT,
+            warnings=warnings,
+            completed_at=completed_at,
+            submission_state=submission_state,
+            target_result_history=target_result_history,
+        )
+        self.unconfirmed_warnings = tuple(_dedupe_preserve_order(unconfirmed_warnings))
+
+
 class SubmissionTransportAdapter(ABC):
     """Base class for adapter-owned submission transport implementations."""
 
@@ -172,8 +199,16 @@ class SubmissionTransportAdapter(ABC):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: Collection[str] | None = None,
     ) -> SubmissionTransportResult:
-        """Deliver one mutation using the caller's stable request identity."""
+        """Deliver one mutation using the caller's stable request identity.
+
+        ``confirmed_warnings`` carries the warnings explicitly confirmed by the
+        curator in preview (``frozenset()`` for a warning-free preview; ``None``
+        when the caller supplied no confirmed warning set). Transports that gate
+        writes on warning confirmation must fail closed when ``None`` is passed
+        and warnings are present.
+        """
 
         self._validate_target_key(payload.target_key)
         return coerce_submission_transport_result(
@@ -181,6 +216,7 @@ class SubmissionTransportAdapter(ABC):
                 payload=payload,
                 idempotency_key=idempotency_key,
                 auth_context=auth_context,
+                confirmed_warnings=normalize_confirmed_warnings(confirmed_warnings),
             )
         )
 
@@ -231,8 +267,14 @@ class SubmissionTransportAdapter(ABC):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult | Mapping[str, Any]:
-        """Deliver one submission payload to an external system."""
+        """Deliver one submission payload to an external system.
+
+        ``confirmed_warnings`` is normalized to ``frozenset[str] | None`` by
+        :meth:`submit`. Adapters that require curator confirmation of pre-write
+        warnings must treat ``None`` as no confirmed warnings (fail closed).
+        """
 
     def _reconcile(
         self,
@@ -331,6 +373,37 @@ def normalize_submission_transport_result(
             _normalize_mapping(item, field_name="target_result_history item")
             for item in history_items
         ),
+    )
+
+
+def normalize_confirmed_warnings(
+    warnings: Iterable[str] | None,
+) -> frozenset[str] | None:
+    """Normalize confirmed preview warnings while preserving None vs empty set."""
+
+    if warnings is None:
+        return None
+    if isinstance(warnings, (str, bytes, bytearray)):
+        raise TypeError("confirmed_warnings must be an iterable of warning strings")
+    return frozenset(
+        normalized for item in warnings if (normalized := _normalize_string(item))
+    )
+
+
+def find_unconfirmed_submission_warnings(
+    current_warnings: Sequence[str],
+    confirmed_warnings: Iterable[str] | None,
+) -> tuple[str, ...]:
+    """Return current warnings absent from the curator-confirmed warning set."""
+
+    if confirmed_warnings is None:
+        return ()
+    normalized_confirmed = normalize_confirmed_warnings(confirmed_warnings)
+    assert normalized_confirmed is not None
+    return tuple(
+        warning
+        for warning in _dedupe_preserve_order(current_warnings)
+        if warning not in normalized_confirmed
     )
 
 

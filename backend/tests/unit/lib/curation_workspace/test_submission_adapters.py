@@ -11,11 +11,14 @@ from src.lib.curation_workspace.submission_adapters import (
     ReadOnlyHandoffSubmissionAdapter,
     SubmissionAdapterRegistry,
     SubmissionAuthContext,
+    SubmissionPreviewConflictError,
     SubmissionReadinessResult,
     SubmissionTransportError,
     SubmissionTransportResult,
     build_default_submission_adapter_registry,
     coerce_submission_transport_result,
+    find_unconfirmed_submission_warnings,
+    normalize_confirmed_warnings,
     normalize_submission_readiness_result,
     normalize_submission_transport_result,
 )
@@ -50,8 +53,9 @@ class _ExampleReadOnlyHandoffAdapter(ReadOnlyHandoffSubmissionAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
-        _ = auth_context
+        _ = auth_context, confirmed_warnings
         return self.build_read_only_handoff_result(
             payload=payload,
             idempotency_key=idempotency_key,
@@ -232,3 +236,75 @@ def test_submission_adapter_default_check_readiness_and_normalization():
     assert normalized.validation_errors == ("first", "second")
     assert normalized.warnings == ("warn",)
     assert normalized.response_message == "Blocked."
+
+
+def test_confirmed_warning_helpers_and_preview_conflict_error_contract():
+    assert normalize_confirmed_warnings(None) is None
+    assert normalize_confirmed_warnings([]) == frozenset()
+    assert normalize_confirmed_warnings(["  warn A  ", "", "warn A", "warn B"]) == frozenset(
+        {"warn A", "warn B"}
+    )
+    with pytest.raises(TypeError, match="iterable of warning strings"):
+        normalize_confirmed_warnings("warn A")
+
+    assert find_unconfirmed_submission_warnings(["warn A"], None) == ()
+    assert find_unconfirmed_submission_warnings([" warn A ", "warn A"], frozenset()) == ("warn A",)
+    assert find_unconfirmed_submission_warnings(["warn A"], frozenset({"warn A"})) == ()
+    assert find_unconfirmed_submission_warnings(
+        ["warn A", "warn B"], frozenset({"warn A"})
+    ) == ("warn B",)
+
+    conflict = SubmissionPreviewConflictError(
+        warnings=["warn A", "warn B"],
+        unconfirmed_warnings=["warn B"],
+        submission_state={"target_status": "conflict"},
+    )
+    result = conflict.to_result()
+    assert conflict.unconfirmed_warnings == ("warn B",)
+    assert result.status is CurationSubmissionStatus.CONFLICT
+    assert result.external_reference is None
+    assert result.warnings == ("warn A", "warn B")
+    assert result.submission_state == {"target_status": "conflict"}
+
+
+def test_submission_adapter_submit_normalizes_confirmed_warnings():
+    seen: list[frozenset[str] | None] = []
+
+    class _CapturingAdapter(ReadOnlyHandoffSubmissionAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                transport_key="capturing",
+                supported_target_keys=("submit.capture",),
+            )
+
+        def _submit(
+            self,
+            *,
+            payload: SubmissionPayloadContract,
+            idempotency_key: str,
+            auth_context: SubmissionAuthContext | None = None,
+            confirmed_warnings: frozenset[str] | None = None,
+        ) -> SubmissionTransportResult:
+            _ = auth_context
+            seen.append(confirmed_warnings)
+            return self.build_read_only_handoff_result(
+                payload=payload,
+                idempotency_key=idempotency_key,
+                external_reference="capture:1",
+                response_message="Captured.",
+            )
+
+    adapter = _CapturingAdapter()
+    adapter.submit(payload=_payload(target_key="submit.capture"), idempotency_key="k1")
+    adapter.submit(
+        payload=_payload(target_key="submit.capture"),
+        idempotency_key="k2",
+        confirmed_warnings=[],
+    )
+    adapter.submit(
+        payload=_payload(target_key="submit.capture"),
+        idempotency_key="k3",
+        confirmed_warnings=["  warn A  ", "warn A"],
+    )
+
+    assert seen == [None, frozenset(), frozenset({"warn A"})]
