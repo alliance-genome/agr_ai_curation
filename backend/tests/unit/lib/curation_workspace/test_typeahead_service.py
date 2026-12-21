@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
+from src.api import curation_workspace as api
 from src.lib.curation_workspace import cv_lookup_service as cv
 from src.lib.curation_workspace import session_mutation_service as mutation_module
 from src.lib.curation_workspace import session_validation_service as validation_module
@@ -492,9 +494,13 @@ def test_typeahead_kill_switch_unsupported_rate_limit_and_semaphore_fail_fast(
     provider = _StubTypeaheadProvider()
     _wire_stub_provider(monkeypatch, pack, provider)
 
-    # Kill switch off -> 503 immediately.
-    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "false")
-    with pytest.raises(HTTPException) as disabled_exc:
+    # The kill switch takes precedence over missing multiworker configuration.
+    with monkeypatch.context() as disabled, pytest.raises(HTTPException) as disabled_exc:
+        disabled.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "false")
+        disabled.setenv("BACKEND_WORKERS", "2")
+        disabled.delenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", raising=False)
+        report = Mock()
+        disabled.setattr(ta, "report_runtime_exception", report)
         asyncio.run(
             ta.search_typeahead(
                 db_session,
@@ -505,6 +511,7 @@ def test_typeahead_kill_switch_unsupported_rate_limit_and_semaphore_fail_fast(
         )
     assert disabled_exc.value.status_code == 503
     assert disabled_exc.value.detail["error"] == "typeahead_disabled"
+    report.assert_not_called()
     monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
 
     # Unsupported scope returns HTTP 200 status="unsupported" (distinct from no_match and 503).
@@ -574,31 +581,71 @@ def test_typeahead_kill_switch_unsupported_rate_limit_and_semaphore_fail_fast(
     assert len(provider.search_calls) == calls_before
 
 
-def test_multi_worker_requires_shared_signing_secret(db_session, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("worker_env", ["BACKEND_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"])
+@pytest.mark.parametrize("reporter_raises", [False, True])
+def test_multi_worker_requires_shared_signing_secret(
+    db_session, monkeypatch, caplog, worker_env, reporter_raises  # noqa: F811
+):
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
+    monkeypatch.delenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", raising=False)
+    for name in ("BACKEND_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(worker_env, "2")
+    report = Mock(side_effect=RuntimeError("private-reporter-secret") if reporter_raises else None)
+    monkeypatch.setattr(ta, "report_runtime_exception", report)
+    session_id = uuid4()
+    request = CurationTypeaheadRequest(object_id="private-object", field_path="private_field", query="private-query")
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api.review_typeahead_search(session_id, "private-envelope", request, db_session))
+
+    assert exc.value.status_code == 503
+    assert exc.value.detail == {
+        "error": "typeahead_misconfigured",
+        "message": "WORKSPACE_TYPEAHEAD_SIGNING_SECRET must be configured when running multiple backend workers.",
+    }
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "Multiworker typeahead requires a shared signing secret."
+    assert error.__traceback__ is not None
+    assert error.__cause__ is error.__context__ is None
+    assert report.call_args.kwargs == {
+        "component": "curation_workspace_typeahead",
+        "operation": "typeahead_misconfigured",
+        "context": {"multiworker": True},
+        "fingerprint": ["curation_workspace_typeahead", "typeahead_misconfigured"],
+        "include_request": False,
+    }
+    captured = f"{report.call_args!r} {caplog.text}"
+    for marker in (
+        str(session_id),
+        "private-envelope",
+        request.object_id,
+        request.field_path,
+        request.query,
+        "private-reporter-secret",
+    ):
+        assert marker not in captured
+    if reporter_raises:
+        warnings = [record for record in caplog.records if record.name == ta.__name__]
+        assert len(warnings) == 1
+        assert warnings[0].sentry_skip_event is True
+
+
+@pytest.mark.parametrize("workers, secret", [("2", "shared-worker-secret"), ("1", "")])
+def test_valid_signing_configuration_is_quiet(db_session, tmp_path, monkeypatch, workers, secret):  # noqa: F811
     pack = _make_ontology_pack(tmp_path)
     session, _, _ = _create_ontology_envelope_fixture(db_session, pack)
     provider = _StubTypeaheadProvider()
     _wire_stub_provider(monkeypatch, pack, provider)
     monkeypatch.setenv("WORKSPACE_TYPEAHEAD_ENABLED", "true")
-    monkeypatch.delenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", raising=False)
-
-    for worker_env in ("BACKEND_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
-        for clear_var in ("BACKEND_WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
-            monkeypatch.delenv(clear_var, raising=False)
-        monkeypatch.setenv(worker_env, "2")
-        with pytest.raises(HTTPException) as exc:
-            asyncio.run(
-                ta.search_typeahead(
-                    db_session,
-                    session.id,
-                    "env-ta-1",
-                    CurationTypeaheadRequest(object_id="dis-1", field_path="disease_term", query="parkinson"),
-                )
-            )
-        assert exc.value.status_code == 503
-        assert exc.value.detail["error"] == "typeahead_misconfigured"
-
-    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", "shared-worker-secret")
+    monkeypatch.setenv("BACKEND_WORKERS", workers)
+    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    monkeypatch.delenv("UVICORN_WORKERS", raising=False)
+    monkeypatch.setenv("WORKSPACE_TYPEAHEAD_SIGNING_SECRET", secret)
+    report = Mock()
+    monkeypatch.setattr(ta, "report_runtime_exception", report)
     resp = asyncio.run(
         ta.search_typeahead(
             db_session,
@@ -608,6 +655,7 @@ def test_multi_worker_requires_shared_signing_secret(db_session, tmp_path, monke
         )
     )
     assert resp.status == "ok"
+    report.assert_not_called()
 
 
 def test_typeahead_request_payload_limits_are_env_configurable(monkeypatch):
