@@ -1307,7 +1307,8 @@
     ],
     "limitations": [
       "Gene IDs must be in Alliance format (e.g., WB:WBGene00000898, HGNC:11998)",
-      "The adapter makes one bounded request to the Gene Ontology Consortium API and does not fall back to another source"
+      "The adapter makes one bounded request to the Gene Ontology Consortium API and does not fall back to another source",
+      "Looks up one gene at a time. In a flow, if the extraction step just before it saved more than one result, this step receives none of them and says so."
     ],
     "note": "This lookup does not run automatically; add it to a flow or ask for it in chat when you need it.",
     "summary": "Retrieves typed existing GO annotations for specific genes from the Gene Ontology Consortium API with complete curator-comparison provenance.",
@@ -1371,7 +1372,8 @@
     ],
     "limitations": [
       "Gene IDs must be in Alliance format (e.g., WB:WBGene00000898, HGNC:11998)",
-      "The adapter makes one bounded request to the Gene Ontology Consortium API and does not fall back to another source"
+      "The adapter makes one bounded request to the Gene Ontology Consortium API and does not fall back to another source",
+      "Looks up one gene at a time. In a flow, if the extraction step just before it saved more than one result, this step receives none of them and says so."
     ],
     "note": "This lookup does not run automatically; add it to a flow or ask for it in chat when you need it.",
     "summary": "Retrieves typed existing GO annotations for specific genes from the Gene Ontology Consortium API with complete curator-comparison provenance.",
@@ -1531,7 +1533,8 @@
     "limitations": [
       "Gene ID must be in Alliance format with prefix (e.g., WB:WBGene00000898, not just WBGene00000898)",
       "Needs a gene ID, not just a symbol.",
-      "Some genes have no orthologs in certain species (this is valid biological data, not an error)"
+      "Some genes have no orthologs in certain species (this is valid biological data, not an error)",
+      "Looks up one gene at a time. In a flow, if the extraction step just before it saved more than one result, this step receives none of them and says so."
     ],
     "note": "This lookup does not run automatically; add it to a flow or ask for it in chat when you need it.",
     "summary": "Finds a gene's orthologs (the matching genes in other species) and tells you how confident the prediction is, based on how many ortholog-prediction methods agree (the DIOPT approach).",
@@ -1597,7 +1600,8 @@
     "limitations": [
       "Gene ID must be in Alliance format with prefix (e.g., WB:WBGene00000898, not just WBGene00000898)",
       "Needs a gene ID, not just a symbol.",
-      "Some genes have no orthologs in certain species (this is valid biological data, not an error)"
+      "Some genes have no orthologs in certain species (this is valid biological data, not an error)",
+      "Looks up one gene at a time. In a flow, if the extraction step just before it saved more than one result, this step receives none of them and says so."
     ],
     "note": "This lookup does not run automatically; add it to a flow or ask for it in chat when you need it.",
     "summary": "Finds a gene's orthologs (the matching genes in other species) and tells you how confident the prediction is, based on how many ortholog-prediction methods agree (the DIOPT approach).",
