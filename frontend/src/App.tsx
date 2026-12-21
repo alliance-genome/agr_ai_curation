@@ -357,9 +357,9 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Save validated same-origin destination for post-login restoration.
-    const savedPath = saveIntendedPath(currentPath);
-    login(savedPath ?? undefined);
+    // Storage and buildLoginUrl each validate the path against their own limit.
+    saveIntendedPath(currentPath);
+    login(currentPath);
   }, [isLoading, isAuthenticated, authUnavailable, login, navigate, currentPath]);
 
   // Show loading spinner while checking auth or restoring post-login destination

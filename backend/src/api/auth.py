@@ -44,6 +44,7 @@ from src.lib.config.groups_loader import get_group_claim_key
 from src.lib.http_errors import raise_sanitized_http_exception
 from src.lib.openai_agents.config import (
     get_auth_oauth_cookie_max_age_seconds,
+    get_auth_return_path_cookie_max_chars,
     get_auth_session_cookie_max_age_seconds,
 )
 from src.models.sql.database import get_db
@@ -115,7 +116,6 @@ def _capture_auth_failure(operation: str, failure_type: str, *, include_request:
         pass  # Reporting cannot change the authentication response.
 
 
-_MAX_RETURN_PATH_LENGTH = 2048
 _OAUTH_RETURN_TO_COOKIE_NAME = "oauth_return_to"
 
 
@@ -126,7 +126,7 @@ def sanitize_return_path(raw: Optional[str]) -> Optional[str]:
     backslashes, dot-segments, double slashes, and `/api/auth` loops. Returns
     the validated relative path or ``None`` when invalid.
     """
-    if not isinstance(raw, str) or not raw or len(raw) > _MAX_RETURN_PATH_LENGTH:
+    if not isinstance(raw, str) or not raw or len(raw) > get_auth_return_path_cookie_max_chars():
         return None
     if raw != raw.strip():
         return None

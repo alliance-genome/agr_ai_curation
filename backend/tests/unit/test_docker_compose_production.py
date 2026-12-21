@@ -468,6 +468,29 @@ def test_standalone_template_documents_langfuse_timeout():
     assert assignments["LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES"] == "67108864"
 
 
+def test_return_path_limits_share_cookie_setting_across_deployments():
+    cookie = "AUTH_RETURN_PATH_COOKIE_MAX_CHARS"
+    browser_cookie = "VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS"
+    session = "VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS"
+    for template in (ENV_TEMPLATE_PATH, ENV_EXAMPLE_PATH):
+        assignments = _load_env_assignments(template)
+        assert assignments[cookie] == "2048"
+        assert assignments[session] == "16384"
+        assert browser_cookie not in assignments
+    for compose in (_load_compose(), _load_dev_compose()):
+        backend = compose["services"]["backend"]["environment"]
+        frontend = compose["services"]["frontend"]["environment"]
+        if isinstance(backend, list):
+            backend = _list_environment(backend)
+        if isinstance(frontend, list):
+            frontend = _list_environment(frontend)
+        assert backend[cookie] == frontend[browser_cookie] == "${AUTH_RETURN_PATH_COOKIE_MAX_CHARS:-2048}"
+        assert frontend[session] == "${VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS:-16384}"
+        assert {browser_cookie, session} <= set(frontend["FRONTEND_RUNTIME_CONFIG_KEYS"].rstrip("}").split())
+    example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    assert {browser_cookie, session} <= set(example["FRONTEND_RUNTIME_CONFIG_KEYS"].split())
+
+
 def test_query_freshness_default_in_installation_templates():
     for template in (ENV_TEMPLATE_PATH, ENV_EXAMPLE_PATH):
         assignments = _load_env_assignments(template)

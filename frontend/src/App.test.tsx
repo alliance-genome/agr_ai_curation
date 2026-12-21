@@ -1130,6 +1130,26 @@ describe('ProtectedRoutes logout suppression', () => {
     sessionStorage.clear();
   });
 
+  it('still sends a cookie-safe path to login when session storage has a smaller budget', async () => {
+    const login = vi.fn();
+    mockUseAuth.mockReturnValue({ isAuthenticated: false, isLoading: false, login, user: null });
+    window.__APP_RUNTIME_CONFIG__ = { VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS: '4' };
+    vi.resetModules();
+    try {
+      const { ProtectedRoutes: ConfiguredRoutes } = await import('./App');
+      render(
+        <MemoryRouter initialEntries={['/open']}>
+          <ConfiguredRoutes>Protected content</ConfiguredRoutes>
+        </MemoryRouter>,
+      );
+      await waitFor(() => expect(login).toHaveBeenCalledWith('/open'));
+      expect(sessionStorage.getItem('intendedPath')).toBeNull();
+    } finally {
+      delete window.__APP_RUNTIME_CONFIG__;
+      vi.resetModules();
+    }
+  });
+
   it('preserves and restores a >2048-char reference deep link across login via sessionStorage', async () => {
     const longDeepLink = `/open?${Array.from(
       { length: 75 },

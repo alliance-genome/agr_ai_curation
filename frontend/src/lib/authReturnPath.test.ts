@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   INTENDED_PATH_STORAGE_KEY,
@@ -54,7 +54,6 @@ describe('authReturnPath', () => {
     '/API/AUTH/login',
     '/api/auth%2flogin',
     '/foo/../api/auth/login',
-    `/${'a'.repeat(MAX_SESSION_RETURN_PATH_LENGTH + 1)}`,
   ])('rejects invalid or unsafe return path %s', (invalidPath) => {
     expect(sanitizeReturnPath(invalidPath)).toBeNull();
   });
@@ -97,11 +96,61 @@ describe('authReturnPath', () => {
     ).join('&');
     const longDeepLink = `/open?${longQuery}`;
     expect(longDeepLink.length).toBeGreaterThan(MAX_COOKIE_RETURN_PATH_LENGTH);
+    expect(longDeepLink.length).toBeLessThanOrEqual(MAX_SESSION_RETURN_PATH_LENGTH);
 
     expect(saveIntendedPath(longDeepLink)).toBe(longDeepLink);
     expect(sessionStorage.getItem(INTENDED_PATH_STORAGE_KEY)).toBe(longDeepLink);
     expect(buildLoginUrl(longDeepLink)).toBe('/api/auth/login');
     expect(consumeIntendedPath()).toBe(longDeepLink);
     expect(sessionStorage.getItem(INTENDED_PATH_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe('return path limits', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    delete window.__APP_RUNTIME_CONFIG__;
+    sessionStorage.clear();
+  });
+
+  it.each([
+    { cookie: 2048, session: 16384, defaults: true },
+    { cookie: 64, session: 128, defaults: false },
+    { cookie: 3072, session: 32, defaults: false },
+  ])('enforces cookie and session limits of $cookie and $session independently', async ({ cookie, session, defaults }) => {
+    if (!defaults) {
+      window.__APP_RUNTIME_CONFIG__ = {
+        VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS: String(cookie),
+        VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS: String(session),
+      };
+    }
+    const auth = await import('./authReturnPath');
+    const cookiePath = '/'.padEnd(cookie, 'a');
+    expect(auth.buildLoginUrl(cookiePath)).toBe(`/api/auth/login?return_to=${encodeURIComponent(cookiePath)}`);
+    expect(auth.buildLoginUrl(cookiePath + 'b')).toBe('/api/auth/login');
+    expect(auth.buildLoginUrl('/api/auth%2flogin')).toBe('/api/auth/login');
+
+    const sessionPath = '/'.padEnd(session, 'a');
+    expect(auth.saveIntendedPath(sessionPath)).toBe(sessionPath);
+    expect(auth.peekIntendedPath()).toBe(sessionPath);
+    expect(auth.consumeIntendedPath()).toBe(sessionPath);
+    expect(auth.saveIntendedPath(sessionPath + 'b')).toBeNull();
+    sessionStorage.setItem(INTENDED_PATH_STORAGE_KEY, sessionPath + 'b');
+    expect(auth.peekIntendedPath()).toBeNull();
+    expect(auth.consumeIntendedPath()).toBeNull();
+    expect(auth.saveIntendedPath('//evil.example')).toBeNull();
+  });
+
+  it.each([
+    ['VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS', '0'],
+    ['VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS', '12px'],
+    ['VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS', '-1'],
+    ['VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS', '1.5'],
+  ])('rejects invalid %s = %s', async (key, value) => {
+    window.__APP_RUNTIME_CONFIG__ = { [key]: value };
+    await expect(import('./authReturnPath')).rejects.toThrow(key);
   });
 });
