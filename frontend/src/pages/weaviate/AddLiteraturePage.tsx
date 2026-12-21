@@ -332,6 +332,10 @@ const isAbortError = (error: unknown): boolean => (
   typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
 );
 
+const formatScopeWarningCount = (scopeWarningCount: number): string => (
+  `${scopeWarningCount} result${scopeWarningCount === 1 ? ' has a scope warning' : 's have scope warnings'}`
+);
+
 const buildResolveFeedback = (nextResults: LiteratureImportResult[]): IdentifierFeedback => {
   if (nextResults.length === 0) {
     return {
@@ -349,7 +353,7 @@ const buildResolveFeedback = (nextResults: LiteratureImportResult[]): Identifier
     if (scopeWarningCount > 0) {
       return {
         severity: 'warning',
-        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library (${scopeWarningCount} outside your scope) — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
+        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. ${formatScopeWarningCount(scopeWarningCount)} — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
       };
     }
     return {
@@ -362,7 +366,7 @@ const buildResolveFeedback = (nextResults: LiteratureImportResult[]): Identifier
     if (scopeWarningCount > 0) {
       return {
         severity: 'warning',
-        message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'} (${duplicateCount} already in your library). ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; no imports were started.`,
+        message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'} (${duplicateCount} already in your library). ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results; no imports were started.`,
       };
     }
     return {
@@ -374,7 +378,7 @@ const buildResolveFeedback = (nextResults: LiteratureImportResult[]): Identifier
   if (scopeWarningCount > 0) {
     return {
       severity: 'warning',
-      message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'}. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; no imports were started.`,
+      message: `Resolved ${resolvedCount} of ${nextResults.length} identifier${nextResults.length === 1 ? '' : 's'}. ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results; no imports were started.`,
     };
   }
 
@@ -399,7 +403,7 @@ const buildImportFeedback = (
       if (scopeWarningCount > 0) {
         return {
           severity: 'warning',
-          message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}; ${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
+          message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}; ${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
         };
       }
       return {
@@ -410,7 +414,7 @@ const buildImportFeedback = (
     if (scopeWarningCount > 0) {
       return {
         severity: 'warning',
-        message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
+        message: `Started ${importedCount} import job${importedCount === 1 ? '' : 's'}. ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results; progress remains visible in PDF Jobs.`,
       };
     }
     return {
@@ -423,7 +427,7 @@ const buildImportFeedback = (
     if (scopeWarningCount > 0) {
       return {
         severity: 'warning',
-        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library (${scopeWarningCount} outside your scope) — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
+        message: `${duplicateCount} identifier${duplicateCount === 1 ? ' is' : 's are'} already in your library. ${formatScopeWarningCount(scopeWarningCount)} — open ${duplicateCount === 1 ? 'it' : 'them'} or review warnings in Identifier Results.`,
       };
     }
     return {
@@ -436,7 +440,7 @@ const buildImportFeedback = (
     if (scopeWarningCount > 0) {
       return {
         severity: 'warning',
-        message: `No import jobs were started (${duplicateCount} already in your library). ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results.`,
+        message: `No import jobs were started (${duplicateCount} already in your library). ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results.`,
       };
     }
     return {
@@ -448,7 +452,7 @@ const buildImportFeedback = (
   if (scopeWarningCount > 0) {
     return {
       severity: 'warning',
-      message: `No import jobs were started. ${scopeWarningCount} result${scopeWarningCount === 1 ? ' is' : 's are'} outside your scope — review warnings in Identifier Results for details.`,
+      message: `No import jobs were started. ${formatScopeWarningCount(scopeWarningCount)} — review warnings in Identifier Results for details.`,
     };
   }
 
