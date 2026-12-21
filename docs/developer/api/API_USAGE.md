@@ -982,6 +982,12 @@ The assistant has access to these token-aware tools during analysis:
 | `get_service_logs` | bounded | Log-page summary plus inclusive timestamp/offset and exact character continuation |
 | `submit_prompt_suggestion` | N/A | Submit system prompt improvements |
 
+When rerank events match the current filters, `get_extraction_timeline` and
+`get_extraction_diagnostic_report` list `document_search_rerank` in `collections`.
+Use `section=document_search_rerank` to read just those events in timeline order.
+Follow `page.next_call` until it is null. The same `rerank` fields also appear
+on the corresponding rows in `section=timeline`.
+
 ### Context Overflow Handling
 
 If the assistant exceeds its configured context limit, the stream emits a `CONTEXT_OVERFLOW` event:

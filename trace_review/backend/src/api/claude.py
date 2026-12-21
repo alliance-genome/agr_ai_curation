@@ -2962,6 +2962,18 @@ async def get_trace_conversation(
 # Extraction Diagnostics Endpoints
 # =============================================================================
 
+def _extraction_detail_collections(view: Mapping[str, Any]) -> Dict[str, Any]:
+    """Page the detail sections shared by the timeline and diagnostic report."""
+    reasoning = view.get("reasoning_summary", {})
+    collections = {
+        "reasoning_request_settings": reasoning.get("request_settings", []),
+        "reasoning_summaries": reasoning.get("summaries", []),
+    }
+    if "document_search_rerank" in view:
+        collections["document_search_rerank"] = view["document_search_rerank"]["events"]
+    return collections
+
+
 @router.get(
     "/{trace_id}/extraction_timeline",
     response_model=ClaudeTraceResponse,
@@ -3026,13 +3038,12 @@ async def get_extraction_timeline(
         session_id=session_id,
         feedback_id=feedback_id,
     )
-    reasoning = timeline.get("reasoning_summary", {})
     summary = {
         key: value
         for key, value in timeline.items()
-        if key not in {"timeline", "sibling_trace_ids", "reasoning_summary", "query"}
+        if key not in {"timeline", "sibling_trace_ids", "reasoning_summary", "document_search_rerank", "query"}
     }
-    summary["reasoning_summary_status"] = reasoning.get("status")
+    summary["reasoning_summary_status"] = timeline.get("reasoning_summary", {}).get("status")
     response_data = _aggregate_response_data(
         source=source,
         trace_id=trace_id,
@@ -3041,8 +3052,7 @@ async def get_extraction_timeline(
         collections={
             "timeline": timeline.get("timeline", []),
             "sibling_trace_ids": timeline.get("sibling_trace_ids", []),
-            "reasoning_request_settings": reasoning.get("request_settings", []),
-            "reasoning_summaries": reasoning.get("summaries", []),
+            **_extraction_detail_collections(timeline),
         },
         filters=timeline.get("query", {}),
         section=section,
@@ -3135,7 +3145,6 @@ async def get_extraction_diagnostic_report(
         feedback_id=feedback_id,
     )
     report = ExtractionTimelineAnalyzer.diagnostic_report(timeline)
-    reasoning = report.get("reasoning_summary", {})
     response_data = _aggregate_response_data(
         source=source,
         trace_id=trace_id,
@@ -3144,13 +3153,12 @@ async def get_extraction_diagnostic_report(
             **report.get("summary", {}),
             "schema_version": report.get("schema_version"),
             "size_summary": report.get("size_summary", {}),
-            "reasoning_summary_status": reasoning.get("status"),
+            "reasoning_summary_status": report.get("reasoning_summary", {}).get("status"),
         },
         collections={
             "validation_failures": report.get("validation_failures", []),
             "timeline": report.get("timeline", []),
-            "reasoning_request_settings": reasoning.get("request_settings", []),
-            "reasoning_summaries": reasoning.get("summaries", []),
+            **_extraction_detail_collections(report),
         },
         filters=timeline.get("query", {}),
         section=section,

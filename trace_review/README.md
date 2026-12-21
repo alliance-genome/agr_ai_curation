@@ -171,6 +171,9 @@ traces.
 
 **Document search reranking.** The extraction timeline and diagnostic report
 group `document_search.rerank` events under `document_search_rerank.events`.
+On the `extraction_timeline` and `diagnostic_report` API endpoints, request
+`section=document_search_rerank` to page through those events in timeline order.
+The collection appears only when reranks match the current filters.
 Each entry's `rerank` summary shows the provider, model, rubric version, outcome,
 candidate and result counts, filter settings, top score, duration and token usage.
 Check `outcome` alongside `kept_count`. A completed call can filter out every
