@@ -161,18 +161,33 @@ async def test_rerank_cost_limit_stops_current_and_next_request(monkeypatch, gem
     monkeypatch.setattr(paper_run_budget, "report_runtime_exception", Mock())
     report_failure = Mock()
     monkeypatch.setattr(bedrock_reranker, "_report_rerank_failure", report_failure)
+    trace = Mock()
+    monkeypatch.setattr(gemini_reranker, "write_extraction_trace_event", trace)
     with paper_run_budget.paper_run_budget_scope(budget):
         with pytest.raises(paper_run_budget.PaperRunBudgetExceededError) as stop:
             await gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
         assert stop.value is budget.exceeded_error
         assert stop.value.limit_type == "cost_usd"
         assert budget.spent_usd == Decimal("0.10")
+        trace.assert_called_once()
+        assert trace.call_args.kwargs["event_type"] == "document_search.rerank"
+        metadata = trace.call_args.kwargs["metadata"]
+        assert metadata["outcome"] == "paper_run_budget_exceeded"
+        assert metadata["provider"] == "gemini_decisions"
+        assert metadata["model"] == "gemini-decision-2"
+        assert metadata["request_id"] == "req-limit"
+        assert metadata["input_tokens"] == 100
+        assert metadata["cached_input_tokens"] == 20
+        assert metadata["output_tokens"] == 5
+        assert metadata["candidate_count"] == 1
+        assert metadata["scored_count"] == metadata["kept_count"] == metadata["filtered_out_count"] == 0
 
         build = Mock()
         monkeypatch.setattr(gemini_reranker, "_build_gemini_rerank_transport", build)
         with pytest.raises(paper_run_budget.PaperRunBudgetExceededError):
             await gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
         build.assert_not_called()
+    trace.assert_called_once()
     gemini_post.assert_awaited_once()
     report_failure.assert_not_called()
 

@@ -334,17 +334,6 @@ def _build_gemini_rerank_transport(
     )
 
 
-def _record_rerank_usage(usage: Mapping[str, int] | None, request_id: str | None) -> None:
-    # Pricing uses the Decisions provider, while rerank traces use the retrieval provider.
-    record_paper_run_quick_check_usage(
-        provider=GEMINI_PROVIDER,
-        model=GEMINI_RERANK_MODEL,
-        usage_totals=usage,
-        request_id=request_id,
-    )
-    raise_if_paper_run_budget_exceeded()
-
-
 def _map_provider_error(exc: QuickCheckProviderError):
     from src.lib.bedrock_reranker import RerankProviderError
 
@@ -559,6 +548,32 @@ async def rerank_chunks_with_gemini_async(
         requested_scored,
         query,
     )
+
+    def _record_rerank_usage(usage: Mapping[str, int] | None, request_id: str | None) -> None:
+        # Pricing uses the Decisions provider, while traces use the retrieval provider.
+        try:
+            record_paper_run_quick_check_usage(
+                provider=GEMINI_PROVIDER,
+                model=GEMINI_RERANK_MODEL,
+                usage_totals=usage,
+                request_id=request_id,
+            )
+            raise_if_paper_run_budget_exceeded()
+        except PaperRunBudgetExceededError:
+            _emit_rerank_trace_event(
+                outcome="paper_run_budget_exceeded",
+                candidate_count=len(candidate_chunks),
+                scored_count=0,
+                kept_count=0,
+                filtered_out_count=0,
+                apply_relevance_filter=apply_relevance_filter,
+                min_relevance=min_relevance if apply_relevance_filter else None,
+                top_rerank_score=None,
+                usage=usage,
+                request_id=request_id,
+                duration_ms=(time.monotonic() - rerank_start) * 1000,
+            )
+            raise
 
     try:
         async with _build_gemini_rerank_transport(
