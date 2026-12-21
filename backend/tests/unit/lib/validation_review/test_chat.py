@@ -228,18 +228,20 @@ async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
                 }
             ],
         },
-        direct_delivery=lambda **kwargs: (
-            "Saved values",
-            {
-                "pending_count": 1,
-                "results": [
-                    {
-                        "result_ref": "saved-original",
-                        "episode_id": "same-episode",
-                        "ready": False,
-                    }
-                ],
-            },
+        direct_continue_response=AsyncMock(
+            return_value=(
+                "Direct answer from saved review.",
+                {
+                    "pending_count": 1,
+                    "results": [
+                        {
+                            "result_ref": "saved-original",
+                            "episode_id": "same-episode",
+                            "ready": False,
+                        }
+                    ],
+                },
+            )
         ),
         selected_evidence_delivery=lambda **kwargs: None,
     )
@@ -256,10 +258,13 @@ async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
     ]
     context.resume.assert_awaited_once()
     context.direct_action.assert_awaited_once_with(extractor, [])
+    context.direct_continue_response.assert_awaited_once_with(extractor, [])
     assert (
         events[-1]["data"]["validation_review"]["results"][0]["episode_id"]
         == "same-episode"
     )
+    assert "Direct answer from saved review." in events[-1]["data"]["response"]
+    assert "Continuing the saved review." not in events[-1]["data"]["response"]
 
 
 @pytest.mark.asyncio
@@ -1393,6 +1398,12 @@ async def test_chat_review_continue_review_and_direct_reconnect_include_curation
         "presentation": "selected_values",
     }
     context.direct_delivery = lambda **kwargs: ("Selected values", delivery_status)
+    context.direct_continue_response = AsyncMock(
+        return_value=(
+            "Direct answer citing saved evidence.",
+            {k: v for k, v in delivery_status.items() if k != "presentation"},
+        )
+    )
     context.direct_action = AsyncMock(
         return_value=DirectChatAction(
             action="continue_review" if mode == "continue_review" else "new_extraction",
@@ -1625,3 +1636,832 @@ async def test_chat_review_mixed_turn_protects_shared_evidence_referenced_by_unp
     summaries = [event for event in events if event.get("type") == "evidence_summary"]
     assert len(summaries) == 1
     assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == ["ev-shared"]
+
+
+@pytest.mark.asyncio
+async def test_direct_continue_review_answers_quote_request_without_routing_or_json_dump(
+    monkeypatch,
+):
+    import json
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import (
+        ChatReview,
+        DirectChatAction,
+        DirectContinueResponse,
+        refresh_saved_response,
+    )
+
+    ev_results = {
+        "evidence_record_id": "ev-results-p3",
+        "entity": "driver-A > target-X: larval arrest",
+        "verified_quote": "Overexpression with driver-A caused lethality with early larval arrest.",
+        "page": 3,
+        "section": "Results and discussion",
+        "subsection": "Functional characterization",
+        "chunk_id": "chunk-results-3",
+    }
+    ev_methods_reagent = {
+        "evidence_record_id": "ev-methods-p2-reagent",
+        "entity": "driver-A stock provenance",
+        "verified_quote": "The driver-A line was obtained from Stock Center line SC-1001.",
+        "page": 2,
+        "section": "Materials and methods",
+        "subsection": "Strains and maintenance",
+        "chunk_id": "chunk-methods-2",
+    }
+    ev_methods_temp = {
+        "evidence_record_id": "ev-methods-p2-temp",
+        "entity": "Experimental temperature",
+        "verified_quote": "All crosses were reared at 25 C.",
+        "page": 2,
+        "section": "Materials and methods",
+        "subsection": "Strains and maintenance",
+        "chunk_id": "chunk-methods-2",
+    }
+    published_envelope = _envelope_with_objects(
+        "env-continue-quotes",
+        objects=[
+            {
+                "object_type": "EvidenceQuote",
+                "object_role": "evidence_quote",
+                "pending_ref_id": "eq-1",
+                "payload": dict(ev_results),
+                "evidence_record_ids": ["ev-results-p3"],
+            },
+            {
+                "object_type": "EvidenceQuote",
+                "object_role": "evidence_quote",
+                "pending_ref_id": "eq-2",
+                "payload": dict(ev_methods_reagent),
+                "evidence_record_ids": ["ev-methods-p2-reagent"],
+            },
+            {
+                "object_type": "EvidenceQuote",
+                "object_role": "evidence_quote",
+                "pending_ref_id": "eq-3",
+                "payload": dict(ev_methods_temp),
+                "evidence_record_ids": ["ev-methods-p2-temp"],
+            },
+            {
+                "object_type": "PhenotypeAnnotation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "ann-1",
+                "payload": {
+                    "summary": "driver-A > target-X caused lethality with early larval arrest at 25 C.",
+                    "evidence_record_ids": [
+                        "ev-results-p3",
+                        "ev-methods-p2-reagent",
+                        "ev-methods-p2-temp",
+                    ],
+                },
+                "evidence_record_ids": [
+                    "ev-results-p3",
+                    "ev-methods-p2-reagent",
+                    "ev-methods-p2-temp",
+                ],
+            },
+        ],
+        audit_evidence=[dict(ev_results), dict(ev_methods_reagent), dict(ev_methods_temp)],
+    )
+
+    doc_id = "00000000-0000-0000-0000-000000000002"
+    record = _saved_review_record(
+        "res-quote-1",
+        "turn-1",
+        "art-quote-1",
+        agent_key="phenotype_extractor",
+        tool_name="ask_phenotype_extractor_specialist",
+    )
+    supervisor = Agent(
+        name="Direct Chat Supervisor",
+        model="gpt-test",
+        instructions="Supervisor policy",
+    )
+    attach_agent_cost_identity(
+        supervisor,
+        {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"},
+    )
+    extractor = Agent(name="Phenotype Extraction Agent")
+    attach_agent_cost_identity(extractor, {"agent_id": "phenotype_extractor"})
+
+    user_query = "Please copy and paste the passage showing early larval arrest."
+    context = ChatReview(
+        "owner", doc_id, "session-quote", "turn-2", supervisor, (), user_query
+    )
+    context.records = lambda **_: [record]
+    context.resume = AsyncMock()
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-quote-1",
+                "ready": True,
+                "state": "complete",
+                "episode_id": "ep-res-quote-1",
+            }
+        ],
+        "pending_count": 0,
+    }
+    context.review_notes = lambda **_: []
+    routing_explanation = (
+        "The curator wants the exact passage in the paper supporting the saved entry "
+        "rather than a fresh extraction."
+    )
+    context.direct_action = AsyncMock(
+        return_value=DirectChatAction(
+            action="continue_review",
+            explanation=routing_explanation,
+        )
+    )
+
+    async def forbidden_extractor(**kwargs):
+        raise AssertionError("continue_review must not invoke the extractor")
+        yield
+
+    monkeypatch.setattr(runner, "is_builder_materializer_agent", lambda agent: True)
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", forbidden_extractor)
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.extraction_results.get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "phenotype", "launchable": True}
+        if agent_key == "phenotype_extractor"
+        else None,
+    )
+    monkeypatch.setattr(
+        projection,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id},
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (published_envelope, {}),
+    )
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+
+    captured = {}
+
+    async def fake_responder(agent, input_value, **kwargs):
+        captured["agent"] = agent
+        captured["payload"] = json.loads(input_value)
+        return SimpleNamespace(
+            final_output=DirectContinueResponse(
+                answer=(
+                    "The larval arrest phenotype is stated in Results, while stock provenance "
+                    "and rearing temperature appear separately in Materials and methods."
+                ),
+                selected_evidence_record_ids=[
+                    "ev-results-p3",
+                    "ev-methods-p2-reagent",
+                    "ev-methods-p2-temp",
+                ],
+                include_saved_values=False,
+            )
+        )
+
+    monkeypatch.setattr(
+        runner, "run_agent_with_owned_openai_resources", fake_responder
+    )
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            direct_chat_context=object(),
+            agent=extractor,
+            user_message=user_query,
+            trace_id="trace-quote",
+            input_items=[{"role": "user", "content": user_query}],
+        )
+    ]
+
+    assert captured["agent"].tools == []
+    assert captured["agent"].handoffs == []
+    assert captured["agent"].output_type is DirectContinueResponse
+    assert captured["agent"].tool_surface_runtime == "validation_reviewer"
+    assert "selected_evidence_record_ids" in captured["agent"].instructions
+    assert "raw JSON or full saved records" in captured["agent"].instructions
+    assert "plain continuation/overview" not in captured["agent"].instructions
+    payload = captured["payload"]
+    assert payload["current_request"] == user_query
+    assert routing_explanation not in json.dumps(payload)
+    assert [(q["page"], q["section"], q["verified_quote"]) for q in payload["verified_quotes"]] == [
+        (3, "Results and discussion", ev_results["verified_quote"]),
+        (2, "Materials and methods", ev_methods_reagent["verified_quote"]),
+        (2, "Materials and methods", ev_methods_temp["verified_quote"]),
+    ]
+
+    terminal = events[-1]
+    assert terminal["type"] == "RUN_FINISHED"
+    final_text = terminal["data"]["response"]
+    assert ev_results["verified_quote"] in final_text
+    assert ev_methods_reagent["verified_quote"] in final_text
+    assert ev_methods_temp["verified_quote"] in final_text
+    assert "Page 3, Results and discussion (Functional characterization)" in final_text
+    assert "Page 2, Materials and methods (Strains and maintenance)" in final_text
+    assert "could not be resolved" not in final_text
+    assert routing_explanation not in final_text
+    assert "Current saved values, including accepted corrections" not in final_text
+    assert "```json" not in final_text
+
+    status = terminal["data"]["validation_review"]
+    assert status["presentation"] == "continue_review"
+    assert (
+        refresh_saved_response(
+            owner_id="owner",
+            session_id="session-quote",
+            status=status,
+            original=final_text,
+        )
+        == final_text
+    )
+
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == [
+        "ev-results-p3",
+        "ev-methods-p2-reagent",
+        "ev-methods-p2-temp",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_saved_values", [False, True])
+async def test_direct_continue_review_renders_multi_fragment_quotes_and_optional_saved_values(
+    monkeypatch,
+    include_saved_values,
+):
+    import json
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import ChatReview, DirectContinueResponse
+
+    ev_multi = {
+        "evidence_record_id": "ev-multi-span",
+        "entity": "driver-A > target-X: larval arrest",
+        "verified_quote": "Combined multi-fragment quote",
+        "page": 3,
+        "section": "Results and discussion",
+        "file_name": "study.pdf",
+        "chunk_id": "chunk-3",
+        "source_fragments": [
+            {
+                "text": "All crosses were reared at 25 C using stock SC-1001.",
+                "page": 2,
+                "section": "Materials and methods",
+                "subsection": "Strains and maintenance",
+                "file_name": "study.pdf",
+            },
+            {
+                "text": "Overexpression with driver-A caused early larval arrest.",
+                "page": 3,
+                "section": "Results and discussion",
+                "subsection": "Phenotype analysis",
+                "file_name": "study.pdf",
+            },
+        ],
+    }
+    published_envelope = _envelope_with_objects(
+        "env-multi-frag",
+        objects=[
+            {
+                "object_type": "PhenotypeAnnotation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "ann-multi",
+                "payload": {
+                    "summary": "Early larval arrest at 25 C",
+                    "evidence_record_ids": ["ev-multi-span"],
+                },
+                "evidence_record_ids": ["ev-multi-span"],
+            }
+        ],
+        audit_evidence=[dict(ev_multi)],
+    )
+    doc_id = "00000000-0000-0000-0000-000000000004"
+    record = _saved_review_record("res-multi", "turn-1", "art-multi")
+    supervisor = Agent(
+        name="Direct Chat Supervisor", model="gpt-test", instructions="Supervisor policy"
+    )
+    attach_agent_cost_identity(
+        supervisor, {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"}
+    )
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "phenotype_extractor"})
+
+    context = ChatReview(
+        "owner", doc_id, "session-multi", "turn-2", supervisor, (), "Show quote"
+    )
+    context.records = lambda **_: [record]
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-multi",
+                "ready": True,
+                "state": "complete",
+                "episode_id": "ep-multi",
+            }
+        ],
+        "pending_count": 0,
+    }
+    context.review_notes = lambda **_: []
+    monkeypatch.setattr(
+        projection,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id},
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (published_envelope, {}),
+    )
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+
+    captured = {}
+
+    async def fake_responder(agent, input_value, **kwargs):
+        captured["payload"] = json.loads(input_value)
+        return SimpleNamespace(
+            final_output=DirectContinueResponse(
+                answer="Model prose intentionally omits verbatim text.",
+                selected_evidence_record_ids=["ev-multi-span"],
+                include_saved_values=include_saved_values,
+            )
+        )
+
+    monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", fake_responder)
+
+    response, status = await context.direct_continue_response(extractor, [])
+
+    serialized_quote = captured["payload"]["verified_quotes"][0]
+    assert serialized_quote["file_name"] == "study.pdf"
+    assert len(serialized_quote["source_fragments"]) == 2
+    assert "study.pdf, Page 2, Materials and methods (Strains and maintenance)" in response
+    assert "> All crosses were reared at 25 C using stock SC-1001." in response
+    assert "study.pdf, Page 3, Results and discussion (Phenotype analysis)" in response
+    assert "> Overexpression with driver-A caused early larval arrest." in response
+    assert status["presentation"] == "continue_review"
+    if include_saved_values:
+        assert "Current saved values, including accepted corrections" in response
+        assert "```json" in response
+        assert '"Early larval arrest at 25 C"' in response
+    else:
+        assert "Current saved values, including accepted corrections" not in response
+        assert "```json" not in response
+
+
+def test_direct_supervisor_phase_disables_session_wide_history_reader(monkeypatch):
+    from agents import RunConfig
+    from src.lib import context as request_context
+    from src.lib.openai_agents import langfuse_client
+    from src.lib.openai_agents.run_history import HISTORY_TOOL_NAMES, prepare_history_run
+    from src.lib.validation_review.chat import ChatReview, DirectContinueResponse
+
+    supervisor = Agent(
+        name="Direct Chat Supervisor", model="gpt-test", instructions="Supervisor policy"
+    )
+    attach_agent_cost_identity(
+        supervisor, {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"}
+    )
+    chat = ChatReview(
+        "owner-1",
+        "00000000-0000-0000-0000-000000000005",
+        "session-hist",
+        "turn-2",
+        supervisor,
+        (),
+        "Show quote",
+    )
+    monkeypatch.setattr(request_context, "get_current_user_id", lambda: "owner-1")
+    monkeypatch.setattr(request_context, "get_current_trace_id", lambda: "trace-1")
+    monkeypatch.setattr(request_context, "get_current_session_id", lambda: "session-hist")
+
+    logged_configs = []
+    monkeypatch.setattr(
+        langfuse_client,
+        "log_agent_config",
+        lambda **kwargs: logged_configs.append(kwargs),
+    )
+
+    prepared = chat._prepare_direct_supervisor_phase(
+        suffix="Review Response",
+        instructions="Answer concisely.",
+        output_type=DirectContinueResponse,
+        layer_id="supervisor:direct_continue_review",
+        title="Direct chat continue review response",
+        source_ref="src.lib.validation_review.chat:ChatReview.direct_continue_response",
+        extractor_id="phenotype_extractor",
+    )
+    assert prepared.tool_surface_runtime == "validation_reviewer"
+    assert prepared.tool_surface is not None
+    assert prepared.tool_surface.run_history is not None
+    assert prepared.tool_surface.run_history.scope.session_reader is False
+    assert set(logged_configs[-1]["tools"]) == set(HISTORY_TOOL_NAMES)
+    assert logged_configs[-1]["metadata"]["tool_surface_runtime"] == "validation_reviewer"
+
+    prepare_history_run(prepared, RunConfig())
+    assert prepared.run_history is not None
+    assert prepared.run_history.scope.session_reader is False
+
+
+@pytest.mark.asyncio
+async def test_direct_continue_response_handles_invalid_evidence_record_ids(monkeypatch):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_review.chat import ChatReview, DirectContinueResponse
+
+    doc_id = "00000000-0000-0000-0000-000000000008"
+    supervisor = Agent(
+        name="Direct Chat Supervisor", model="gpt-test", instructions="Supervisor policy"
+    )
+    attach_agent_cost_identity(
+        supervisor, {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"}
+    )
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "phenotype_extractor"})
+
+    ev_valid = {
+        "evidence_record_id": "ev-valid-1",
+        "entity": "driver-A",
+        "verified_quote": "Overexpression caused early larval arrest.",
+        "page": 3,
+        "section": "Results and discussion",
+    }
+    context = ChatReview(
+        "owner", doc_id, "session-invalid-ev", "turn-2", supervisor, (), "Show quote"
+    )
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-inv",
+                "ready": True,
+                "state": "complete",
+                "episode_id": "ep-inv",
+            }
+        ],
+        "pending_count": 0,
+    }
+    context._selected_projections = lambda **_: ([], [])
+    context.selected_evidence_delivery = lambda **_: {"evidence_records": [dict(ev_valid)]}
+    context.review_notes = lambda **_: []
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+
+    # Partial invalid: preserves valid quote AND discloses unresolved reference count.
+    monkeypatch.setattr(
+        runner,
+        "run_agent_with_owned_openai_resources",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                final_output=DirectContinueResponse(
+                    answer="Here is the supporting passage.",
+                    selected_evidence_record_ids=["ev-valid-1", "ev-retired-99"],
+                    include_saved_values=False,
+                )
+            )
+        ),
+    )
+    partial_response, _ = await context.direct_continue_response(extractor, [])
+    assert "> Overexpression caused early larval arrest." in partial_response
+    assert (
+        "Note: 1 selected evidence reference could not be resolved from the current "
+        "authorized saved evidence."
+    ) in partial_response
+    assert "ev-retired-99" not in partial_response
+
+    # All invalid: raises ValueError loudly instead of returning a fake-complete prose stub.
+    monkeypatch.setattr(
+        runner,
+        "run_agent_with_owned_openai_resources",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                final_output=DirectContinueResponse(
+                    answer="Here is the supporting passage.",
+                    selected_evidence_record_ids=["ev-retired-99"],
+                    include_saved_values=False,
+                )
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="no valid authorized evidence references"):
+        await context.direct_continue_response(extractor, [])
+
+
+def test_render_verified_quote_groups_consecutive_same_location_fragments():
+    from src.lib.validation_review.chat import _render_verified_quote
+
+    rendered = _render_verified_quote(
+        {
+            "entity": "driver-A > target-X",
+            "file_name": "paper.pdf",
+            "source_fragments": [
+                {
+                    "text": "First sentence from methods paragraph.",
+                    "page": 2,
+                    "section": "Materials and methods",
+                    "subsection": "Strains",
+                    "file_name": "paper.pdf",
+                },
+                {
+                    "text": "Second sentence from the same methods paragraph.",
+                    "page": 2,
+                    "section": "Materials and methods",
+                    "subsection": "Strains",
+                    "file_name": "paper.pdf",
+                },
+                {
+                    "text": "Primary finding sentence on page 3.",
+                    "page": 3,
+                    "section": "Results",
+                    "subsection": "Phenotypes",
+                    "file_name": "paper.pdf",
+                },
+                {
+                    "text": "Follow-up sentence in discussion on page 5.",
+                    "page": 5,
+                    "section": "Discussion",
+                    "file_name": "paper.pdf",
+                },
+            ],
+        }
+    )
+
+    assert rendered.count("Page 2, Materials and methods (Strains)") == 1
+    assert (
+        "**driver-A > target-X** — paper.pdf, Page 2, Materials and methods (Strains)\n"
+        "> First sentence from methods paragraph.\n"
+        ">\n"
+        "> Second sentence from the same methods paragraph."
+    ) in rendered
+    assert (
+        "**paper.pdf, Page 3, Results (Phenotypes)**\n"
+        "> Primary finding sentence on page 3."
+    ) in rendered
+    assert (
+        "**paper.pdf, Page 5, Discussion**\n"
+        "> Follow-up sentence in discussion on page 5."
+    ) in rendered
+
+
+@pytest.mark.asyncio
+async def test_direct_continue_response_preserves_unfinished_intent_fence_without_llm(
+    monkeypatch,
+):
+    from src.lib.openai_agents import runner
+    from src.lib.validation_review import chat_dispatch
+    from src.lib.validation_review.chat import ChatReview
+
+    doc_id = "00000000-0000-0000-0000-000000000006"
+    supervisor = Agent(
+        name="Direct Chat Supervisor", model="gpt-test", instructions="Supervisor policy"
+    )
+    attach_agent_cost_identity(
+        supervisor, {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"}
+    )
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "phenotype_extractor"})
+
+    ev_saved = _evidence_entry("ev-fence-1", "driver-A", "Saved passage.", page=3)
+    context = ChatReview(
+        "owner", doc_id, "session-fence", "turn-2", supervisor, (), "Show quote"
+    )
+    context.records = lambda **_: [object()]
+    context.resume = AsyncMock(
+        side_effect=AssertionError("Unfinished routing fence must not resume review")
+    )
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-fence",
+                "ready": False,
+                "state": "pending",
+                "episode_id": "ep-fence",
+            }
+        ],
+        "pending_count": 1,
+    }
+    context._selected_projections = lambda **_: ([], [])
+    context.selected_evidence_delivery = lambda **_: {
+        "evidence_records": [dict(ev_saved)],
+        "audit_evidence_ids": {"ev-fence-1"},
+        "protected_evidence_ids": set(),
+        "curation_metadata": {},
+    }
+    context.review_notes = lambda **_: [
+        {"turn_id": "turn-1", "outcome": {"output": "Saved review note from earlier turn."}}
+    ]
+
+    monkeypatch.setattr(runner, "is_builder_materializer_agent", lambda agent: True)
+    monkeypatch.setattr(
+        chat_dispatch,
+        "claim",
+        lambda *args: {"claimed": False, "state": "started", "result": None},
+    )
+
+    async def forbidden_llm(*args, **kwargs):
+        raise AssertionError("Unfinished routing fence must not call responder LLM")
+
+    monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", forbidden_llm)
+
+    events = [
+        event
+        async for event in runner._run_agent_with_chat_review(
+            review_context=context,
+            direct_chat_context=object(),
+            agent=extractor,
+            user_message="Show quote",
+            trace_id="trace-fence",
+            input_items=[],
+        )
+    ]
+
+    context.resume.assert_not_awaited()
+    terminal = events[-1]
+    assert terminal["type"] == "RUN_FINISHED"
+    assert (
+        "The previous routing request did not finish. No new extraction was started."
+        in terminal["data"]["response"]
+    )
+    assert "Saved review note from earlier turn." in terminal["data"]["response"]
+    assert terminal["data"]["validation_review"]["presentation"] == "continue_review"
+    summaries = [event for event in events if event.get("type") == "evidence_summary"]
+    assert len(summaries) == 1
+    assert [r["evidence_record_id"] for r in summaries[0]["evidence_records"]] == [
+        "ev-fence-1"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_direct_continue_response_separates_earlier_and_current_turn_notes(
+    monkeypatch,
+):
+    import json
+    from src.lib.openai_agents import runner
+    from src.lib.validation_review.chat import ChatReview, DirectContinueResponse
+
+    doc_id = "00000000-0000-0000-0000-000000000003"
+    supervisor = Agent(
+        name="Direct Chat Supervisor",
+        model="gpt-test",
+        instructions="Supervisor policy",
+    )
+    attach_agent_cost_identity(
+        supervisor,
+        {"agent_id": "supervisor.direct_chat", "agent_role": "supervisor"},
+    )
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "extractor"})
+
+    context = ChatReview(
+        "owner", doc_id, "session-notes", "turn-2", supervisor, (), "What is pending?"
+    )
+    context.status = lambda: {
+        "document_id": doc_id,
+        "results": [
+            {
+                "result_ref": "extraction-result:res-pending",
+                "ready": False,
+                "state": "pending",
+                "episode_id": "ep-pending",
+            }
+        ],
+        "pending_count": 1,
+    }
+    context._selected_projections = lambda **_: ([], [])
+    context.selected_evidence_delivery = lambda **_: None
+    context.review_notes = lambda **_: [
+        {"turn_id": "turn-1", "outcome": {"output": "Earlier turn note."}},
+        {"turn_id": "turn-2", "outcome": {"output": "New turn note."}},
+    ]
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+
+    captured = {}
+
+    async def fake_responder(agent, input_value, **kwargs):
+        captured["payload"] = json.loads(input_value)
+        return SimpleNamespace(
+            final_output=DirectContinueResponse(
+                answer="No reviewed selection is published yet.",
+                selected_evidence_record_ids=[],
+                include_saved_values=False,
+            )
+        )
+
+    monkeypatch.setattr(
+        runner, "run_agent_with_owned_openai_resources", fake_responder
+    )
+
+    response, status = await context.direct_continue_response(extractor, [])
+
+    assert captured["payload"]["selected_results"] == []
+    assert captured["payload"]["verified_quotes"] == []
+    assert "Earlier turn note." in captured["payload"]["earlier_review_notes"]
+    assert "New turn note." not in captured["payload"]["earlier_review_notes"]
+    assert "New turn note." in captured["payload"]["current_turn_review_notes"]
+    assert "Earlier turn note." not in captured["payload"]["current_turn_review_notes"]
+    assert (
+        response
+        == "No reviewed selection is published yet.\n\nReviewer's notes:\nNew turn note."
+    )
+    assert status["pending_count"] == 1
+    assert status["presentation"] == "continue_review"
+
+
+def test_continue_review_replay_refreshes_pending_notice_and_surviving_evidence(
+    monkeypatch,
+):
+    from src.lib.validation_history import projection
+    from src.lib.validation_review.chat import (
+        ChatReview,
+        pending_review_notice,
+        refresh_saved_evidence,
+        refresh_saved_response,
+    )
+
+    ev_keep = _evidence_entry("ev-keep", "driver-A", "Kept passage.", page=3)
+    ev_retired = _evidence_entry("ev-retired", "ctrl", "Retired passage.", page=4)
+    surviving_envelope = _envelope_with_objects(
+        "env-continue-replay",
+        objects=[
+            {
+                "object_type": "PhenotypeAnnotation",
+                "object_role": "curatable_unit",
+                "pending_ref_id": "ann-keep",
+                "payload": {"evidence_record_ids": ["ev-keep"]},
+                "evidence_record_ids": ["ev-keep"],
+            }
+        ],
+        audit_evidence=[dict(ev_keep), dict(ev_retired)],
+    )
+    doc_id = "00000000-0000-0000-0000-000000000007"
+    record = _saved_review_record(
+        "res-continue-replay", "turn-1", "art-continue-replay", agent_key="phenotype_extractor"
+    )
+    monkeypatch.setattr(ChatReview, "records", lambda self, **_: [record])
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.extraction_results.get_agent_curation_metadata",
+        lambda agent_key: {"adapter_key": "phenotype", "launchable": True}
+        if agent_key == "phenotype_extractor"
+        else None,
+    )
+    monkeypatch.setattr(
+        projection,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id},
+    )
+    monkeypatch.setattr(
+        projection,
+        "read_published_projection",
+        lambda scope, pub, current=False: (surviving_envelope, {}),
+    )
+
+    prose = "Here is the verified quote:\n\n**driver-A** — Page 3\n> Kept passage."
+    stored_with_old_pending = prose + pending_review_notice(1)
+    ready_status = {
+        "document_id": doc_id,
+        "presentation": "continue_review",
+        "results": [{"result_ref": "extraction-result:res-continue-replay", "ready": True}],
+        "pending_count": 0,
+    }
+    replayed = refresh_saved_response(
+        owner_id="owner",
+        session_id="session-continue-replay",
+        status=ready_status,
+        original=stored_with_old_pending,
+    )
+    assert replayed == prose
+    assert "Validation review is still pending" not in replayed
+    assert "```json" not in replayed
+
+    still_pending_status = {**ready_status, "pending_count": 2}
+    replayed_pending = refresh_saved_response(
+        owner_id="owner",
+        session_id="session-continue-replay",
+        status=still_pending_status,
+        original=stored_with_old_pending,
+    )
+    assert replayed_pending == prose + pending_review_notice(2)
+
+    refreshed_evidence = refresh_saved_evidence(
+        owner_id="owner",
+        session_id="session-continue-replay",
+        status=ready_status,
+    )
+    assert refreshed_evidence is not None
+    assert [r["evidence_record_id"] for r in refreshed_evidence["evidence_records"]] == [
+        "ev-keep"
+    ]
+
+    # When no current projection survives on continue_review replay, return an explicit
+    # empty delivery (not None) so chat_stream.py does not fall back to stale evidence.
+    monkeypatch.setattr(
+        projection, "latest_publication_reference", lambda scope, artifact_id: None
+    )
+    empty_delivery = refresh_saved_evidence(
+        owner_id="owner",
+        session_id="session-continue-replay",
+        status=ready_status,
+    )
+    assert empty_delivery is not None
+    assert empty_delivery["evidence_records"] == []
+    assert empty_delivery["curation_metadata"] == {}

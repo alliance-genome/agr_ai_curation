@@ -1094,11 +1094,9 @@ class _DirectBuilderChatContext:
 
 def _chat_review_terminal(event, status):
     """A current ledger notice is never replayed from an older model response."""
-    note = ""
-    if status["pending_count"]:
-        note = ("\n\nValidation review is still pending for "
-            f"{status['pending_count']} saved result(s). These results are inspectable "
-            "but are not ready for final export or curation preparation.")
+    from src.lib.validation_review.chat import pending_review_notice
+
+    note = pending_review_notice(int(status["pending_count"]))
     response = event["data"]["response"] + note
     return {**event, "data": {**event["data"], "validation_review": status,
         "response": response, "response_length": len(response)}}, note
@@ -1203,11 +1201,13 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
             assert review_context is not None
             action = await review_context.direct_action(kwargs["agent"], kwargs.get("input_items", []))
             if action.action == "continue_review":
-                async with aclosing(_stream_chat_review(review_context)) as review_stream:
-                    async for review_event in review_stream:
-                        yield review_event
-                selected, status = await asyncio.to_thread(review_context.direct_delivery)
-                response = action.explanation + "\n\n" + selected
+                if not getattr(review_context, "unfinished_direct_intent_notice", None):
+                    async with aclosing(_stream_chat_review(review_context)) as review_stream:
+                        async for review_event in review_stream:
+                            yield review_event
+                response, status = await review_context.direct_continue_response(
+                    kwargs["agent"], kwargs.get("input_items", [])
+                )
                 terminal, _ = _chat_review_terminal(
                     {"type": "RUN_FINISHED", "data": {"response": response, "trace_id": kwargs["trace_id"]}}, status)
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"], "observer_reconcile": True}}

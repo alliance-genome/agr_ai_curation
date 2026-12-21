@@ -3,7 +3,8 @@ Supervisor Routing Analyzer
 Extracts and visualizes supervisor routing decisions from traces
 """
 import json
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 
 class SupervisorRoutingAnalyzer:
@@ -38,22 +39,111 @@ class SupervisorRoutingAnalyzer:
             return None
 
     @staticmethod
-    def extract_raw_from_output(output: any) -> Optional[str]:
-        """Extract raw field from observation output"""
+    def is_direct_continue_response(decision: Dict) -> bool:
+        """Return True when parsed JSON matches DirectContinueResponse schema."""
+        if not isinstance(decision, dict):
+            return False
+        selected_ids = decision.get("selected_evidence_record_ids")
+        return (
+            isinstance(decision.get("answer"), str)
+            and isinstance(selected_ids, list)
+            and all(isinstance(item, str) for item in selected_ids)
+            and isinstance(decision.get("include_saved_values"), bool)
+        )
+
+    @staticmethod
+    def is_routing_decision(decision: Dict) -> bool:
+        """Return True when parsed JSON matches a supervisor routing decision shape."""
+        if not isinstance(decision, dict):
+            return False
+        if "actor" in decision and not isinstance(decision["actor"], str):
+            return False
+        if "destination" in decision and not isinstance(decision["destination"], str):
+            return False
+        if "routing_plan" in decision and not isinstance(decision["routing_plan"], dict):
+            return False
+        actor = decision.get("actor")
+        destination = decision.get("destination")
+        has_str_actor = isinstance(actor, str) and bool(actor.strip())
+        has_str_destination = isinstance(destination, str) and bool(destination.strip())
+        if not (has_str_actor or has_str_destination):
+            return False
+        for optional_str_field in ("reasoning", "final_response"):
+            value = decision.get(optional_str_field)
+            if value is not None and not isinstance(value, str):
+                return False
+        return True
+
+    @staticmethod
+    def _find_phase_name(obs: Dict, obs_by_id: Dict[str, Dict]) -> str:
+        """Walk parent observations to locate the enclosing direct-chat phase name."""
+        current = obs
+        visited = set()
+        while isinstance(current, dict):
+            name = str(current.get("name") or "")
+            if "Direct Chat Supervisor Review Response" in name:
+                return name
+            parent_id = current.get("parentObservationId")
+            if not parent_id or parent_id in visited:
+                break
+            visited.add(parent_id)
+            current = obs_by_id.get(parent_id)
+        return str(obs.get("name") or "")
+
+    @staticmethod
+    def _extract_text_from_message_items(items: List) -> str:
+        """Extract assistant text parts from an OpenAI Responses message item list."""
+        text_parts: List[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in {"output_text", "text"} and isinstance(
+                    part.get("text"), str
+                ):
+                    text_parts.append(part["text"])
+        return "\n".join(text_parts)
+
+    @classmethod
+    def extract_raw_from_output(cls, output: any) -> Optional[str]:
+        """Extract raw or structured text payload from observation output."""
         if not output:
             return None
 
         try:
             if isinstance(output, str):
                 output_data = json.loads(output)
-            elif isinstance(output, dict):
+            elif isinstance(output, (dict, list)):
                 output_data = output
             else:
                 return None
 
-            return output_data.get("raw", "")
+            if isinstance(output_data, list):
+                return cls._extract_text_from_message_items(output_data)
+
+            if not isinstance(output_data, dict):
+                return None
+
+            raw = output_data.get("raw")
+            if isinstance(raw, str) and raw:
+                return raw
+
+            if cls.is_direct_continue_response(output_data):
+                return json.dumps(output_data)
+
+            # OpenAI Responses API output payload (list of assistant message items)
+            response_items = output_data.get("output")
+            if isinstance(response_items, list):
+                return cls._extract_text_from_message_items(response_items)
+
+            return ""
         except (json.JSONDecodeError, TypeError, AttributeError):
-            return None
+            return output if isinstance(output, str) else None
 
     @classmethod
     def find_all_supervisor_decisions(cls, observations: List[Dict]) -> List[Dict]:
@@ -68,9 +158,13 @@ class SupervisorRoutingAnalyzer:
         """
         decisions = []
 
-        # Pre-process to map parents to children (for model extraction)
+        # Pre-process to map parents to children (for model extraction) and id lookup
         children_by_parent = {}
+        obs_by_id = {}
         for obs in observations:
+            obs_id = obs.get("id")
+            if obs_id:
+                obs_by_id[obs_id] = obs
             p_id = obs.get("parentObservationId")
             if p_id:
                 if p_id not in children_by_parent:
@@ -92,9 +186,11 @@ class SupervisorRoutingAnalyzer:
             if not decision:
                 continue
 
-            # Check if this looks like a routing decision (has actor or destination)
-            # This catches supervisor, pdf_specialist, synthesis_agent, etc.
-            if not (decision.get("actor") or decision.get("destination")):
+            is_direct_continue = cls.is_direct_continue_response(decision)
+
+            # Check if this looks like a routing decision (string actor/destination)
+            # or a DirectContinueResponse structured output.
+            if not (cls.is_routing_decision(decision) or is_direct_continue):
                 continue
 
             # Extract model
@@ -128,8 +224,20 @@ class SupervisorRoutingAnalyzer:
                 "observation_type": obs.get("type"),
                 "timestamp": obs.get("startTime"),
                 "model": model,
-                **decision  # Merge decision data
+                **decision,  # Merge decision data
             }
+            if is_direct_continue:
+                decision_with_meta.setdefault(
+                    "actor", "direct_chat_supervisor_review_response"
+                )
+                decision_with_meta.setdefault("destination", "continue_review")
+                decision_with_meta["phase_name"] = cls._find_phase_name(obs, obs_by_id)
+                decision_with_meta["selected_evidence_record_ids"] = list(
+                    decision["selected_evidence_record_ids"]
+                )
+                decision_with_meta["include_saved_values"] = bool(
+                    decision["include_saved_values"]
+                )
 
             decisions.append(decision_with_meta)
 
@@ -157,13 +265,22 @@ class SupervisorRoutingAnalyzer:
 
         for decision in decisions:
             # Create a unique key based on decision content (NOT timestamp, NOT model)
-            actor = decision.get("actor", "")
-            destination = decision.get("destination", "")
-            reasoning = decision.get("reasoning", "")
-            final_response = decision.get("final_response", "")
+            actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
+            destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
+            reasoning = decision.get("reasoning") if isinstance(decision.get("reasoning"), str) else ""
+            final_response = decision.get("final_response") if isinstance(decision.get("final_response"), str) else ""
             
             # Key uses content only
-            key = (actor, destination, reasoning[:200], final_response[:200])
+            if cls.is_direct_continue_response(decision):
+                key = (
+                    actor,
+                    destination,
+                    decision.get("answer", "")[:200],
+                    tuple(decision.get("selected_evidence_record_ids") or ()),
+                    bool(decision.get("include_saved_values", False)),
+                )
+            else:
+                key = (actor, destination, reasoning[:200], final_response[:200])
 
             if key not in seen:
                 seen[key] = decision
@@ -189,6 +306,32 @@ class SupervisorRoutingAnalyzer:
 
         return list(seen.values())
 
+    @staticmethod
+    def _parse_timestamp(value: Any) -> Optional[datetime]:
+        """Normalize datetime or ISO-8601 string timestamps to UTC for comparison."""
+        if isinstance(value, datetime):
+            return (
+                value.replace(tzinfo=timezone.utc)
+                if value.tzinfo is None
+                else value.astimezone(timezone.utc)
+            )
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            return (
+                parsed.replace(tzinfo=timezone.utc)
+                if parsed.tzinfo is None
+                else parsed.astimezone(timezone.utc)
+            )
+        return None
+
     @classmethod
     def categorize_decisions(cls, decisions: List[Dict]) -> Dict:
         """
@@ -206,20 +349,34 @@ class SupervisorRoutingAnalyzer:
         initial_routing = None
         final_synthesis = None
         sub_supervisor_routing = []
+        direct_continue_responses = []
 
         for decision in decisions:
-            actor = decision.get("actor", "")
-            destination = decision.get("destination", "")
+            if cls.is_direct_continue_response(decision):
+                direct_continue_responses.append(decision)
+                continue
 
-            # Initial routing: supervisor actor
+            actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
+            destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
+            cand_ts = cls._parse_timestamp(decision.get("timestamp"))
+
+            # Initial routing: supervisor actor (earliest valid timestamp wins)
             if "supervisor" in actor.lower():
-                if not initial_routing or decision.get("timestamp", "") < initial_routing.get("timestamp", ""):
+                if initial_routing is None:
                     initial_routing = decision
+                else:
+                    curr_ts = cls._parse_timestamp(initial_routing.get("timestamp"))
+                    if cand_ts is not None and (curr_ts is None or cand_ts < curr_ts):
+                        initial_routing = decision
 
-            # Final synthesis: synthesis_agent with direct_response destination
+            # Final synthesis: synthesis_agent with direct_response destination (latest valid timestamp wins)
             elif actor == "synthesis_agent" and destination == "direct_response":
-                if not final_synthesis or decision.get("timestamp", "") > final_synthesis.get("timestamp", ""):
+                if final_synthesis is None:
                     final_synthesis = decision
+                else:
+                    curr_ts = cls._parse_timestamp(final_synthesis.get("timestamp"))
+                    if cand_ts is not None and (curr_ts is None or cand_ts > curr_ts):
+                        final_synthesis = decision
 
             # Sub-supervisor routing: pdf_specialist, internal_db, external_db, etc.
             else:
@@ -228,7 +385,8 @@ class SupervisorRoutingAnalyzer:
         return {
             "initial_routing": initial_routing,
             "final_synthesis": final_synthesis,
-            "sub_supervisor_routing": sub_supervisor_routing
+            "sub_supervisor_routing": sub_supervisor_routing,
+            "direct_continue_responses": direct_continue_responses,
         }
 
     @classmethod
@@ -259,10 +417,26 @@ class SupervisorRoutingAnalyzer:
         initial = categorized["initial_routing"]
         final = categorized["final_synthesis"]
         sub_supervisors = categorized["sub_supervisor_routing"]
+        formatted_direct_continue = [
+            {
+                "observation_id": item.get("observation_id"),
+                "observation_name": item.get("observation_name"),
+                "phase_name": item.get("phase_name"),
+                "timestamp": item.get("timestamp"),
+                "model": item.get("model", "N/A"),
+                "answer": item.get("answer", ""),
+                "selected_evidence_record_ids": list(
+                    item.get("selected_evidence_record_ids") or []
+                ),
+                "include_saved_values": bool(item.get("include_saved_values", False)),
+            }
+            for item in categorized["direct_continue_responses"]
+        ]
 
         # If we have initial routing, extract its fields
         if initial:
-            routing_plan = initial.get("routing_plan", {})
+            raw_routing_plan = initial.get("routing_plan")
+            routing_plan = raw_routing_plan if isinstance(raw_routing_plan, dict) else {}
 
             result = {
                 "found": True,
@@ -280,7 +454,8 @@ class SupervisorRoutingAnalyzer:
                     "query_type": initial.get("query_type", "N/A")
                 },
                 "immediate_response": initial.get("immediate_response"),
-                "sub_supervisor_routing": sub_supervisors  # NEW: Add sub-supervisor routing
+                "sub_supervisor_routing": sub_supervisors,  # NEW: Add sub-supervisor routing
+                "direct_continue_responses": formatted_direct_continue,
             }
 
             # Add final synthesis if available
@@ -294,6 +469,22 @@ class SupervisorRoutingAnalyzer:
 
             return result
 
+        if formatted_direct_continue:
+            latest = formatted_direct_continue[-1]
+            return {
+                "found": True,
+                "reasoning": None,
+                "model": latest["model"],
+                "routing_plan": None,
+                "metadata": {
+                    "destination": "continue_review",
+                    "phase_name": latest["phase_name"],
+                },
+                "immediate_response": latest["answer"],
+                "sub_supervisor_routing": sub_supervisors,
+                "direct_continue_responses": formatted_direct_continue,
+            }
+
         # Fallback if no proper initial routing found
         return {
             "found": False,
@@ -301,5 +492,6 @@ class SupervisorRoutingAnalyzer:
             "routing_plan": None,
             "metadata": None,
             "immediate_response": None,
-            "sub_supervisor_routing": []
+            "sub_supervisor_routing": [],
+            "direct_continue_responses": [],
         }
