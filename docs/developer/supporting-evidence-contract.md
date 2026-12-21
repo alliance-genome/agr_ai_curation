@@ -15,6 +15,12 @@ evidence ID produce one bundle, while different IDs (including conflicting
 quotes) remain distinct. Consumers must use database/tool grounding for
 identity resolution; accepting multiple quotes is not evidence of resolution.
 
+For extraction results with `items`, an omitted `evidence_record_ids` list
+defaults to `[]`. Canonicalization keeps only records referenced by retained
+findings, so reading the saved result again preserves the same evidence and
+source locations. A standalone evidence registry has no findings collection
+and is exempt from reference pruning.
+
 ## Every evidence record names its file (0.12.0, ALL-1460)
 
 A paper can have several files: its main paper and supplements

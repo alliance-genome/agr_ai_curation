@@ -952,6 +952,7 @@ def _consolidate_items(
         if not isinstance(item_dict, dict):
             continue
 
+        item_dict.setdefault("evidence_record_ids", [])
         identity_key = _normalized_identity_key(
             item_dict,
             allow_label_fallback=True,
@@ -971,9 +972,6 @@ def _consolidate_items(
             merged_item["source_mentions"] = _merge_unique_strings(
                 item_dict.get("source_mentions"),
                 item_dict.get("label"),
-            )
-            merged_item["evidence_record_ids"] = _merge_unique_reference_ids(
-                item_dict.get("evidence_record_ids"),
             )
             grouped_indexes[identity_key] = len(consolidated)
             consolidated.append(merged_item)
@@ -1298,40 +1296,18 @@ def _retained_evidence_record_ids(payload: Dict[str, Any]) -> List[str]:
     return evidence_record_ids
 
 
-def _should_prune_empty_retained_evidence(payload: Dict[str, Any]) -> bool:
-    """Whether an empty retained evidence ID set should explicitly prune live evidence."""
-
-    if isinstance(payload.get("extracted_objects"), list) or isinstance(
-        payload.get("curatable_objects"), list
-    ):
-        return True
-
-    items = payload.get("items")
-    if isinstance(items, list):
-        if not items:
-            return True
-        return any(
-            isinstance(item, dict) and "evidence_record_ids" in item
-            for item in items
-        )
-    return False
-
-
-def _prune_unreferenced_evidence_records(
-    payload: Dict[str, Any],
-    *,
-    prune_when_empty: bool | None = None,
-) -> Dict[str, Any]:
+def _prune_unreferenced_evidence_records(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Drop live evidence records that are not referenced by retained findings."""
 
-    retained_ids = set(_retained_evidence_record_ids(payload))
-    should_prune_empty = (
-        _should_prune_empty_retained_evidence(payload)
-        if prune_when_empty is None
-        else prune_when_empty
-    )
-    if not retained_ids and not should_prune_empty:
+    # ExtractionItem defaults omitted evidence_record_ids to []. Only explicit
+    # references retain evidence when a findings collection is present.
+    if not any(
+        isinstance(payload.get(key), list)
+        for key in ("items", "extracted_objects", "curatable_objects")
+    ):
         return payload
+
+    retained_ids = set(_retained_evidence_record_ids(payload))
 
     def _filtered(records_value: Any) -> Any:
         evidence_records = normalize_evidence_records(records_value)
@@ -1478,10 +1454,7 @@ def canonicalize_structured_result_payload(
         metadata["evidence_records"] = registry.records()
         canonical_payload["metadata"] = metadata
 
-    return _prune_unreferenced_evidence_records(
-        canonical_payload,
-        prune_when_empty=_should_prune_empty_retained_evidence(payload),
-    )
+    return _prune_unreferenced_evidence_records(canonical_payload)
 
 
 def _extract_object_payload_evidence_records(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
