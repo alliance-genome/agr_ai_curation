@@ -234,3 +234,44 @@ def test_update_message_sanitizes_payload_before_flush(monkeypatch):
 
     assert message.payload_json == {"unsafekey": {"value": "AB"}}
     assert db.flush.call_count == 1
+
+
+def test_has_message_type_checks_active_session_and_returns_boolean(monkeypatch):
+    db = MagicMock()
+    repository = ChatHistoryRepository(db)
+    session = _session_model()
+    session.chat_kind = ASSISTANT_CHAT_KIND
+    seen = {}
+
+    def _require_active_session_for_kind(**kwargs):
+        seen.update(kwargs)
+        return session
+
+    monkeypatch.setattr(
+        repository,
+        "_require_active_session_for_kind",
+        _require_active_session_for_kind,
+    )
+
+    db.scalar.return_value = uuid4()
+    assert repository.has_message_type(
+        session_id="session-1",
+        user_auth_sub="auth-sub-1",
+        chat_kind=ASSISTANT_CHAT_KIND,
+        message_type="flow_summary",
+    ) is True
+    assert seen == {
+        "session_id": "session-1",
+        "user_auth_sub": "auth-sub-1",
+        "chat_kind": ASSISTANT_CHAT_KIND,
+    }
+    compiled = str(db.scalar.call_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "chat_messages.message_type = 'flow_summary'" in compiled
+
+    db.scalar.return_value = None
+    assert repository.has_message_type(
+        session_id="session-1",
+        user_auth_sub="auth-sub-1",
+        chat_kind=ASSISTANT_CHAT_KIND,
+        message_type="flow_summary",
+    ) is False

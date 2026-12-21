@@ -960,6 +960,36 @@ class ChatHistoryRepository:
             )
         return int(self._db.scalar(stmt) or 0)
 
+    def has_message_type(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        message_type: str,
+    ) -> bool:
+        """Return whether an active session contains at least one row with message_type."""
+
+        session = self._require_active_session_for_kind(
+            session_id=session_id,
+            user_auth_sub=user_auth_sub,
+            chat_kind=chat_kind,
+        )
+        normalized_message_type = _normalize_required_text(
+            message_type,
+            field_name="message_type",
+        )
+        stmt = (
+            select(ChatMessageModel.message_id)
+            .where(
+                ChatMessageModel.session_id == session.session_id,
+                ChatMessageModel.chat_kind == session.chat_kind,
+                ChatMessageModel.message_type == normalized_message_type,
+            )
+            .limit(1)
+        )
+        return self._db.scalar(stmt) is not None
+
     def list_recent_messages(
         self,
         *,

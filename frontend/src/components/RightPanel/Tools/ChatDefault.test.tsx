@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatDefault from './ChatDefault'
 import {
   ChatRoutePreferenceApiError,
+  publishChatRoutePreference,
   type ChatRoutePreference,
   type ChatRouteTarget,
 } from '@/services/chatRoutePreferenceService'
@@ -224,5 +225,20 @@ describe('ChatDefault', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Close' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(help).toHaveFocus()
+  })
+
+  it('syncs live when chat composer switches the default back to Automatic', async () => {
+    service.fetchChatRoutePreference.mockResolvedValue(agentPreference)
+    render(<ChatDefault />)
+    expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'true')
+
+    act(() => {
+      publishChatRoutePreference(automatic)
+    })
+
+    expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'false')
   })
 })

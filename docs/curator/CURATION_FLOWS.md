@@ -146,7 +146,7 @@ Each step receives its task and document context. Structured results from earlie
 4. While the flow runs, a progress bar in the chat shows the step that is running (for example, "Step 2 of 4: Find expression patterns") and how long the run has taken. The step count includes the extraction and output steps; validators attached to a step run within that step. There is no time-remaining estimate, because each step's duration depends on the paper. If the run stops, the bar stays next to the error and names the step it stopped at.
 5. Review the chat output, downloadable files, and any validation findings.
 
-You can also choose a saved flow as your **Tools → Chat default** when you want ordinary chat requests to use it. Return to **Automatic** for general routing. RGD curators should follow the [RGD paper-review guide](RGD_GO_DISEASE_PAPER_REVIEW.md) for its recipes and request fields.
+You can also choose a saved flow as your **Tools → Chat default** when you want ordinary chat requests to use it; while a non-Automatic default is active, an indicator above the chat box lets you switch back to **Automatic** in one click. Follow-up questions in a chat where you ran a saved flow from **Tools → Run** automatically use general routing so an unrelated pinned default does not take over your follow-up. RGD curators should follow the [RGD paper-review guide](RGD_GO_DISEASE_PAPER_REVIEW.md) for its recipes and request fields.
 
 Test on one representative paper before using [batch processing](BATCH_PROCESSING.md). Batch processing requires PDF extraction and a supported file output or curation handoff; chat-only output is insufficient.
 

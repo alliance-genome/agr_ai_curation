@@ -85,6 +85,9 @@ function Chat(props: ChatProps) {
         isLoading={controller.isLoading}
         isReadingSelectionEmpty={controller.isReadingSelectionEmpty}
         readingFilesError={controller.readingFilesError}
+        chatRoutePreference={controller.chatRoutePreference}
+        isResettingChatRoute={controller.isResettingChatRoute}
+        onResetChatRoute={controller.handleResetChatRoutePreference}
         onInputChange={controller.handleInputChange}
         onKeyPress={controller.handleKeyPress}
         onSendMessage={controller.handleSendMessage}

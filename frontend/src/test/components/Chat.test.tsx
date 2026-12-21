@@ -7,6 +7,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { ThemeProvider } from '@mui/material/styles'
 import { getChatLocalStorageKeys, getChatRenderCacheKeys } from '@/lib/chatCacheKeys'
+import {
+  publishChatRoutePreference,
+  type ChatRoutePreference,
+} from '@/services/chatRoutePreferenceService'
 import { createAppTheme, type ThemeMode } from '@/theme'
 import { buildRestorableChatMessages } from '@/services/chatHistoryApi'
 import Chat from '../../components/Chat'
@@ -74,6 +78,8 @@ function mockChatFetch(options?: {
     }>
   }
   prepRunResponse?: Response
+  chatRoutePreference?: ChatRoutePreference
+  clearChatRouteResponse?: Response
   activeDocument?: {
     id: string
     filename?: string | null
@@ -86,6 +92,8 @@ function mockChatFetch(options?: {
     prepPreview,
     prepRun,
     prepRunResponse,
+    chatRoutePreference,
+    clearChatRouteResponse,
     activeDocument,
   } = options ?? {}
 
@@ -142,6 +150,34 @@ function mockChatFetch(options?: {
           processing_notes: [],
           adapter_keys: ['disease'],
           prepared_sessions: [],
+        },
+      } as Response
+    }
+
+    if (url === '/api/users/me/chat-route-preference') {
+      if (init?.method === 'DELETE') {
+        if (clearChatRouteResponse) {
+          return clearChatRouteResponse
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'automatic',
+            agent_id: null,
+            flow_id: null,
+            status: 'available',
+            target: null,
+          }),
+        } as Response
+      }
+      return {
+        ok: true,
+        json: async () => chatRoutePreference ?? {
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
         },
       } as Response
     }
@@ -3606,5 +3642,184 @@ describe('Chat local container auto-scroll', () => {
     expect(summaryEl.textContent).toContain('Output B')
     expect(summaryEl.textContent).toContain('Output C')
     expect(markEventsProcessed).toHaveBeenCalledWith(3, 4)
+  })
+})
+
+describe('Chat route preference indicator', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+
+  it('does not show a route indicator when Chat default is Automatic', async () => {
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'automatic',
+        agent_id: null,
+        flow_id: null,
+        status: 'available',
+        target: null,
+      },
+    })
+
+    renderChat({ sessionId: 'session-route-auto' })
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/users/me/chat-route-preference',
+        { credentials: 'include' },
+      )
+    })
+
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+  })
+
+  it('shows the pinned agent above the composer and resets to Automatic in one click', async () => {
+    const user = userEvent.setup()
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'agent',
+        agent_id: 'allele_extractor',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'allele_extractor',
+          kind: 'agent',
+          display_name: 'Allele/Variant Extraction Agent',
+          description: 'Extracts alleles',
+          category: 'Extraction',
+          available: true,
+        },
+      },
+    })
+
+    renderChat({ sessionId: 'session-route-agent' })
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveAttribute('role', 'status')
+    expect(indicator).toHaveTextContent('Chat default: Agent · Allele/Variant Extraction Agent')
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/users/me/chat-route-preference',
+        { method: 'DELETE', credentials: 'include' },
+      )
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+    })
+  })
+
+  it('shows a warning indicator when the pinned preference is unavailable', async () => {
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'flow',
+        agent_id: null,
+        flow_id: 'flow-removed',
+        status: 'unavailable',
+        target: {
+          id: 'flow-removed',
+          kind: 'flow',
+          display_name: 'Archived Flow',
+          description: null,
+          category: null,
+          available: false,
+        },
+      },
+    })
+
+    renderChat({ sessionId: 'session-route-unavailable' })
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveAttribute('role', 'alert')
+    expect(indicator).toHaveTextContent('Chat default unavailable: Flow · Archived Flow')
+  })
+
+  it('keeps the banner visible and shows an error toast if switching to Automatic fails', async () => {
+    const user = userEvent.setup()
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'agent',
+        agent_id: 'allele_extractor',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'allele_extractor',
+          kind: 'agent',
+          display_name: 'Allele/Variant Extraction Agent',
+          description: null,
+          category: null,
+          available: true,
+        },
+      },
+      clearChatRouteResponse: {
+        ok: false,
+        status: 500,
+        json: async () => ({}),
+      } as Response,
+    })
+
+    renderChat({ sessionId: 'session-route-reset-error' })
+
+    await screen.findByTestId('chat-route-indicator')
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+
+    await waitFor(() => {
+      expect(emitGlobalToastMock).toHaveBeenCalledWith({
+        message: "We couldn't clear your chat default.",
+        severity: 'error',
+      })
+    })
+    expect(screen.getByTestId('chat-route-indicator')).toBeInTheDocument()
+  })
+
+  it('updates the composer indicator live when Tools -> Chat default changes', async () => {
+    mockChatFetch()
+
+    renderChat({ sessionId: 'session-route-live-sync' })
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/users/me/chat-route-preference',
+        { credentials: 'include' },
+      )
+    })
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+
+    act(() => {
+      publishChatRoutePreference({
+        mode: 'flow',
+        agent_id: null,
+        flow_id: 'flow-1',
+        status: 'available',
+        target: {
+          id: 'flow-1',
+          kind: 'flow',
+          display_name: 'Paper Review',
+          description: null,
+          category: null,
+          available: true,
+        },
+      })
+    })
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Flow · Paper Review')
+
+    act(() => {
+      publishChatRoutePreference({
+        mode: 'automatic',
+        agent_id: null,
+        flow_id: null,
+        status: 'available',
+        target: null,
+      })
+    })
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+    })
   })
 })

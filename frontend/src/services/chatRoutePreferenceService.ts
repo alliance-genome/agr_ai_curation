@@ -28,6 +28,31 @@ export type ChatRoutePreferenceUpdate =
 const PREFERENCE_URL = '/api/users/me/chat-route-preference'
 const TARGETS_URL = '/api/users/me/chat-route-targets'
 
+type ChatRoutePreferenceListener = (preference: ChatRoutePreference) => void
+
+const preferenceListeners = new Set<ChatRoutePreferenceListener>()
+let preferenceVersion = 0
+
+export function getChatRoutePreferenceVersion(): number {
+  return preferenceVersion
+}
+
+export function subscribeChatRoutePreference(
+  listener: ChatRoutePreferenceListener,
+): () => void {
+  preferenceListeners.add(listener)
+  return () => {
+    preferenceListeners.delete(listener)
+  }
+}
+
+export function publishChatRoutePreference(preference: ChatRoutePreference): void {
+  preferenceVersion += 1
+  for (const listener of preferenceListeners) {
+    listener(preference)
+  }
+}
+
 export class ChatRoutePreferenceApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message)
@@ -65,7 +90,12 @@ export async function saveChatRoutePreference(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(update),
   })
-  return readResponse(response, "We couldn't save your chat default.")
+  const result = await readResponse<ChatRoutePreference>(
+    response,
+    "We couldn't save your chat default.",
+  )
+  publishChatRoutePreference(result)
+  return result
 }
 
 export async function clearChatRoutePreference(): Promise<ChatRoutePreference> {
@@ -73,5 +103,10 @@ export async function clearChatRoutePreference(): Promise<ChatRoutePreference> {
     method: 'DELETE',
     credentials: 'include',
   })
-  return readResponse(response, "We couldn't clear your chat default.")
+  const result = await readResponse<ChatRoutePreference>(
+    response,
+    "We couldn't clear your chat default.",
+  )
+  publishChatRoutePreference(result)
+  return result
 }

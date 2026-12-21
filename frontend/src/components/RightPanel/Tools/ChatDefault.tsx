@@ -23,7 +23,10 @@ import {
   clearChatRoutePreference,
   fetchChatRoutePreference,
   fetchChatRouteTargets,
+  getChatRoutePreferenceVersion,
+  publishChatRoutePreference,
   saveChatRoutePreference,
+  subscribeChatRoutePreference,
   type ChatRouteMode,
   type ChatRoutePreference,
   type ChatRoutePreferenceUpdate,
@@ -66,13 +69,16 @@ const ChatDefault: React.FC = () => {
   const savingRef = useRef(false)
 
   const loadPreference = useCallback(async () => {
+    const requestVersion = getChatRoutePreferenceVersion()
     setIsLoading(true)
     setLoadError(null)
     try {
       const result = await fetchChatRoutePreference()
+      if (getChatRoutePreferenceVersion() !== requestVersion) return
       setConfirmed(result)
       setDraftMode(result.mode)
     } catch (error) {
+      if (getChatRoutePreferenceVersion() !== requestVersion) return
       setLoadError(error instanceof Error ? error.message : 'Could not load your chat default.')
     } finally {
       setIsLoading(false)
@@ -82,6 +88,21 @@ const ChatDefault: React.FC = () => {
   useEffect(() => {
     void loadPreference()
   }, [loadPreference])
+
+  useEffect(() => (
+    subscribeChatRoutePreference((nextPreference) => {
+      setConfirmed(nextPreference)
+      setDraftMode(nextPreference.mode)
+      setLoadError(null)
+      setIsLoading(false)
+      if (!savingRef.current) {
+        setPickerQuery('')
+        setSaveError(null)
+        setFailedUpdate(null)
+        setSavedMessage('')
+      }
+    })
+  ), [])
 
   const loadTargets = useCallback(async () => {
     setIsPickerLoading(true)
@@ -108,9 +129,13 @@ const ChatDefault: React.FC = () => {
     setSaveError(null)
     setSavedMessage('')
     try {
+      const versionBeforeSave = getChatRoutePreferenceVersion()
       const result = update === 'automatic'
         ? await clearChatRoutePreference()
         : await saveChatRoutePreference(update)
+      if (getChatRoutePreferenceVersion() === versionBeforeSave) {
+        publishChatRoutePreference(result)
+      }
       setConfirmed(result)
       setDraftMode(result.mode)
       setPickerQuery('')

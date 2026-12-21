@@ -25,6 +25,14 @@ import {
   invalidateChatDocumentIntent,
 } from '@/features/documents/chatDocumentIntent'
 import { submitFeedback } from '@/services/feedbackService'
+import {
+  clearChatRoutePreference,
+  fetchChatRoutePreference,
+  getChatRoutePreferenceVersion,
+  publishChatRoutePreference,
+  subscribeChatRoutePreference,
+  type ChatRoutePreference,
+} from '@/services/chatRoutePreferenceService'
 import { useAuth } from '@/contexts/AuthContext'
 import type { SSEEvent } from '@/hooks/useChatStream'
 import { emitGlobalToast } from '@/lib/globalNotifications'
@@ -180,6 +188,9 @@ export function useChatController({
       : loadMessagesFromStorage(chatStorageKeys, propSessionId)
   ))
   const [inputMessage, setInputMessage] = useState('')
+  const [chatRoutePreference, setChatRoutePreference] = useState<ChatRoutePreference | null>(null)
+  const [isResettingChatRoute, setIsResettingChatRoute] = useState(false)
+  const resettingChatRouteRef = useRef(false)
   const [progressMessage, setProgressMessage] = useState<string>('')
   const flowProgress = useMemo(
     () => deriveFlowRunProgress(events, propSessionId),
@@ -2472,8 +2483,72 @@ export function useChatController({
     setRefinePrompt(null)
   }, [])
 
+  useEffect(() => (
+    subscribeChatRoutePreference((nextPreference) => {
+      setChatRoutePreference(nextPreference)
+    })
+  ), [])
+
+  useEffect(() => {
+    if (!storageUserId) {
+      setChatRoutePreference(null)
+      return
+    }
+
+    let active = true
+    const requestVersion = getChatRoutePreferenceVersion()
+    setChatRoutePreference(null)
+
+    void fetchChatRoutePreference()
+      .then((result) => {
+        if (!active || getChatRoutePreferenceVersion() !== requestVersion) {
+          return
+        }
+        if (
+          result
+          && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
+        ) {
+          setChatRoutePreference(result)
+        }
+      })
+      .catch(() => {
+        // Leave chat usable if preference check fails; Tools -> Chat default surfaces load errors.
+      })
+
+    return () => {
+      active = false
+    }
+  }, [storageUserId])
+
+  const handleResetChatRoutePreference = useCallback(async () => {
+    if (resettingChatRouteRef.current) {
+      return
+    }
+    resettingChatRouteRef.current = true
+    setIsResettingChatRoute(true)
+    try {
+      const versionBeforeReset = getChatRoutePreferenceVersion()
+      const result = await clearChatRoutePreference()
+      if (getChatRoutePreferenceVersion() === versionBeforeReset) {
+        publishChatRoutePreference(result)
+      }
+      setChatRoutePreference(result)
+    } catch (error) {
+      emitGlobalToast({
+        message: error instanceof Error
+          ? error.message
+          : "We couldn't clear your chat default.",
+        severity: 'error',
+      })
+    } finally {
+      resettingChatRouteRef.current = false
+      setIsResettingChatRoute(false)
+    }
+  }, [])
+
   return {
     activeDocument,
+    chatRoutePreference,
     conversationStatus,
     effectivePrepPreview,
     feedbackDialogOpen,
@@ -2488,6 +2563,7 @@ export function useChatController({
     isReadingSelectionEmpty,
     isReadingSendBlocked,
     isResetting,
+    isResettingChatRoute,
     isUnloadingPDF,
     limitNotices,
     messages,
@@ -2524,6 +2600,7 @@ export function useChatController({
     handleOpenPrepDialog,
     handleRefreshPrepPreview,
     handleRefineSubmit,
+    handleResetChatRoutePreference,
     handleResetConversation,
     handleReviewAndCurateOpened,
     handleSendMessage,

@@ -3,7 +3,9 @@ import {
   clearChatRoutePreference,
   fetchChatRoutePreference,
   fetchChatRouteTargets,
+  getChatRoutePreferenceVersion,
   saveChatRoutePreference,
+  subscribeChatRoutePreference,
 } from './chatRoutePreferenceService'
 
 const mockFetch = vi.fn()
@@ -57,5 +59,43 @@ describe('chatRoutePreferenceService', () => {
   it('rejects failed responses', async () => {
     mockFetch.mockResolvedValue(new Response('', { status: 500 }))
     await expect(fetchChatRoutePreference()).rejects.toThrow('Could not load your chat default.')
+  })
+
+  it('notifies subscribers and advances version when preferences are saved or cleared', async () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatRoutePreference(listener)
+    const startVersion = getChatRoutePreferenceVersion()
+    const agentPreference = {
+      mode: 'agent' as const,
+      agent_id: 'agent-1',
+      flow_id: null,
+      status: 'available' as const,
+      target: {
+        id: 'agent-1',
+        kind: 'agent' as const,
+        display_name: 'Agent One',
+        description: null,
+        category: null,
+        available: true,
+      },
+    }
+
+    try {
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
+      await saveChatRoutePreference({ mode: 'agent', agent_id: 'agent-1', flow_id: null })
+      expect(listener).toHaveBeenCalledWith(agentPreference)
+      expect(getChatRoutePreferenceVersion()).toBe(startVersion + 1)
+
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(automatic), { status: 200 }))
+      await clearChatRoutePreference()
+      expect(listener).toHaveBeenLastCalledWith(automatic)
+      expect(getChatRoutePreferenceVersion()).toBe(startVersion + 2)
+    } finally {
+      unsubscribe()
+    }
+
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(automatic), { status: 200 }))
+    await clearChatRoutePreference()
+    expect(listener).toHaveBeenCalledTimes(2)
   })
 })
