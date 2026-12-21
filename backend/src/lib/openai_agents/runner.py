@@ -1206,8 +1206,9 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                 async with aclosing(_stream_chat_review(review_context)) as review_stream:
                     async for review_event in review_stream:
                         yield review_event
-                selected, status = await asyncio.to_thread(review_context.direct_delivery)
-                response = action.explanation + "\n\n" + selected
+                response, status = await review_context.direct_continue_response(
+                    kwargs["agent"], kwargs.get("input_items", [])
+                )
                 terminal, _ = _chat_review_terminal(
                     {"type": "RUN_FINISHED", "data": {"response": response, "trace_id": kwargs["trace_id"]}}, status)
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"], "observer_reconcile": True}}
