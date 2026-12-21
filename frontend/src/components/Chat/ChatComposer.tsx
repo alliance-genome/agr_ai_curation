@@ -46,7 +46,7 @@ function ChatDefaultBanner() {
           </Typography>
         )}
         {save.isError && (
-          <Typography role="alert" variant="body2" color="error">We couldn't clear your chat default.</Typography>
+          <Typography role="alert" variant="body2" color="error">We couldn&apos;t clear your chat default.</Typography>
         )}
       </Box>
       <Button disabled={isSaving} onClick={() => save.mutate('automatic')} sx={{ textTransform: 'none' }}>
