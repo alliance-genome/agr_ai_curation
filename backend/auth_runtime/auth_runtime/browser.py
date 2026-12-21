@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -24,7 +25,14 @@ REFRESH_COOKIE_NAME = "auth_refresh"
 DEFAULT_REFRESH_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60  # 30 days
 DEFAULT_PROACTIVE_REFRESH_WINDOW_SECONDS = 30 * 60  # 30 minutes
 
-_INFLIGHT_REFRESHES: dict[str, asyncio.Task[TokenSet]] = {}
+
+@dataclass
+class _InflightRefresh:
+    task: asyncio.Task[TokenSet]
+    proactive_report_claimed: bool = False
+
+
+_INFLIGHT_REFRESHES: dict[str, _InflightRefresh] = {}
 
 
 def _clear_refresh_coalescing_state() -> None:
@@ -211,7 +219,7 @@ def clear_session_cookies(response: Any, *, secure: bool) -> None:
     response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/", secure=secure, samesite="lax")
 
 
-async def _coalesce_refresh(provider: AuthProvider, refresh_token: str) -> TokenSet:
+def _coalesce_refresh(provider: AuthProvider, refresh_token: str) -> _InflightRefresh:
     """Coalesce concurrent in-flight refreshes for the same refresh token."""
     cache_key = f"{id(provider)}:{hashlib.sha256(refresh_token.encode('utf-8')).hexdigest()}"
 
@@ -223,10 +231,10 @@ async def _coalesce_refresh(provider: AuthProvider, refresh_token: str) -> Token
             finally:
                 _INFLIGHT_REFRESHES.pop(cache_key, None)
 
-        inflight = asyncio.create_task(_run())
+        inflight = _InflightRefresh(asyncio.create_task(_run()))
         _INFLIGHT_REFRESHES[cache_key] = inflight
 
-    return await asyncio.shield(inflight)
+    return inflight
 
 
 async def validate_or_refresh_browser_session(
@@ -252,11 +260,11 @@ async def validate_or_refresh_browser_session(
     if not is_auth_subrequest and encrypted_refresh and refresh_token is None:
         request.state._clear_auth_refresh = True
 
-    async def _attempt_refresh(*, proactive: bool = False) -> tuple[dict[str, Any], AuthPrincipal]:
-        if not refresh_token:
-            raise ExpiredSignatureError("No refresh token available")
+    async def _attempt_refresh(
+        inflight: _InflightRefresh, *, proactive: bool = False,
+    ) -> tuple[dict[str, Any], AuthPrincipal]:
         try:
-            refreshed = await _coalesce_refresh(provider, refresh_token)
+            refreshed = await asyncio.shield(inflight.task)
         except OIDCRefreshRejectedError:
             request.state._clear_auth_refresh = True
             raise ExpiredSignatureError("Refresh token rejected by provider") from None
@@ -284,7 +292,7 @@ async def validate_or_refresh_browser_session(
         except ExpiredSignatureError:
             if not refresh_token:
                 raise
-            return await _attempt_refresh()
+            return await _attempt_refresh(_coalesce_refresh(provider, refresh_token))
 
         exp = claims.get("exp")
         if (
@@ -293,10 +301,11 @@ async def validate_or_refresh_browser_session(
             and isinstance(exp, (int, float))
             and exp <= time.time() + proactive_window_seconds
         ):
+            inflight = _coalesce_refresh(provider, refresh_token)
             try:
-                return await _attempt_refresh(proactive=True)
+                return await _attempt_refresh(inflight, proactive=True)
             except Exception as exc:
-                if not is_operational_auth_failure(exc):
+                if inflight.proactive_report_claimed or not is_operational_auth_failure(exc):
                     return claims, principal
                 failure_type = type(exc).__name__
                 logger.warning(
@@ -305,6 +314,9 @@ async def validate_or_refresh_browser_session(
                     extra={"sentry_skip_event": True},
                 )
                 if report_proactive_failure is not None:
+                    # Only the exchange is shared. Each request validates replacement tokens separately.
+                    if inflight.task.done() and inflight.task.exception() is exc:
+                        inflight.proactive_report_claimed = True
                     try:
                         report_proactive_failure(failure_type)
                     except Exception:
@@ -312,7 +324,7 @@ async def validate_or_refresh_browser_session(
         return claims, principal
 
     if refresh_token:
-        return await _attempt_refresh()
+        return await _attempt_refresh(_coalesce_refresh(provider, refresh_token))
 
     raise ExpiredSignatureError("Missing authentication token")
 

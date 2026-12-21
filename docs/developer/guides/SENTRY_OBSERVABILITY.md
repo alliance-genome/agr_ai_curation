@@ -1668,7 +1668,9 @@ until it can be priced. The run continues with wall-clock protection, even if
 alert delivery fails. Omitting either setting disables this alert.
 
 Both backends report an operational provider failure during proactive browser session refresh as
-`auth_proactive_refresh`. The main backend includes only the exception class as failure detail.
+`auth_proactive_refresh`. Concurrent requests sharing one failed token exchange make one
+reporting attempt, even if the reporter raises. A later exchange can report independently.
+The main backend includes only the exception class as failure detail.
 Both omit request data, tokens and provider responses. A successful exchange that returns an
 invalid ID token, a principal without a subject, or a non-null refresh token of the wrong type
 triggers the same report before any replacement cookie is staged. Both code exchange and

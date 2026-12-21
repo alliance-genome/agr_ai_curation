@@ -1,9 +1,10 @@
 """TraceReview provider parity and internal-service trust boundary tests."""
 
+import asyncio
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import httpx
 import jwt
@@ -209,7 +210,10 @@ async def test_token_endpoint_failure_preserves_auth_outcome(
     exchange = Mock(return_value=httpx.Response(status, json=body))
     client = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
-    validate = AsyncMock(wraps=p.validate_token)
+    validate = AsyncMock()
+    if operation == "auth_proactive_refresh":
+        # Complete JWT verification up front so both callers join the same pending POST.
+        validate.return_value = await p.validate_token(token)
     monkeypatch.setattr(p, "validate_token", validate)
     reporter = Mock()
     monkeypatch.setattr(observability, "_client", reporter)
@@ -226,12 +230,12 @@ async def test_token_endpoint_failure_preserves_auth_outcome(
         assert (caught.value.status_code, caught.value.detail) == (503, "Authentication callback failed")
         validate.assert_not_awaited()
     else:
-        req = request(cookies={"auth_token": token, "auth_refresh": encrypt_refresh_token("private-refresh")})
-        req.state = SimpleNamespace()
-        user = await auth._get_user_from_cookie_impl(req)
-        assert user["sub"] == "curator"
-        assert vars(req.state) == {}
-        validate.assert_awaited_once_with(token)
+        cookies = {"auth_token": token, "auth_refresh": encrypt_refresh_token("private-refresh")}
+        requests = [SimpleNamespace(cookies=cookies, headers={}, state=SimpleNamespace()) for _ in range(2)]
+        users = await asyncio.gather(*(auth._get_user_from_cookie_impl(req) for req in requests))
+        assert [user["sub"] for user in users] == ["curator", "curator"]
+        assert all(vars(req.state) == {} for req in requests)
+        assert validate.await_args_list == [call(token)] * 2
 
     exchange.assert_called_once()
     report.assert_called_once_with(operation)
