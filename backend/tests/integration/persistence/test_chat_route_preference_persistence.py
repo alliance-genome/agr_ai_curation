@@ -13,9 +13,14 @@ from alembic.config import Config  # pyright: ignore[reportMissingImports]
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from src.api.chat_common import _prepare_chat_stream_turn
+from src.api.chat_models import ResolvedChatRoute
+from src.lib.chat_history_repository import ASSISTANT_CHAT_KIND, ChatHistoryRepository
+from src.lib.chat_transcript import FLOW_SUMMARY_MESSAGE_TYPE
 from src.lib.config.groups_loader import get_valid_group_ids
 from src.models.sql.agent import Agent, Project, ProjectMember
 from src.models.sql.chat_route_preference import ChatRoutePreference
+from src.models.sql.chat_session import ChatSession
 from src.models.sql.curation_flow import CurationFlow
 from src.models.sql.database import SessionLocal
 from src.models.sql.user import User
@@ -172,6 +177,50 @@ def test_preference_constraints_authorization_stale_reads_and_atomic_replacement
         )
         assert agent_state.available is True
         assert agent_state.agent_id == system.agent_key
+
+        history = ChatHistoryRepository(db)
+        for user in (owner, other):
+            history.create_session(
+                session_id=user.auth_sub, user_auth_sub=user.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
+            )
+            history.append_message(
+                session_id=user.auth_sub, user_auth_sub=user.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
+                role="flow", message_type=FLOW_SUMMARY_MESSAGE_TYPE, content="Flow result",
+            )
+        history.create_session(
+            session_id=f"new-{suffix}", user_auth_sub=owner.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
+        )
+        db.commit()
+
+        def route_for(session_id):
+            return get_chat_route_preference(
+                db, user_id=owner.id, active_group_ids=[matching_group_id], session_id=session_id,
+            )
+
+        assert route_for(owner.auth_sub).mode == "automatic"
+        # History resolves the padded request to the same owned conversation.
+        follow_up = _prepare_chat_stream_turn(
+            repository=history,
+            db=db,
+            session_id=f" {owner.auth_sub} ",
+            user_id=owner.auth_sub,
+            user_message="Explain this result",
+            requested_turn_id=None,
+            active_document_id=None,
+            db_user_id=owner.id,
+            active_groups=[matching_group_id],
+        )
+        assert follow_up.route == ResolvedChatRoute(mode="automatic")
+        history.append_message(
+            session_id=owner.auth_sub, user_auth_sub=owner.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
+            role="assistant", content="First follow-up answer",
+        )
+        db.commit()
+        assert route_for(owner.auth_sub).mode == "automatic"
+        assert route_for(other.auth_sub) == agent_state
+        assert route_for(None) == agent_state
+        assert route_for(f"new-{suffix}") == agent_state
+
         idempotent_state = update_chat_route_preference(
             db,
             user_id=owner.id,
@@ -181,6 +230,7 @@ def test_preference_constraints_authorization_stale_reads_and_atomic_replacement
             active_group_ids=[matching_group_id],
         )
         assert idempotent_state == agent_state
+        assert route_for(owner.auth_sub) == agent_state
         assert (
             db.query(ChatRoutePreference)
             .filter(ChatRoutePreference.user_id == owner.id)
@@ -266,6 +316,12 @@ def test_preference_constraints_authorization_stale_reads_and_atomic_replacement
             active_group_ids=[matching_group_id],
         )
         assert flow_state.available is True
+        history.append_message(
+            session_id=owner.auth_sub, user_auth_sub=owner.auth_sub, chat_kind=ASSISTANT_CHAT_KIND,
+            role="flow", message_type=FLOW_SUMMARY_MESSAGE_TYPE, content="Another manual flow result",
+        )
+        db.commit()
+        assert route_for(owner.auth_sub) == flow_state
         row = db.get(ChatRoutePreference, owner.id)
         assert row is not None and row.agent_id is None and row.flow_id == active_flow.id
 
@@ -368,6 +424,9 @@ def test_preference_constraints_authorization_stale_reads_and_atomic_replacement
         assert db.get(ChatRoutePreference, owner.id) is None
     finally:
         db.rollback()
+        db.query(ChatSession).filter(
+            ChatSession.session_id.in_([f"owner-{suffix}", f"other-{suffix}", f"new-{suffix}"])
+        ).delete(synchronize_session=False)
         if created_user_ids:
             db.query(ChatRoutePreference).filter(
                 ChatRoutePreference.user_id.in_(created_user_ids)

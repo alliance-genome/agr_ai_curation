@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import HelpOutlineIcon from '@mui/icons-material/HelpOutlined'
 import {
   Alert,
@@ -18,29 +18,14 @@ import {
   Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
+import { modeLabel, preferenceSummary, useChatRoutePreference } from '@/hooks/useChatRoutePreference'
 import {
   ChatRoutePreferenceApiError,
-  clearChatRoutePreference,
-  fetchChatRoutePreference,
   fetchChatRouteTargets,
-  saveChatRoutePreference,
   type ChatRouteMode,
-  type ChatRoutePreference,
   type ChatRoutePreferenceUpdate,
   type ChatRouteTarget,
 } from '@/services/chatRoutePreferenceService'
-
-const modeLabel: Record<ChatRouteMode, string> = {
-  automatic: 'Automatic',
-  agent: 'Agent',
-  flow: 'Flow',
-}
-
-function preferenceSummary(preference: ChatRoutePreference): string {
-  if (preference.mode === 'automatic') return 'Automatic routing'
-  const label = preference.target?.display_name ?? 'Unavailable selection'
-  return `${modeLabel[preference.mode]} · ${label}`
-}
 
 function updateForTarget(target: ChatRouteTarget): ChatRoutePreferenceUpdate {
   return target.kind === 'agent'
@@ -50,38 +35,24 @@ function updateForTarget(target: ChatRouteTarget): ChatRoutePreferenceUpdate {
 
 const ChatDefault: React.FC = () => {
   const theme = useTheme()
-  const [confirmed, setConfirmed] = useState<ChatRoutePreference | null>(null)
+  const { preference, isSaving, save: mutation } = useChatRoutePreference()
+  const { data: confirmed, isPending: isLoading, error: loadError } = preference
   const [draftMode, setDraftMode] = useState<ChatRouteMode>('automatic')
   const [targets, setTargets] = useState<ChatRouteTarget[] | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
   const [isPickerLoading, setIsPickerLoading] = useState(false)
-  const [isSaving, setIsSaving] = useState(false)
-  const [loadError, setLoadError] = useState<string | null>(null)
   const [pickerError, setPickerError] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [failedUpdate, setFailedUpdate] = useState<ChatRoutePreferenceUpdate | 'automatic' | null>(null)
-  const [savedMessage, setSavedMessage] = useState('')
   const [helpOpen, setHelpOpen] = useState(false)
   const [pickerQuery, setPickerQuery] = useState('')
-  const savingRef = useRef(false)
-
-  const loadPreference = useCallback(async () => {
-    setIsLoading(true)
-    setLoadError(null)
-    try {
-      const result = await fetchChatRoutePreference()
-      setConfirmed(result)
-      setDraftMode(result.mode)
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Could not load your chat default.')
-    } finally {
-      setIsLoading(false)
-    }
-  }, [])
 
   useEffect(() => {
-    void loadPreference()
-  }, [loadPreference])
+    if (!confirmed) return
+    setDraftMode(confirmed.mode)
+    setPickerQuery('')
+    setFailedUpdate(null)
+    setSaveError(null)
+  }, [confirmed])
 
   const loadTargets = useCallback(async () => {
     setIsPickerLoading(true)
@@ -101,21 +72,14 @@ const ChatDefault: React.FC = () => {
     }
   }, [draftMode, isPickerLoading, loadTargets, pickerError, targets])
 
-  const save = useCallback(async (update: ChatRoutePreferenceUpdate | 'automatic') => {
-    if (savingRef.current) return
-    savingRef.current = true
-    setIsSaving(true)
+  const save = async (update: ChatRoutePreferenceUpdate | 'automatic') => {
+    if (isSaving) return
     setSaveError(null)
-    setSavedMessage('')
     try {
-      const result = update === 'automatic'
-        ? await clearChatRoutePreference()
-        : await saveChatRoutePreference(update)
-      setConfirmed(result)
+      const result = await mutation.mutateAsync(update)
       setDraftMode(result.mode)
       setPickerQuery('')
       setFailedUpdate(null)
-      setSavedMessage(`Saved: ${preferenceSummary(result)}`)
     } catch (error) {
       const rejectedTarget = update !== 'automatic'
         && error instanceof ChatRoutePreferenceApiError
@@ -132,11 +96,8 @@ const ChatDefault: React.FC = () => {
         setSaveError("We couldn't save your chat default. Your previous selection is still active.")
       }
       setDraftMode(confirmed?.mode ?? 'automatic')
-    } finally {
-      savingRef.current = false
-      setIsSaving(false)
     }
-  }, [confirmed])
+  }
 
   const visibleTargets = useMemo(
     () => (targets ?? []).filter((target) => target.kind === draftMode && target.available),
@@ -147,7 +108,7 @@ const ChatDefault: React.FC = () => {
     if (nextMode === null || isSaving) return
     setSaveError(null)
     setFailedUpdate(null)
-    setSavedMessage('')
+    mutation.reset()
     setPickerQuery('')
     if (nextMode === 'automatic') {
       void save('automatic')
@@ -164,17 +125,20 @@ const ChatDefault: React.FC = () => {
     )
   }
 
-  if (loadError || !confirmed) {
+  if (!confirmed) {
     return (
       <Alert
         severity="error"
-        action={<Button color="inherit" onClick={() => void loadPreference()} sx={{ minHeight: 44 }}>Try again</Button>}
+        action={<Button color="inherit" onClick={() => void preference.refetch()} sx={{ minHeight: 44 }}>Try again</Button>}
       >
-        {loadError ?? 'Could not load your chat default.'}
+        {loadError?.message ?? 'Could not load your chat default.'}
       </Alert>
     )
   }
 
+  const savedMessage = mutation.data?.mode === confirmed.mode && mutation.data.target?.id === confirmed.target?.id
+    ? `Saved: ${preferenceSummary(confirmed)}`
+    : ''
   const unavailable = confirmed.mode !== 'automatic' && confirmed.status === 'unavailable'
 
   return (
@@ -349,6 +313,7 @@ const ChatDefault: React.FC = () => {
         <DialogContent>
           <Typography>
             Your typed chat message remains the request. This setting only chooses who handles future chat requests.
+            If you have an agent default and run a flow manually, Automatic handles new messages in that conversation until you select a default again.
             You can change or clear it at any time. Selecting an agent or flow does not grant access.
           </Typography>
         </DialogContent>

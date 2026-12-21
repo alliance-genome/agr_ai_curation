@@ -92,6 +92,10 @@ function mockChatFetch(options?: {
   vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
 
+    if (url === '/api/users/me/chat-route-preference') {
+      return Response.json({ mode: 'automatic', agent_id: null, flow_id: null, status: 'available', target: null })
+    }
+
     if (url === '/health/deep') {
       if (rejectHealth) {
         throw new Error('health fetch failed')

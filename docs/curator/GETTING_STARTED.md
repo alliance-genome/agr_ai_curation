@@ -85,7 +85,9 @@ You can ask database questions without uploading a paper. Include enough context
 - “Show existing GO annotations for human TP53 with experimental evidence.”
 - “Resolve ‘nucleus’ as a GO cellular component term.”
 
-With **Automatic** selected under **Tools → Chat default**, the system routes requests to available specialists. If you select a saved flow there instead, ordinary chat requests use that flow. Return to Automatic when you want general routing again.
+With **Automatic** selected under **Tools → Chat default**, the system routes requests to available specialists. If you choose an agent or flow, its name appears above the message box. Click **Switch to Automatic** there to clear your account default.
+
+When you run a flow manually, **Automatic** handles subsequent messages in that conversation even if you previously chose an agent. Your other conversations keep that agent. To use it again here, select it again in **Tools → Chat default**. If your default is a flow, ordinary chat messages still run that flow.
 
 See [available agents](AVAILABLE_AGENTS.md) for the main extraction and lookup tasks.
 

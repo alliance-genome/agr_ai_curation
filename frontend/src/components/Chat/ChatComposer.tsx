@@ -1,8 +1,60 @@
-import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
+import { useEffect, type ChangeEvent, type KeyboardEvent, type RefObject } from 'react'
 
 import SendRoundedIcon from '@mui/icons-material/SendRounded'
-import { Alert, Box, IconButton } from '@mui/material'
+import { Alert, Box, Button, IconButton, Typography } from '@mui/material'
 import { alpha } from '@mui/material/styles'
+import { preferenceSummary, useChatRoutePreference } from '@/hooks/useChatRoutePreference'
+
+function ChatDefaultBanner() {
+  const { preference, isSaving, save } = useChatRoutePreference()
+  const confirmed = preference.data
+  const { reset } = save
+  // A change in Tools supersedes any error from clearing the previous pin.
+  useEffect(() => reset(), [confirmed, reset])
+
+  if (!confirmed && preference.isError) {
+    return (
+      <Alert
+        severity="error"
+        action={<Button color="inherit" onClick={() => void preference.refetch()}>Try again</Button>}
+      >
+        Could not load your chat default.
+      </Alert>
+    )
+  }
+  if (!confirmed || confirmed.mode === 'automatic') return null
+
+  return (
+    <Box
+      role="status"
+      sx={(theme) => ({
+        px: 2, py: 0.5, display: 'flex', alignItems: 'center', flexWrap: 'wrap', columnGap: 1,
+        backgroundColor: alpha(theme.palette.primary.main, theme.palette.action.hoverOpacity),
+        borderTop: `1px solid ${theme.palette.divider}`,
+      })}
+    >
+      <Box sx={{ flex: '1 1 12rem', minWidth: 0, overflowWrap: 'anywhere' }}>
+        <Typography variant="body2">
+          Chat default · <strong>{preferenceSummary(confirmed)}</strong>
+        </Typography>
+        {confirmed.status === 'unavailable' && (
+          <Typography variant="caption" sx={{ color: 'warning.main' }}>This selection is unavailable.</Typography>
+        )}
+        {confirmed.mode === 'agent' && (
+          <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>
+            After a manual flow run, Automatic handles this conversation until you choose a default again.
+          </Typography>
+        )}
+        {save.isError && (
+          <Typography role="alert" variant="body2" color="error">We couldn&apos;t clear your chat default.</Typography>
+        )}
+      </Box>
+      <Button disabled={isSaving} onClick={() => save.mutate('automatic')} sx={{ textTransform: 'none' }}>
+        Switch to Automatic
+      </Button>
+    </Box>
+  )
+}
 
 interface ChatComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement>
@@ -41,6 +93,7 @@ function ChatComposer({
         flexShrink: 0,
       }}
     >
+      <ChatDefaultBanner />
       {readingWarningMessage ? (
         <Alert
           severity="warning"

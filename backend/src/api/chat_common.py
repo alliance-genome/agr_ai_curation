@@ -1472,12 +1472,14 @@ def _new_chat_route(
     *,
     db: Session,
     db_user_id: int,
+    session_id: str,
     active_groups: Sequence[str],
 ) -> ResolvedChatRoute:
     route = _route_from_preference(
         get_chat_route_preference(
             db,
             user_id=db_user_id,
+            session_id=session_id,
             active_group_ids=active_groups,
         )
     )
@@ -1825,6 +1827,7 @@ def _prepare_chat_stream_turn(
         route = _new_chat_route(
             db=db,
             db_user_id=db_user_id,
+            session_id=session_record.session_id,
             active_groups=active_groups,
         )
         user_turn = repository.append_message(
