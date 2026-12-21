@@ -186,6 +186,48 @@ describe('OpenReferencePage', () => {
     );
   });
 
+  it.each([
+    ['missing found', { reference: 'AGRKB:101000001310396' }],
+    ['non-boolean found', { found: 'true', reference: 'AGRKB:101000001310396' }],
+    ['missing reference', { found: false }],
+    ['blank reference', { found: false, reference: '   ' }],
+  ])(
+    'surfaces a retryable error instead of redirecting to Add Literature on malformed lookup response (%s)',
+    async (_label, malformedPayload) => {
+      vi.mocked(global.fetch)
+        .mockResolvedValueOnce(okJson(malformedPayload))
+        .mockResolvedValueOnce(
+          okJson({
+            found: false,
+            reference: 'AGRKB:101000001310396',
+            normalized_reference: 'AGRKB:101000001310396',
+            document_id: null,
+            filename: null,
+            title: null,
+            status: null,
+          }),
+        );
+
+      renderOpenRoute('/open?reference=AGRKB:101000001310396');
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(/invalid response/i);
+      expect(screen.queryByTestId('add-literature-probe')).toBeNull();
+      expect(screen.queryByTestId('home-probe')).toBeNull();
+      expect(screen.getByRole('link', { name: 'Continue to Add Literature' })).toHaveAttribute(
+        'href',
+        '/weaviate/add-literature?reference=AGRKB%3A101000001310396',
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
+      const addLit = await screen.findByTestId('add-literature-probe');
+      expect(addLit).toHaveTextContent(
+        '/weaviate/add-literature?reference=AGRKB%3A101000001310396',
+      );
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('does not render an error or navigate to Add Literature when lookup receives 401 AuthenticationError', async () => {
     vi.mocked(global.fetch).mockResolvedValueOnce(
       new Response(JSON.stringify({ detail: 'Unauthorized' }), {

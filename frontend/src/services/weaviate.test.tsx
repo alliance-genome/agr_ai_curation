@@ -2241,6 +2241,55 @@ describe('weaviate service', () => {
         expect.objectContaining({ credentials: 'include' }),
       );
     });
+
+    it('parses an explicit library miss via lookupDocumentByReference', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          found: false,
+          reference: 'PMID:12345678',
+          normalized_reference: 'PMID:12345678',
+          document_id: null,
+          filename: null,
+          title: null,
+          status: null,
+        }),
+      });
+
+      await expect(lookupDocumentByReference('PMID:12345678')).resolves.toEqual({
+        found: false,
+        reference: 'PMID:12345678',
+        normalizedReference: 'PMID:12345678',
+        documentId: null,
+        filename: null,
+        title: null,
+        status: null,
+      });
+    });
+
+    it.each([
+      ['missing found', { reference: 'AGRKB:101000001310396' }],
+      ['string found', { found: 'true', reference: 'AGRKB:101000001310396' }],
+      ['numeric found', { found: 1, reference: 'AGRKB:101000001310396' }],
+      ['null found', { found: null, reference: 'AGRKB:101000001310396' }],
+      ['missing reference', { found: false }],
+      ['empty reference', { found: false, reference: '' }],
+      ['whitespace reference', { found: false, reference: '   ' }],
+      ['non-string reference', { found: true, reference: 12345, document_id: 'doc-123' }],
+      ['null payload', null],
+    ])(
+      'rejects malformed lookupDocumentByReference payload (%s) instead of returning a miss',
+      async (_label, payload) => {
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => payload,
+        });
+
+        await expect(lookupDocumentByReference('AGRKB:101000001310396')).rejects.toThrow(
+          /invalid response/i,
+        );
+      },
+    );
   });
 
 });
