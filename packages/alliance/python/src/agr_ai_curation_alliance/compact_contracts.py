@@ -704,6 +704,8 @@ def _build_fast_path_rubric(
 
     if name == "ControlledVocabularyValidationResult":
         cv_prompt_source, cv_prompt_hash = _bundled_prompt_provenance("controlled_vocabulary")
+        if not cv_prompt_source or not cv_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.controlled_vocabulary",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -772,6 +774,8 @@ def _build_fast_path_rubric(
 
     if name == "DataProviderValidationResult":
         dp_prompt_source, dp_prompt_hash = _bundled_prompt_provenance("data_provider")
+        if not dp_prompt_source or not dp_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.data_provider",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -826,6 +830,8 @@ def _build_fast_path_rubric(
 
     if name == "ReferenceValidationResult":
         ref_prompt_source, ref_prompt_hash = _bundled_prompt_provenance("reference")
+        if not ref_prompt_source or not ref_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.reference",
             version=_FAST_PATH_RUBRIC_VERSION,
@@ -910,6 +916,8 @@ def _build_fast_path_rubric(
                 )
             )
         ont_prompt_source, ont_prompt_hash = _bundled_prompt_provenance("ontology_term")
+        if not ont_prompt_source or not ont_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id=(
                 "alliance.ontology_term.disease"
@@ -980,6 +988,8 @@ def _build_fast_path_rubric(
 
     if name == "GeneResultEnvelope":
         gene_prompt_source, gene_prompt_hash = _bundled_prompt_provenance("gene")
+        if not gene_prompt_source or not gene_prompt_hash:
+            return None
         gene_group_sources, gene_group_hashes = _bundled_group_rule_provenance("gene")
         return FastPathRubric(
             rubric_id="alliance.gene",
@@ -1062,8 +1072,10 @@ def _build_fast_path_rubric(
 
     if name == "AlleleResultEnvelope":
         allele_prompt_source, allele_prompt_hash = _bundled_prompt_provenance("allele")
+        if not allele_prompt_source or not allele_prompt_hash or not _ALLELE_GROUP_RULES_DIR.is_dir():
+            return None
         allele_assets = _load_bundled_group_rule_assets(
-            "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=True
+            "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=False
         )
         allele_group_sources = MappingProxyType(
             {gid: src for gid, (src, _c, _h) in allele_assets.items()}
@@ -1193,6 +1205,8 @@ def _build_fast_path_rubric(
 
     if name == "AgmValidationResult":
         agm_prompt_source, agm_prompt_hash = _bundled_prompt_provenance("agm")
+        if not agm_prompt_source or not agm_prompt_hash:
+            return None
         return FastPathRubric(
             rubric_id="alliance.agm",
             version=_FAST_PATH_RUBRIC_VERSION,

@@ -4575,3 +4575,58 @@ def test_admin_custom_prompt_with_identical_content_is_not_promoted_to_file_back
         prompt_cache._initialized = saved_initialized
         agent_loader.reset_cache()
         prompt_loader.reset_cache()
+
+
+@pytest.mark.parametrize("mode", ["off", "enforce"])
+def test_missing_allele_rules_dir_marks_screening_ineligible_without_crashing_ordinary_validation(
+    monkeypatch, tmp_path, mode
+):
+    """Missing allele rules dir must make fast-path ineligible without crashing ordinary validation."""
+    import agr_ai_curation_alliance.compact_contracts as cc
+
+    _capture_trace_events(monkeypatch)
+    _allow_all_tool_policies(monkeypatch)
+    monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", mode)
+    monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "false")
+    monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", tmp_path / "missing_allele_rules")
+    cc._load_bundled_group_rule_assets.cache_clear()
+    cc._load_allele_group_rule_content.cache_clear()
+    try:
+        allele_schema = get_agent_schema("AlleleResultEnvelope")
+        job = _make_allele_job("missing-dir-1", "Arntl<tm1Bra>", data_provider="MGI")
+
+        # Direct compact runtime construction (used by ordinary validation too) succeeds cleanly
+        # with fast_path_rubric=None even when authenticated_groups is empty.
+        rt = runtime_for_schema(
+            [job.request],
+            result_schema=allele_schema,
+            authenticated_groups=(),
+        )
+        assert rt is not None
+        assert rt.contracts["missing-dir-1"].fast_path_rubric is None
+
+        # Dispatch with empty groups and both mode=off / mode=enforce routes to ordinary validator
+        # with zero screening calls.
+        transport = _patch_transport(
+            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+        )
+        with active_prefetch_store(_seed_allele_prefetch_store()):
+            res = _execute_validator_run_group_uncaptured(
+                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+                grouped_jobs=[[job]],
+                agent_runner=lambda req, *, binding: _terra_allele_result(
+                    req, f"MGI:ORDINARY_{mode.upper()}"
+                ),
+                batch_runner=lambda *_a, **_kw: [],
+                event_emitter=None,
+                runtime_context=ValidatorRuntimeContext(authenticated_groups=()),
+            )
+        assert len(transport.calls) == 0
+        assert res.validator_agent_run_count == 1
+        assert (
+            res.dedupe_group_results[0][0].resolved_values["allele_id"]
+            == f"MGI:ORDINARY_{mode.upper()}"
+        )
+    finally:
+        cc._load_bundled_group_rule_assets.cache_clear()
+        cc._load_allele_group_rule_content.cache_clear()
