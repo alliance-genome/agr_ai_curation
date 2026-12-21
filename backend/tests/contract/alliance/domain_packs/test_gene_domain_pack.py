@@ -1336,32 +1336,32 @@ def test_gene_duplicate_single_evidence_staged_refs_disambiguate_and_project_cle
     ]
 
 
-def test_gene_builder_rejects_missing_or_blank_staged_pending_ref_id():
+@pytest.mark.parametrize("with_index", [False, True], ids=["unindexed", "indexed"])
+def test_gene_builder_rejects_invalid_staged_pending_ref_id(with_index: bool):
     workspace = ExtractionBuilderWorkspace(
         run_id="gene-missing-ref",
         domain_pack_id=GENE_DOMAIN_PACK_ID,
         agent_id="gene_extractor",
     )
-    missing_fields = {k: v for k, v in _staged_fields().items() if k != "pending_ref_id"}
-    blank_fields = {**_staged_fields(), "pending_ref_id": "   "}
-    workspace.upsert_candidate(
-        candidate_id="gene-candidate-missing",
-        staged_fields=missing_fields,
-        pending_ref_ids=[],
-        evidence_record_ids=["evidence-daf16-1"],
-        status=CANDIDATE_STATUS_VALID,
-    )
-    workspace.upsert_candidate(
-        candidate_id="gene-candidate-blank",
-        staged_fields=blank_fields,
-        pending_ref_ids=["  "],
-        evidence_record_ids=["evidence-daf16-1"],
-        status=CANDIDATE_STATUS_VALID,
-    )
+    fields = _staged_fields()
+    del fields["pending_ref_id"]
+    candidates = {
+        "gene-candidate-missing": fields,
+        "gene-candidate-blank": {**fields, "pending_ref_id": "   "},
+        "gene-candidate-number": {**fields, "pending_ref_id": 123},
+    }
+    for candidate_id, staged_fields in candidates.items():
+        workspace.upsert_candidate(
+            candidate_id=candidate_id,
+            staged_fields=staged_fields,
+            pending_ref_ids=[f"indexed-{candidate_id}"] if with_index else [],
+            evidence_record_ids=["evidence-daf16-1"],
+            status=CANDIDATE_STATUS_VALID,
+        )
 
     result = materialize_gene_builder_state(
         workspace=workspace,
-        candidate_ids=["gene-candidate-missing", "gene-candidate-blank"],
+        candidate_ids=list(candidates),
         evidence_records=_evidence_records(),
     )
     assert not result.ok
@@ -1370,6 +1370,6 @@ def test_gene_builder_rejects_missing_or_blank_staged_pending_ref_id():
         (issue["candidate_id"], issue["field_path"], issue["reason"])
         for issue in result.issues
     ] == [
-        ("gene-candidate-missing", "pending_ref_id", "missing_pending_ref_id"),
-        ("gene-candidate-blank", "pending_ref_id", "missing_pending_ref_id"),
+        (candidate_id, "pending_ref_id", "missing_pending_ref_id")
+        for candidate_id in candidates
     ]

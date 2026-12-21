@@ -6,31 +6,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
-def _clean_text(value: Any) -> str | None:
-    text = str(value if value is not None else "").strip()
-    return text or None
+def _clean_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
 
 
-def staged_candidate_pending_ref_id(
-    candidate: Any,
-    staged_fields: Mapping[str, Any],
-) -> str | None:
-    """Return the candidate's staged pending_ref_id, if any."""
-
-    pending_ref_id = _clean_text(staged_fields.get("pending_ref_id"))
-    if pending_ref_id:
-        return pending_ref_id
-    pending_ref_ids = getattr(candidate, "pending_ref_ids", None)
-    if isinstance(pending_ref_ids, str):
-        return _clean_text(pending_ref_ids)
-    if isinstance(pending_ref_ids, Sequence) and not isinstance(
-        pending_ref_ids, (bytes, bytearray)
-    ):
-        for raw_ref in pending_ref_ids:
-            pending_ref_id = _clean_text(raw_ref)
-            if pending_ref_id:
-                return pending_ref_id
-    return None
+def staged_candidate_pending_ref_id(staged_fields: Mapping[str, Any]) -> str | None:
+    # Gene and allele builders emit the authoritative ID here. The candidate index is for lookup only.
+    return _clean_text(staged_fields.get("pending_ref_id"))
 
 
 def evidence_attachment_ref_ids(
