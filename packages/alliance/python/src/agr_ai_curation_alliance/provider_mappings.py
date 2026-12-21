@@ -38,9 +38,39 @@ def provider_taxon_mapping(provider_metadata: Mapping[str, Mapping[str, Any]]) -
     return mapping
 
 
-def taxon_provider_mapping(provider_to_taxon: Mapping[str, str]) -> Dict[str, str]:
-    """Build reverse ``{taxon_id: provider_id}`` mapping from provider-to-taxon mappings."""
-    return {taxon_id: provider_id for provider_id, taxon_id in provider_to_taxon.items()}
+_PROVIDER_TAXON_ALIASES: Mapping[str, tuple[str, ...]] = {
+    # S. cerevisiae species-level taxon used alongside strain S288C (NCBITaxon:559292).
+    "SGD": ("NCBITaxon:4932",),
+}
+
+
+def taxon_provider_mapping(
+    provider_to_taxon: Mapping[str, str],
+    *,
+    include_aliases: bool = False,
+) -> Dict[str, str]:
+    """Build unambiguous reverse ``{taxon_id: provider_id}`` mappings.
+
+    Any taxon associated with more than one configured provider is excluded so
+    taxon-only hints never guess an arbitrary provider by config order.
+    """
+    providers_by_taxon: Dict[str, set[str]] = {}
+    for raw_provider, raw_taxon in provider_to_taxon.items():
+        provider = str(raw_provider).strip()
+        taxon = str(raw_taxon).strip()
+        if not provider or not taxon:
+            continue
+        providers_by_taxon.setdefault(taxon, set()).add(provider)
+        if include_aliases:
+            for alias_taxon in _PROVIDER_TAXON_ALIASES.get(provider.upper(), ()):
+                alias = alias_taxon.strip()
+                if alias:
+                    providers_by_taxon.setdefault(alias, set()).add(provider)
+    return {
+        taxon_id: next(iter(providers))
+        for taxon_id, providers in providers_by_taxon.items()
+        if len(providers) == 1
+    }
 
 
 def load_provider_mapping_state(

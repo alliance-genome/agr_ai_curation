@@ -16,7 +16,8 @@ import re
 from typing import Any, Mapping, Sequence
 
 from agr_ai_curation_alliance.provider_mappings import (
-    load_provider_mapping_state,
+    load_group_provider_metadata,
+    provider_taxon_mapping,
     taxon_provider_mapping,
 )
 from src.lib.domain_packs.validation_prefetch import (
@@ -211,17 +212,13 @@ def _payload_result_count(payload: Mapping[str, Any]) -> int | None:
 
 def _configured_provider_mappings() -> tuple[dict[str, str], dict[str, str]]:
     """Return configured ``(provider_by_upper, taxon_to_provider)`` mappings."""
-    _, provider_to_taxon, _ = load_provider_mapping_state()
+    provider_to_taxon = provider_taxon_mapping(load_group_provider_metadata())
     provider_by_upper = {
         str(provider).strip().upper(): provider
         for provider in provider_to_taxon
         if str(provider).strip()
     }
-    taxon_to_provider = {
-        str(taxon).strip(): provider
-        for taxon, provider in taxon_provider_mapping(provider_to_taxon).items()
-        if str(taxon).strip()
-    }
+    taxon_to_provider = taxon_provider_mapping(provider_to_taxon, include_aliases=True)
     return provider_by_upper, taxon_to_provider
 
 

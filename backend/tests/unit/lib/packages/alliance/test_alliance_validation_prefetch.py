@@ -7,6 +7,8 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
 from agr_ai_curation_alliance.tools.gene_builder_tools import (
     _patch_gene_mention_evidence_impl,
@@ -1360,3 +1362,93 @@ def test_prefetch_provider_inference_follows_configured_groups(monkeypatch):
     assert custom_by_taxon[0].arguments["data_provider"] == "CUSTOM"
     assert "data_provider" not in no_taxon_group[0].arguments
     assert "data_provider" not in unconfigured[0].arguments
+
+
+def test_prefetch_provider_inference_propagates_group_loading_errors(monkeypatch):
+    from agr_ai_curation_alliance import provider_mappings
+
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+
+    def _boom():
+        raise RuntimeError("groups.yaml unreadable")
+
+    monkeypatch.setattr(provider_mappings, "list_groups", _boom)
+
+    with pytest.raises(RuntimeError, match="groups.yaml unreadable"):
+        planner.plan_request(
+            _req("err-1", "gene_validation", selected_inputs={"mention": "pax6", "data_provider_hint": "XB"})
+        )
+
+
+def test_prefetch_provider_inference_excludes_ambiguous_duplicate_taxa(monkeypatch):
+    from agr_ai_curation_alliance import provider_mappings
+
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    monkeypatch.setattr(
+        provider_mappings,
+        "list_groups",
+        lambda: [
+            SimpleNamespace(group_id="MODA", taxon="NCBITaxon:10090", name="Mod A", species="Mus musculus"),
+            SimpleNamespace(group_id="MODB", taxon="NCBITaxon:10090", name="Mod B", species="Mus musculus"),
+            SimpleNamespace(group_id="XB", taxon="NCBITaxon:8355", name="Xenbase", species="Xenopus laevis"),
+        ],
+    )
+
+    by_duplicate_taxon = planner.plan_request(
+        _req("dup-1", "gene_validation", selected_inputs={"mention": "Shh", "taxon_id": "NCBITaxon:10090"})
+    )
+    by_explicit_a = planner.plan_request(
+        _req("dup-2", "gene_validation", selected_inputs={"mention": "Shh", "data_provider": "MODA"})
+    )
+    by_explicit_b = planner.plan_request(
+        _req("dup-3", "gene_validation", selected_inputs={"mention": "Shh", "data_provider": "MODB"})
+    )
+    by_unique_taxon = planner.plan_request(
+        _req("dup-4", "gene_validation", selected_inputs={"mention": "pax6", "taxon_id": "NCBITaxon:8355"})
+    )
+
+    assert "data_provider" not in by_duplicate_taxon[0].arguments
+    assert by_duplicate_taxon[0].bulk_group == ""
+    assert by_explicit_a[0].arguments["data_provider"] == "MODA"
+    assert by_explicit_b[0].arguments["data_provider"] == "MODB"
+    assert by_unique_taxon[0].arguments["data_provider"] == "XB"
+
+
+def test_prefetch_preserves_sgd_species_taxon_alias_only_when_sgd_configured_and_unambiguous(monkeypatch):
+    from agr_ai_curation_alliance import provider_mappings
+
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+
+    # With default config/groups.yaml (SGD configured on NCBITaxon:559292), NCBITaxon:4932 resolves to SGD.
+    sgd_alias_default = planner.plan_request(
+        _req("sgd-1", "gene_validation", selected_inputs={"mention": "CDC28", "taxon_id": "NCBITaxon:4932"})
+    )
+    assert sgd_alias_default[0].arguments["data_provider"] == "SGD"
+    assert sgd_alias_default[0].bulk_group == "SGD"
+
+    # When SGD is absent from configured groups, NCBITaxon:4932 must NOT resolve to SGD.
+    monkeypatch.setattr(
+        provider_mappings,
+        "list_groups",
+        lambda: [
+            SimpleNamespace(group_id="XB", taxon="NCBITaxon:8355", name="Xenbase", species="Xenopus laevis"),
+        ],
+    )
+    sgd_alias_unconfigured = planner.plan_request(
+        _req("sgd-2", "gene_validation", selected_inputs={"mention": "CDC28", "taxon_id": "NCBITaxon:4932"})
+    )
+    assert "data_provider" not in sgd_alias_unconfigured[0].arguments
+
+    # When another configured group claims NCBITaxon:4932 alongside SGD, the alias is ambiguous and excluded.
+    monkeypatch.setattr(
+        provider_mappings,
+        "list_groups",
+        lambda: [
+            SimpleNamespace(group_id="SGD", taxon="NCBITaxon:559292", name="SGD", species="S. cerevisiae"),
+            SimpleNamespace(group_id="YEAST2", taxon="NCBITaxon:4932", name="Yeast 2", species="S. cerevisiae"),
+        ],
+    )
+    sgd_alias_ambiguous = planner.plan_request(
+        _req("sgd-3", "gene_validation", selected_inputs={"mention": "CDC28", "taxon_id": "NCBITaxon:4932"})
+    )
+    assert "data_provider" not in sgd_alias_ambiguous[0].arguments

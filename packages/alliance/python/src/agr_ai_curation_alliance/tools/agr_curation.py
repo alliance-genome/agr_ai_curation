@@ -73,9 +73,7 @@ from agr_ai_curation_alliance.domain_packs._resolvable_payloads import (
     CONDITION_TEXT_FIELDS,
 )
 from agr_ai_curation_alliance.provider_mappings import (
-    load_group_provider_metadata as _shared_load_group_provider_metadata,
     load_provider_mapping_state as _shared_load_provider_mapping_state,
-    provider_taxon_mapping as _provider_taxon_mapping,
     taxon_provider_mapping as _taxon_provider_mapping,
 )
 
@@ -543,11 +541,6 @@ class GeneExpressionFinalizeInput(_StrictToolModel):
 
 
 # Group-to-taxon mapping — loaded from config/groups.yaml via groups_loader
-def _load_group_provider_metadata() -> dict:
-    """Build provider metadata from config/groups.yaml."""
-    return _shared_load_group_provider_metadata(groups_loader=list_groups)
-
-
 def _load_provider_mapping_state() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], Optional[str]]:
     return _shared_load_provider_mapping_state(groups_loader=list_groups)
 
