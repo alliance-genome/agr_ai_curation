@@ -310,3 +310,106 @@ def test_supervisor_routing_rejects_null_actor_and_null_routing_plan_without_cra
         effective_source="local",
     )
     assert cache_entry["analysis"]["supervisor_routing"]["found"] is False
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_selection(
+    reverse_order,
+):
+    from datetime import datetime, timezone
+
+    t1 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 21, 10, 1, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 21, 10, 2, 0, tzinfo=timezone.utc)
+    t4 = datetime(2026, 12, 21, 10, 3, 0, tzinfo=timezone.utc)
+
+    observations = [
+        {
+            "id": "obs-init-none",
+            "type": "GENERATION",
+            "name": "supervisor-no-ts",
+            "startTime": None,
+            "model": "gpt-test",
+            "output": {
+                "raw": json.dumps(
+                    {
+                        "actor": "supervisor",
+                        "destination": "pdf_extraction",
+                        "reasoning": "Missing timestamp should not beat t1",
+                    }
+                )
+            },
+        },
+        {
+            "id": "obs-init-1",
+            "type": "GENERATION",
+            "name": "supervisor-earliest",
+            "startTime": t1,
+            "model": "gpt-test",
+            "output": {
+                "raw": json.dumps(
+                    {
+                        "actor": "supervisor",
+                        "destination": "pdf_extraction",
+                        "reasoning": "Earliest initial routing",
+                    }
+                )
+            },
+        },
+        {
+            "id": "obs-init-2",
+            "type": "GENERATION",
+            "name": "supervisor-later",
+            "startTime": t2,
+            "model": "gpt-test",
+            "output": {
+                "raw": json.dumps(
+                    {
+                        "actor": "supervisor",
+                        "destination": "pdf_extraction",
+                        "reasoning": "Later supervisor routing",
+                    }
+                )
+            },
+        },
+        {
+            "id": "obs-synth-1",
+            "type": "GENERATION",
+            "name": "synthesis-earlier",
+            "startTime": t3,
+            "model": "gpt-test",
+            "output": {
+                "raw": json.dumps(
+                    {
+                        "actor": "synthesis_agent",
+                        "destination": "direct_response",
+                        "final_response": "Earlier synthesis",
+                    }
+                )
+            },
+        },
+        {
+            "id": "obs-synth-2",
+            "type": "GENERATION",
+            "name": "synthesis-latest",
+            "startTime": t4,
+            "model": "gpt-test",
+            "output": {
+                "raw": json.dumps(
+                    {
+                        "actor": "synthesis_agent",
+                        "destination": "direct_response",
+                        "final_response": "Latest synthesis",
+                    }
+                )
+            },
+        },
+    ]
+    if reverse_order:
+        observations = list(reversed(observations))
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert result["found"] is True
+    assert result["reasoning"] == "Earliest initial routing"
+    assert result["final_synthesis"]["final_response"] == "Latest synthesis"

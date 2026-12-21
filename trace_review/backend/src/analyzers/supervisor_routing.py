@@ -3,7 +3,8 @@ Supervisor Routing Analyzer
 Extracts and visualizes supervisor routing decisions from traces
 """
 import json
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 
 class SupervisorRoutingAnalyzer:
@@ -305,6 +306,32 @@ class SupervisorRoutingAnalyzer:
 
         return list(seen.values())
 
+    @staticmethod
+    def _parse_timestamp(value: Any) -> Optional[datetime]:
+        """Normalize datetime or ISO-8601 string timestamps to UTC for comparison."""
+        if isinstance(value, datetime):
+            return (
+                value.replace(tzinfo=timezone.utc)
+                if value.tzinfo is None
+                else value.astimezone(timezone.utc)
+            )
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            return (
+                parsed.replace(tzinfo=timezone.utc)
+                if parsed.tzinfo is None
+                else parsed.astimezone(timezone.utc)
+            )
+        return None
+
     @classmethod
     def categorize_decisions(cls, decisions: List[Dict]) -> Dict:
         """
@@ -331,19 +358,25 @@ class SupervisorRoutingAnalyzer:
 
             actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
             destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
-            timestamp = decision.get("timestamp") if isinstance(decision.get("timestamp"), str) else ""
+            cand_ts = cls._parse_timestamp(decision.get("timestamp"))
 
-            # Initial routing: supervisor actor
+            # Initial routing: supervisor actor (earliest valid timestamp wins)
             if "supervisor" in actor.lower():
-                initial_ts = initial_routing.get("timestamp") if isinstance((initial_routing or {}).get("timestamp"), str) else ""
-                if not initial_routing or timestamp < initial_ts:
+                if initial_routing is None:
                     initial_routing = decision
+                else:
+                    curr_ts = cls._parse_timestamp(initial_routing.get("timestamp"))
+                    if cand_ts is not None and (curr_ts is None or cand_ts < curr_ts):
+                        initial_routing = decision
 
-            # Final synthesis: synthesis_agent with direct_response destination
+            # Final synthesis: synthesis_agent with direct_response destination (latest valid timestamp wins)
             elif actor == "synthesis_agent" and destination == "direct_response":
-                final_ts = final_synthesis.get("timestamp") if isinstance((final_synthesis or {}).get("timestamp"), str) else ""
-                if not final_synthesis or timestamp > final_ts:
+                if final_synthesis is None:
                     final_synthesis = decision
+                else:
+                    curr_ts = cls._parse_timestamp(final_synthesis.get("timestamp"))
+                    if cand_ts is not None and (curr_ts is None or cand_ts > curr_ts):
+                        final_synthesis = decision
 
             # Sub-supervisor routing: pdf_specialist, internal_db, external_db, etc.
             else:
