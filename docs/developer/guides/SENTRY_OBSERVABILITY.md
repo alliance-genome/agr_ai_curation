@@ -942,8 +942,9 @@ processing.
 When a surviving object references evidence that its published snapshot cannot
 resolve, chat review reports `published_evidence_unresolved` under
 `validation_review` once per affected delivery, including saved replays.
-The only failure details are `missing_count` and `ambiguous_count`, each bounded
-by the number of surviving references checked across the selected projections.
+The only failure details are `missing_count` and `ambiguous_count`. Each
+projection checks each surviving ID once, even if another snapshot supplied
+that ID for display. Chat displays each resolved ID at most once per delivery.
 The fixed, chain-free error omits the request, identifiers and evidence content.
 Companion warnings skip log promotion. Chat still omits unresolved evidence if
 reporting fails. Retirement, discarded records and secondary normalization

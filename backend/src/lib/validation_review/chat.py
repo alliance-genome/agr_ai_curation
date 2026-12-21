@@ -946,14 +946,15 @@ class ChatReview:
                         entity_fallbacks[evidence_id] = fallback
 
             for evidence_id in surviving_ids:
-                if evidence_id in seen_ids:
-                    continue
+                # Resolution is snapshot-specific even when delivery shares an ID.
                 resolved, error = snapshot.resolve(evidence_id)
                 if resolved is None:
                     if error == "missing":
                         missing_count += 1
                     elif error == "ambiguous":
                         ambiguous_count += 1
+                    continue
+                if evidence_id in seen_ids:
                     continue
                 normalized = _normalize_evidence_record(
                     resolved,
