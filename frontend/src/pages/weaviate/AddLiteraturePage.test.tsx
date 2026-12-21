@@ -2337,8 +2337,8 @@ describe('AddLiteraturePage', () => {
     it('keeps unconfirmed corpus membership warnings neutral in Resolve and Import summaries', async () => {
       const user = userEvent.setup();
       const unconfirmedMessage = (
-        'This reference is not yet confirmed in the ZFIN corpus (currently in: FB, SGD). '
-        + 'Saving topic tags in ABC will add it to the ZFIN corpus.'
+        'This reference is not yet confirmed in the GROUP_A scope (currently in: GROUP_B, GROUP_C). '
+        + 'Saving annotations upstream will add it to the GROUP_A scope.'
       );
       stubRoutedFetch([
         {
@@ -2352,9 +2352,9 @@ describe('AddLiteraturePage', () => {
               filename: 'unconfirmed.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB', 'SGD'],
+                member_groups: ['GROUP_B', 'GROUP_C'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2379,9 +2379,9 @@ describe('AddLiteraturePage', () => {
               filename: 'unconfirmed.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB', 'SGD'],
+                member_groups: ['GROUP_B', 'GROUP_C'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2401,7 +2401,7 @@ describe('AddLiteraturePage', () => {
       });
       await user.click(screen.getByRole('button', { name: 'Resolve' }));
 
-      expect(await screen.findByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(await screen.findByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
       const resolveBanner = screen.getByRole('status');
       expect(resolveBanner).toHaveTextContent(
@@ -2417,19 +2417,19 @@ describe('AddLiteraturePage', () => {
         );
       });
       expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
-      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
     });
 
     it('keeps duplicate-only and mixed duplicate/import summaries neutral for unconfirmed corpus warnings', async () => {
       const user = userEvent.setup();
       const unconfirmedMessage = (
-        'This reference is not yet confirmed in the ZFIN corpus (currently in: FB). '
-        + 'Saving topic tags in ABC will add it to the ZFIN corpus.'
+        'This reference is not yet confirmed in the GROUP_A scope (currently in: GROUP_B). '
+        + 'Saving annotations upstream will add it to the GROUP_A scope.'
       );
       const outsideMessage = (
-        'This reference is marked outside the ZFIN corpus (currently in: SGD). '
-        + 'Saving topic tags in ABC will move it into the ZFIN corpus.'
+        'This reference is marked outside the GROUP_A scope (currently in: GROUP_C). '
+        + 'Saving annotations upstream will move it into the GROUP_A scope.'
       );
       stubRoutedFetch([
         {
@@ -2444,9 +2444,9 @@ describe('AddLiteraturePage', () => {
               filename: 'dup-unconfirmed.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB'],
+                member_groups: ['GROUP_B'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2483,9 +2483,9 @@ describe('AddLiteraturePage', () => {
               filename: 'dup-unconfirmed.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB'],
+                member_groups: ['GROUP_B'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2521,9 +2521,9 @@ describe('AddLiteraturePage', () => {
               filename: 'unconfirmed-ready.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB'],
+                member_groups: ['GROUP_B'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2541,9 +2541,9 @@ describe('AddLiteraturePage', () => {
               filename: 'dup-outside.pdf',
               scope_warning: {
                 code: 'outside_corpus',
-                label: 'Outside ZFIN corpus',
+                label: 'Outside GROUP_A scope',
                 message: outsideMessage,
-                member_groups: ['SGD'],
+                member_groups: ['GROUP_C'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2567,9 +2567,9 @@ describe('AddLiteraturePage', () => {
               filename: 'unconfirmed-ready.pdf',
               scope_warning: {
                 code: 'unconfirmed_corpus',
-                label: 'Not confirmed in ZFIN corpus',
+                label: 'Not confirmed in GROUP_A scope',
                 message: unconfirmedMessage,
-                member_groups: ['FB'],
+                member_groups: ['GROUP_B'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2587,9 +2587,9 @@ describe('AddLiteraturePage', () => {
               filename: 'dup-outside.pdf',
               scope_warning: {
                 code: 'outside_corpus',
-                label: 'Outside ZFIN corpus',
+                label: 'Outside GROUP_A scope',
                 message: outsideMessage,
-                member_groups: ['SGD'],
+                member_groups: ['GROUP_C'],
               },
               source_provenance: {
                 provider: 'abc_literature',
@@ -2615,7 +2615,7 @@ describe('AddLiteraturePage', () => {
         );
       });
       expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
-      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
       expect(screen.queryByTestId('scope-warning-chip-1')).not.toBeInTheDocument();
 
@@ -2636,9 +2636,9 @@ describe('AddLiteraturePage', () => {
         );
       });
       expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
-      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
-      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-1')).getByRole('alert')).toHaveTextContent(outsideMessage);
 
       // Mixed Import (imported unconfirmed + duplicate outside) keeps the summary neutral and row details intact.
@@ -2649,9 +2649,9 @@ describe('AddLiteraturePage', () => {
         );
       });
       expect(screen.getByRole('status')).not.toHaveTextContent(/outside your scope/i);
-      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-0')).toHaveTextContent('Not confirmed in GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-0')).getByRole('alert')).toHaveTextContent(unconfirmedMessage);
-      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside ZFIN corpus');
+      expect(screen.getByTestId('scope-warning-chip-1')).toHaveTextContent('Outside GROUP_A scope');
       expect(within(screen.getByTestId('scope-warning-row-1')).getByRole('alert')).toHaveTextContent(outsideMessage);
     });
 
