@@ -201,3 +201,56 @@ def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
         cache_entry,
     )
     assert bundle["analyzer_outputs"]["supervisor_routing"] == routing
+
+
+def test_supervisor_routing_ignores_non_routing_json_with_dict_actor():
+    non_routing_payload = {
+        "artifact_id": "artifact",
+        "actor": {"type": "agent", "id": "reviewer"},
+        "anchor": {"target_id": "field", "suffix": []},
+    }
+    observations = [
+        {
+            "id": "obs-non-routing",
+            "type": "GENERATION",
+            "name": "response",
+            "startTime": "2026-12-21T10:00:00Z",
+            "endTime": "2026-12-21T10:00:01Z",
+            "model": "gpt-test",
+            "output": _direct_continue_message_items(non_routing_payload),
+        }
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+    assert result["found"] is False
+    assert result.get("direct_continue_responses", []) == []
+
+    trace_data = {
+        "trace_id_short": "trace999",
+        "raw_trace": {
+            "id": "trace999000111",
+            "name": "review-assessment",
+            "input": {"query": "review"},
+            "output": {"response": "done"},
+            "metadata": {},
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+        "observations": observations,
+        "scores": [],
+        "domain_envelope_analysis": {"present": False, "envelopes": []},
+        "metadata": {
+            "trace_name": "review-assessment",
+            "duration_seconds": 1.0,
+            "total_cost": 0.001,
+            "total_tokens": 50,
+            "observation_count": 1,
+            "score_count": 0,
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+    }
+    cache_entry = build_trace_cache_entry(
+        "trace999000111",
+        trace_data,
+        effective_source="local",
+    )
+    assert cache_entry["analysis"]["supervisor_routing"]["found"] is False

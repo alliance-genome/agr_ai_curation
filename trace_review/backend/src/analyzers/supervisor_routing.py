@@ -40,12 +40,36 @@ class SupervisorRoutingAnalyzer:
     @staticmethod
     def is_direct_continue_response(decision: Dict) -> bool:
         """Return True when parsed JSON matches DirectContinueResponse schema."""
+        if not isinstance(decision, dict):
+            return False
+        selected_ids = decision.get("selected_evidence_record_ids")
         return (
-            isinstance(decision, dict)
-            and isinstance(decision.get("answer"), str)
-            and isinstance(decision.get("selected_evidence_record_ids"), list)
+            isinstance(decision.get("answer"), str)
+            and isinstance(selected_ids, list)
+            and all(isinstance(item, str) for item in selected_ids)
             and isinstance(decision.get("include_saved_values"), bool)
         )
+
+    @staticmethod
+    def is_routing_decision(decision: Dict) -> bool:
+        """Return True when parsed JSON matches a supervisor routing decision shape."""
+        if not isinstance(decision, dict):
+            return False
+        actor = decision.get("actor")
+        destination = decision.get("destination")
+        has_str_actor = isinstance(actor, str) and bool(actor.strip())
+        has_str_destination = isinstance(destination, str) and bool(destination.strip())
+        if not (has_str_actor or has_str_destination):
+            return False
+        if actor is not None and not isinstance(actor, str):
+            return False
+        if destination is not None and not isinstance(destination, str):
+            return False
+        for optional_str_field in ("reasoning", "final_response"):
+            value = decision.get(optional_str_field)
+            if value is not None and not isinstance(value, str):
+                return False
+        return True
 
     @staticmethod
     def _find_phase_name(obs: Dict, obs_by_id: Dict[str, Dict]) -> str:
@@ -161,9 +185,9 @@ class SupervisorRoutingAnalyzer:
 
             is_direct_continue = cls.is_direct_continue_response(decision)
 
-            # Check if this looks like a routing decision (has actor or destination)
+            # Check if this looks like a routing decision (string actor/destination)
             # or a DirectContinueResponse structured output.
-            if not (decision.get("actor") or decision.get("destination") or is_direct_continue):
+            if not (cls.is_routing_decision(decision) or is_direct_continue):
                 continue
 
             # Extract model
@@ -238,10 +262,10 @@ class SupervisorRoutingAnalyzer:
 
         for decision in decisions:
             # Create a unique key based on decision content (NOT timestamp, NOT model)
-            actor = decision.get("actor", "")
-            destination = decision.get("destination", "")
-            reasoning = decision.get("reasoning", "")
-            final_response = decision.get("final_response", "")
+            actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
+            destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
+            reasoning = decision.get("reasoning") if isinstance(decision.get("reasoning"), str) else ""
+            final_response = decision.get("final_response") if isinstance(decision.get("final_response"), str) else ""
             
             # Key uses content only
             if cls.is_direct_continue_response(decision):
