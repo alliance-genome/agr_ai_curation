@@ -169,6 +169,13 @@ traces.
 
 **Available Views**: `summary`, `conversation`, `tool_calls`, `pdf_citations`, `token_analysis`, `agent_context`, `trace_summary`, `document_hierarchy`, `agent_configs`, `group_context`, `domain_envelope`, `extraction_timeline`, `evidence_revisions`
 
+**Document search reranking.** The extraction timeline and diagnostic report
+group `document_search.rerank` events under `document_search_rerank.events`.
+Each entry's `rerank` summary shows the provider, model, rubric version, outcome,
+candidate and result counts, filter settings, top score, duration and token usage.
+Check `outcome` alongside `kept_count`. A completed call can filter out every
+candidate. Null token counts mean usage was unavailable.
+
 **Section reads in two shapes.** A `read_section` or `read_subsection` result in
 a trace is what the model received, not the application's stored result.
 Traces recorded before the numbered-passage release hold one joined `content`

@@ -1,6 +1,10 @@
 import json
 
-from src.analyzers.extraction_timeline import ExtractionTimelineAnalyzer, feedback_trace_sibling_ids
+from src.analyzers.extraction_timeline import (
+    SUMMARY_TEXT_LIMIT,
+    ExtractionTimelineAnalyzer,
+    feedback_trace_sibling_ids,
+)
 
 
 def _write_event(directory, trace_id, event):
@@ -100,7 +104,7 @@ def test_analyzer_merges_durable_events_and_agents_sdk_tool_observations(tmp_pat
         observations=observations,
     )
 
-    assert timeline["schema_version"] == "extraction_timeline_analyzer.v6"
+    assert timeline["schema_version"] == "extraction_timeline_analyzer.v7"
     assert timeline["durable_event_count"] == 3
     assert timeline["observation_event_count"] == 1
     assert timeline["reasoning_summary"]["status"] == "present"
@@ -694,6 +698,60 @@ def test_fanout_plan_writers_and_finalize_are_visible(tmp_path, monkeypatch):
     assert [item['event_type'] for item in events] == ['extraction_fanout.' + kind for kind, _ in kinds]
     assert events[4]['output'] == {'writer': 2, 'assigned_count': 2, 'staged_count': 1}
     assert events[2]['output']['removed_candidate_ids'] == ['obj-1']
+
+
+def test_document_search_rerank_preserves_outcomes_and_usage_in_timeline_and_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXTRACTION_TRACE_EVENT_DIR", str(tmp_path))
+    success = {
+        "provider": "gemini_decisions", "model": "gemini-decision-2", "rubric_version": "document-retrieval-v1",
+        "outcome": "completed", "candidate_count": 3, "scored_count": 3, "kept_count": 2, "filtered_out_count": 1,
+        "apply_relevance_filter": True, "min_relevance": 0.5, "top_rerank_score": 0.9,
+        "input_tokens": 712, "cached_input_tokens": 0, "output_tokens": 12, "duration_ms": 114.2,
+    }
+    fully_filtered = {
+        **success, "kept_count": 0, "filtered_out_count": 3, "top_rerank_score": 0.2, "cached_input_tokens": 128,
+    }
+    failure = {
+        **success, "outcome": "provider_failure", "scored_count": 0, "kept_count": 0, "filtered_out_count": 0,
+        "apply_relevance_filter": False, "min_relevance": None, "top_rerank_score": None,
+        "input_tokens": None, "cached_input_tokens": None, "output_tokens": None,
+    }
+    expected = [success, fully_filtered, failure]
+    for sequence, summary in enumerate(expected, 1):
+        metadata = {**summary, "request_id": "private-id", "extra": {"query": "private-query"}}
+        _write_event(tmp_path, "search", _event("search", sequence, "document_search.rerank", metadata=metadata))
+    _write_event(tmp_path, "search", _event("search", 4, "tool_call.completed", metadata={"agent": "reader"}))
+
+    result = ExtractionTimelineAnalyzer.analyze(trace_id="search", raw_trace={}, observations=[])
+    report = ExtractionTimelineAnalyzer.diagnostic_report(result)
+    assert result["event_type_counts"]["document_search.rerank"] == 3
+    assert [item["rerank"] for item in result["timeline"][:3]] == expected
+    assert result["timeline"][3]["agent"] == "reader"
+    assert "rerank" not in result["timeline"][3]
+    for view in (result, report):
+        assert view["document_search_rerank"]["events"] == result["timeline"][:3]
+        assert "private-" not in json.dumps(view)
+
+    filtered = ExtractionTimelineAnalyzer.analyze(
+        trace_id="search", raw_trace={}, observations=[], event_type="tool_call.completed",
+    )
+    assert "document_search_rerank" not in filtered
+    assert "document_search_rerank" not in ExtractionTimelineAnalyzer.diagnostic_report(filtered)
+
+
+def test_document_search_rerank_bounds_text_and_excludes_nested_metadata_even_in_raw_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXTRACTION_TRACE_EVENT_DIR", str(tmp_path))
+    metadata = {
+        "model": "x" * (SUMMARY_TEXT_LIMIT + 1), "provider": {"private": "content"},
+        "input_tokens": ["private"], "tool_name": "private-tool", "agent": "private-agent",
+    }
+    _write_event(tmp_path, "search", _event("search", 1, "document_search.rerank", metadata=metadata))
+
+    result = ExtractionTimelineAnalyzer.analyze(
+        trace_id="search", raw_trace={}, observations=[], include_raw_args=True, include_raw_outputs=True,
+    )
+    assert result["timeline"][0]["rerank"] == {"model": "x" * (SUMMARY_TEXT_LIMIT - 3) + "..."}
+    assert "private" not in json.dumps(result)
 
 
 def test_review_quick_check_shadow_answers_are_visible_in_timeline_and_diagnostics(tmp_path, monkeypatch):
