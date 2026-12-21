@@ -31,6 +31,13 @@ from src.lib.openai_agents.config import (
     is_provider_enabled,
 )
 from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudgetExceededError,
+    admit_paper_run_budget,
+    guarded_paper_budget_await,
+    raise_if_paper_run_budget_exceeded,
+    record_paper_run_quick_check_usage,
+)
 from src.lib.validation_review.decisions_transport import (
     GEMINI_PROVIDER,
     PROVIDER_MODELS,
@@ -327,6 +334,17 @@ def _build_gemini_rerank_transport(
     )
 
 
+def _record_rerank_usage(usage: Mapping[str, int] | None, request_id: str | None) -> None:
+    # Pricing uses the Decisions provider, while rerank traces use the retrieval provider.
+    record_paper_run_quick_check_usage(
+        provider=GEMINI_PROVIDER,
+        model=GEMINI_RERANK_MODEL,
+        usage_totals=usage,
+        request_id=request_id,
+    )
+    raise_if_paper_run_budget_exceeded()
+
+
 def _map_provider_error(exc: QuickCheckProviderError):
     from src.lib.bedrock_reranker import RerankProviderError
 
@@ -533,6 +551,7 @@ async def rerank_chunks_with_gemini_async(
             RerankProviderError(GEMINI_RERANK_PROVIDER, "malformed_metadata")
         ) from None
 
+    admit_paper_run_budget()
     rerank_start = time.monotonic()
     _log_rerank_request(
         GEMINI_RERANK_PROVIDER,
@@ -547,10 +566,11 @@ async def rerank_chunks_with_gemini_async(
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
         ) as transport:
-            call_result = await transport.ask(
-                input_text=shared_input,
-                questions=questions,
+            call_result = await guarded_paper_budget_await(
+                lambda: transport.ask(input_text=shared_input, questions=questions)
             )
+    except PaperRunBudgetExceededError:
+        raise
     except QuickCheckProviderError as exc:
         err = _map_provider_error(exc)
         _log_failed_rerank_usage(
@@ -565,14 +585,17 @@ async def rerank_chunks_with_gemini_async(
         )
         raise _fail(err) from None
     except QuickCheckResponseError as exc:
+        usage = getattr(exc, "usage", None)
+        request_id = getattr(exc, "request_id", None)
+        _record_rerank_usage(usage, request_id)
         err = RerankProviderError(GEMINI_RERANK_PROVIDER, "malformed_response")
         _log_failed_rerank_usage(
             category=err.category,
             candidate_count=len(candidate_chunks),
             apply_relevance_filter=apply_relevance_filter,
             min_relevance=min_relevance,
-            usage=getattr(exc, "usage", None),
-            request_id=getattr(exc, "request_id", None),
+            usage=usage,
+            request_id=request_id,
             query_fingerprint=query_fingerprint,
             duration_ms=(time.monotonic() - rerank_start) * 1000,
         )
@@ -604,6 +627,7 @@ async def rerank_chunks_with_gemini_async(
         )
         raise _fail(err) from None
 
+    _record_rerank_usage(call_result.usage, call_result.request_id)
     answers_by_name: dict[str, dict[str, Any]] = {}
     for answer in call_result.answers:
         name = answer.get("name")

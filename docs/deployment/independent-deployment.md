@@ -311,7 +311,12 @@ invalid and cause reranked searches plus the reranker health check to fail.
 - `RERANK_PROVIDER=gemini_decisions`
   Reranks and relevance-filters retrieved passages using Google Gemini Decision 2
   via the direct REST API (`GEMINI_API_KEY` required; optional `GEMINI_RERANK_*`
-  tuning limits under `.env.example`).
+  tuning limits under `.env.example`). Calls respect the active paper-run
+  deadline and count reported usage toward its USD limit, even when Gemini
+  returns malformed answers. Include provider `gemini` and model
+  `gemini-decision-2` in the reviewed pricing snapshot. If the snapshot cannot
+  price reported nonzero usage, the budget alerts once per paper and continues
+  without adding that cost.
 - `RERANK_PROVIDER=bedrock_cohere`
   This remains the standalone template default because `env.standalone` sets it.
   Existing Bedrock-backed installs do not need to re-opt in.

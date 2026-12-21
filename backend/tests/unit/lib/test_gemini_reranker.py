@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from decimal import Decimal
 import json
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from src.lib import bedrock_reranker
 from src.lib import gemini_reranker
+from src.lib.openai_agents import paper_run_budget
 from src.lib.validation_review.decisions_transport import (
     DecisionsCallResult,
     QuickCheckProviderError,
@@ -70,6 +74,154 @@ class _FakeTransport:
     async def ask(self, *, input_text, questions, cache_key=None):
         self.calls.append({"input_text": input_text, "questions": questions, "cache_key": cache_key})
         return await self._handler(input_text, questions)
+
+
+@pytest.fixture
+def gemini_post(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "private-api-key")
+    monkeypatch.delenv("LLM_DISABLED_PROVIDERS", raising=False)
+    post = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    return post
+
+
+def _gemini_response(request_id, *, malformed=False):
+    return httpx.Response(
+        200,
+        headers={"x-goog-request-id": request_id},
+        json={
+            "answers": None if malformed else {"P000": {"type": "noul", "noul": 0.94}},
+            "usage": {"total_input_tokens": 100, "total_cached_tokens": 20, "total_output_tokens": 5},
+        },
+    )
+
+
+@pytest.fixture
+def gemini_prices():
+    return {
+        "currency": "USD",
+        "providers": {
+            "gemini": [
+                {
+                    "matchPattern": "^gemini-decision-2$",
+                    "startDate": "2025-01-01T00:00:00Z",
+                    "prices": {"input": "0.001", "input_cached_tokens": "0.0005", "output": "0.002"},
+                }
+            ]
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
+async def test_rerank_accounts_once_before_handling_answers(monkeypatch, gemini_post, gemini_prices, malformed):
+    gemini_post.return_value = _gemini_response("req-priced", malformed=malformed)
+    budget = paper_run_budget.PaperRunBudget(
+        max_wall_seconds=None, max_cost_usd=1, pricing_snapshot=gemini_prices
+    )
+    record = Mock(wraps=budget.record_usage)
+    monkeypatch.setattr(budget, "record_usage", record)
+    report_failure = Mock()
+    monkeypatch.setattr(bedrock_reranker, "_report_rerank_failure", report_failure)
+    trace = Mock()
+    monkeypatch.setattr(gemini_reranker, "write_extraction_trace_event", trace)
+
+    with paper_run_budget.paper_run_budget_scope(budget):
+        rerank = gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
+        if malformed:
+            with pytest.raises(bedrock_reranker.RerankProviderError) as error:
+                await rerank
+            assert error.value.category == "malformed_response"
+            report_failure.assert_called_once()
+        else:
+            assert (await rerank).request_id == "req-priced"
+
+    gemini_post.assert_awaited_once()
+    record.assert_called_once()
+    assert record.call_args.kwargs["request_id"] == "req-priced"
+    assert record.call_args.kwargs["provider"] == "gemini"
+    assert record.call_args.kwargs["model"] == "gemini-decision-2"
+    assert budget.spent_usd == Decimal("0.10")
+    trace.assert_called_once()
+    assert trace.call_args.kwargs["event_type"] == "document_search.rerank"
+    metadata = trace.call_args.kwargs["metadata"]
+    assert metadata["provider"] == "gemini_decisions"
+    assert metadata["outcome"] == ("malformed_response" if malformed else "completed")
+    assert metadata["request_id"] == "req-priced"
+    assert metadata["input_tokens"] == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid", "malformed"])
+async def test_rerank_cost_limit_stops_current_and_next_request(monkeypatch, gemini_post, gemini_prices, malformed):
+    gemini_post.return_value = _gemini_response("req-limit", malformed=malformed)
+    budget = paper_run_budget.PaperRunBudget(
+        max_wall_seconds=None, max_cost_usd=0.10, pricing_snapshot=gemini_prices
+    )
+    monkeypatch.setattr(paper_run_budget, "report_runtime_exception", Mock())
+    report_failure = Mock()
+    monkeypatch.setattr(bedrock_reranker, "_report_rerank_failure", report_failure)
+    with paper_run_budget.paper_run_budget_scope(budget):
+        with pytest.raises(paper_run_budget.PaperRunBudgetExceededError) as stop:
+            await gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
+        assert stop.value is budget.exceeded_error
+        assert stop.value.limit_type == "cost_usd"
+        assert budget.spent_usd == Decimal("0.10")
+
+        build = Mock()
+        monkeypatch.setattr(gemini_reranker, "_build_gemini_rerank_transport", build)
+        with pytest.raises(paper_run_budget.PaperRunBudgetExceededError):
+            await gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
+        build.assert_not_called()
+    gemini_post.assert_awaited_once()
+    report_failure.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rerank_propagates_in_flight_paper_deadline(monkeypatch, gemini_post):
+    budget = paper_run_budget.PaperRunBudget(max_wall_seconds=60, max_cost_usd=None)
+    # Expire the guarded await at its first suspension, after admission.
+    monkeypatch.setattr(budget, "remaining_wall_seconds", lambda: 0)
+    monkeypatch.setattr(paper_run_budget, "report_runtime_exception", Mock())
+    report_failure = Mock()
+    monkeypatch.setattr(bedrock_reranker, "_report_rerank_failure", report_failure)
+
+    async def respond(*args, **kwargs):
+        await asyncio.sleep(0)
+        return _gemini_response("req-late")
+
+    gemini_post.side_effect = respond
+    with paper_run_budget.paper_run_budget_scope(budget):
+        with pytest.raises(paper_run_budget.PaperRunBudgetExceededError) as stop:
+            await gemini_reranker.rerank_chunks_with_gemini_async("q", _sample_chunks()[:1], intent="i")
+    gemini_post.assert_awaited_once()
+    assert stop.value is budget.exceeded_error
+    assert stop.value.limit_type == "wall_clock"
+    report_failure.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_fails", [False, True])
+async def test_rerank_unpriced_usage_alert_is_request_free_and_guarded(monkeypatch, gemini_post, reporter_fails):
+    budget = paper_run_budget.PaperRunBudget(
+        max_wall_seconds=None, max_cost_usd=1, pricing_snapshot={"currency": "USD", "providers": {}}
+    )
+    report = Mock(side_effect=RuntimeError("private-reporter") if reporter_fails else None)
+    monkeypatch.setattr(paper_run_budget, "report_runtime_exception", report)
+    with paper_run_budget.paper_run_budget_scope(budget):
+        for request_id in ("private-first", "private-second"):
+            gemini_post.return_value = _gemini_response(request_id)
+            outcome = await gemini_reranker.rerank_chunks_with_gemini_async(
+                "private-query", _sample_chunks()[:1], intent="private-intent"
+            )
+            assert outcome.request_id == request_id
+            assert outcome.scored_count == 1
+    assert budget.spent_usd == 0
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "paper_run_budget_unpriced_usage"
+    assert report.call_args.kwargs["include_request"] is False
+    assert "private-" not in repr(report.call_args)
+    assert "Passage zero" not in repr(report.call_args)
 
 
 def test_build_payload_escapes_json_omits_unknown_section_and_includes_table_columns():
