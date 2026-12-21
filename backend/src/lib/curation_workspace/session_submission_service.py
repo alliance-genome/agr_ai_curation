@@ -2494,60 +2494,26 @@ def _raise_for_unready_transport(readiness_result: SubmissionReadinessResult) ->
     )
 
 
-def _apply_preview_conflict_no_write(
-    *,
-    submission_row: SubmissionModel,
-    payload: SubmissionPayloadContract,
-    result: SubmissionTransportResult,
-    occurred_at: datetime,
-) -> None:
-    completed_at = result.completed_at or occurred_at
-    submission_row.status = CurationSubmissionStatus.CONFLICT
-    submission_row.external_reference = None
-    submission_row.response_message = (
-        result.response_message
-        or "Refresh the submission preview and confirm the current details before sending."
-    )
-    submission_row.validation_errors = list(result.validation_errors)
-    submission_row.warnings = dedupe([*payload.warnings, *result.warnings])
-    submission_row.submission_state = dict(result.submission_state or {})
-    submission_row.target_result_history = [
-        dict(item) for item in result.target_result_history
-    ]
-    submission_row.completed_at = completed_at
-    _set_attempt_state(
-        submission_row,
-        CurationSubmissionAttemptState.FAILED,
-        occurred_at=completed_at,
-        message=(
-            "Blocked before external delivery because submission warnings changed "
-            "after preview."
-        ),
-    )
+_PREVIEW_CONFLICT_BLOCKED_KEY = "preview_conflict_blocked"
 
 
-def _finalize_pending_preview_conflict(
+def _is_preview_conflict_blocked(submission_row: SubmissionModel) -> bool:
+    state = submission_row.submission_state
+    return isinstance(state, Mapping) and state.get(_PREVIEW_CONFLICT_BLOCKED_KEY) is True
+
+
+def _build_preview_conflict_result(
     *,
-    db: Session,
     idempotency_key: str,
-    payload: SubmissionPayloadContract,
-    transport_key: str,
     target_key: str,
+    transport_key: str,
     readiness_result: SubmissionReadinessResult | None,
     unconfirmed_warnings: Sequence[str],
     occurred_at: datetime,
-) -> None:
-    locked_row = db.scalar(
-        select(SubmissionModel)
-        .where(SubmissionModel.idempotency_key == idempotency_key)
-        .execution_options(populate_existing=True)
-        .with_for_update()
-    )
-    if locked_row is None or locked_row.attempt_state != CurationSubmissionAttemptState.PENDING:
-        return
+) -> SubmissionTransportResult:
     base_state = dict(readiness_result.submission_state) if readiness_result is not None else {}
     warnings = readiness_result.warnings if readiness_result is not None else ()
-    conflict_result = SubmissionPreviewConflictError(
+    return SubmissionPreviewConflictError(
         warnings=warnings,
         unconfirmed_warnings=unconfirmed_warnings,
         completed_at=occurred_at,
@@ -2558,6 +2524,7 @@ def _finalize_pending_preview_conflict(
             "target_transport": transport_key,
             "target_status": CurationSubmissionStatus.CONFLICT.value,
             "unconfirmed_warnings": list(unconfirmed_warnings),
+            _PREVIEW_CONFLICT_BLOCKED_KEY: True,
         },
         target_result_history=(
             {
@@ -2568,14 +2535,183 @@ def _finalize_pending_preview_conflict(
             },
         ),
     ).to_result()
-    _apply_preview_conflict_no_write(
+
+
+def _apply_preview_conflict_no_write(
+    *,
+    submission_row: SubmissionModel,
+    payload: SubmissionPayloadContract,
+    result: SubmissionTransportResult,
+    occurred_at: datetime,
+) -> tuple[SubmissionTransportResult, datetime]:
+    completed_at = result.completed_at or occurred_at
+    combined_warnings = dedupe([*payload.warnings, *result.warnings])
+    response_message = (
+        result.response_message
+        or "Refresh the submission preview and confirm the current details before sending."
+    )
+    submission_state = {
+        **dict(result.submission_state or {}),
+        _PREVIEW_CONFLICT_BLOCKED_KEY: True,
+    }
+    target_result_history = [dict(item) for item in result.target_result_history]
+    submission_row.status = CurationSubmissionStatus.CONFLICT
+    submission_row.external_reference = None
+    submission_row.response_message = response_message
+    submission_row.validation_errors = list(result.validation_errors)
+    submission_row.warnings = combined_warnings
+    submission_row.submission_state = submission_state
+    submission_row.target_result_history = target_result_history
+    submission_row.completed_at = completed_at
+    _set_attempt_state(
+        submission_row,
+        CurationSubmissionAttemptState.FAILED,
+        occurred_at=completed_at,
+        message=(
+            "Blocked before external delivery because submission warnings changed "
+            "after preview."
+        ),
+    )
+    finalized_result = normalize_submission_transport_result(
+        status=CurationSubmissionStatus.CONFLICT,
+        external_reference=None,
+        response_message=response_message,
+        validation_errors=result.validation_errors,
+        warnings=combined_warnings,
+        completed_at=completed_at,
+        submission_state=submission_state,
+        target_result_history=target_result_history,
+    )
+    return finalized_result, completed_at
+
+
+def _commit_preview_conflict_no_write(
+    *,
+    db: Session,
+    session_row: ReviewSessionModel,
+    submission_row: SubmissionModel,
+    payload: SubmissionPayloadContract,
+    result: SubmissionTransportResult,
+    domain_context: _DomainEnvelopeSubmissionContext | None,
+    actor_claims: dict[str, Any],
+    action_type: CurationActionType,
+    target_key: str,
+    mode: SubmissionMode,
+    idempotency_key: str,
+    action_metadata: Mapping[str, Any] | None,
+    occurred_at: datetime,
+) -> None:
+    finalized_result, completed_at = _apply_preview_conflict_no_write(
+        submission_row=submission_row,
+        payload=payload,
+        result=result,
+        occurred_at=occurred_at,
+    )
+    session_row.updated_at = completed_at
+    session_row.last_worked_at = completed_at
+    session_row.session_version += 1
+
+    action_log_payload = {
+        "target_key": target_key,
+        "mode": mode.value,
+        "submission_status": finalized_result.status.value,
+        "submitted_candidate_ids": list(payload.candidate_ids),
+        "submitted_candidate_count": len(payload.candidate_ids),
+        "external_reference": None,
+        "validation_error_count": len(finalized_result.validation_errors),
+        "submission_state": dict(finalized_result.submission_state or {}),
+        "target_result_history_count": len(finalized_result.target_result_history),
+        "submission_id": str(submission_row.id),
+        "idempotency_key": idempotency_key,
+        "attempt_state": submission_row.attempt_state.value,
+        "idempotent_replay": False,
+    }
+    if action_metadata:
+        action_log_payload.update(dict(action_metadata))
+
+    action_log_row = SessionActionLogModel(
+        session_id=session_row.id,
+        action_type=action_type,
+        actor_type=CurationActorType.USER,
+        actor=_actor_claims_payload(actor_claims),
+        occurred_at=completed_at,
+        previous_session_status=None,
+        new_session_status=None,
+        message=_submission_action_message(
+            result_status=finalized_result.status,
+            target_key=target_key,
+        ),
+        action_metadata=action_log_payload,
+    )
+    db.add(session_row)
+    db.add(submission_row)
+    db.add(action_log_row)
+    db.flush()
+    _append_domain_envelope_submission_history(
+        db=db,
+        domain_context=domain_context,
+        submission_row=submission_row,
+        payload=payload,
+        result=finalized_result,
+        completed_at=completed_at,
+    )
+    db.commit()
+
+
+def _finalize_pre_claim_preview_conflict(
+    *,
+    db: Session,
+    session_row: ReviewSessionModel,
+    idempotency_key: str,
+    expected_states: frozenset[CurationSubmissionAttemptState],
+    payload: SubmissionPayloadContract,
+    domain_context: _DomainEnvelopeSubmissionContext | None,
+    actor_claims: dict[str, Any],
+    action_type: CurationActionType,
+    transport_key: str,
+    target_key: str,
+    mode: SubmissionMode,
+    action_metadata: Mapping[str, Any] | None,
+    readiness_result: SubmissionReadinessResult | None,
+    unconfirmed_warnings: Sequence[str],
+    occurred_at: datetime,
+) -> bool:
+    locked_row = db.scalar(
+        select(SubmissionModel)
+        .where(SubmissionModel.idempotency_key == idempotency_key)
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    if (
+        locked_row is None
+        or locked_row.attempt_state not in expected_states
+        or _is_preview_conflict_blocked(locked_row)
+    ):
+        return False
+    conflict_result = _build_preview_conflict_result(
+        idempotency_key=idempotency_key,
+        target_key=target_key,
+        transport_key=transport_key,
+        readiness_result=readiness_result,
+        unconfirmed_warnings=unconfirmed_warnings,
+        occurred_at=occurred_at,
+    )
+    _commit_preview_conflict_no_write(
+        db=db,
+        session_row=session_row,
         submission_row=locked_row,
         payload=payload,
         result=conflict_result,
+        domain_context=domain_context,
+        actor_claims=actor_claims,
+        action_type=action_type,
+        target_key=target_key,
+        mode=mode,
+        idempotency_key=idempotency_key,
+        action_metadata=action_metadata,
         occurred_at=occurred_at,
     )
-    db.add(locked_row)
-    db.commit()
+    return True
 
 
 def _execute_direct_submission_attempt(
@@ -2685,6 +2821,7 @@ def _execute_direct_submission_attempt(
     if (
         not created_attempt
         and submission_row is not None
+        and not _is_preview_conflict_blocked(submission_row)
         and (
             submission_row.attempt_state == CurationSubmissionAttemptState.PENDING
             or (
@@ -2703,6 +2840,8 @@ def _execute_direct_submission_attempt(
             intent_fingerprint=intent_fingerprint,
             reconcile_only=False,
         )
+        observed_pre_claim_state = submission_row.attempt_state
+        expected_pre_claim_states = frozenset({observed_pre_claim_state})
         if effective_confirmed_warnings is None:
             effective_confirmed_warnings = _load_preview_transport_warnings(
                 db,
@@ -2711,50 +2850,64 @@ def _execute_direct_submission_attempt(
                 target_key=target_key,
             )
         if (
-            submission_row.attempt_state == CurationSubmissionAttemptState.PENDING
+            observed_pre_claim_state == CurationSubmissionAttemptState.PENDING
             and preview_digest is not None
             and preview_digest != _reviewed_payload_digest(existing_payload)
         ):
             raise _preview_conflict()
         if effective_confirmed_warnings is None and requires_preview_confirmation:
-            if submission_row.attempt_state == CurationSubmissionAttemptState.PENDING:
-                _finalize_pending_preview_conflict(
-                    db=db,
-                    idempotency_key=idempotency_key,
-                    payload=existing_payload,
-                    transport_key=transport_adapter.transport_key,
-                    target_key=target_key,
-                    readiness_result=None,
-                    unconfirmed_warnings=(),
-                    occurred_at=datetime.now(timezone.utc),
-                )
-            raise _preview_conflict()
-        if hasattr(transport_adapter, "check_readiness") and (
+            if _finalize_pre_claim_preview_conflict(
+                db=db,
+                session_row=session_row,
+                idempotency_key=idempotency_key,
+                expected_states=expected_pre_claim_states,
+                payload=existing_payload,
+                domain_context=domain_context,
+                actor_claims=actor_claims,
+                action_type=action_type,
+                transport_key=transport_adapter.transport_key,
+                target_key=target_key,
+                mode=mode,
+                action_metadata=action_metadata,
+                readiness_result=None,
+                unconfirmed_warnings=(),
+                occurred_at=datetime.now(timezone.utc),
+            ):
+                raise _preview_conflict()
+        elif hasattr(transport_adapter, "check_readiness") and (
             effective_confirmed_warnings is not None
-            or submission_row.attempt_state == CurationSubmissionAttemptState.PENDING
+            or observed_pre_claim_state == CurationSubmissionAttemptState.PENDING
         ):
             pre_claim_readiness = transport_adapter.check_readiness(
                 payload=existing_payload,
                 auth_context=auth_context,
             )
-            _raise_for_unready_transport(pre_claim_readiness)
-            unconfirmed_warnings = find_unconfirmed_submission_warnings(
-                pre_claim_readiness.warnings,
-                effective_confirmed_warnings,
-            )
-            if unconfirmed_warnings:
-                if submission_row.attempt_state == CurationSubmissionAttemptState.PENDING:
-                    _finalize_pending_preview_conflict(
+            if observed_pre_claim_state == CurationSubmissionAttemptState.FAILED:
+                _raise_for_unready_transport(pre_claim_readiness)
+            if pre_claim_readiness.ready:
+                unconfirmed_warnings = find_unconfirmed_submission_warnings(
+                    pre_claim_readiness.warnings,
+                    effective_confirmed_warnings,
+                )
+                if unconfirmed_warnings:
+                    if _finalize_pre_claim_preview_conflict(
                         db=db,
+                        session_row=session_row,
                         idempotency_key=idempotency_key,
+                        expected_states=expected_pre_claim_states,
                         payload=existing_payload,
+                        domain_context=domain_context,
+                        actor_claims=actor_claims,
+                        action_type=action_type,
                         transport_key=transport_adapter.transport_key,
                         target_key=target_key,
+                        mode=mode,
+                        action_metadata=action_metadata,
                         readiness_result=pre_claim_readiness,
                         unconfirmed_warnings=unconfirmed_warnings,
                         occurred_at=datetime.now(timezone.utc),
-                    )
-                raise _preview_conflict()
+                    ):
+                        raise _preview_conflict()
 
     # Claim delivery while holding the database row lock. Concurrent requests
     # with the same key serialize here; only the request that observes pending
@@ -2782,6 +2935,8 @@ def _execute_direct_submission_attempt(
         intent_fingerprint=intent_fingerprint,
         reconcile_only=reconcile_only,
     )
+    if _is_preview_conflict_blocked(submission_row):
+        raise _preview_conflict()
     if not created_attempt:
         # Reconciliation and retries must use the exact body durably bound to
         # the key, even if mutable session metadata changed after first send.
@@ -2802,6 +2957,39 @@ def _execute_direct_submission_attempt(
         if reconcile_only:
             db.commit()
         if not reconcile_only:
+            if requires_preview_confirmation and effective_confirmed_warnings is None:
+                effective_confirmed_warnings = _load_preview_transport_warnings(
+                    db,
+                    session_id=session_row.id,
+                    idempotency_key=idempotency_key,
+                    target_key=target_key,
+                )
+                if effective_confirmed_warnings is None:
+                    now = datetime.now(timezone.utc)
+                    conflict_result = _build_preview_conflict_result(
+                        idempotency_key=idempotency_key,
+                        target_key=target_key,
+                        transport_key=transport_adapter.transport_key,
+                        readiness_result=None,
+                        unconfirmed_warnings=(),
+                        occurred_at=now,
+                    )
+                    _commit_preview_conflict_no_write(
+                        db=db,
+                        session_row=session_row,
+                        submission_row=submission_row,
+                        payload=payload,
+                        result=conflict_result,
+                        domain_context=domain_context,
+                        actor_claims=actor_claims,
+                        action_type=action_type,
+                        target_key=target_key,
+                        mode=mode,
+                        idempotency_key=idempotency_key,
+                        action_metadata=action_metadata,
+                        occurred_at=now,
+                    )
+                    raise _preview_conflict()
             sending_at = datetime.now(timezone.utc)
             _set_attempt_state(
                 submission_row,
@@ -2874,14 +3062,21 @@ def _execute_direct_submission_attempt(
 
     if preview_conflict_exc is not None:
         if not replayed_terminal_attempt:
-            _apply_preview_conflict_no_write(
+            _commit_preview_conflict_no_write(
+                db=db,
+                session_row=session_row,
                 submission_row=submission_row,
                 payload=payload,
                 result=result,
+                domain_context=domain_context,
+                actor_claims=actor_claims,
+                action_type=action_type,
+                target_key=target_key,
+                mode=mode,
+                idempotency_key=idempotency_key,
+                action_metadata=action_metadata,
                 occurred_at=datetime.now(timezone.utc),
             )
-            db.add(submission_row)
-            db.commit()
             raise _preview_conflict()
         if submission_row.attempt_state != CurationSubmissionAttemptState.SUCCEEDED:
             raise _preview_conflict()
@@ -3496,6 +3691,8 @@ def retry_submission(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only failed or unresolved submission attempts may be retried",
         )
+    if _is_preview_conflict_blocked(original_submission):
+        raise _preview_conflict()
 
     target_candidate_ids = _submission_candidate_ids(original_submission)
     if not target_candidate_ids:

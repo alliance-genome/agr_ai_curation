@@ -201,7 +201,14 @@ class SubmissionTransportAdapter(ABC):
         auth_context: SubmissionAuthContext | None = None,
         confirmed_warnings: Collection[str] | None = None,
     ) -> SubmissionTransportResult:
-        """Deliver one mutation using the caller's stable request identity."""
+        """Deliver one mutation using the caller's stable request identity.
+
+        ``confirmed_warnings`` carries the warnings explicitly confirmed by the
+        curator in preview (``frozenset()`` for a warning-free preview; ``None``
+        when the caller supplied no confirmed warning set). Transports that gate
+        writes on warning confirmation must fail closed when ``None`` is passed
+        and warnings are present.
+        """
 
         self._validate_target_key(payload.target_key)
         return coerce_submission_transport_result(
@@ -262,7 +269,12 @@ class SubmissionTransportAdapter(ABC):
         auth_context: SubmissionAuthContext | None = None,
         confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult | Mapping[str, Any]:
-        """Deliver one submission payload to an external system."""
+        """Deliver one submission payload to an external system.
+
+        ``confirmed_warnings`` is normalized to ``frozenset[str] | None`` by
+        :meth:`submit`. Adapters that require curator confirmation of pre-write
+        warnings must treat ``None`` as no confirmed warnings (fail closed).
+        """
 
     def _reconcile(
         self,

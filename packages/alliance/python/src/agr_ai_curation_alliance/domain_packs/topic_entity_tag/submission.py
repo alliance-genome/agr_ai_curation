@@ -286,7 +286,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
 
         unconfirmed_warnings = find_unconfirmed_submission_warnings(
             evaluation.readiness.warnings,
-            confirmed_warnings,
+            frozenset() if confirmed_warnings is None else confirmed_warnings,
         )
         if unconfirmed_warnings:
             raise SubmissionPreviewConflictError(

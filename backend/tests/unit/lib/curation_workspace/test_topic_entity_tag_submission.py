@@ -37,6 +37,7 @@ from src.lib.openai_agents.config import (
 from src.lib.observability.sentry import before_send
 from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.schemas.curation_workspace import (
+    CurationActionType,
     CurationCandidateStatus,
     CurationSessionStatus,
     CurationSubmissionAttemptState,
@@ -664,11 +665,12 @@ def test_preflight_corpus_non_membership_warns_without_blocking(
     assert len(seen_requests) == 1
     runtime_capture.assert_not_called()
 
-    # Non-blocking warning still permits direct submit and preserves the warning.
+    # Non-blocking warning permits direct submit once the warning is confirmed and preserves it.
     result = adapter.submit(
         payload=_canonical_payload(),
         idempotency_key="idem-out-of-corpus",
         auth_context=_wb_auth_context(),
+        confirmed_warnings=readiness.warnings,
     )
     assert result.status is CurationSubmissionStatus.ACCEPTED
     assert result.external_reference == "98765"
@@ -1927,14 +1929,37 @@ def test_retry_submission_requires_recheck_when_new_corpus_warning_appears_after
     assert exc.value.status_code == 409
     assert exc.value.detail["error"] == "submission_preview_conflict"
     assert post_calls == 1
+    db_session.rollback()
     db_session.expire_all()
     stored = db_session.get(SubmissionModel, UUID(failed.submission.submission_id))
     assert stored is not None
     assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
+    assert stored.status is CurationSubmissionStatus.CONFLICT
+    assert stored.submission_state["preview_conflict_blocked"] is True
+    assert any("marked outside the WB corpus" in warning for warning in stored.warnings)
+
+    # Even if the paper moves back into the corpus, retrying the invalidated attempt is blocked.
+    in_corpus["value"] = True
+    with pytest.raises(HTTPException) as retry_again_exc:
+        submission_module.retry_submission(
+            db_session,
+            seeded["session_id"],
+            failed.submission.submission_id,
+            CurationSubmissionRetryRequest(
+                submission_id=failed.submission.submission_id,
+                reason="Retry after paper returned to corpus",
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert retry_again_exc.value.status_code == 409
+    assert retry_again_exc.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 1
 
 
+@pytest.mark.parametrize("confirmed_warnings", [None, frozenset()])
 def test_direct_submit_blocks_before_post_when_prepost_check_finds_unconfirmed_corpus_warning(
-    monkeypatch,
+    monkeypatch, confirmed_warnings
 ):
     _enable_abc_env(monkeypatch)
     post_calls = 0
@@ -1955,7 +1980,7 @@ def test_direct_submit_blocks_before_post_when_prepost_check_finds_unconfirmed_c
             payload=_canonical_payload(),
             idempotency_key="prepost-warning-1",
             auth_context=_wb_auth_context(),
-            confirmed_warnings=frozenset(),
+            confirmed_warnings=confirmed_warnings,
         )
 
     assert post_calls == 0
@@ -2023,18 +2048,19 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
     assert in_corpus_preview.preview_proof
     assert in_corpus_preview.submission.warnings == []
 
+    first_request = CurationSubmissionExecuteRequest(
+        session_id=seeded["session_id"],
+        mode=SubmissionMode.DIRECT_SUBMIT,
+        target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        candidate_ids=[seeded["first_candidate_id"]],
+        idempotency_key=in_corpus_preview.submission.submission_id,
+        preview_proof=in_corpus_preview.preview_proof,
+    )
     with pytest.raises(HTTPException) as exc_info:
         submission_module.execute_submission(
             db_session,
             seeded["session_id"],
-            CurationSubmissionExecuteRequest(
-                session_id=seeded["session_id"],
-                mode=SubmissionMode.DIRECT_SUBMIT,
-                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-                candidate_ids=[seeded["first_candidate_id"]],
-                idempotency_key=in_corpus_preview.submission.submission_id,
-                preview_proof=in_corpus_preview.preview_proof,
-            ),
+            first_request,
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),
         )
@@ -2044,7 +2070,7 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
     assert get_calls == 3
     assert post_calls == 0
 
-    # Simulate FastAPI rollback on HTTPException; definite no-write outcome must survive.
+    # Simulate FastAPI rollback on HTTPException; definite no-write outcome and audit log must survive.
     db_session.rollback()
     db_session.expire_all()
     stored = db_session.scalar(
@@ -2055,6 +2081,7 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
     assert stored is not None
     assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
     assert stored.status is CurationSubmissionStatus.CONFLICT
+    assert stored.submission_state["preview_conflict_blocked"] is True
     assert stored.external_reference is None
     assert stored.completed_at is not None
     assert any("marked outside the WB corpus" in warning for warning in stored.warnings)
@@ -2063,9 +2090,59 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
         "sending",
         "failed",
     ]
+    executed_logs = db_session.scalars(
+        select(ActionLogModel).where(
+            ActionLogModel.session_id == UUID(seeded["session_id"]),
+            ActionLogModel.action_type == CurationActionType.SUBMISSION_EXECUTED,
+        )
+    ).all()
+    assert len(executed_logs) == 1
+    assert executed_logs[0].action_metadata["submission_status"] == "conflict"
+    assert executed_logs[0].action_metadata["idempotency_key"] == first_request.idempotency_key
     session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
     assert session_row is not None
     assert session_row.status is not CurationSessionStatus.SUBMITTED
+
+    # Replaying the invalidated key must still raise HTTP 409 (not 200) and add no duplicate audit log.
+    with pytest.raises(HTTPException) as replay_exc:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            first_request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert replay_exc.value.status_code == 409
+    assert replay_exc.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
+    assert (
+        len(
+            db_session.scalars(
+                select(ActionLogModel).where(
+                    ActionLogModel.session_id == UUID(seeded["session_id"]),
+                    ActionLogModel.action_type == CurationActionType.SUBMISSION_EXECUTED,
+                )
+            ).all()
+        )
+        == 1
+    )
+
+    # Retention cleanup deleting the FAILED row must not make the consumed preview key reusable.
+    expires = stored.retention_expires_at
+    assert expires is not None
+    assert submission_module.purge_expired_submission_attempts(db_session, before=expires) == 1
+    db_session.commit()
+    with pytest.raises(HTTPException) as purged_exc:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            first_request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert purged_exc.value.status_code == 409
+    assert purged_exc.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
 
     # Re-preview surfaces the out-of-corpus warning; confirming that preview succeeds with 1 POST.
     warned_preview = submission_module.submission_preview(
@@ -2109,6 +2186,7 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
         ("before_resume_check", True),
         ("before_resume_check", False),
         ("before_prepost_check", True),
+        ("before_prepost_check", False),
     ],
 )
 def test_resumed_pending_delivery_requires_recheck_when_new_corpus_warning_appears(
@@ -2203,6 +2281,7 @@ def test_resumed_pending_delivery_requires_recheck_when_new_corpus_warning_appea
     assert stored is not None
     assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
     assert stored.status is CurationSubmissionStatus.CONFLICT
+    assert stored.submission_state["preview_conflict_blocked"] is True
     assert stored.external_reference is None
     assert stored.completed_at is not None
     assert any("marked outside the WB corpus" in warning for warning in stored.warnings)
@@ -2222,6 +2301,233 @@ def test_resumed_pending_delivery_requires_recheck_when_new_corpus_warning_appea
     assert executed.submission.status is CurationSubmissionStatus.ACCEPTED
     assert executed.submission.external_reference == "55512"
     assert post_calls == 1
+
+
+def test_resumed_pending_delivery_fails_closed_when_preview_audit_log_is_missing(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+            )
+        post_calls += 1
+        return httpx.Response(201, json=_abc_validate_response_body(tag_id=55514))
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    request = _preview_request(db_session, seeded)
+    real_set_state = submission_module._set_attempt_state
+
+    def crash_before_sending(row, state, **kwargs):
+        if state == CurationSubmissionAttemptState.SENDING:
+            raise RuntimeError("Simulated crash before SENDING")
+        real_set_state(row, state, **kwargs)
+
+    monkeypatch.setattr(submission_module, "_set_attempt_state", crash_before_sending)
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    monkeypatch.setattr(submission_module, "_set_attempt_state", real_set_state)
+
+    # Remove the SUBMISSION_PREVIEWED audit row to simulate missing confirmation metadata.
+    preview_rows = db_session.scalars(
+        select(ActionLogModel).where(
+            ActionLogModel.session_id == UUID(seeded["session_id"]),
+            ActionLogModel.action_type == CurationActionType.SUBMISSION_PREVIEWED,
+        )
+    ).all()
+    for preview_row in preview_rows:
+        db_session.delete(preview_row)
+    db_session.commit()
+
+    with pytest.raises(HTTPException) as exc_info:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request.model_copy(update={"preview_proof": None}),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 0
+
+    db_session.rollback()
+    db_session.expire_all()
+    stored = db_session.scalar(
+        select(SubmissionModel).where(
+            SubmissionModel.idempotency_key == request.idempotency_key
+        )
+    )
+    assert stored is not None
+    assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
+    assert stored.status is CurationSubmissionStatus.CONFLICT
+    assert stored.submission_state["preview_conflict_blocked"] is True
+
+
+def test_resumed_pending_delivery_replays_succeeded_when_concurrent_request_wins(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    get_calls = 0
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls, post_calls
+        if request.method == "GET":
+            in_corpus = get_calls < 2
+            get_calls += 1
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": in_corpus}]},
+            )
+        post_calls += 1
+        return httpx.Response(201, json=_abc_validate_response_body(tag_id=55515))
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    request = _preview_request(db_session, seeded)
+    real_set_state = submission_module._set_attempt_state
+
+    def crash_before_sending(row, state, **kwargs):
+        if state == CurationSubmissionAttemptState.SENDING:
+            raise RuntimeError("Simulated crash before SENDING")
+        real_set_state(row, state, **kwargs)
+
+    monkeypatch.setattr(submission_module, "_set_attempt_state", crash_before_sending)
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    monkeypatch.setattr(submission_module, "_set_attempt_state", real_set_state)
+
+    # Simulate a concurrent worker completing the PENDING row to SUCCEEDED while this request's
+    # pre-claim check_readiness runs and observes an outside-corpus warning.
+    real_check_readiness = adapter.check_readiness
+
+    def check_readiness_while_peer_completes(*, payload, auth_context=None):
+        readiness = real_check_readiness(payload=payload, auth_context=auth_context)
+        peer_row = db_session.scalar(
+            select(SubmissionModel).where(
+                SubmissionModel.idempotency_key == request.idempotency_key
+            )
+        )
+        assert peer_row is not None
+        peer_row.status = CurationSubmissionStatus.ACCEPTED
+        peer_row.external_reference = "55515"
+        peer_row.response_message = "Created topic entity tag 55515 in ABC."
+        peer_row.completed_at = seeds._now()
+        real_set_state(
+            peer_row,
+            CurationSubmissionAttemptState.SUCCEEDED,
+            occurred_at=seeds._now(),
+            message="Concurrent peer confirmed accepted.",
+        )
+        db_session.add(peer_row)
+        db_session.commit()
+        return readiness
+
+    monkeypatch.setattr(adapter, "check_readiness", check_readiness_while_peer_completes)
+
+    replayed = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        request,
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert replayed.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert replayed.submission.attempt_state is CurationSubmissionAttemptState.SUCCEEDED
+    assert replayed.submission.external_reference == "55515"
+    assert post_calls == 0
+
+
+def test_resumed_pending_delivery_finalizes_unready_transport_instead_of_stranding_pending(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    get_calls = 0
+    post_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls, post_calls
+        if request.method == "GET":
+            get_calls += 1
+            if get_calls <= 2:
+                return httpx.Response(
+                    200,
+                    json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+                )
+            return httpx.Response(404, json={"detail": "Reference not found"})
+        post_calls += 1
+        raise AssertionError("POST must not be issued when reference is missing")
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    request = _preview_request(db_session, seeded)
+    real_set_state = submission_module._set_attempt_state
+
+    def crash_before_sending(row, state, **kwargs):
+        if state == CurationSubmissionAttemptState.SENDING:
+            raise RuntimeError("Simulated crash before SENDING")
+        real_set_state(row, state, **kwargs)
+
+    monkeypatch.setattr(submission_module, "_set_attempt_state", crash_before_sending)
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            request,
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    monkeypatch.setattr(submission_module, "_set_attempt_state", real_set_state)
+
+    resumed = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        request,
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    db_session.commit()
+    assert resumed.submission.status is CurationSubmissionStatus.VALIDATION_ERRORS
+    assert resumed.submission.attempt_state is CurationSubmissionAttemptState.FAILED
+    assert post_calls == 0
 
 
 def test_retry_submission_blocks_before_post_when_final_prepost_check_finds_new_corpus_warning(
@@ -2296,9 +2602,46 @@ def test_retry_submission_blocks_before_post_when_final_prepost_check_finds_new_
     assert stored is not None
     assert stored.attempt_state is CurationSubmissionAttemptState.FAILED
     assert stored.status is CurationSubmissionStatus.CONFLICT
+    assert stored.submission_state["preview_conflict_blocked"] is True
     assert stored.external_reference is None
     assert stored.completed_at is not None
     assert any("marked outside the WB corpus" in warning for warning in stored.warnings)
+    retried_logs = db_session.scalars(
+        select(ActionLogModel).where(
+            ActionLogModel.session_id == UUID(seeded["session_id"]),
+            ActionLogModel.action_type == CurationActionType.SUBMISSION_RETRIED,
+        )
+    ).all()
+    assert len(retried_logs) == 1
+    assert retried_logs[0].action_metadata["submission_status"] == "conflict"
+
+    # Retrying again on the invalidated attempt still raises 409 without another POST or audit row.
+    with pytest.raises(HTTPException) as second_retry_exc:
+        submission_module.retry_submission(
+            db_session,
+            seeded["session_id"],
+            failed.submission.submission_id,
+            CurationSubmissionRetryRequest(
+                submission_id=failed.submission.submission_id,
+                reason="Retry again without fresh preview",
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert second_retry_exc.value.status_code == 409
+    assert second_retry_exc.value.detail["error"] == "submission_preview_conflict"
+    assert post_calls == 1
+    assert (
+        len(
+            db_session.scalars(
+                select(ActionLogModel).where(
+                    ActionLogModel.session_id == UUID(seeded["session_id"]),
+                    ActionLogModel.action_type == CurationActionType.SUBMISSION_RETRIED,
+                )
+            ).all()
+        )
+        == 1
+    )
 
     # Confirming a fresh preview with the outside-corpus warning succeeds on POST #2.
     fresh_request = _preview_request(db_session, seeded)
