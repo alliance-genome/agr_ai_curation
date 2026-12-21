@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from agr_ai_curation_runtime.agr_lookup import (
     DEFAULT_BULK_TOTAL_MATCH_CAP,
@@ -248,6 +248,16 @@ def lookup_response_payload(
         attempts=attempts,
         projection_metadata=alliance_projection_metadata(method),
     )
+
+
+def gene_bulk_lookup_status(items: Sequence[Mapping[str, Any]], *, total_results: int) -> str:
+    """Keep a single input's declared status. Multi-input views summarize the retained rows."""
+    if len(items) == 1:
+        status = items[0].get("lookup_status")
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("Bulk gene input lacks a lookup_status")
+        return status.strip().lower()
+    return "ok" if total_results > 0 else LOOKUP_STATUS_NOT_FOUND
 
 
 # Candidate searches never establish a resolved identity. Order the aggregate

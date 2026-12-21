@@ -818,6 +818,8 @@ class AllianceValidationPrefetchPlanner:
         """
         method = record.arguments.get("method")
         if method in {"search_genes_bulk", "search_alleles_bulk"}:
+            from .tools.agr_lookup import allele_bulk_lookup_status, gene_bulk_lookup_status
+
             wanted_inputs = {
                 (it.bulk_value.strip() if method == "search_alleles_bulk" else it.bulk_value)
                 for it in items
@@ -856,30 +858,21 @@ class AllianceValidationPrefetchPlanner:
                 v_idx = view_index_by_input.get(entry_input, orig_idx)
                 view_remap[f"/data/items/{scoped_idx}/"] = f"/data/items/{v_idx}/"
 
-            statuses = [
-                str(entry.get("lookup_status") or "").strip().lower()
-                for entry in scoped_items
-                if entry.get("lookup_status")
-            ]
-            scoped_status = (
-                statuses[0]
-                if len(statuses) == 1
-                else ("ok" if total_results > 0 else "not_found")
-            )
             scoped_payload = self._clean_bulk_diagnostics(record.payload)
             # Emit only scoped items (dropping bulk-wide summary fields like total_matches / resolved_count).
             scoped_payload["data"] = {"items": scoped_items}
             scoped_payload["returned_count"] = total_results
             scoped_payload["count"] = total_results
-            if method == "search_alleles_bulk" and scoped_items:
-                from .tools.agr_lookup import allele_bulk_lookup_status
+            if method == "search_genes_bulk":
+                scoped_payload["lookup_status"] = gene_bulk_lookup_status(scoped_items, total_results=total_results)
+                if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), Mapping):
+                    scoped_payload["coverage"] = deepcopy(dict(scoped_items[0]["coverage"]))
+            elif scoped_items:
                 scoped_status = allele_bulk_lookup_status(scoped_items, inputs_skipped=False)
                 scoped_payload["lookup_status"] = scoped_status
                 scoped_payload["failure_classification"] = scoped_status
             else:
-                scoped_payload["lookup_status"] = scoped_status
-                if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), Mapping):
-                    scoped_payload["coverage"] = deepcopy(dict(scoped_items[0]["coverage"]))
+                scoped_payload["lookup_status"] = "not_found"
             return scoped_payload, ledger_remap, view_remap
 
         if method == "get_ontology_terms":
