@@ -347,6 +347,7 @@ def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypat
     runtime_capture.assert_not_called()
 
 
+@pytest.mark.parametrize("submit", [False, True], ids=["readiness", "submit"])
 @pytest.mark.parametrize(
     ("base_url", "reason"),
     [
@@ -354,6 +355,10 @@ def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypat
         ("ftp://example.org", "invalid_base_url"),
         (f"https://example.org?token={SECRET_TOKEN}", "invalid_base_url"),
         ("https://example.org#frag", "invalid_base_url"),
+        ("https://example.org?", "invalid_base_url"),
+        ("https://example.org#", "invalid_base_url"),
+        ("https://999.0.0.1", "invalid_base_url"),
+        ("https://💥.invalid", "invalid_base_url"),
         ("https://example.org/has space", "invalid_base_url"),
         ("https://private-user@private-host.invalid", "invalid_base_url"),
         ("https://[private-host.invalid", "invalid_base_url"),
@@ -361,24 +366,29 @@ def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypat
         ("https://:8080", "invalid_base_url"),
     ],
 )
-def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch, sentry_events, base_url, reason):
+def test_preflight_blocks_when_base_url_missing_or_invalid(
+    monkeypatch, sentry_events, base_url, reason, submit
+):
     _enable_abc_env(monkeypatch, base_url=base_url)
     monkeypatch.delenv("ABC_LITERATURE_API_BASE_URL", raising=False)
 
-    adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
-    readiness = adapter.check_readiness(
-        payload=_canonical_payload(),
-        auth_context=_wb_auth_context(),
-    )
-    assert readiness.ready is False
-    assert readiness.validation_errors == (
+    adapter = _mock_adapter(lambda request: pytest.fail(f"Unexpected {request.method} to ABC"))
+    payload = _canonical_payload()
+    auth = _wb_auth_context()
+    if submit:
+        result = adapter.submit(payload=payload, auth_context=auth, idempotency_key=str(uuid4()))
+        assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
+    else:
+        result = adapter.check_readiness(payload=payload, auth_context=auth)
+        assert result.ready is False
+    assert result.validation_errors == (
         "ABC submission base URL is not configured "
         "(set ABC_TOPIC_TAG_SUBMISSION_BASE_URL or ABC_LITERATURE_API_BASE_URL).",
     )
-    assert readiness.response_message == readiness.validation_errors[0]
+    assert result.response_message == result.validation_errors[0]
     _assert_one_sanitized_event(sentry_events, "preflight", reason)
     if base_url:
-        assert base_url not in json.dumps(sentry_events)
+        assert base_url not in json.dumps(sentry_events, ensure_ascii=False)
 
 
 @pytest.mark.parametrize(

@@ -875,17 +875,22 @@ def _validated_base_url(raw_url: str) -> str | None:
         return None
     if any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
         return None
+    # Even an empty query or fragment would absorb the appended endpoint path.
+    if "?" in raw_url or "#" in raw_url:
+        return None
     try:
         parsed = urlparse(raw_url)
         # urllib validates port syntax and range only on access.
         _ = parsed.port
-    except ValueError:
+        # HTTPX also validates IPv4 addresses and internationalized hostnames.
+        httpx.URL(raw_url)
+    except (ValueError, httpx.InvalidURL):
         return None
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
-    if parsed.params or parsed.query or parsed.fragment:
+    if parsed.params:
         return None
     return raw_url.rstrip("/")
 
