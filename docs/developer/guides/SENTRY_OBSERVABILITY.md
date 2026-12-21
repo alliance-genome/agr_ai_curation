@@ -1474,6 +1474,14 @@ curator identifiers and paper content. The finalizer stops the run with a typed
 refusal. Chat exposes a fixed membership-specific message, and the chat, flow
 and batch failure handlers leave capture to the package.
 
+### Typeahead signing configuration
+
+When multiple backend workers lack a shared signing secret, the typeahead
+service reports `typeahead_misconfigured` under `curation_workspace_typeahead`
+once per rejected search. The report uses a fixed message and `multiworker=true`
+and omits request data and secret values. The search returns HTTP 503 even if
+reporting fails. Disabled searches and single-worker deployments stay quiet.
+
 ### Submission transport
 
 The curation workspace reports an unexpected transport exception under

@@ -94,6 +94,17 @@ def _signing_secret() -> bytes:
     if configured:
         return configured.encode("utf-8")
     if _configured_worker_count() > 1:
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Multiworker typeahead requires a shared signing secret."),
+                component="curation_workspace_typeahead",
+                operation="typeahead_misconfigured",
+                context={"multiworker": True},
+                fingerprint=["curation_workspace_typeahead", "typeahead_misconfigured"],
+                include_request=False,
+            )
+        except Exception:
+            logger.warning("Could not report typeahead misconfiguration.", extra={"sentry_skip_event": True})
         raise HTTPException(
             status_code=503,
             detail={
