@@ -33,7 +33,11 @@ import {
   type ChatRoutePreference,
 } from '@/services/chatRoutePreferenceService'
 import { useAuth } from '@/contexts/AuthContext'
-import type { SSEEvent } from '@/hooks/useChatStream'
+import {
+  CHAT_RUN_TERMINAL_EVENT,
+  type ChatRunTerminalEventDetail,
+  type SSEEvent,
+} from '@/hooks/useChatStream'
 import { emitGlobalToast } from '@/lib/globalNotifications'
 import type { LatestIntentOperation } from '@/lib/latestIntent'
 import {
@@ -2490,27 +2494,29 @@ export function useChatController({
   }, [])
 
   useEffect(() => {
-    if (!propSessionId) {
-      return
-    }
-    const sawExplicitFlowFinish = events.some((event) => {
-      if (event.type !== 'FLOW_FINISHED') {
-        return false
+    const handleChatRunTerminal = (event: Event) => {
+      const detail = (event as CustomEvent<ChatRunTerminalEventDetail>).detail
+      if (detail?.runKind !== 'flow') {
+        return
       }
-      const eventSessionId = getStreamEventSessionId(event as ChatStreamEvent)
-      return !eventSessionId || eventSessionId === propSessionId
-    })
-    if (sawExplicitFlowFinish) {
-      setLiveExplicitFlowSessionId(propSessionId)
+      const terminalSessionId = normalizeOptionalText(detail.sessionId)
+      if (terminalSessionId && terminalSessionId === normalizedSessionId) {
+        setLiveExplicitFlowSessionId(terminalSessionId)
+      }
     }
-  }, [events, propSessionId])
+
+    window.addEventListener(CHAT_RUN_TERMINAL_EVENT, handleChatRunTerminal)
+    return () => {
+      window.removeEventListener(CHAT_RUN_TERMINAL_EVENT, handleChatRunTerminal)
+    }
+  }, [normalizedSessionId])
 
   const hasExplicitFlowRunInSession = useMemo(
     () => (
-      Boolean(propSessionId && liveExplicitFlowSessionId === propSessionId)
+      Boolean(normalizedSessionId && liveExplicitFlowSessionId === normalizedSessionId)
       || messages.some((message) => message.isExplicitFlowSummary === true)
     ),
-    [liveExplicitFlowSessionId, messages, propSessionId],
+    [liveExplicitFlowSessionId, messages, normalizedSessionId],
   )
 
   const loadChatRoutePreference = useCallback(async () => {

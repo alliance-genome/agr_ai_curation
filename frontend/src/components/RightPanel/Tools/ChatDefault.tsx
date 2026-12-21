@@ -66,6 +66,7 @@ const ChatDefault: React.FC = () => {
   const [helpOpen, setHelpOpen] = useState(false)
   const [pickerQuery, setPickerQuery] = useState('')
   const savingRef = useRef(false)
+  const confirmedRef = useRef<ChatRoutePreference | null>(null)
 
   const loadPreference = useCallback(async () => {
     const requestVersion = getChatRoutePreferenceVersion()
@@ -74,10 +75,14 @@ const ChatDefault: React.FC = () => {
     try {
       const result = await fetchChatRoutePreference()
       if (getChatRoutePreferenceVersion() !== requestVersion) return
+      const hadConfirmed = confirmedRef.current !== null
+      confirmedRef.current = result
       setConfirmed(result)
-      setDraftMode(result.mode)
+      if (!hadConfirmed) {
+        setDraftMode(result.mode)
+      }
     } catch (error) {
-      if (getChatRoutePreferenceVersion() !== requestVersion) return
+      if (getChatRoutePreferenceVersion() !== requestVersion || confirmedRef.current !== null) return
       setLoadError(error instanceof Error ? error.message : 'Could not load your chat default.')
     } finally {
       setIsLoading(false)
@@ -89,16 +94,20 @@ const ChatDefault: React.FC = () => {
   }, [loadPreference])
 
   useEffect(() => (
-    subscribeChatRoutePreference((nextPreference) => {
+    subscribeChatRoutePreference((nextPreference, source) => {
+      const hadConfirmed = confirmedRef.current !== null
+      confirmedRef.current = nextPreference
       setConfirmed(nextPreference)
-      setDraftMode(nextPreference.mode)
       setLoadError(null)
       setIsLoading(false)
-      if (!savingRef.current) {
-        setPickerQuery('')
-        setSaveError(null)
-        setFailedUpdate(null)
-        setSavedMessage('')
+      if (source === 'mutation' || !hadConfirmed) {
+        setDraftMode(nextPreference.mode)
+        if (!savingRef.current) {
+          setPickerQuery('')
+          setSaveError(null)
+          setFailedUpdate(null)
+          setSavedMessage('')
+        }
       }
     })
   ), [])

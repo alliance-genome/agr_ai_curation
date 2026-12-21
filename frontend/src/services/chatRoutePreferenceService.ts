@@ -28,10 +28,16 @@ export type ChatRoutePreferenceUpdate =
 const PREFERENCE_URL = '/api/users/me/chat-route-preference'
 const TARGETS_URL = '/api/users/me/chat-route-targets'
 
-type ChatRoutePreferenceListener = (preference: ChatRoutePreference) => void
+export type ChatRoutePreferenceUpdateSource = 'read' | 'mutation'
+
+type ChatRoutePreferenceListener = (
+  preference: ChatRoutePreference,
+  source: ChatRoutePreferenceUpdateSource,
+) => void
 
 const preferenceListeners = new Set<ChatRoutePreferenceListener>()
 let preferenceVersion = 0
+let inFlightPreferenceFetch: Promise<ChatRoutePreference> | null = null
 
 export function getChatRoutePreferenceVersion(): number {
   return preferenceVersion
@@ -46,15 +52,19 @@ export function subscribeChatRoutePreference(
   }
 }
 
-function notifyChatRoutePreferenceListeners(preference: ChatRoutePreference): void {
+function notifyChatRoutePreferenceListeners(
+  preference: ChatRoutePreference,
+  source: ChatRoutePreferenceUpdateSource,
+): void {
   for (const listener of preferenceListeners) {
-    listener(preference)
+    listener(preference, source)
   }
 }
 
 export function publishChatRoutePreference(preference: ChatRoutePreference): void {
+  inFlightPreferenceFetch = null
   preferenceVersion += 1
-  notifyChatRoutePreferenceListeners(preference)
+  notifyChatRoutePreferenceListeners(preference, 'mutation')
 }
 
 export class ChatRoutePreferenceApiError extends Error {
@@ -71,20 +81,33 @@ async function readResponse<T>(response: Response, message: string): Promise<T> 
   return response.json()
 }
 
-export async function fetchChatRoutePreference(): Promise<ChatRoutePreference> {
-  const requestVersion = preferenceVersion
-  const response = await fetch(PREFERENCE_URL, { credentials: 'include' })
-  const result = await readResponse<ChatRoutePreference>(
-    response,
-    'Could not load your chat default.',
-  )
-  if (
-    preferenceVersion === requestVersion
-    && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
-  ) {
-    notifyChatRoutePreferenceListeners(result)
+export function fetchChatRoutePreference(): Promise<ChatRoutePreference> {
+  if (inFlightPreferenceFetch !== null) {
+    return inFlightPreferenceFetch
   }
-  return result
+  const requestVersion = preferenceVersion
+  const request = (async () => {
+    const response = await fetch(PREFERENCE_URL, { credentials: 'include' })
+    const result = await readResponse<ChatRoutePreference>(
+      response,
+      'Could not load your chat default.',
+    )
+    if (
+      preferenceVersion === requestVersion
+      && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
+    ) {
+      notifyChatRoutePreferenceListeners(result, 'read')
+    }
+    return result
+  })()
+  inFlightPreferenceFetch = request
+  const clearInFlight = () => {
+    if (inFlightPreferenceFetch === request) {
+      inFlightPreferenceFetch = null
+    }
+  }
+  request.then(clearInFlight, clearInFlight)
+  return request
 }
 
 export async function fetchChatRouteTargets(): Promise<ChatRouteTarget[]> {

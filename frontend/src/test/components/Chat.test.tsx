@@ -11,6 +11,8 @@ import {
   publishChatRoutePreference,
   type ChatRoutePreference,
 } from '@/services/chatRoutePreferenceService'
+import { CHAT_RUN_TERMINAL_EVENT } from '@/hooks/useChatStream'
+import ChatDefault from '@/components/RightPanel/Tools/ChatDefault'
 import { createAppTheme, type ThemeMode } from '@/theme'
 import { buildRestorableChatMessages } from '@/services/chatHistoryApi'
 import Chat from '../../components/Chat'
@@ -4003,5 +4005,145 @@ describe('Chat route preference indicator', () => {
       'Chat default: Agent · Allele/Variant Extraction Agent — follow-ups in this flow chat use Automatic',
     )
     expect(screen.getByRole('button', { name: 'Switch to Automatic' })).toBeInTheDocument()
+  })
+
+  it('distinguishes preferred-flow FLOW_FINISHED chat runs from explicit Tools flow runs', async () => {
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'flow',
+        agent_id: null,
+        flow_id: 'flow-paper-review',
+        status: 'available',
+        target: {
+          id: 'flow-paper-review',
+          kind: 'flow',
+          display_name: 'Paper Review',
+          description: null,
+          category: null,
+          available: true,
+        },
+      },
+    })
+
+    renderChat({
+      sessionId: 'session-route-preferred-vs-explicit',
+      events: [
+        {
+          type: 'FLOW_FINISHED',
+          session_id: 'session-route-preferred-vs-explicit',
+          status: 'completed',
+          timestamp: '2026-12-21T16:00:00Z',
+        },
+      ],
+    })
+
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Flow · Paper Review')
+    expect(indicator).not.toHaveTextContent('follow-ups in this flow chat use Automatic')
+
+    // Ordinary preferred-flow chat completion (runKind === 'chat') keeps preferred flow routing.
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CHAT_RUN_TERMINAL_EVENT, {
+        detail: {
+          sessionId: 'session-route-preferred-vs-explicit',
+          runKind: 'chat',
+          status: 'completed',
+          eventStreamVersion: 1,
+        },
+      }))
+    })
+    expect(screen.getByTestId('chat-route-indicator')).not.toHaveTextContent(
+      'follow-ups in this flow chat use Automatic',
+    )
+
+    // Explicit Tools -> Run failure (runKind === 'flow', status === 'error') persists flow_summary
+    // and switches follow-up turns in this session to Automatic.
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CHAT_RUN_TERMINAL_EVENT, {
+        detail: {
+          sessionId: 'session-route-preferred-vs-explicit',
+          runKind: 'flow',
+          status: 'error',
+          eventStreamVersion: 2,
+        },
+      }))
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
+        'Chat default: Flow · Paper Review — follow-ups in this flow chat use Automatic',
+      )
+    })
+  })
+
+  it('shares one deferred preference GET between Chat and Tools ChatDefault without clobbering state', async () => {
+    const deferredPreference = createDeferredResponse()
+    let preferenceGetCount = 0
+
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        preferenceGetCount += 1
+        return deferredPreference.promise
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-shared-get"
+            events={[]}
+            eventStreamVersion={0}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+          <ChatDefault />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(preferenceGetCount).toBe(1)
+
+    await act(async () => {
+      deferredPreference.resolve({
+        ok: true,
+        json: async () => ({
+          mode: 'agent',
+          agent_id: 'allele_extractor',
+          flow_id: null,
+          status: 'available',
+          target: {
+            id: 'allele_extractor',
+            kind: 'agent',
+            display_name: 'Allele/Variant Extraction Agent',
+            description: null,
+            category: 'Extraction',
+            available: true,
+          },
+        }),
+      } as Response)
+      await deferredPreference.promise
+    })
+
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent',
+    )
+    expect(await screen.findByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
+    expect(preferenceGetCount).toBe(1)
   })
 })
