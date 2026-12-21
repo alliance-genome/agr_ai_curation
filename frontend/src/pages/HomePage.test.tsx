@@ -36,9 +36,13 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => mockUseAuth(),
 }))
 
-vi.mock('@/hooks/useChatStream', () => ({
-  useChatStream: () => mockUseChatStream(),
-}))
+vi.mock('@/hooks/useChatStream', async () => {
+  const actual = await vi.importActual<typeof import('@/hooks/useChatStream')>('@/hooks/useChatStream')
+  return {
+    ...actual,
+    useChatStream: () => mockUseChatStream(),
+  }
+})
 
 vi.mock('@/components/Chat', async () => {
   const actual = await vi.importActual<typeof import('@/components/Chat')>('@/components/Chat')
