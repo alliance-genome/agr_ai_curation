@@ -23,7 +23,9 @@ import {
   clearChatRoutePreference,
   fetchChatRoutePreference,
   fetchChatRouteTargets,
+  getChatRoutePreferenceVersion,
   saveChatRoutePreference,
+  subscribeChatRoutePreference,
   type ChatRouteMode,
   type ChatRoutePreference,
   type ChatRoutePreferenceUpdate,
@@ -64,15 +66,23 @@ const ChatDefault: React.FC = () => {
   const [helpOpen, setHelpOpen] = useState(false)
   const [pickerQuery, setPickerQuery] = useState('')
   const savingRef = useRef(false)
+  const confirmedRef = useRef<ChatRoutePreference | null>(null)
 
   const loadPreference = useCallback(async () => {
+    const requestVersion = getChatRoutePreferenceVersion()
     setIsLoading(true)
     setLoadError(null)
     try {
       const result = await fetchChatRoutePreference()
+      if (getChatRoutePreferenceVersion() !== requestVersion) return
+      const hadConfirmed = confirmedRef.current !== null
+      confirmedRef.current = result
       setConfirmed(result)
-      setDraftMode(result.mode)
+      if (!hadConfirmed) {
+        setDraftMode(result.mode)
+      }
     } catch (error) {
+      if (getChatRoutePreferenceVersion() !== requestVersion || confirmedRef.current !== null) return
       setLoadError(error instanceof Error ? error.message : 'Could not load your chat default.')
     } finally {
       setIsLoading(false)
@@ -82,6 +92,25 @@ const ChatDefault: React.FC = () => {
   useEffect(() => {
     void loadPreference()
   }, [loadPreference])
+
+  useEffect(() => (
+    subscribeChatRoutePreference((nextPreference, source) => {
+      const hadConfirmed = confirmedRef.current !== null
+      confirmedRef.current = nextPreference
+      setConfirmed(nextPreference)
+      setLoadError(null)
+      setIsLoading(false)
+      if (source === 'mutation' || !hadConfirmed) {
+        setDraftMode(nextPreference.mode)
+        if (!savingRef.current) {
+          setPickerQuery('')
+          setSaveError(null)
+          setFailedUpdate(null)
+          setSavedMessage('')
+        }
+      }
+    })
+  ), [])
 
   const loadTargets = useCallback(async () => {
     setIsPickerLoading(true)
@@ -349,7 +378,9 @@ const ChatDefault: React.FC = () => {
         <DialogContent>
           <Typography>
             Your typed chat message remains the request. This setting only chooses who handles future chat requests.
-            You can change or clear it at any time. Selecting an agent or flow does not grant access.
+            Follow-up questions in a chat where you ran a saved flow from Tools always use Automatic routing so you
+            can ask about that flow&apos;s results. You can change or clear it at any time. Selecting an agent or flow
+            does not grant access.
           </Typography>
         </DialogContent>
         <DialogActions>

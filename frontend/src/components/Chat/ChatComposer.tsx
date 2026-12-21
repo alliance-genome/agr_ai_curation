@@ -1,8 +1,10 @@
 import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
 
 import SendRoundedIcon from '@mui/icons-material/SendRounded'
-import { Alert, Box, IconButton } from '@mui/material'
+import { Alert, Box, Button, IconButton } from '@mui/material'
 import { alpha } from '@mui/material/styles'
+
+import type { ChatRoutePreference } from '@/services/chatRoutePreferenceService'
 
 interface ChatComposerProps {
   textareaRef: RefObject<HTMLTextAreaElement>
@@ -10,6 +12,12 @@ interface ChatComposerProps {
   isLoading: boolean
   isReadingSelectionEmpty?: boolean
   readingFilesError?: string | null
+  chatRoutePreference?: ChatRoutePreference | null
+  chatRouteLoadError?: string | null
+  hasExplicitFlowRunInSession?: boolean
+  isResettingChatRoute?: boolean
+  onResetChatRoute?: () => void
+  onRetryChatRouteLoad?: () => void
   onInputChange: (event: ChangeEvent<HTMLTextAreaElement>) => void
   onKeyPress: (event: KeyboardEvent<HTMLTextAreaElement>) => void
   onSendMessage: () => void
@@ -21,17 +29,31 @@ function ChatComposer({
   isLoading,
   isReadingSelectionEmpty = false,
   readingFilesError = null,
+  chatRoutePreference = null,
+  chatRouteLoadError = null,
+  hasExplicitFlowRunInSession = false,
+  isResettingChatRoute = false,
+  onResetChatRoute,
+  onRetryChatRouteLoad,
   onInputChange,
   onKeyPress,
   onSendMessage,
 }: ChatComposerProps) {
   const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
-  const isSendDisabled = isLoading || isReadingBlocked || !inputMessage.trim()
+  const isSendDisabled = isLoading || isReadingBlocked || isResettingChatRoute || !inputMessage.trim()
   const readingWarningMessage = isReadingSelectionEmpty
     ? 'Select at least one file in Reading to continue.'
     : readingFilesError
       ? 'Unable to load files for Reading. Retry in the chat header to continue.'
       : null
+  const pinnedRoute = (
+    chatRoutePreference?.mode === 'agent' || chatRoutePreference?.mode === 'flow'
+  )
+    ? chatRoutePreference
+    : null
+  const isPinnedRouteUnavailable = pinnedRoute?.status === 'unavailable'
+  const pinnedRouteKindLabel = pinnedRoute?.mode === 'agent' ? 'Agent' : 'Flow'
+  const pinnedRouteDisplayName = pinnedRoute?.target?.display_name ?? 'Unavailable selection'
 
   return (
     <Box
@@ -41,6 +63,120 @@ function ChatComposer({
         flexShrink: 0,
       }}
     >
+      {pinnedRoute ? (
+        <Alert
+          severity={isPinnedRouteUnavailable ? 'warning' : 'info'}
+          role={isPinnedRouteUnavailable ? 'alert' : 'status'}
+          data-testid="chat-route-indicator"
+          action={onResetChatRoute ? (
+            <Button
+              type="button"
+              size="small"
+              color="inherit"
+              variant="outlined"
+              disabled={isResettingChatRoute}
+              onClick={onResetChatRoute}
+              sx={{
+                whiteSpace: 'nowrap',
+                textTransform: 'none',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                py: 0.25,
+                px: 1,
+                minHeight: 28,
+                borderColor: 'currentColor',
+                '@media (hover: none)': {
+                  minHeight: 40,
+                },
+              }}
+            >
+              {isResettingChatRoute ? 'Switching…' : 'Switch to Automatic'}
+            </Button>
+          ) : undefined}
+          sx={(theme) => {
+            const palette = isPinnedRouteUnavailable
+              ? theme.palette.warning
+              : theme.palette.info
+            return {
+              borderRadius: 0,
+              py: 0.375,
+              px: 2,
+              alignItems: 'center',
+              borderTop: `1px solid ${alpha(palette.main, 0.35)}`,
+              backgroundColor: alpha(
+                palette.main,
+                theme.palette.mode === 'dark' ? 0.14 : 0.1,
+              ),
+              color: theme.palette.mode === 'dark' ? palette.light : palette.dark,
+              fontSize: '0.8125rem',
+              fontWeight: 500,
+              '& .MuiAlert-icon': { fontSize: 18, py: 0.25, mr: 1 },
+              '& .MuiAlert-message': { py: 0.25, minWidth: 0 },
+              '& .MuiAlert-action': { pt: 0, alignItems: 'center' },
+            }
+          }}
+        >
+          {isPinnedRouteUnavailable ? 'Chat default unavailable: ' : 'Chat default: '}
+          <strong>
+            {pinnedRouteKindLabel} · {pinnedRouteDisplayName}
+          </strong>
+          {hasExplicitFlowRunInSession
+            ? ' — follow-ups in this flow chat use Automatic'
+            : null}
+        </Alert>
+      ) : chatRouteLoadError ? (
+        <Alert
+          severity="warning"
+          role="alert"
+          data-testid="chat-route-load-error"
+          action={onRetryChatRouteLoad ? (
+            <Button
+              type="button"
+              size="small"
+              color="inherit"
+              variant="outlined"
+              onClick={onRetryChatRouteLoad}
+              sx={{
+                whiteSpace: 'nowrap',
+                textTransform: 'none',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                py: 0.25,
+                px: 1,
+                minHeight: 28,
+                borderColor: 'currentColor',
+                '@media (hover: none)': {
+                  minHeight: 40,
+                },
+              }}
+            >
+              Retry
+            </Button>
+          ) : undefined}
+          sx={(theme) => ({
+            borderRadius: 0,
+            py: 0.375,
+            px: 2,
+            alignItems: 'center',
+            borderTop: `1px solid ${alpha(theme.palette.warning.main, 0.35)}`,
+            backgroundColor: alpha(
+              theme.palette.warning.main,
+              theme.palette.mode === 'dark' ? 0.14 : 0.1,
+            ),
+            color: theme.palette.mode === 'dark'
+              ? theme.palette.warning.light
+              : theme.palette.warning.dark,
+            fontSize: '0.8125rem',
+            fontWeight: 500,
+            '& .MuiAlert-icon': { fontSize: 18, py: 0.25, mr: 1 },
+            '& .MuiAlert-message': { py: 0.25, minWidth: 0 },
+            '& .MuiAlert-action': { pt: 0, alignItems: 'center' },
+          })}
+        >
+          {chatRouteLoadError}
+        </Alert>
+      ) : null}
+
       {readingWarningMessage ? (
         <Alert
           severity="warning"

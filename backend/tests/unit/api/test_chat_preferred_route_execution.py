@@ -59,12 +59,18 @@ def _persisted_flow_terminal_events(**terminal_data) -> list[dict]:
 
 
 class _TurnRepository:
-    def __init__(self) -> None:
+    def __init__(self, *, has_flow_summary: bool = False) -> None:
         self.user_turn: ChatMessageRecord | None = None
         self.appended_payload: dict | None = None
+        self.has_flow_summary = has_flow_summary
+        self.checked_message_types: list[str] = []
 
     def get_or_create_session(self, **_kwargs):
         return None
+
+    def has_message_type(self, *, message_type: str, **_kwargs) -> bool:
+        self.checked_message_types.append(message_type)
+        return self.has_flow_summary and message_type == chat_common.FLOW_SUMMARY_MESSAGE_TYPE
 
     def get_message_by_turn_id(self, *, role: str, **_kwargs):
         return self.user_turn if role == "user" else None
@@ -1112,3 +1118,83 @@ async def test_preferred_flow_review_stop_is_not_reported_as_server_failure(monk
     assert terminal[-1]["status"] == status
     assert terminal[-1]["review_reason"] == "PRIVATE_review_reason"
     assert events[-1]["data"]["flow_status"] == status
+
+
+def test_explicit_flow_session_follow_up_uses_automatic_supervisor_over_pinned_preference(
+    monkeypatch,
+):
+    repository = _TurnRepository(has_flow_summary=True)
+    db = SimpleNamespace(commit=lambda: None)
+    monkeypatch.setattr(
+        chat_common,
+        "get_chat_route_preference",
+        lambda *_args, **_kwargs: pytest.fail(
+            "explicit flow-session follow-up must route via automatic without reading pinned preference"
+        ),
+    )
+    monkeypatch.setattr(
+        chat_common,
+        "resolve_chat_route_selection",
+        lambda *_args, mode, **_kwargs: (
+            ChatRoutePreferenceState("automatic", None, None, True, None)
+            if mode == "automatic"
+            else pytest.fail(f"unexpected route authorization mode: {mode}")
+        ),
+    )
+
+    prepared = chat_common._prepare_chat_stream_turn(
+        repository=repository,
+        db=db,
+        session_id="session-flow-followup",
+        user_id="auth-sub",
+        user_message='Why was "Mesothelial hyperplasia" not included in the results output?',
+        requested_turn_id="turn-followup",
+        active_document_id=None,
+        db_user_id=27,
+        active_groups=["GROUP_A"],
+    )
+
+    assert repository.checked_message_types == [chat_common.FLOW_SUMMARY_MESSAGE_TYPE]
+    assert prepared.route == ResolvedChatRoute(mode="automatic")
+    assert repository.appended_payload == {"chat_route": {"mode": "automatic"}}
+
+
+def test_preferred_flow_session_without_explicit_flow_summary_still_honors_preferred_flow(
+    monkeypatch,
+):
+    flow_id = uuid4()
+    repository = _TurnRepository(has_flow_summary=False)
+    db = SimpleNamespace(commit=lambda: None)
+    target = ChatRouteTarget(
+        id=str(flow_id),
+        kind="flow",
+        display_name="Paper Review",
+        description=None,
+        category=None,
+        available=True,
+    )
+    state = ChatRoutePreferenceState("flow", None, flow_id, True, target)
+    monkeypatch.setattr(chat_common, "get_chat_route_preference", lambda *_args, **_kwargs: state)
+    monkeypatch.setattr(
+        chat_common,
+        "resolve_chat_route_selection",
+        lambda *_args, **_kwargs: state,
+    )
+
+    prepared = chat_common._prepare_chat_stream_turn(
+        repository=repository,
+        db=db,
+        session_id="session-preferred-flow",
+        user_id="auth-sub",
+        user_message="Follow up on Paper Review output.",
+        requested_turn_id="turn-pref-flow",
+        active_document_id=None,
+        db_user_id=7,
+        active_groups=["RGD"],
+    )
+
+    assert repository.checked_message_types == [chat_common.FLOW_SUMMARY_MESSAGE_TYPE]
+    assert prepared.route is not None
+    assert prepared.route.mode == "flow"
+    assert prepared.route.target_id == str(flow_id)
+    assert prepared.route.target_display_name == "Paper Review"

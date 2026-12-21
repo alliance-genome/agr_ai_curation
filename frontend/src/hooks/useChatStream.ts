@@ -133,6 +133,7 @@ interface ActiveStreamRun {
   runId: number
   controller: AbortController
   sessionId: string
+  runKind: ChatRunKind
   lastObservedEventId: number | null
   observedEventCount: number
 }
@@ -463,6 +464,7 @@ function emitChatRunTerminal(detail: ChatRunTerminalEventDetail) {
 
 function startStreamRun(
   sessionId: string,
+  runKind: ChatRunKind,
 ): ActiveStreamRun | null {
   // Restart policy: reject starts while a run is active. A user stop releases
   // that run synchronously, so a replacement need not wait for stale work to settle.
@@ -474,6 +476,7 @@ function startStreamRun(
     runId: ++nextRunId,
     controller: new AbortController(),
     sessionId,
+    runKind,
     lastObservedEventId: null,
     observedEventCount: 0,
   }
@@ -588,7 +591,11 @@ export function useChatStream(activeSessionId?: string | null): UseChatStreamRet
       {
         type: 'STOP_CONFIRMED',
         session_id: sessionId,
-        details: { message: 'Interaction stopped by user' },
+        details: {
+          message: 'Interaction stopped by user',
+          run_kind: run.runKind,
+          server_accepted: run.observedEventCount > 0,
+        },
         timestamp: new Date().toISOString()
       }
     ])
@@ -621,7 +628,7 @@ export function useChatStream(activeSessionId?: string | null): UseChatStreamRet
     }
 
     const turnId = options?.turnId ?? buildTurnId()
-    const run = startStreamRun(sessionId)
+    const run = startStreamRun(sessionId, 'chat')
     if (!run) {
       console.warn('Cannot start a new chat message while another stream is active')
       return
@@ -685,7 +692,7 @@ export function useChatStream(activeSessionId?: string | null): UseChatStreamRet
     }
 
     const turnId = options?.turnId ?? buildTurnId()
-    const run = startStreamRun(sessionId)
+    const run = startStreamRun(sessionId, 'flow')
     if (!run) {
       console.warn('Cannot start a new flow execution while another stream is active')
       return

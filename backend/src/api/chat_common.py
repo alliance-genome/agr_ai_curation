@@ -1470,10 +1470,26 @@ def _route_from_preference(state: ChatRoutePreferenceState) -> ResolvedChatRoute
 
 def _new_chat_route(
     *,
+    repository: ChatHistoryRepository,
     db: Session,
+    session_id: str,
+    user_id: str,
     db_user_id: int,
     active_groups: Sequence[str],
 ) -> ResolvedChatRoute:
+    if repository.has_message_type(
+        session_id=session_id,
+        user_auth_sub=user_id,
+        chat_kind=ASSISTANT_CHAT_KIND,
+        message_type=FLOW_SUMMARY_MESSAGE_TYPE,
+    ):
+        logger.info(
+            "Routing chat turn via automatic supervisor because session %s has an explicit flow run",
+            session_id,
+            extra={"session_id": session_id, "user_id": user_id},
+        )
+        return ResolvedChatRoute(mode="automatic")
+
     route = _route_from_preference(
         get_chat_route_preference(
             db,
@@ -1823,7 +1839,10 @@ def _prepare_chat_stream_turn(
 
     if existing_user_turn is None:
         route = _new_chat_route(
+            repository=repository,
             db=db,
+            session_id=session_id,
+            user_id=user_id,
             db_user_id=db_user_id,
             active_groups=active_groups,
         )

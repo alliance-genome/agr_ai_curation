@@ -25,8 +25,19 @@ import {
   invalidateChatDocumentIntent,
 } from '@/features/documents/chatDocumentIntent'
 import { submitFeedback } from '@/services/feedbackService'
+import {
+  clearChatRoutePreference,
+  fetchChatRoutePreference,
+  getChatRoutePreferenceVersion,
+  subscribeChatRoutePreference,
+  type ChatRoutePreference,
+} from '@/services/chatRoutePreferenceService'
 import { useAuth } from '@/contexts/AuthContext'
-import type { SSEEvent } from '@/hooks/useChatStream'
+import {
+  CHAT_RUN_TERMINAL_EVENT,
+  type ChatRunTerminalEventDetail,
+  type SSEEvent,
+} from '@/hooks/useChatStream'
 import { emitGlobalToast } from '@/lib/globalNotifications'
 import type { LatestIntentOperation } from '@/lib/latestIntent'
 import {
@@ -180,6 +191,12 @@ export function useChatController({
       : loadMessagesFromStorage(chatStorageKeys, propSessionId)
   ))
   const [inputMessage, setInputMessage] = useState('')
+  const [chatRoutePreference, setChatRoutePreference] = useState<ChatRoutePreference | null>(null)
+  const [chatRouteLoadError, setChatRouteLoadError] = useState<string | null>(null)
+  const [isResettingChatRoute, setIsResettingChatRoute] = useState(false)
+  const [liveExplicitFlowSessionId, setLiveExplicitFlowSessionId] = useState<string | null>(null)
+  const resettingChatRouteRef = useRef(false)
+  const chatRouteLoadRequestSeqRef = useRef(0)
   const [progressMessage, setProgressMessage] = useState<string>('')
   const flowProgress = useMemo(
     () => deriveFlowRunProgress(events, propSessionId),
@@ -2222,6 +2239,7 @@ export function useChatController({
     if (
       isLoadingRef.current
       || pendingSubmissionRef.current
+      || resettingChatRouteRef.current
       || isReadingSendBlocked
       || documentUnloadInFlightRef.current
       || (canStartChatTurn && !canStartChatTurn())
@@ -2246,6 +2264,7 @@ export function useChatController({
         || documentUnloadInFlightRef.current
         || documentMutationEpochRef.current !== expectedDocEpoch
         || isLoadingRef.current
+        || resettingChatRouteRef.current
         || (canStartChatTurn && !canStartChatTurn())
       ) {
         return
@@ -2302,6 +2321,7 @@ export function useChatController({
     if (
       isLoadingRef.current
       || pendingSubmissionRef.current
+      || resettingChatRouteRef.current
       || isReadingSendBlocked
       || documentUnloadInFlightRef.current
       || (canStartChatTurn && !canStartChatTurn())
@@ -2326,6 +2346,7 @@ export function useChatController({
         || documentUnloadInFlightRef.current
         || documentMutationEpochRef.current !== expectedDocEpoch
         || isLoadingRef.current
+        || resettingChatRouteRef.current
         || (canStartChatTurn && !canStartChatTurn())
       ) {
         return false
@@ -2472,14 +2493,144 @@ export function useChatController({
     setRefinePrompt(null)
   }, [])
 
+  useEffect(() => {
+    const handleChatRunTerminal = (event: Event) => {
+      const detail = (event as CustomEvent<ChatRunTerminalEventDetail>).detail
+      if (detail?.runKind !== 'flow') {
+        return
+      }
+      const terminalSessionId = normalizeOptionalText(detail.sessionId)
+      if (terminalSessionId && terminalSessionId === normalizedSessionId) {
+        setLiveExplicitFlowSessionId(terminalSessionId)
+      }
+    }
+
+    window.addEventListener(CHAT_RUN_TERMINAL_EVENT, handleChatRunTerminal)
+    return () => {
+      window.removeEventListener(CHAT_RUN_TERMINAL_EVENT, handleChatRunTerminal)
+    }
+  }, [normalizedSessionId])
+
+  useEffect(() => {
+    if (!normalizedSessionId) {
+      return
+    }
+    const sawStoppedExplicitFlow = events.some((event) => {
+      if (event.type !== 'STOP_CONFIRMED') {
+        return false
+      }
+      const details = event.details as { run_kind?: unknown; server_accepted?: unknown } | undefined
+      if (details?.run_kind !== 'flow' || details?.server_accepted !== true) {
+        return false
+      }
+      const eventSessionId = getStreamEventSessionId(event as ChatStreamEvent)
+      return !eventSessionId || eventSessionId === normalizedSessionId
+    })
+    if (sawStoppedExplicitFlow) {
+      setLiveExplicitFlowSessionId(normalizedSessionId)
+    }
+  }, [events, normalizedSessionId])
+
+  const hasExplicitFlowRunInSession = useMemo(
+    () => (
+      Boolean(normalizedSessionId && liveExplicitFlowSessionId === normalizedSessionId)
+      || messages.some((message) => message.isExplicitFlowSummary === true)
+    ),
+    [liveExplicitFlowSessionId, messages, normalizedSessionId],
+  )
+
+  const loadChatRoutePreference = useCallback(async () => {
+    if (!storageUserId) {
+      setChatRoutePreference(null)
+      setChatRouteLoadError(null)
+      return
+    }
+
+    const requestSeq = chatRouteLoadRequestSeqRef.current + 1
+    chatRouteLoadRequestSeqRef.current = requestSeq
+    const requestVersion = getChatRoutePreferenceVersion()
+    setChatRouteLoadError(null)
+
+    try {
+      const result = await fetchChatRoutePreference()
+      if (
+        !mountedRef.current
+        || chatRouteLoadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion() !== requestVersion
+      ) {
+        return
+      }
+      if (
+        result
+        && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
+      ) {
+        setChatRoutePreference(result)
+      }
+      setChatRouteLoadError(null)
+    } catch {
+      if (
+        !mountedRef.current
+        || chatRouteLoadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion() !== requestVersion
+      ) {
+        return
+      }
+      setChatRouteLoadError(
+        'Could not check your chat default. Retry to see whether a saved agent or flow is active.',
+      )
+    }
+  }, [storageUserId])
+
+  useEffect(() => (
+    subscribeChatRoutePreference((nextPreference) => {
+      setChatRoutePreference(nextPreference)
+      setChatRouteLoadError(null)
+    })
+  ), [])
+
+  useEffect(() => {
+    setChatRoutePreference(null)
+    void loadChatRoutePreference()
+  }, [loadChatRoutePreference])
+
+  const handleRetryChatRouteLoad = useCallback(() => {
+    void loadChatRoutePreference()
+  }, [loadChatRoutePreference])
+
+  const handleResetChatRoutePreference = useCallback(async () => {
+    if (resettingChatRouteRef.current) {
+      return
+    }
+    resettingChatRouteRef.current = true
+    setIsResettingChatRoute(true)
+    try {
+      const result = await clearChatRoutePreference()
+      setChatRoutePreference(result)
+      setChatRouteLoadError(null)
+    } catch (error) {
+      emitGlobalToast({
+        message: error instanceof Error
+          ? error.message
+          : "We couldn't clear your chat default.",
+        severity: 'error',
+      })
+    } finally {
+      resettingChatRouteRef.current = false
+      setIsResettingChatRoute(false)
+    }
+  }, [])
+
   return {
     activeDocument,
+    chatRouteLoadError,
+    chatRoutePreference,
     conversationStatus,
     effectivePrepPreview,
     feedbackDialogOpen,
     feedbackMessageData,
     feedbackSessionId,
     flowProgress,
+    hasExplicitFlowRunInSession,
     headerReadingControl,
     inputMessage,
     isLoading,
@@ -2488,6 +2639,7 @@ export function useChatController({
     isReadingSelectionEmpty,
     isReadingSendBlocked,
     isResetting,
+    isResettingChatRoute,
     isUnloadingPDF,
     limitNotices,
     messages,
@@ -2524,7 +2676,9 @@ export function useChatController({
     handleOpenPrepDialog,
     handleRefreshPrepPreview,
     handleRefineSubmit,
+    handleResetChatRoutePreference,
     handleResetConversation,
+    handleRetryChatRouteLoad,
     handleReviewAndCurateOpened,
     handleSendMessage,
     handleSendQuickMessage,

@@ -87,6 +87,7 @@ export interface RestorableChatMessage {
   evidenceCurationAdapterKey?: string | null
   setAsideNotices?: OutputSetAsideNotice[]
   curationHandoff?: CurationHandoffInfo
+  isExplicitFlowSummary?: boolean
 }
 
 export interface ChatHistoryListRequest {
@@ -425,6 +426,7 @@ function toRestorableChatMessage(
     type: 'text',
     ...(notices.length ? { setAsideNotices: notices } : {}),
     ...(curationHandoff ? { curationHandoff } : {}),
+    ...(message.message_type === 'flow_summary' ? { isExplicitFlowSummary: true } : {}),
     ...(role === 'assistant' && isRecord(payload?.validation_review)
       && typeof payload.validation_review.pending_count === 'number'
       && Array.isArray(payload.validation_review.results)
