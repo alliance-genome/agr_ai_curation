@@ -40,6 +40,7 @@ import {
   type ChatHistoryListResponse,
 } from '@/services/chatHistoryApi'
 import { normalizeChatHistoryValue } from '@/lib/chatHistoryNormalization'
+import { extractFlowApiErrorMessage } from '@/lib/flowErrorMessages'
 import type { AgentOutputContract, AgentExecutionReceipt, AgentExecutionRevision, AgentExecutionRevisionPage, GenericProfilePin } from '@/types/agentExecution'
 import type { GenericProfileContract } from '@/services/genericProfileService'
 
@@ -718,7 +719,7 @@ export async function cloneAgentToWorkshop(
   )
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(extractErrorMessage(error, 'Could not clone this agent. Refresh the library and try again. If it still fails, ask the owner to check its sharing and saved output structure.'))
+    throw new Error(extractFlowApiErrorMessage(error, 'Could not clone this agent. Refresh the library and try again. If it still fails, ask the owner to check its sharing and saved output structure.'))
   }
   return response.json()
 }
@@ -1203,41 +1204,9 @@ export async function getFlow(flowId: string): Promise<FlowResponse> {
   const response = await fetch(`${FLOWS_URL}/${flowId}`)
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(extractErrorMessage(error, `Failed to get flow: ${response.status}`))
+    throw new Error(extractFlowApiErrorMessage(error, `Failed to get flow: ${response.status}`))
   }
   return response.json()
-}
-
-/**
- * Helper to extract error message from API response
- */
-function validationFieldPath(loc: unknown): string {
-  if (!Array.isArray(loc)) return ''
-  const parts = loc[0] === 'body' ? loc.slice(1) : loc
-  return parts.reduce<string>((path, part) => {
-    if (typeof part === 'number') return `${path}[${part}]`
-    if (typeof part !== 'string' || !part) return path
-    return path ? `${path}.${part}` : part
-  }, '')
-}
-
-function extractErrorMessage(error: { detail?: unknown }, fallback: string): string {
-  if (typeof error.detail === 'string') return error.detail
-  if (Array.isArray(error.detail)) {
-    return error.detail.map((entry) => {
-      if (!isRecord(entry)) return fallback
-      const message = entry.msg || entry.message || fallback
-      const path = validationFieldPath(entry.loc)
-      return path ? `${path}: ${message}` : message
-    }).join('; ')
-  }
-  if (isRecord(error.detail) && Array.isArray(error.detail.findings)) {
-    const messages = error.detail.findings
-      .filter((finding) => isRecord(finding) && finding.severity === 'error' && typeof finding.message === 'string')
-      .map((finding) => [finding.message, finding.fix_hint].filter((value) => typeof value === 'string' && value.trim()).join(' '))
-    if (messages.length) return messages[0]
-  }
-  return fallback
 }
 
 /** Preview the selected revision and its canonical automatic checks; no writes. */
@@ -1251,7 +1220,7 @@ export async function selectFlowRevision(
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(extractErrorMessage(error, 'Could not refresh this revision’s automatic checks. Try again.'))
+    throw new Error(extractFlowApiErrorMessage(error, 'Could not refresh this revision’s automatic checks. Try again.'))
   }
   return response.json()
 }
@@ -1267,7 +1236,7 @@ export async function createFlow(flow: CreateFlowRequest): Promise<FlowResponse>
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: 'Unknown error' }))
-    throw new Error(extractErrorMessage(error, `Failed to create flow: ${response.status}`))
+    throw new Error(extractFlowApiErrorMessage(error, `Failed to create flow: ${response.status}`))
   }
   return response.json()
 }
@@ -1286,7 +1255,7 @@ export async function updateFlow(
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: 'Unknown error' }))
-    throw new Error(extractErrorMessage(error, `Failed to update flow: ${response.status}`))
+    throw new Error(extractFlowApiErrorMessage(error, `Failed to update flow: ${response.status}`))
   }
   return response.json()
 }
@@ -1390,7 +1359,7 @@ export async function shareFlow(flowId: string, visibility: FlowVisibility): Pro
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(extractErrorMessage(error, `Failed to change flow visibility: ${response.status}`))
+    throw new Error(extractFlowApiErrorMessage(error, `Failed to change flow visibility: ${response.status}`))
   }
   return response.json()
 }
@@ -1404,7 +1373,7 @@ export async function cloneFlow(flowId: string, name?: string): Promise<FlowResp
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    throw new Error(extractErrorMessage(error, `Failed to clone flow: ${response.status}`))
+    throw new Error(extractFlowApiErrorMessage(error, `Failed to clone flow: ${response.status}`))
   }
   return response.json()
 }

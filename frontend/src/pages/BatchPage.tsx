@@ -90,6 +90,7 @@ import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText';
 import { listFlows, type FlowSummaryResponse } from '@/services/agentStudioService';
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache';
 import { safeGetJson, safeRemoveItem, safeSetJson } from '@/lib/browserStorage';
+import { extractFlowApiErrorMessages } from '@/lib/flowErrorMessages';
 import FileReadingMenu, { getReadyViewerFiles } from '@/components/documents/FileReadingMenu';
 import { onPaperFilesRefresh } from '@/components/pdfViewer/pdfEvents';
 import {
@@ -252,73 +253,6 @@ const DOCUMENT_STATUSES = [
   'interrupted',
 ] as const;
 const BATCH_COMPLETION_STATUSES = ['completed', 'cancelled'] as const;
-
-function extractBatchApiErrorMessages(payload: unknown, fallback: string): string[] {
-  if (!payload || typeof payload !== 'object') {
-    return [fallback];
-  }
-  const detail = (payload as { detail?: unknown }).detail;
-  if (typeof detail === 'string' && detail.trim()) {
-    return [detail.trim()];
-  }
-  if (Array.isArray(detail)) {
-    const messages = detail
-      .map((entry) => {
-        if (typeof entry === 'string' && entry.trim()) {
-          return entry.trim();
-        }
-        if (!entry || typeof entry !== 'object') {
-          return '';
-        }
-        const record = entry as Record<string, unknown>;
-        const message =
-          (typeof record.msg === 'string' && record.msg.trim()) ||
-          (typeof record.message === 'string' && record.message.trim()) ||
-          '';
-        if (!message) {
-          return '';
-        }
-        const loc = Array.isArray(record.loc)
-          ? record.loc.filter((part) => typeof part === 'string' || typeof part === 'number').join('.')
-          : '';
-        return loc ? `${loc}: ${message}` : message;
-      })
-      .filter(Boolean);
-    if (messages.length > 0) {
-      return messages;
-    }
-  }
-  if (detail && typeof detail === 'object') {
-    const detailRecord = detail as Record<string, unknown>;
-    if (Array.isArray(detailRecord.findings)) {
-      const formatFinding = (finding: unknown): string => {
-        if (!finding || typeof finding !== 'object') {
-          return '';
-        }
-        const record = finding as Record<string, unknown>;
-        return [record.message, record.fix_hint]
-          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-          .map((value) => value.trim())
-          .join(' ');
-      };
-      const errorFindings = detailRecord.findings
-        .filter((finding) => Boolean(finding && typeof finding === 'object' && (finding as Record<string, unknown>).severity === 'error'))
-        .map(formatFinding)
-        .filter(Boolean);
-      if (errorFindings.length > 0) {
-        return errorFindings;
-      }
-      const allFindings = detailRecord.findings.map(formatFinding).filter(Boolean);
-      if (allFindings.length > 0) {
-        return allFindings;
-      }
-    }
-    if (typeof detailRecord.message === 'string' && detailRecord.message.trim()) {
-      return [detailRecord.message.trim()];
-    }
-  }
-  return [fallback];
-}
 
 export const requireBatchResultFiles = (value: unknown, documentId: unknown): BatchResultFile[] => {
   const isCanonicalResultFile = (item: unknown): item is BatchResultFile => {
@@ -1412,7 +1346,7 @@ const BatchPage: React.FC = () => {
           if (!isMountedRef.current || requestSeq !== validationRequestSeqRef.current) {
             return;
           }
-          const errors = extractBatchApiErrorMessages(
+          const errors = extractFlowApiErrorMessages(
             errorPayload,
             `Failed to validate flow (HTTP ${response.status})`,
           );
@@ -2067,7 +2001,7 @@ const BatchPage: React.FC = () => {
 
       if (!response.ok) {
         const errorPayload = await response.json().catch(() => null);
-        const messages = extractBatchApiErrorMessages(errorPayload, 'Failed to start batch');
+        const messages = extractFlowApiErrorMessages(errorPayload, 'Failed to start batch');
         throw new Error(messages.join('; '));
       }
 
