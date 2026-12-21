@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+import pytest
+
 from src.analyzers.compact_validators import extract_fast_path_decisions
 from src.analyzers.extraction_timeline import ExtractionTimelineAnalyzer
 from src.analyzers.tool_calls import ToolCallAnalyzer
@@ -198,6 +200,25 @@ def test_compact_validators_and_tool_calls_extract_mirrored_and_redacted_catalog
     assert "fast_path_decisions" in tool_calls_view
     assert len(tool_calls_view["fast_path_decisions"]) == 1
     assert tool_calls_view["total_count"] == 0
+
+
+@pytest.mark.parametrize("usage", [None, {"input": 400, "output": 40}])
+def test_fast_path_timeline_requires_complete_usage_for_all_eligible_items(usage):
+    complete = {"input": 800, "cached_input": 200, "cache_write_input": 0, "output": 80}
+    observations = [
+        _fast_path_mirrored_observation(
+            event_id=f"evt-{i}",
+            request_id=f"req-{i}",
+            execution_id="exec-mix",
+            decision="accepted",
+            usage=part,
+        )
+        for i, part in enumerate([usage, complete])
+    ]
+    timeline = ExtractionTimelineAnalyzer.analyze(
+        trace_id="trace-fp-test", raw_trace={"name": "test"}, observations=observations,
+    )
+    assert timeline["validation_fast_path"]["usage"] is None
 
 
 def test_extraction_timeline_unwraps_mirrored_and_local_events_and_deduplicates(tmp_path, monkeypatch):
