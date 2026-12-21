@@ -9658,16 +9658,37 @@ def test_saved_artifact_handoff_binds_only_immediate_predecessor_and_guards_non_
         is None
     )
 
-    # Single-target (batchable=False, e.g. go_annotations_lookup) refuses >1 candidate collections.
-    assert (
-        executor._build_flow_step_saved_artifact_handoff(
-            completed_steps=[two_gene_step],
-            user_id="curator-1",
-            document_id="11111111-1111-1111-1111-111111111111",
-            allow_multiple_candidates=False,
-        )
-        is None
+    # Single-target (batchable=False, e.g. go_annotations_lookup / orthologs_lookup)
+    # withholds >1 candidate collections explicitly instead of dropping into no-handoff prose.
+    withheld_handoff = executor._build_flow_step_saved_artifact_handoff(
+        completed_steps=[two_gene_step],
+        user_id="curator-1",
+        document_id="11111111-1111-1111-1111-111111111111",
+        allow_multiple_candidates=False,
     )
+    assert withheld_handoff is not None
+    assert withheld_handoff["source_step"] == 1
+    assert withheld_handoff["source_agent_id"] == "gene_extractor"
+    assert withheld_handoff["total_candidate_count"] == 2
+    assert withheld_handoff["returned_candidate_count"] == 0
+    assert withheld_handoff["candidates_truncated"] is True
+    assert withheld_handoff["candidates_withheld_reason"] == "single_target_step_multiple_candidates"
+    assert withheld_handoff["candidates"] == []
+    withheld_prompt = executor._build_flow_step_query(
+        flow=_make_flow([_agent_node("n_go_ann", "go_annotations")]),
+        node_data={"step_goal": "Look up GO annotations."},
+        step_number=2,
+        agent_name="Gene GO Annotations Agent",
+        user_query=None,
+        document_id=None,
+        document_name=None,
+        requires_document=False,
+        saved_artifact_handoff=withheld_handoff,
+    )
+    assert "saved 2 candidates, but this step accepts at most one target" in withheld_prompt
+    assert "single-target cardinality limitation explicitly" in withheld_prompt
+    assert "Do not rely on, request, or receive full previous-step output" not in withheld_prompt
+
     # Single-target (batchable=False) still binds cleanly when preceding extraction saved 1 candidate.
     single_handoff = executor._build_flow_step_saved_artifact_handoff(
         completed_steps=[one_gene_step],
@@ -9677,7 +9698,29 @@ def test_saved_artifact_handoff_binds_only_immediate_predecessor_and_guards_non_
     )
     assert single_handoff is not None
     assert single_handoff["total_candidate_count"] == 1
+    assert single_handoff["candidates_truncated"] is False
+    assert "candidates_withheld_reason" not in single_handoff
     assert single_handoff["candidates"][0]["payload"]["gene_symbol"] == "alpha1"
+
+    # Real shipped Alliance package metadata: orthologs and go_annotations are non-batchable;
+    # gene_ontology_lookup is batchable.
+    from src.lib.config.agent_loader import get_agent_definition
+    from src.lib.agent_studio.catalog_service import get_agent_metadata
+
+    orthologs_def = get_agent_definition("orthologs_lookup")
+    assert orthologs_def is not None
+    assert orthologs_def.supervisor_routing.batchable is False
+    go_annotations_def = get_agent_definition("go_annotations_lookup")
+    assert go_annotations_def is not None
+    assert go_annotations_def.supervisor_routing.batchable is False
+    go_lookup_def = get_agent_definition("gene_ontology_lookup")
+    assert go_lookup_def is not None
+    assert go_lookup_def.supervisor_routing.batchable is True
+    with patch("src.lib.agent_studio.catalog_service._get_db_agent_row", return_value=None):
+        orthologs_meta = get_agent_metadata("orthologs_lookup")
+        go_lookup_meta = get_agent_metadata("gene_ontology_lookup")
+    assert orthologs_meta["supervisor"]["batchable"] is False
+    assert go_lookup_meta["supervisor"]["batchable"] is True
 
     # Canonical schema classification for standalone validation steps.
     assert executor._is_standalone_validation_flow_step(
@@ -9774,6 +9817,237 @@ def test_saved_artifact_handoff_fails_explicitly_on_missing_or_stale_selected_pr
             user_id="curator-1",
             document_id="11111111-1111-1111-1111-111111111111",
         )
+
+    # Zero-obligation empty extraction carrying metadata.validation_history with
+    # validation_review={"ready": True} and latest_publication_reference -> None
+    # hands off candidates=[] cleanly instead of failing on negative papers.
+    empty_reviewed_step = {
+        "step": 5,
+        "node_id": "n_pdf_empty",
+        "agent_id": "pdf_extraction",
+        "agent_name": "General PDF Extraction Agent",
+        "validation_review": {"episode_id": "ep-empty", "ready": True, "set_aside_record_target_ids": []},
+        "validated_candidate": SimpleNamespace(
+            adapter_key="generic",
+            payload_json={
+                "envelope_id": "env-empty-reviewed",
+                "domain_pack_id": "generic",
+                "status": "validated",
+                "metadata": {
+                    "validation_history": {
+                        "artifact_id": "artifact-empty",
+                        "session_id": "session-empty",
+                    }
+                },
+                "extracted_objects": [
+                    {
+                        "object_id": "meta-only-1",
+                        "object_type": "evidence_quote",
+                        "object_role": "metadata_only",
+                        "status": "extracted",
+                        "payload": {"quote": "Metadata-only note"},
+                    }
+                ],
+            },
+        ),
+    }
+    monkeypatch.setattr(
+        projection_module,
+        "latest_publication_reference",
+        lambda scope, artifact_id: None,
+    )
+    empty_handoff = executor._build_flow_step_saved_artifact_handoff(
+        completed_steps=[empty_reviewed_step],
+        user_id="curator-1",
+        document_id="11111111-1111-1111-1111-111111111111",
+    )
+    assert empty_handoff is not None
+    assert empty_handoff["total_candidate_count"] == 0
+    assert empty_handoff["returned_candidate_count"] == 0
+    assert empty_handoff["candidates"] == []
+
+    # Unready empty review STILL raises InspectionViewUnavailable.
+    unready_empty_step = {
+        **empty_reviewed_step,
+        "validation_review": {"episode_id": "ep-empty", "ready": False, "set_aside_record_target_ids": []},
+    }
+    with pytest.raises(InspectionViewUnavailable, match="awaiting explicit review"):
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[unready_empty_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+        )
+
+    # Stale projection (SelectionNotReady) STILL raises even on an empty envelope.
+    monkeypatch.setattr(
+        projection_module,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id, "fact_id": "fact-empty-stale"},
+    )
+    monkeypatch.setattr(
+        projection_module,
+        "read_current_projection_with_reasons",
+        _raise_stale,
+    )
+    with pytest.raises(InspectionViewUnavailable, match="requires refresh"):
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[empty_reviewed_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+        )
+
+
+@pytest.mark.parametrize(
+    ("batchable", "max_candidates", "expected_coverage"),
+    [
+        (
+            True,
+            "2",
+            {
+                "total_candidate_count": 4,
+                "returned_candidate_count": 2,
+                "candidates_truncated": True,
+            },
+        ),
+        (
+            False,
+            "100",
+            {
+                "total_candidate_count": 4,
+                "returned_candidate_count": 0,
+                "candidates_truncated": True,
+                "candidates_withheld_reason": "single_target_step_multiple_candidates",
+            },
+        ),
+    ],
+)
+def test_standalone_validation_step_surfaces_input_coverage_on_receipt_and_completed_step(
+    monkeypatch,
+    batchable,
+    max_candidates,
+    expected_coverage,
+):
+    """Truncated or withheld handoffs surface runtime-owned input coverage on step state and supervisor receipt."""
+    from src.lib.validation_review.flow import FlowReview
+
+    executor = _executor_module()
+    monkeypatch.setenv("FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES", max_candidates)
+    four_candidates_payload = _generic_go_candidate_envelope(
+        [
+            {
+                "source_label": f"gene{i}",
+                "label": f"gene{i} — process {i}",
+                "suggested_term_label": f"process {i}",
+                "proposed_claim": f"claim {i}",
+                "validation_guidance": f"guidance {i}",
+            }
+            for i in range(4)
+        ]
+    )
+    registry_entries = {
+        "pdf_extraction": {
+            "name": "General PDF Extraction Agent",
+            "description": "Extract structured candidates from paper",
+            "category": "Extraction",
+            "subcategory": "Document Extraction",
+            "requires_document": True,
+            "required_params": [],
+            "output_schema_key": None,
+            "is_active": True,
+            "visible": True,
+            "produces_flow_artifacts": True,
+            "curation": {"adapter_key": "generic"},
+            "supervisor": {"enabled": True},
+        },
+        "gene_ontology": {
+            "name": "GO Term Lookup Agent",
+            "description": "Look up GO terms",
+            "category": "Validation",
+            "subcategory": "Data Validation",
+            "requires_document": False,
+            "required_params": [],
+            "output_schema_key": "GOTermResultEnvelope",
+            "is_active": True,
+            "visible": True,
+            "produces_flow_artifacts": True,
+            "curation": None,
+            "supervisor": {"enabled": True, "batchable": batchable},
+        },
+    }
+    monkeypatch.setattr(
+        executor,
+        "_resolve_flow_agent_entry",
+        lambda agent_id, **_kw: registry_entries.get(agent_id),
+    )
+    monkeypatch.setattr(
+        executor,
+        "get_agent_by_id",
+        lambda agent_id, **_kw: MagicMock(spec=Agent, instructions=f"Base:{agent_id}"),
+    )
+    monkeypatch.setattr(executor, "capture_source_document", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "src.lib.validation_review.flow_steps.claim",
+        lambda *a, **kw: {"claimed": True, "step_id": "fixture-step-cov"},
+    )
+    monkeypatch.setattr("src.lib.validation_review.flow_steps.stop", lambda *a, **kw: None)
+
+    async def _completed_review(self):
+        self.record = SimpleNamespace(
+            metadata={
+                "flow_review": {"episode_id": "ep-cov"},
+                "idempotency_key": "idem-cov",
+                "flow_step_key": self.node_id,
+            },
+            extraction_result_id="result-cov",
+            payload_json=four_candidates_payload,
+        )
+        return SimpleNamespace(model_dump=lambda **kw: four_candidates_payload)
+
+    monkeypatch.setattr(FlowReview, "finish_review", _completed_review)
+
+    def _make_streaming_tool(agent, tool_name, tool_description, specialist_name, **_kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def _tool(query: str) -> str:
+            if tool_name == "ask_pdf_extraction_specialist":
+                return json.dumps(four_candidates_payload)
+            return (
+                "GOTermResultEnvelope validator result: status=resolved.\n"
+                + json.dumps(
+                    {
+                        "unit": "validator_decision",
+                        "status": "resolved",
+                        "output_complete": True,
+                        "candidate_count": 2,
+                    }
+                )
+            )
+
+        return _tool
+
+    monkeypatch.setattr(executor, "_create_streaming_tool", _make_streaming_tool)
+
+    flow = _make_flow(
+        [
+            _task_input_node("Extract candidates and validate them."),
+            _agent_node("n_pdf", "pdf_extraction", display_name="General PDF Extraction Agent"),
+            _agent_node("n_go", "gene_ontology", display_name="GO Term Lookup Agent"),
+        ]
+    )
+    tools, _, _, execution_state = get_stub_review_step_tools(
+        flow,
+        document_name="paper.pdf",
+        include_unavailable=True,
+    )
+    tool_ctx = tool_context("flow_step_tool", run_config=None)
+
+    asyncio.run(tools[0].on_invoke_tool(tool_ctx, json.dumps({"query": "extract"})))
+    receipt_text = asyncio.run(tools[1].on_invoke_tool(tool_ctx, json.dumps({"query": "lookup"})))
+
+    assert execution_state["completed_steps"][-1]["saved_artifact_input_coverage"] == expected_coverage
+    header, receipt_json_text = receipt_text.split("\n", 1)
+    assert header == "GOTermResultEnvelope validator result: status=resolved."
+    receipt_payload = json.loads(receipt_json_text)
+    assert receipt_payload["saved_artifact_input_coverage"] == expected_coverage
 
 
 def test_saved_artifact_handoff_reads_selected_projection_and_marks_set_aside(monkeypatch):

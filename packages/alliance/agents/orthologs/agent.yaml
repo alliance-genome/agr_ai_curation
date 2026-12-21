@@ -28,10 +28,7 @@ supervisor_routing:
   description: >
     Use for finding orthologs (equivalent genes) across species, querying
     orthology relationships, or DIOPT-based orthology calls.
-  batchable: true
-  batching_instructions: >
-    When finding orthologs for multiple genes, combine them into a single request.
-    Example: "Find orthologs for: WB:WBGene00000912, MGI:97490, HGNC:11998, etc."
+  batchable: false
 
 # -----------------------------------------------------------------------------
 # TOOLS
