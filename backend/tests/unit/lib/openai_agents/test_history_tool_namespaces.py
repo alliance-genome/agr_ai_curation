@@ -271,3 +271,253 @@ async def test_native_request_without_context_policy_still_projects_history():
     assert projected == align_history_tool_namespaces(raw, tools)
     assert raw == before
     await client.close()
+
+
+def workshop_history_with_tool_search():
+    return [
+        {"role": "user", "content": "Review my workshop draft"},
+        {
+            "type": "function_call",
+            "call_id": "early-forced",
+            "name": "refresh_workshop_prompt",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "early-forced",
+            "output": "Draft v1",
+        },
+        {
+            "type": "tool_search_call",
+            "call_id": "search-1",
+            "arguments": {"query": "workshop_authoring"},
+            "execution": "server",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "search-1",
+            "execution": "server",
+            "status": "completed",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "workshop_authoring",
+                    "description": "Workshop tools",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "refresh_workshop_prompt",
+                            "defer_loading": True,
+                            "description": "Read the current draft",
+                            "parameters": {"type": "object", "properties": {}},
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "type": "function_call",
+            "call_id": "deferred-after-search",
+            "name": "refresh_workshop_prompt",
+            "namespace": "workshop_authoring",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "deferred-after-search",
+            "output": "Draft v2",
+        },
+        {
+            "type": "function_call",
+            "call_id": "later-forced-after-search",
+            "name": "refresh_workshop_prompt",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "later-forced-after-search",
+            "output": "Draft v3",
+        },
+        {"role": "user", "content": "Switch to Flows and validate the draft"},
+    ]
+
+
+def flows_surface():
+    propose = tool("propose_flow_draft_update")
+    validate = tool("validate_flow")
+    propose.defer_loading = True
+    validate.defer_loading = True
+    return [
+        ToolSearchTool(execution="server"),
+        *tool_namespace(
+            name="flow_authoring",
+            description="Flow authoring and validation",
+            tools=[propose, validate],
+        ),
+    ]
+
+
+def test_cross_tab_replay_aligns_post_search_workshop_calls_on_flows_tab():
+    raw = workshop_history_with_tool_search()
+    before = deepcopy(raw)
+    flow_tools = flows_surface()
+
+    projected = align_history_tool_namespaces(raw, flow_tools)
+    calls = {
+        item["call_id"]: item.get("namespace")
+        for item in projected
+        if item.get("type") == "function_call"
+    }
+    assert calls == {
+        "early-forced": None,
+        "deferred-after-search": "workshop_authoring",
+        "later-forced-after-search": "workshop_authoring",
+    }
+    assert raw == before
+    assert align_history_tool_namespaces(projected, flow_tools) == projected
+
+    # Current declared tools still take precedence when returning to Workshop.
+    forced_workshop = align_history_tool_namespaces(raw, surface(None))
+    assert [
+        item.get("namespace")
+        for item in forced_workshop
+        if item.get("type") == "function_call"
+    ] == [None, None, None]
+
+    deferred_workshop = align_history_tool_namespaces(raw, surface("workshop_authoring"))
+    assert [
+        item.get("namespace")
+        for item in deferred_workshop
+        if item.get("type") == "function_call"
+    ] == ["workshop_authoring", "workshop_authoring", "workshop_authoring"]
+
+
+def test_ambiguous_tool_search_output_namespaces_are_not_guessed():
+    raw = [
+        {
+            "type": "tool_search_output",
+            "call_id": "search-a",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "workshop_authoring",
+                    "tools": [{"type": "function", "name": "refresh_workshop_prompt"}],
+                }
+            ],
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "search-b",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "other_authoring",
+                    "tools": [{"type": "function", "name": "refresh_workshop_prompt"}],
+                }
+            ],
+        },
+        {
+            "type": "function_call",
+            "call_id": "ambiguous-call",
+            "name": "refresh_workshop_prompt",
+            "arguments": "{}",
+        },
+    ]
+    assert align_history_tool_namespaces(raw, flows_surface()) == raw
+
+
+def test_top_level_tool_search_output_function_clears_stale_namespace():
+    raw = [
+        {
+            "type": "tool_search_output",
+            "call_id": "search-top-level",
+            "tools": [{"type": "function", "name": "refresh_workshop_prompt"}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "stale-ns",
+            "name": "refresh_workshop_prompt",
+            "namespace": "workshop_authoring",
+            "arguments": "{}",
+        },
+    ]
+    projected = align_history_tool_namespaces(raw, flows_surface())
+    assert "namespace" not in projected[1]
+
+
+@pytest.mark.asyncio
+async def test_persisted_workshop_checkpoint_replays_cleanly_on_flows_tab(monkeypatch):
+    counted = []
+    generated = []
+
+    async def transport(request):
+        counted.append(json.loads(request.content))
+        return httpx2.Response(
+            200, json={"object": "response.input_tokens", "input_tokens": 100}
+        )
+
+    client = AsyncOpenAI(
+        api_key="fixture",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(transport)),
+    )
+    inner = OpenAIResponsesWSModel(model="gpt-6-astra", openai_client=client)
+
+    async def events(
+        instructions, input, settings, tools, schema, handoffs, tracing, **kwargs
+    ):
+        generated.append(
+            inner._build_response_create_kwargs(
+                system_instructions=instructions,
+                input=input,
+                model_settings=settings,
+                tools=tools,
+                output_schema=schema,
+                handoffs=handoffs,
+            )
+        )
+        if False:
+            yield None
+
+    monkeypatch.setattr(inner, "stream_response", events)
+    policy = ContextCapacityPolicy()
+    saved = workshop_history_with_tool_search()
+    before = deepcopy(saved)
+
+    async def restore(items):
+        policy.replacement_keys = item_keys(items)
+        policy.replacement_items = deepcopy(saved)
+
+    monkeypatch.setattr(policy, "restore", restore)
+    monkeypatch.setattr(
+        "src.lib.openai_agents.context_capacity.NativeCapacityRequest.provable_fit_bytes",
+        lambda self, items: None,
+    )
+
+    model = MeasuredModel(inner, agent=None, context_policy=policy)
+    flow_tools = flows_surface()
+    async for _ in model.stream_response(
+        "Author or validate the active flow",
+        [{"role": "user", "content": "Validate the current flow draft"}],
+        ModelSettings(max_tokens=1000),
+        flow_tools,
+        None,
+        [],
+        None,
+    ):
+        pass
+
+    assert len(counted) == len(generated) == 1
+    assert counted[0]["input"] == generated[0]["input"]
+    sent_calls = {
+        item["call_id"]: item.get("namespace")
+        for item in generated[0]["input"]
+        if item.get("type") == "function_call"
+    }
+    assert sent_calls == {
+        "early-forced": None,
+        "deferred-after-search": "workshop_authoring",
+        "later-forced-after-search": "workshop_authoring",
+    }
+    assert saved == before
+    assert policy.replacement_items == before
+    await client.close()
