@@ -398,7 +398,6 @@ def materialize_gene_builder_state(
         for candidate in candidates
         for ref in (
             staged_candidate_pending_ref_id(
-                candidate,
                 dict(getattr(candidate, "staged_fields", {}) or {}),
             ),
         )
@@ -413,7 +412,7 @@ def materialize_gene_builder_state(
 
     for candidate in candidates:
         staged_fields = copy.deepcopy(dict(getattr(candidate, "staged_fields", {}) or {}))
-        staged_pending_ref = staged_candidate_pending_ref_id(candidate, staged_fields)
+        staged_pending_ref = staged_candidate_pending_ref_id(staged_fields)
         if staged_pending_ref is None:
             issues.append(
                 _gene_materialization_issue(
