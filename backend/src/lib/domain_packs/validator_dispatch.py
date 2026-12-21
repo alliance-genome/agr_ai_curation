@@ -2369,7 +2369,10 @@ def run_package_scoped_validator_agent(
             canonical_system_agent_key(agent_definition),
             **benchmark_route_kwargs(benchmark_slot),
             **(
-                {"authenticated_groups": list(authenticated_groups)}
+                {
+                    "authenticated_groups": list(authenticated_groups),
+                    "active_groups": list(authenticated_groups),
+                }
                 if authenticated_groups is not None
                 else {}
             ),
@@ -2646,7 +2649,10 @@ def run_package_scoped_validator_agent_batch(
         canonical_system_agent_key(agent_definition),
         **benchmark_kwargs,
         **(
-            {"authenticated_groups": list(authenticated_groups)}
+            {
+                "authenticated_groups": list(authenticated_groups),
+                "active_groups": list(authenticated_groups),
+            }
             if authenticated_groups is not None
             else {}
         ),

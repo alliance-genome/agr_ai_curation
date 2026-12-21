@@ -2729,6 +2729,7 @@ def resolve_system_validator_fast_path_authorization(
         ):
             return False, frozenset(), "active_group_prompt_override"
 
+    from src.lib.config.agent_sources import prompt_content_hash
     from src.lib.prompts import cache as prompt_cache
 
     if not prompt_cache.is_initialized():
@@ -2740,7 +2741,11 @@ def resolve_system_validator_fast_path_authorization(
         return False, frozenset(), "agent_provenance_unavailable"
 
     bundle_prompt = getattr(agent_def, "prompt_provenance", None)
-    if bundle_prompt is None or not getattr(bundle_prompt, "source_file", None):
+    if (
+        bundle_prompt is None
+        or not getattr(bundle_prompt, "source_file", None)
+        or not getattr(bundle_prompt, "content_hash", None)
+    ):
         return False, frozenset(), "prompt_provenance_unavailable"
     if getattr(bundle_prompt, "package_id", None) != owner_package_id:
         return False, frozenset(), "file_backed_prompt_override_active"
@@ -2757,6 +2762,13 @@ def resolve_system_validator_fast_path_authorization(
     if not cached_sys_source:
         return False, frozenset(), "custom_prompt_template_active"
     if cached_sys_source != bundle_prompt.source_file:
+        return False, frozenset(), "prompt_provenance_mismatch"
+    cached_sys_content = getattr(sys_prompt, "content", None)
+    if (
+        not isinstance(cached_sys_content, str)
+        or not cached_sys_content
+        or prompt_content_hash(cached_sys_content) != bundle_prompt.content_hash
+    ):
         return False, frozenset(), "prompt_provenance_mismatch"
 
     supported_group_map = (
@@ -2790,7 +2802,10 @@ def resolve_system_validator_fast_path_authorization(
                     return False, frozenset(), "group_rule_provenance_mismatch"
                 continue
 
-            if not getattr(bundle_grp, "source_file", None):
+            if (
+                not getattr(bundle_grp, "source_file", None)
+                or not getattr(bundle_grp, "content_hash", None)
+            ):
                 return False, frozenset(), "group_rule_provenance_unavailable"
             if getattr(bundle_grp, "package_id", None) != owner_package_id:
                 return False, frozenset(), "file_backed_group_rule_override_active"
@@ -2805,6 +2820,13 @@ def resolve_system_validator_fast_path_authorization(
             if not cached_grp_source:
                 return False, frozenset(), "custom_group_prompt_template_active"
             if cached_grp_source != bundle_grp.source_file:
+                return False, frozenset(), "group_rule_provenance_mismatch"
+            cached_grp_content = getattr(grp_prompt, "content", None)
+            if (
+                not isinstance(cached_grp_content, str)
+                or not cached_grp_content
+                or prompt_content_hash(cached_grp_content) != bundle_grp.content_hash
+            ):
                 return False, frozenset(), "group_rule_provenance_mismatch"
 
     base_tool_ids = [

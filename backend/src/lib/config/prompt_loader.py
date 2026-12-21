@@ -23,7 +23,6 @@ Multi-worker safety:
     at a time, preventing duplicate versions or race conditions.
 """
 
-import hashlib
 import logging
 import threading
 from pathlib import Path
@@ -38,6 +37,7 @@ from src.models.sql.prompts import PromptTemplate
 from .agent_sources import (
     AgentConfigSource,
     get_default_agent_search_path,
+    prompt_content_hash,
     resolve_group_rule_id,
     resolve_agent_config_sources,
 )
@@ -77,7 +77,7 @@ def _content_hash(content: str) -> str:
     Returns:
         SHA256 hash of the content (first 16 chars)
     """
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    return prompt_content_hash(content)
 
 
 def _upsert_prompt(
@@ -133,11 +133,18 @@ def _upsert_prompt(
         existing_hash = _content_hash(existing.content)
 
         if new_hash == existing_hash:
-            # Content unchanged, do nothing
-            logger.debug(
-                f"Prompt unchanged: {agent_name}:{prompt_type}"
-                f"{f'/{group_id}' if group_id else ''} v{existing.version}"
-            )
+            if source_file and getattr(existing, "source_file", None) != source_file:
+                existing.source_file = source_file
+                logger.info(
+                    f"Prompt provenance refreshed: {agent_name}:{prompt_type}"
+                    f"{f'/{group_id}' if group_id else ''} v{existing.version} -> {source_file}"
+                )
+            else:
+                # Content unchanged, do nothing
+                logger.debug(
+                    f"Prompt unchanged: {agent_name}:{prompt_type}"
+                    f"{f'/{group_id}' if group_id else ''} v{existing.version}"
+                )
             return (False, existing.version)
 
         # Content changed - deactivate old, create new version

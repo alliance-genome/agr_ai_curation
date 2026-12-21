@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from functools import lru_cache
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -152,50 +153,103 @@ def _bundled_prompt_source_file(agent_folder: str) -> str:
     return f"packages/{_ALLIANCE_PACKAGE_ID}/agents/{agent_folder}/prompt.yaml"
 
 
-@lru_cache(maxsize=16)
-def _bundled_group_rule_source_files(agent_folder: str) -> Mapping[str, str]:
-    """Return canonical package provenance strings for an agent's bundled group rules."""
-    rules_dir = _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
+def _bundled_relative_path(path: Path, package_root: Path) -> Path | None:
+    """Return resolved ``path`` relative to ``package_root`` only when lexically and canonically inside it."""
+    try:
+        lexical_path = Path(os.path.abspath(path))
+        lexical_root = Path(os.path.abspath(package_root))
+        if not lexical_path.is_relative_to(lexical_root):
+            return None
+        resolved_path = path.resolve(strict=False)
+        resolved_root = package_root.resolve(strict=False)
+        if not resolved_path.is_relative_to(resolved_root):
+            return None
+        return resolved_path.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=32)
+def _load_bundled_group_rule_assets(
+    rules_dir: Path,
+    package_root: Path,
+    *,
+    require_dir: bool = False,
+) -> Mapping[str, tuple[str, str]]:
+    """Load verified bundled group-rule ``(source_file, content)`` entries keyed by group ID.
+
+    Enforces filename-stem vs YAML ``group_id`` agreement, package containment,
+    and ignores malformed YAML files so an invalid inactive rule never aborts
+    rubric construction for unrelated active groups.
+    """
     if not rules_dir.is_dir():
+        if require_dir:
+            raise FileNotFoundError(
+                f"Allele group rules directory not found: {rules_dir}"
+            )
         return MappingProxyType({})
-    sources: dict[str, str] = {}
+    assets: dict[str, tuple[str, str]] = {}
     for rule_path in sorted(rules_dir.glob("*.yaml")):
         if rule_path.name == "example.yaml" or rule_path.name.startswith("_"):
             continue
-        data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
-        if not isinstance(data, Mapping) or not str(data.get("content") or "").strip():
+        if not rule_path.is_file():
             continue
-        configured_group = data.get("group_id")
-        group_id = (
-            str(configured_group).strip().upper()
-            if isinstance(configured_group, str) and configured_group.strip()
-            else rule_path.stem.upper()
-        )
-        if not group_id:
+        relative_path = _bundled_relative_path(rule_path, package_root)
+        if relative_path is None:
             continue
-        relative_path = rule_path.relative_to(_ALLIANCE_PACKAGE_ROOT).as_posix()
-        sources[group_id] = f"packages/{_ALLIANCE_PACKAGE_ID}/{relative_path}"
-    return MappingProxyType(sources)
+        try:
+            data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        filename_group = rule_path.stem.strip().upper()
+        if not filename_group:
+            continue
+        if "group_id" in data:
+            configured_group = data.get("group_id")
+            if not isinstance(configured_group, str):
+                continue
+            normalized_configured = configured_group.strip().upper()
+            if not normalized_configured or normalized_configured != filename_group:
+                continue
+        raw_content = data.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        content = raw_content.strip()
+        if not content:
+            continue
+        source_file = f"packages/{_ALLIANCE_PACKAGE_ID}/{relative_path.as_posix()}"
+        assets[filename_group] = (source_file, content)
+    return MappingProxyType(assets)
+
+
+def _bundled_group_rule_source_files(agent_folder: str) -> Mapping[str, str]:
+    """Return canonical package provenance strings for an agent's bundled group rules."""
+    rules_dir = (
+        _ALLELE_GROUP_RULES_DIR
+        if agent_folder == "allele"
+        else _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
+    )
+    assets = _load_bundled_group_rule_assets(
+        rules_dir, _ALLIANCE_PACKAGE_ROOT, require_dir=False
+    )
+    return MappingProxyType(
+        {group_id: source_file for group_id, (source_file, _content) in assets.items()}
+    )
 
 
 @lru_cache(maxsize=16)
 def _load_allele_group_rule_content(group_id: str) -> str | None:
     """Load the authoritative allele group-rule YAML content used by the allele agent."""
-    if not _ALLELE_GROUP_RULES_DIR.is_dir():
-        raise FileNotFoundError(
-            f"Allele group rules directory not found: {_ALLELE_GROUP_RULES_DIR}"
-        )
-    normalized = str(group_id or "").strip().lower()
+    assets = _load_bundled_group_rule_assets(
+        _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=True
+    )
+    normalized = str(group_id or "").strip().upper()
     if not normalized or "/" in normalized or "\\" in normalized or ".." in normalized:
         return None
-    rule_path = _ALLELE_GROUP_RULES_DIR / f"{normalized}.yaml"
-    if not rule_path.is_file():
-        return None
-    data = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
-    if not isinstance(data, Mapping):
-        return None
-    content = str(data.get("content") or "").strip()
-    return content or None
+    entry = assets.get(normalized)
+    return entry[1] if entry is not None else None
 
 _GO_ASPECT_TO_NAMESPACE = {
     "p": "biological_process",

@@ -2987,6 +2987,7 @@ def test_package_scoped_validator_agent_uses_compact_finalization_schema(
     assert captured["kwargs"]["max_turns"] == 18
     assert captured["agent_lookup"][1] == {
         "authenticated_groups": ["RGD"],
+        "active_groups": ["RGD"],
         "model_id_override": "validator-benchmark-model",
         "model_provider_override": "openrouter",
         "model_reasoning_override": "medium",
@@ -3483,7 +3484,10 @@ def test_package_scoped_validator_batch_agent_uses_compact_finalization_schema(
     assert "evidence" not in payload["requests"][0]
     assert "input_values" not in payload["requests"][0]["target"]
     assert captured["kwargs"]["max_turns"] == 6
-    assert captured["agent_lookup"][1] == {"authenticated_groups": ["RGD"]}
+    assert captured["agent_lookup"][1] == {
+        "authenticated_groups": ["RGD"],
+        "active_groups": ["RGD"],
+    }
 
 
 def test_package_scoped_validator_batch_agent_never_offers_paper_tools(
@@ -3564,7 +3568,10 @@ def test_package_scoped_validator_lookup_rejects_nonmatching_runtime_groups(
     )
 
     def _deny_nonmatching_agent(_agent_key, **kwargs):
-        assert kwargs == {"authenticated_groups": ["MGI"]}
+        assert kwargs == {
+            "authenticated_groups": ["MGI"],
+            "active_groups": ["MGI"],
+        }
         raise ValueError("restricted validator agent is unavailable")
 
     monkeypatch.setattr(

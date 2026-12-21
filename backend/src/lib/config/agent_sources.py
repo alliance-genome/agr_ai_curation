@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 
@@ -100,12 +101,40 @@ def _resolve_search_paths(
 # package/config search through _resolve_search_paths is canonical.
 
 
-def _path_is_within(path: Path, root: Path) -> bool:
-    """Return True when ``path`` resolves inside ``root``."""
+def prompt_content_hash(content: str) -> str:
+    """Return the canonical SHA-256 prefix hash for prompt template content."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolved_relative_to_root(path: Path, root: Path) -> Path | None:
+    """Return resolved ``path`` relative to ``root`` when both lexical and resolved paths stay inside ``root``."""
     try:
-        return path.resolve(strict=False).is_relative_to(root.resolve(strict=False))
-    except OSError:
-        return False
+        lexical_path = Path(os.path.abspath(path))
+        lexical_root = Path(os.path.abspath(root))
+        if not lexical_path.is_relative_to(lexical_root):
+            return None
+        resolved_path = path.resolve(strict=False)
+        resolved_root = root.resolve(strict=False)
+        if not resolved_path.is_relative_to(resolved_root):
+            return None
+        return resolved_path.relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+
+
+def _yaml_prompt_content_hash(path: Path, payload: object | None = None) -> str | None:
+    """Return the canonical content hash for a prompt or group-rule YAML file."""
+    if payload is None:
+        try:
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return None
+    if not isinstance(payload, Mapping):
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str) or not content:
+        return None
+    return prompt_content_hash(content)
 
 
 @dataclass(frozen=True)
@@ -114,6 +143,7 @@ class PromptAssetProvenance:
 
     source_file: str
     package_id: str | None = None
+    content_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,18 +174,17 @@ class AgentConfigSource:
         """Return resolved provenance for the effective base ``prompt.yaml``."""
         if self.prompt_yaml is None or not self.prompt_yaml.exists():
             return None
-        owner_package_id = (
-            self.package_id
-            if (
-                self.package_id
-                and self.package_path is not None
-                and _path_is_within(self.prompt_yaml, self.package_path)
+        owner_package_id = None
+        if self.package_id and self.package_path is not None:
+            relative_path = _resolved_relative_to_root(
+                self.prompt_yaml, self.package_path
             )
-            else None
-        )
+            if relative_path is not None:
+                owner_package_id = self.package_id
         return PromptAssetProvenance(
             source_file=self.source_file_display(self.prompt_yaml),
             package_id=owner_package_id,
+            content_hash=_yaml_prompt_content_hash(self.prompt_yaml),
         )
 
     def group_rule_provenances(self) -> dict[str, PromptAssetProvenance]:
@@ -165,19 +194,20 @@ class AgentConfigSource:
         for rule_path in self.group_rule_files:
             if not rule_path.exists():
                 continue
-            group_id = resolve_group_rule_id(rule_path)
+            payload = yaml.safe_load(rule_path.read_text(encoding="utf-8"))
+            group_id = resolve_group_rule_id(rule_path, payload)
             rule_source = sources_by_path.get(rule_path)
-            owner_package_id = (
-                rule_source.package_id
-                if (
-                    rule_source is not None
-                    and _path_is_within(rule_path, rule_source.package_path)
+            owner_package_id = None
+            if rule_source is not None:
+                relative_path = _resolved_relative_to_root(
+                    rule_path, rule_source.package_path
                 )
-                else None
-            )
+                if relative_path is not None:
+                    owner_package_id = rule_source.package_id
             provenances[group_id] = PromptAssetProvenance(
                 source_file=self.source_file_display(rule_path),
                 package_id=owner_package_id,
+                content_hash=_yaml_prompt_content_hash(rule_path, payload),
             )
         return provenances
 
@@ -188,14 +218,12 @@ class AgentConfigSource:
             None,
         )
         if rule_source is not None:
-            relative_path = path.relative_to(rule_source.package_path)
-            return f"packages/{rule_source.package_id}/{relative_path.as_posix()}"
+            relative_path = _resolved_relative_to_root(path, rule_source.package_path)
+            if relative_path is not None:
+                return f"packages/{rule_source.package_id}/{relative_path.as_posix()}"
 
         if self.package_id and self.package_path:
-            try:
-                relative_path = path.relative_to(self.package_path)
-            except ValueError:
-                relative_path = None
+            relative_path = _resolved_relative_to_root(path, self.package_path)
             if relative_path is not None:
                 return f"packages/{self.package_id}/{relative_path.as_posix()}"
 
