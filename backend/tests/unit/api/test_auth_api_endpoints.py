@@ -767,6 +767,52 @@ def test_sanitize_return_path_rejects_open_redirects_and_auth_loops(invalid_path
     assert auth_api.sanitize_return_path(invalid_path) is None
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "12px", "1.5"])
+def test_return_path_rejects_invalid_cookie_limit(monkeypatch, value):
+    monkeypatch.setenv("AUTH_RETURN_PATH_COOKIE_MAX_CHARS", value)
+    with pytest.raises(ValueError, match="AUTH_RETURN_PATH_COOKIE_MAX_CHARS"):
+        auth_api.sanitize_return_path("/open")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,limit", [(None, 2048), ("64", 64), ("3072", 3072)])
+async def test_login_and_callback_enforce_cookie_return_path_limit(monkeypatch, configured, limit):
+    if configured is None:
+        monkeypatch.delenv("AUTH_RETURN_PATH_COOKIE_MAX_CHARS", raising=False)
+    else:
+        monkeypatch.setenv("AUTH_RETURN_PATH_COOKIE_MAX_CHARS", configured)
+
+    provider = Mock()
+    provider.get_login_url.return_value = "https://issuer.example.org/authorize"
+    provider.handle_callback = AsyncMock(return_value=TokenSet(id_token="jwt-token"))
+    provider.validate_token = AsyncMock(return_value={"sub": "user-123"})
+    provider.extract_principal.return_value = SimpleNamespace(subject="user-123")
+    monkeypatch.setattr(auth_api, "is_auth_configured", lambda: True)
+    monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: provider)
+    monkeypatch.setattr(auth_api, "provision_user_async", AsyncMock(return_value=SimpleNamespace(auth_sub="user-123")))
+    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
+
+    at_limit = "/" + "a" * (limit - 1)
+    for path, accepted in [(at_limit, True), (at_limit + "b", False), ("/api/auth%2flogin", False)]:
+        login = await auth_api.login(_request(query_params={"return_to": path}))
+        cookies = SimpleCookie()
+        for header in login.headers.getlist("set-cookie"):
+            cookies.load(header)
+        if accepted:
+            assert cookies["oauth_return_to"].value == path
+        else:
+            assert "oauth_return_to" not in cookies
+
+        # Revalidate even a cookie supplied independently of this login.
+        callback = await auth_api.callback(
+            request=_request(cookies={
+                "oauth_state": "state", "oauth_code_verifier": "verifier", "oauth_return_to": path,
+            }),
+            response=Response(), code="code", state="state",
+        )
+        assert callback.headers["location"] == (path if accepted else "/")
+
+
 @pytest.mark.asyncio
 async def test_login_sets_and_clears_oauth_return_to_cookie(monkeypatch):
     class _Provider:

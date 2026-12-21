@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  readonly VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS?: string;
+  readonly VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS?: string;
   readonly VITE_QUERY_STALE_TIME_MS?: string;
   readonly VITE_PAPER_FILES_PENDING_POLL_INTERVAL_MS?: string;
   readonly VITE_GLOBAL_POLL_OVERLAP_MS: string;

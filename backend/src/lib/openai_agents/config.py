@@ -5182,6 +5182,11 @@ def get_auth_oauth_cookie_max_age_seconds() -> int:
     return max(1, _get_env_int_with_fallback("AUTH_OAUTH_COOKIE_MAX_AGE_SECONDS", 600))
 
 
+def get_auth_return_path_cookie_max_chars() -> int:
+    """Maximum characters in the OAuth return path at login and callback."""
+    return _get_positive_env_int("AUTH_RETURN_PATH_COOKIE_MAX_CHARS", 2048)
+
+
 def get_auth_session_cookie_max_age_seconds() -> int:
     """Shared authentication limit (AUTH_SESSION_COOKIE_MAX_AGE_SECONDS); default 86400 seconds."""
     return max(1, _get_env_int_with_fallback("AUTH_SESSION_COOKIE_MAX_AGE_SECONDS", 86400))

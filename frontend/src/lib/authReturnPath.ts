@@ -1,11 +1,22 @@
+import { getEnvVar } from '@/utils/env';
 import { safeGetItem, safeRemoveItem, safeSetItem } from './browserStorage';
 
+function returnPathLimit(key: string, defaultValue: number): number {
+  const raw = getEnvVar(key);
+  if (raw === undefined) {
+    return defaultValue;
+  }
+  const limit = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error(`${key} must be a positive integer.`);
+  }
+  return limit;
+}
+
 export const INTENDED_PATH_STORAGE_KEY = 'intendedPath';
-// Matches backend `_MAX_RETURN_PATH_LENGTH` so server-side OAuth cookies stay bounded.
-export const MAX_COOKIE_RETURN_PATH_LENGTH = 2048;
-// Allows large deep links (e.g., 75+ references from ABC search results) to survive
-// Cognito login via same-tab sessionStorage even when too long for an HTTP cookie.
-export const MAX_SESSION_RETURN_PATH_LENGTH = 16384;
+export const MAX_COOKIE_RETURN_PATH_LENGTH = returnPathLimit('VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS', 2048);
+// Same-tab storage can preserve deep links too long for an HTTP cookie.
+export const MAX_SESSION_RETURN_PATH_LENGTH = returnPathLimit('VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS', 16384);
 const SYNTHETIC_ORIGIN = 'https://return-path.invalid';
 
 const hasControlOrNonAsciiChars = (value: string): boolean => {
@@ -133,7 +144,7 @@ export function sanitizeReturnPath(
 }
 
 export function saveIntendedPath(path: string | null | undefined): string | null {
-  const sanitized = sanitizeReturnPath(path, { maxLength: MAX_SESSION_RETURN_PATH_LENGTH });
+  const sanitized = sanitizeReturnPath(path);
   if (!sanitized) {
     safeRemoveItem(() => window.sessionStorage, INTENDED_PATH_STORAGE_KEY, {
       owner: 'auth',
@@ -160,7 +171,7 @@ export function peekIntendedPath(): string | null {
   if (!stored.ok) {
     return null;
   }
-  return sanitizeReturnPath(stored.value, { maxLength: MAX_SESSION_RETURN_PATH_LENGTH });
+  return sanitizeReturnPath(stored.value);
 }
 
 export function consumeIntendedPath(): string | null {
@@ -179,7 +190,7 @@ export function consumeIntendedPath(): string | null {
     workflowCritical: true,
   });
 
-  return sanitizeReturnPath(stored.value, { maxLength: MAX_SESSION_RETURN_PATH_LENGTH });
+  return sanitizeReturnPath(stored.value);
 }
 
 export function clearIntendedPath(): void {

@@ -72,6 +72,28 @@ describe('weaviate service', () => {
     vi.clearAllMocks();
   });
 
+  it('keeps a cookie-safe return URL on 401 when the path exceeds the session limit', async () => {
+    vi.stubGlobal('__APP_RUNTIME_CONFIG__', {
+      VITE_AUTH_RETURN_PATH_COOKIE_MAX_CHARS: '64',
+      VITE_AUTH_RETURN_PATH_SESSION_MAX_CHARS: '4',
+    });
+    vi.stubGlobal('location', { pathname: '/open', search: '?id=1', hash: '#page', href: '' });
+    vi.resetModules();
+    try {
+      const service = await import('./weaviate');
+      sessionStorage.setItem('intendedPath', '/old');
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 401 });
+
+      await expect(service.fetchApi('/documents')).rejects.toBeInstanceOf(service.AuthenticationError);
+      expect(sessionStorage.getItem('intendedPath')).toBeNull();
+      expect(window.location.href).toBe('/api/auth/login?return_to=%2Fopen%3Fid%3D1%23page');
+    } finally {
+      sessionStorage.removeItem('intendedPath');
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   describe('document-source identifier contracts', () => {
     it('posts resolve requests and normalizes canonical statuses and artifact provenance', async () => {
       mockFetch.mockResolvedValueOnce({
