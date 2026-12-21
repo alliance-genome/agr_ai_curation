@@ -2121,6 +2121,116 @@ describe('BatchPage', () => {
       expect(await screen.findByText('Direct export is not enabled on this server.')).toBeInTheDocument()
     })
 
+    it('formats indexed validation paths, renders multiple error findings, and ignores non-error or hint-only findings', async () => {
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [
+              {
+                id: 'flow-multi-errors', user_id: 7, name: 'Multi Error Flow', description: 'Two error findings',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+              {
+                id: 'flow-non-error-findings', user_id: 7, name: 'Warning Only Flow', description: 'Only warning findings',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+              {
+                id: 'flow-indexed-start', user_id: 7, name: 'Indexed Start Error Flow', description: 'Fails start with indexed loc',
+                step_count: 2, execution_count: 0, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+            ],
+            total: 3, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-multi-errors/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            detail: {
+              code: 'flow_execution_contract_invalid',
+              findings: [
+                { severity: 'warning', message: 'Advisory warning should not display.' },
+                { severity: 'error', fix_hint: 'Hint-only finding should not display.' },
+                {
+                  severity: 'error',
+                  message: 'First revision mismatch.',
+                  fix_hint: 'Re-select the agent revision.',
+                },
+                {
+                  severity: 'error',
+                  message: 'Second revision mismatch.',
+                },
+              ],
+            },
+          }, 422))
+        }
+        if (url === '/api/flows/flow-non-error-findings/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            detail: {
+              code: 'flow_execution_contract_invalid',
+              findings: [
+                { severity: 'warning', message: 'Non-blocking warning.' },
+                { severity: 'info', message: 'Informational note.' },
+              ],
+            },
+          }, 422))
+        }
+        if (url === '/api/flows/flow-indexed-start/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            valid: true,
+            errors: [],
+            has_file_output: true,
+            has_curation_handoff: false,
+          }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          return Promise.resolve(jsonResponse({
+            detail: [
+              { loc: ['body', 'documents', 0, 'selected_file_ids', 1], msg: 'Invalid file selection' },
+              { loc: ['body', 'flow_id'], msg: 'Field required' },
+            ],
+          }, 422))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+
+      const flowSelect = screen.getByRole('combobox', { name: 'Curation flow' })
+      await waitFor(() => expect(flowSelect).not.toHaveAttribute('aria-disabled', 'true'))
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Multi Error Flow' }))
+      expect(await screen.findByText('First revision mismatch. Re-select the agent revision.')).toBeInTheDocument()
+      expect(screen.getByText('Second revision mismatch.')).toBeInTheDocument()
+      expect(screen.queryByText('Advisory warning should not display.')).not.toBeInTheDocument()
+      expect(screen.queryByText('Hint-only finding should not display.')).not.toBeInTheDocument()
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Warning Only Flow' }))
+      expect(await screen.findByText('Failed to validate flow (HTTP 422)')).toBeInTheDocument()
+      expect(screen.queryByText('Non-blocking warning.')).not.toBeInTheDocument()
+
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Indexed Start Error Flow' }))
+      const runButton = screen.getByRole('button', { name: 'Run batch' })
+      await waitFor(() => expect(runButton).toBeEnabled())
+      fireEvent.click(runButton)
+
+      expect(
+        await screen.findByText('documents[0].selected_file_ids[1]: Invalid file selection; flow_id: Field required'),
+      ).toBeInTheDocument()
+    })
+
     it('opens Audit Log automatically while Running, respects manual close across live SSE updates, auto-collapses on BATCH_COMPLETE, and supports Cancel batch', async () => {
       let cancelCalled = false
       mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -505,13 +505,28 @@ describe('agentStudioService', () => {
 
   it.each(['create', 'update'])('shows canonical findings and repair hints for %s failures', async (operation) => {
     vi.mocked(fetch).mockResolvedValueOnce({ ok: false, status: 422, json: async () => ({ detail: {
-      findings: [{ severity: 'error', message: 'The saved checks do not match this revision.', fix_hint: 'Refresh the automatic checks.' }],
+      findings: [
+        { severity: 'warning', message: 'Advisory warning should be skipped.' },
+        { severity: 'error', message: 'The saved checks do not match this revision.', fix_hint: 'Refresh the automatic checks.' },
+        { severity: 'error', message: 'Second error should not replace the first.' },
+      ],
     } }) } as Response)
     const definition = { version: '1.1' as const, nodes: [], edges: [], entry_node_id: 'input' }
     const request = operation === 'create'
       ? createFlow({ name: 'Test', flow_definition: definition })
       : updateFlow('flow-123', { flow_definition: definition })
     await expect(request).rejects.toThrow('The saved checks do not match this revision. Refresh the automatic checks.')
+  })
+
+  it('falls back when flow validation findings contain only non-error or hint-only entries', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: false, status: 422, json: async () => ({ detail: {
+      findings: [
+        { severity: 'warning', message: 'Advisory warning.' },
+        { severity: 'error', fix_hint: 'Hint without message.' },
+      ],
+    } }) } as Response)
+    const definition = { version: '1.1' as const, nodes: [], edges: [], entry_node_id: 'input' }
+    await expect(createFlow({ name: 'Test', flow_definition: definition })).rejects.toThrow('Failed to create flow: 422')
   })
 
   it('names the field path for request validation errors when selecting a revision', async () => {
