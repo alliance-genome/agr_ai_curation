@@ -2709,6 +2709,12 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
             {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
         ),
         (
+            "status_and_revalidation_deadline_503",
+            "pre_add_revalidation",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 2},
+            {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
+        ),
+        (
             "poll_exhausted_and_revalidation_503",
             "pre_add_revalidation",
             {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 3},
@@ -2808,12 +2814,17 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
         conversion_requested = True
         login_expires_in = 86400
-    elif scenario == "pre_add_revalidation_503":
+    elif scenario in ("pre_add_revalidation_503", "status_and_revalidation_deadline_503"):
+        def deadline_failure(kind, n, _in_listing):
+            if kind == "status" and scenario == "status_and_revalidation_deadline_503":
+                return 503
+            return 503 if kind == "reference" and n >= 2 else False
+
         client = _HttpAbc(
             ids=[],
             extension="xlsx",
             converts_at=lambda _n: None,
-            fails=lambda kind, n, _in_listing: 503 if kind == "reference" and n >= 2 else False,
+            fails=deadline_failure,
         )
         client.show_reference_payload = _abc_reference_record(
             copyright_license_open_access=True,

@@ -1123,8 +1123,8 @@ async def _poll_until_done(
     poll_seconds = get_document_supplement_listing_poll_seconds()
     max_failed_reads = get_document_source_listing_max_failed_reads()
     failed_reads = 0
-    # The deadline or request cap can end a failure streak before the retry limit.
-    pending_outage_phase: str | None = None
+    # Revalidation shares the retry budget but reports its own failed reads.
+    pending_poll_failures = 0
     waited = False
     latest_artifacts: list[SourceArtifact] | None = None
     token = stage.plan.request_context.curator_token
@@ -1266,7 +1266,7 @@ async def _poll_until_done(
                 provider, resolved_reference, request_bearer_token=token, job_id=stage.job_id, document_id=document_id,
             )
             if isinstance(poll_answer, DocumentSourceUnavailable):
-                pending_outage_phase = _OUTAGE_PHASE_POLL_EXHAUSTED
+                pending_poll_failures += 1
             else:
                 last_answer = poll_answer
             artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
@@ -1310,7 +1310,7 @@ async def _poll_until_done(
         except DocumentSourceError as error:
             failed_reads += 1
             if isinstance(error, DocumentSourceUnavailable):
-                pending_outage_phase = _OUTAGE_PHASE_POLL_EXHAUSTED
+                pending_poll_failures += 1
             if failed_reads >= max_failed_reads:
                 break
             continue
@@ -1322,9 +1322,12 @@ async def _poll_until_done(
             if rev_failures:
                 failed_reads += rev_failures
                 if failed_reads >= max_failed_reads:
-                    # Attribute only the revalidation reads to this phase.
-                    pending_outage_phase = _OUTAGE_PHASE_PRE_ADD_REVALIDATION
-                    failed_reads = rev_failures
+                    if outage is not None:
+                        outage.record(
+                            phase=_OUTAGE_PHASE_PRE_ADD_REVALIDATION,
+                            left_out_ids=stage.ids_in(SupplementState.WAITING),
+                            failed_reads=rev_failures,
+                        )
                     break
 
         if poll_error is not None:
@@ -1334,15 +1337,15 @@ async def _poll_until_done(
             continue
 
         failed_reads = 0
-        pending_outage_phase = None
+        pending_poll_failures = 0
     if stage.login_ended() and stage.ids_in(SupplementState.WAITING):
         raise DocumentSourceLoginExpired("Curator sign-in expired")
     waiting_left_out = stage.ids_in(SupplementState.WAITING)
-    if pending_outage_phase is not None and outage is not None:
+    if pending_poll_failures and outage is not None:
         outage.record(
-            phase=pending_outage_phase,
+            phase=_OUTAGE_PHASE_POLL_EXHAUSTED,
             left_out_ids=waiting_left_out,
-            failed_reads=failed_reads,
+            failed_reads=pending_poll_failures,
         )
     for provider_file_id in waiting_left_out:
         stage.leave_out(provider_file_id, FileReason.NOT_CONVERTED_IN_TIME)
