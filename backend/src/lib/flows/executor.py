@@ -139,9 +139,10 @@ from src.lib.openai_agents.config import (
     get_flow_supervisor_parallel_tool_calls_enabled,
     get_flow_step_evidence_preview_limit,
     get_flow_step_output_preview_chars,
-    get_supervisor_manifest_page_size,
+    get_flow_step_saved_artifact_max_candidates,
     resolve_model_provider,
 )
+from src.schemas.domain_validator import is_domain_validator_result_schema
 from src.lib.openai_agents.evidence_summary import _EvidenceRegistry, coerce_tool_event_dict
 from src.lib.openai_agents.models import missing_file_download_fields
 from src.lib.openai_agents.event_types import INTERNAL_EXTRACTION_RESULT_EVENT_TYPE
@@ -696,11 +697,22 @@ def _is_standalone_validation_flow_step(entry: Mapping[str, Any] | None) -> bool
         return False
     if entry.get("requires_document", False):
         return False
-    category = str(entry.get("category") or "").strip().lower()
-    output_schema_key = str(
-        entry.get("output_schema_key") or entry.get("output_schema") or ""
-    ).strip()
-    return "validation" in category and bool(output_schema_key)
+    output_schema_key = str(entry.get("output_schema_key") or "").strip()
+    if not output_schema_key:
+        return False
+    schema = resolve_output_schema(output_schema_key)
+    return schema is not None and is_domain_validator_result_schema(schema)
+
+
+def _standalone_validation_step_allows_multiple_candidates(
+    entry: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether a standalone validation step supports multi-candidate calls."""
+
+    if not isinstance(entry, Mapping):
+        return False
+    supervisor = entry.get("supervisor")
+    return isinstance(supervisor, Mapping) and bool(supervisor.get("batchable", False))
 
 
 def _resolve_completed_step_envelope_payload(
@@ -724,53 +736,26 @@ def _resolve_completed_step_envelope_payload(
     ):
         return None
 
-    resolved_payload: dict[str, Any] = deepcopy(dict(payload_json))
-    source_metadata = resolved_payload.get("metadata")
-    if isinstance(source_metadata, Mapping) and user_id and document_id:
-        history_reference = source_metadata.get("validation_history")
-        review_session_id = (
-            history_reference.get("session_id")
-            if isinstance(history_reference, Mapping)
-            else None
+    source_metadata = payload_json.get("metadata")
+    if isinstance(source_metadata, Mapping) and isinstance(
+        source_metadata.get("validation_history"), Mapping
+    ):
+        from src.lib.openai_agents.result_inspection_views import (
+            InspectionViewUnavailable,
+            accepted_view,
         )
-        if isinstance(history_reference, Mapping) and review_session_id:
-            from src.lib.validation_history.projection import (
-                SET_ASIDE_REVIEW_STATUS,
-                latest_publication_reference,
-                read_current_projection_with_reasons,
-            )
-            from src.lib.validation_history.store import HistoryScope, SelectionNotReady
 
-            scope = HistoryScope(user_id, document_id, review_session_id)
-            selected_reference = latest_publication_reference(
-                scope,
-                history_reference["artifact_id"],
+        if not user_id or not document_id:
+            raise InspectionViewUnavailable(
+                "Accepted projection requires owner and document identity."
             )
-            if selected_reference is not None:
-                try:
-                    selected_envelope, _, _, _, set_aside = (
-                        read_current_projection_with_reasons(
-                            scope,
-                            selected_reference,
-                            reasons=False,
-                        )
-                    )
-                except SelectionNotReady:
-                    pass
-                else:
-                    for obj in selected_envelope.extracted_objects:
-                        target_id = (
-                            (obj.metadata.get("validation_history") or {}).get(
-                                "target_id"
-                            )
-                            if isinstance(obj.metadata, Mapping)
-                            else None
-                        )
-                        if target_id in set_aside:
-                            obj.metadata["review_status"] = SET_ASIDE_REVIEW_STATUS
-                    resolved_payload = selected_envelope.model_dump(mode="json")
+        accepted = accepted_view(
+            {"payload_json": payload_json, "document_id": document_id},
+            user_id=user_id,
+        )
+        return candidate, deepcopy(dict(accepted["payload_json"]))
 
-    return candidate, resolved_payload
+    return candidate, deepcopy(dict(payload_json))
 
 
 def _build_flow_step_saved_artifact_handoff(
@@ -778,25 +763,21 @@ def _build_flow_step_saved_artifact_handoff(
     completed_steps: Sequence[Mapping[str, Any]],
     user_id: str | None,
     document_id: str | None,
+    allow_multiple_candidates: bool = True,
 ) -> dict[str, Any] | None:
-    """Build structured saved-artifact inputs from the preceding extraction step."""
+    """Build structured saved-artifact inputs from the immediately preceding step."""
 
-    resolved_step: Mapping[str, Any] | None = None
-    resolved_candidate: Any = None
-    resolved_payload: dict[str, Any] | None = None
-    for step in reversed(completed_steps):
-        resolved = _resolve_completed_step_envelope_payload(
-            step,
-            user_id=user_id,
-            document_id=document_id,
-        )
-        if resolved is not None:
-            resolved_step = step
-            resolved_candidate, resolved_payload = resolved
-            break
-
-    if resolved_step is None or resolved_payload is None:
+    if not completed_steps:
         return None
+    preceding_step = completed_steps[-1]
+    resolved = _resolve_completed_step_envelope_payload(
+        preceding_step,
+        user_id=user_id,
+        document_id=document_id,
+    )
+    if resolved is None:
+        return None
+    resolved_candidate, resolved_payload = resolved
 
     envelope = DomainEnvelope.model_validate(resolved_payload)
     curatable_objects = [
@@ -810,16 +791,19 @@ def _build_flow_step_saved_artifact_handoff(
         else [
             obj
             for obj in envelope.extracted_objects
-            if obj.object_role != "evidence_quote"
+            if obj.object_role not in {"evidence_quote", "metadata_only"}
         ]
     )
-    max_candidates = get_supervisor_manifest_page_size()
+    if not allow_multiple_candidates and len(selected_objects) > 1:
+        return None
+
+    max_candidates = get_flow_step_saved_artifact_max_candidates()
     capped_objects = selected_objects[:max_candidates]
 
     candidates_payload: list[dict[str, Any]] = []
     for obj in capped_objects:
         item: dict[str, Any] = {
-            "object_ref": obj.object_id or obj.pending_ref_id or "",
+            "object_ref": obj.object_id or obj.pending_ref_id,
             "object_type": obj.object_type,
             "status": obj.status.value,
             "payload": deepcopy(obj.payload),
@@ -836,10 +820,10 @@ def _build_flow_step_saved_artifact_handoff(
         else getattr(resolved_candidate, "adapter_key", None)
     )
     handoff: dict[str, Any] = {
-        "source_step": resolved_step.get("step"),
-        "source_node_id": resolved_step.get("node_id"),
-        "source_agent_id": resolved_step.get("agent_id"),
-        "source_agent_name": resolved_step.get("agent_name"),
+        "source_step": preceding_step.get("step"),
+        "source_node_id": preceding_step.get("node_id"),
+        "source_agent_id": preceding_step.get("agent_id"),
+        "source_agent_name": preceding_step.get("agent_name"),
         "adapter_key": adapter_key or envelope.domain_pack_id,
         "domain_pack_id": envelope.domain_pack_id,
         "total_candidate_count": len(selected_objects),
@@ -847,10 +831,10 @@ def _build_flow_step_saved_artifact_handoff(
         "candidates_truncated": len(selected_objects) > len(candidates_payload),
         "candidates": candidates_payload,
     }
-    if resolved_step.get("extraction_result_id"):
-        handoff["extraction_result_id"] = str(resolved_step["extraction_result_id"])
-    if resolved_step.get("inspection_result_ref"):
-        handoff["result_ref"] = str(resolved_step["inspection_result_ref"])
+    if preceding_step.get("extraction_result_id"):
+        handoff["extraction_result_id"] = str(preceding_step["extraction_result_id"])
+    if preceding_step.get("inspection_result_ref"):
+        handoff["result_ref"] = str(preceding_step["inspection_result_ref"])
     if envelope.specialist_explanation:
         handoff["specialist_explanation"] = envelope.specialist_explanation
     return handoff
@@ -866,7 +850,7 @@ def _build_flow_step_query(
     document_id: Optional[str],
     document_name: Optional[str],
     requires_document: bool = True,
-    has_saved_artifact_handoff: bool = False,
+    saved_artifact_handoff: Mapping[str, Any] | None = None,
 ) -> str:
     """Build the bounded prompt passed to one configured flow step.
 
@@ -905,8 +889,8 @@ def _build_flow_step_query(
         node_data.get("custom_instructions"),
     )
 
-    if has_saved_artifact_handoff:
-        sections.append(
+    if saved_artifact_handoff is not None:
+        artifact_policy = (
             "Runtime artifact policy:\n"
             "Run only this configured step. Use the structured saved artifact bound in "
             "`selected_inputs` from the preceding extraction step; check each supplied "
@@ -914,6 +898,15 @@ def _build_flow_step_query(
             "unresolved outcomes, and keep lookup/validation separate from upstream "
             "curation approval."
         )
+        if saved_artifact_handoff.get("candidates_truncated"):
+            returned_count = saved_artifact_handoff.get("returned_candidate_count")
+            total_count = saved_artifact_handoff.get("total_candidate_count")
+            artifact_policy += (
+                f" Only {returned_count} of {total_count} saved candidates were supplied "
+                "due to the step handoff limit; report partial coverage rather than "
+                "claiming all preceding candidates were checked."
+            )
+        sections.append(artifact_policy)
     else:
         sections.append(
             "Runtime artifact policy:\n"
@@ -2426,6 +2419,7 @@ def get_all_agent_tools(
         node_id: str,
         requires_document: bool = True,
         binds_preceding_saved_artifact: bool = False,
+        allows_multiple_handoff_candidates: bool = False,
     ):
         """Enforce strict flow step ordering at runtime."""
 
@@ -2452,6 +2446,7 @@ def get_all_agent_tools(
                     completed_steps=list(execution_state["completed_steps"]),
                     user_id=user_id,
                     document_id=document_id,
+                    allow_multiple_candidates=allows_multiple_handoff_candidates,
                 )
                 if binds_preceding_saved_artifact
                 else None
@@ -2465,7 +2460,7 @@ def get_all_agent_tools(
                 document_id=document_id,
                 document_name=document_name,
                 requires_document=requires_document,
-                has_saved_artifact_handoff=saved_artifact_handoff is not None,
+                saved_artifact_handoff=saved_artifact_handoff,
             )
             resolved_query = (
                 json.dumps(
@@ -3491,6 +3486,7 @@ def get_all_agent_tools(
             node_id=node_id,
             requires_document=bool(entry.get("requires_document", False)),
             binds_preceding_saved_artifact=_is_standalone_validation_flow_step(entry),
+            allows_multiple_handoff_candidates=_standalone_validation_step_allows_multiple_candidates(entry),
         )
 
         logger.info('[Flow Executor] Created streaming tool: %s (%s)', tool_name, specialist_name)

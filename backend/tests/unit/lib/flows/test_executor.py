@@ -9107,32 +9107,46 @@ async def test_expected_review_stop_emits_typed_terminal_without_error_report(mo
 
 
 def _generic_go_candidate_envelope(candidates: list[dict[str, object]]) -> dict[str, object]:
-    """Build a canonical generic DomainEnvelope holding exploratory GO candidates."""
+    """Build a canonical generic DomainEnvelope holding exploratory GO candidates.
+
+    Uses the generic pack's native ``generic_extracted_object`` role plus a
+    ``metadata_only`` evidence/reference object to verify non-candidate records
+    are filtered out of saved-artifact handoffs.
+    """
     return {
         "envelope_id": "env-go-candidates-1",
         "domain_pack_id": "generic",
         "status": "extracted",
         "specialist_explanation": "Staged exploratory GO candidates for separate term lookup.",
         "extracted_objects": [
-            {
-                "object_id": f"generic-object-{index}",
-                "object_type": "generic_object",
-                "object_role": "curatable_unit",
-                "status": "extracted",
-                "validation_guidance": candidate["validation_guidance"],
-                "payload": {
-                    "label": candidate["label"],
-                    "source_label": candidate["source_label"],
-                    "semantic_class": "go_annotation_candidate",
-                    "attributes": {
-                        "gene_as_reported": candidate["source_label"],
-                        "go_aspect": "biological process",
-                        "suggested_term_label": candidate["suggested_term_label"],
-                        "proposed_claim": candidate["proposed_claim"],
+            *[
+                {
+                    "object_id": f"generic-object-{index}",
+                    "object_type": "generic_object",
+                    "object_role": "generic_extracted_object",
+                    "status": "extracted",
+                    "validation_guidance": candidate["validation_guidance"],
+                    "payload": {
+                        "label": candidate["label"],
+                        "source_label": candidate["source_label"],
+                        "semantic_class": "go_annotation_candidate",
+                        "attributes": {
+                            "gene_as_reported": candidate["source_label"],
+                            "go_aspect": "biological process",
+                            "suggested_term_label": candidate["suggested_term_label"],
+                            "proposed_claim": candidate["proposed_claim"],
+                        },
                     },
-                },
-            }
-            for index, candidate in enumerate(candidates, start=1)
+                }
+                for index, candidate in enumerate(candidates, start=1)
+            ],
+            {
+                "object_id": "evidence-quote-meta-1",
+                "object_type": "evidence_quote",
+                "object_role": "metadata_only",
+                "status": "extracted",
+                "payload": {"quote": "Metadata-only supporting quote must not leak as a candidate."},
+            },
         ],
     }
 
@@ -9238,7 +9252,7 @@ def test_go_lookup_step_receives_preceding_saved_candidates_and_resolves_compact
             "visible": True,
             "produces_flow_artifacts": True,
             "curation": None,
-            "supervisor": {"enabled": True},
+            "supervisor": {"enabled": True, "batchable": True},
         },
     }
     monkeypatch.setattr(
@@ -9350,6 +9364,7 @@ def test_go_lookup_step_receives_preceding_saved_candidates_and_resolves_compact
     assert selected_inputs["returned_candidate_count"] == 4
     assert selected_inputs["candidates_truncated"] is False
     assert "UNRELATED_GENE" not in json.dumps(selected_inputs)
+    assert "Metadata-only supporting quote" not in json.dumps(selected_inputs)
     assert [
         item["payload"]["attributes"]["suggested_term_label"]
         for item in selected_inputs["candidates"]
@@ -9535,8 +9550,9 @@ def test_saved_artifact_handoff_respects_empty_preceding_extraction_and_page_lim
     assert empty_handoff["candidates"] == []
     assert "EARLIER_GENE" not in json.dumps(empty_handoff)
 
-    # Large candidate lists respect SUPERVISOR_MANIFEST_PAGE_SIZE and mark truncation explicitly.
-    monkeypatch.setenv("SUPERVISOR_MANIFEST_PAGE_SIZE", "2")
+    # Large candidate lists respect FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES and
+    # disclose partial coverage in the step prompt.
+    monkeypatch.setenv("FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES", "2")
     many_candidates_step = {
         "step": 3,
         "node_id": "n_pdf_many",
@@ -9568,6 +9584,196 @@ def test_saved_artifact_handoff_respects_empty_preceding_extraction_and_page_lim
     assert capped_handoff["returned_candidate_count"] == 2
     assert capped_handoff["candidates_truncated"] is True
     assert len(capped_handoff["candidates"]) == 2
+    truncation_prompt = executor._build_flow_step_query(
+        flow=_make_flow([_agent_node("n_go", "gene_ontology")]),
+        node_data={"step_goal": "Look up GO terms."},
+        step_number=4,
+        agent_name="GO Term Lookup Agent",
+        user_query=None,
+        document_id=None,
+        document_name=None,
+        requires_document=False,
+        saved_artifact_handoff=capped_handoff,
+    )
+    assert "Only 2 of 4 saved candidates were supplied" in truncation_prompt
+    assert "partial coverage" in truncation_prompt
+
+
+def test_saved_artifact_handoff_binds_only_immediate_predecessor_and_guards_non_batchable():
+    """Handoff never skips intervening steps and guards batchable=False single-target validators."""
+    executor = _executor_module()
+    two_gene_envelope = {
+        "envelope_id": "env-two-genes",
+        "domain_pack_id": "gene",
+        "status": "extracted",
+        "extracted_objects": [
+            {
+                "object_id": "gene-1",
+                "object_type": "gene_mention_evidence",
+                "object_role": "curatable_unit",
+                "status": "extracted",
+                "payload": {"gene_symbol": "alpha1"},
+            },
+            {
+                "object_id": "gene-2",
+                "object_type": "gene_mention_evidence",
+                "object_role": "curatable_unit",
+                "status": "extracted",
+                "payload": {"gene_symbol": "beta2"},
+            },
+        ],
+    }
+    one_gene_step = {
+        "step": 1,
+        "node_id": "n_gene",
+        "agent_id": "gene_extractor",
+        "agent_name": "Gene Extraction Agent",
+        "candidate": SimpleNamespace(adapter_key="gene", payload_json=_gene_envelope("alpha1")),
+    }
+    two_gene_step = {
+        "step": 1,
+        "node_id": "n_gene",
+        "agent_id": "gene_extractor",
+        "agent_name": "Gene Extraction Agent",
+        "candidate": SimpleNamespace(adapter_key="gene", payload_json=two_gene_envelope),
+    }
+    intervening_non_envelope_step = {
+        "step": 2,
+        "node_id": "n_go",
+        "agent_id": "gene_ontology",
+        "agent_name": "GO Term Lookup Agent",
+        "output": json.dumps({"status": "resolved", "results": []}),
+        "candidate": None,
+        "validated_candidate": None,
+    }
+
+    # Step 1 extraction -> Step 2 non-envelope step -> Step 3 validator: must NOT skip back to Step 1.
+    assert (
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[one_gene_step, intervening_non_envelope_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+            allow_multiple_candidates=True,
+        )
+        is None
+    )
+
+    # Single-target (batchable=False, e.g. go_annotations_lookup) refuses >1 candidate collections.
+    assert (
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[two_gene_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+            allow_multiple_candidates=False,
+        )
+        is None
+    )
+    # Single-target (batchable=False) still binds cleanly when preceding extraction saved 1 candidate.
+    single_handoff = executor._build_flow_step_saved_artifact_handoff(
+        completed_steps=[one_gene_step],
+        user_id="curator-1",
+        document_id="11111111-1111-1111-1111-111111111111",
+        allow_multiple_candidates=False,
+    )
+    assert single_handoff is not None
+    assert single_handoff["total_candidate_count"] == 1
+    assert single_handoff["candidates"][0]["payload"]["gene_symbol"] == "alpha1"
+
+    # Canonical schema classification for standalone validation steps.
+    assert executor._is_standalone_validation_flow_step(
+        {"category": "Custom", "requires_document": False, "output_schema_key": "GOTermResultEnvelope"}
+    )
+    assert not executor._is_standalone_validation_flow_step(
+        {"category": "Validation", "requires_document": True, "output_schema_key": "GOTermResultEnvelope"}
+    )
+    assert not executor._is_standalone_validation_flow_step(
+        {"category": "Validation", "requires_document": False, "output_schema_key": "PdfExtractionResultEnvelope"}
+    )
+    assert not executor._is_standalone_validation_flow_step(
+        {"category": "Validation", "requires_document": False, "output_schema_key": None}
+    )
+    assert executor._standalone_validation_step_allows_multiple_candidates(
+        {"supervisor": {"enabled": True, "batchable": True}}
+    )
+    assert not executor._standalone_validation_step_allows_multiple_candidates(
+        {"supervisor": {"enabled": True, "batchable": False}}
+    )
+    assert not executor._standalone_validation_step_allows_multiple_candidates(
+        {"supervisor": {"enabled": True}}
+    )
+
+
+def test_saved_artifact_handoff_fails_explicitly_on_missing_or_stale_selected_projection(
+    monkeypatch,
+):
+    """Envelopes with validation_history must fail explicitly rather than falling back to unreviewed data."""
+    from src.lib.openai_agents.result_inspection_views import InspectionViewUnavailable
+    from src.lib.validation_history.store import SelectionNotReady
+    import src.lib.validation_history.projection as projection_module
+
+    executor = _executor_module()
+    reviewed_step = {
+        "step": 5,
+        "node_id": "n_pdf",
+        "agent_id": "pdf_extraction",
+        "agent_name": "General PDF Extraction Agent",
+        "validated_candidate": SimpleNamespace(
+            adapter_key="generic",
+            payload_json={
+                "envelope_id": "env-reviewed-err",
+                "domain_pack_id": "generic",
+                "status": "validated",
+                "metadata": {
+                    "validation_history": {
+                        "artifact_id": "artifact-err",
+                        "session_id": "session-err",
+                    }
+                },
+                "extracted_objects": [
+                    {
+                        "object_id": "generic-object-1",
+                        "object_type": "generic_object",
+                        "object_role": "generic_extracted_object",
+                        "status": "extracted",
+                        "payload": {"label": "unreviewed candidate"},
+                    }
+                ],
+            },
+        ),
+    }
+
+    # Missing selected publication raises InspectionViewUnavailable instead of falling back.
+    monkeypatch.setattr(
+        projection_module,
+        "latest_publication_reference",
+        lambda scope, artifact_id: None,
+    )
+    with pytest.raises(InspectionViewUnavailable, match="awaiting explicit review"):
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[reviewed_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+        )
+
+    # Stale projection (SelectionNotReady) raises InspectionViewUnavailable instead of falling back.
+    monkeypatch.setattr(
+        projection_module,
+        "latest_publication_reference",
+        lambda scope, artifact_id: {"artifact_id": artifact_id, "fact_id": "fact-stale"},
+    )
+    def _raise_stale(*_args, **_kwargs):
+        raise SelectionNotReady("Published projection is no longer current")
+    monkeypatch.setattr(
+        projection_module,
+        "read_current_projection_with_reasons",
+        _raise_stale,
+    )
+    with pytest.raises(InspectionViewUnavailable, match="requires refresh"):
+        executor._build_flow_step_saved_artifact_handoff(
+            completed_steps=[reviewed_step],
+            user_id="curator-1",
+            document_id="11111111-1111-1111-1111-111111111111",
+        )
 
 
 def test_saved_artifact_handoff_reads_selected_projection_and_marks_set_aside(monkeypatch):
