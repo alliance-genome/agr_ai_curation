@@ -40,8 +40,9 @@ class GeneExpressionSubmissionAdapter(ReadOnlyHandoffSubmissionAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
-        _ = auth_context
+        _ = auth_context, confirmed_warnings
         payload_json = _payload_mapping(payload.payload_json)
         annotations = _annotation_payloads(payload_json)
         validation_errors = _payload_validation_errors(payload, payload_json, annotations)

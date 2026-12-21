@@ -22,9 +22,11 @@ from agr_ai_curation_alliance.literature.corpus import (
 from agr_ai_curation_runtime.observability import report_runtime_exception, sanitized_runtime_error
 from src.lib.curation_workspace.submission_adapters.base import (
     SubmissionAuthContext,
+    SubmissionPreviewConflictError,
     SubmissionReadinessResult,
     SubmissionTransportAdapter,
     SubmissionTransportResult,
+    find_unconfirmed_submission_warnings,
     normalize_submission_readiness_result,
     normalize_submission_transport_result,
 )
@@ -243,6 +245,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
         evaluation = self._evaluate_preflight(
             payload=payload,
@@ -277,6 +280,32 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         "target_key": payload.target_key,
                         "preflight_blocked": True,
                         "validation_error_count": len(errors),
+                    },
+                ),
+            )
+
+        unconfirmed_warnings = find_unconfirmed_submission_warnings(
+            evaluation.readiness.warnings,
+            confirmed_warnings,
+        )
+        if unconfirmed_warnings:
+            raise SubmissionPreviewConflictError(
+                warnings=evaluation.readiness.warnings,
+                unconfirmed_warnings=unconfirmed_warnings,
+                submission_state={
+                    **dict(evaluation.readiness.submission_state),
+                    "idempotency_key": idempotency_key,
+                    "target_key": payload.target_key,
+                    "target_transport": self.transport_key,
+                    "target_status": CurationSubmissionStatus.CONFLICT.value,
+                    "unconfirmed_warnings": list(unconfirmed_warnings),
+                },
+                target_result_history=(
+                    {
+                        "status": CurationSubmissionStatus.CONFLICT.value,
+                        "target_key": payload.target_key,
+                        "preflight_blocked": True,
+                        "unconfirmed_warning_count": len(unconfirmed_warnings),
                     },
                 ),
             )

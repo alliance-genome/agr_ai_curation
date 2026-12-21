@@ -44,8 +44,9 @@ class PhenotypeAnnotationSubmissionBlockerAdapter(SubmissionTransportAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
-        _ = idempotency_key, auth_context
+        _ = idempotency_key, auth_context, confirmed_warnings
         return blocked_submission_result(
             payload=payload,
             domain_label="Phenotype annotation",

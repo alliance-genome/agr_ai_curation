@@ -4744,7 +4744,7 @@ def test_submission_retry_reconciles_after_local_finalization_rollback_without_r
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             persisted = db_session.scalar(
                 select(SubmissionModel).where(
@@ -4871,7 +4871,7 @@ def test_reused_submission_key_replays_unchanged_non_envelope_intent(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
@@ -4931,7 +4931,7 @@ def test_reused_submission_key_replays_unchanged_domain_envelope_intent(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
@@ -4991,7 +4991,7 @@ def test_reused_submission_key_rejects_changed_domain_envelope_revision(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
@@ -5056,7 +5056,7 @@ def test_unknown_submission_outcome_is_not_blindly_resent(db_session, monkeypatc
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             raise TimeoutError("outcome unavailable")
 
@@ -5125,7 +5125,7 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
             self.keys = []
             self.field_values = []
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.keys.append(idempotency_key)
             payload_json = payload.payload_json
             assert isinstance(payload_json, dict)
@@ -5378,7 +5378,7 @@ def test_execute_submission_records_target_submission_state_and_history(
     class StatefulSubmissionAdapter:
         transport_key = "stateful_submission"
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {
@@ -5457,7 +5457,7 @@ def test_execute_submission_persists_validation_errors_without_marking_session_s
     class StubSubmissionAdapter:
         transport_key = "stub_submission"
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {

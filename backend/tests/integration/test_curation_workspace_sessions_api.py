@@ -1691,7 +1691,7 @@ def test_reused_submission_key_rejects_changed_draft_intent(
         def __init__(self) -> None:
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             return {"status": "accepted", "external_reference": "target:one"}
 
@@ -1766,7 +1766,7 @@ def test_concurrent_duplicate_submission_requests_invoke_mutation_once(
             self._lock = Lock()
             self._reconcile_started = Event()
 
-        def submit(self, *, payload, idempotency_key, auth_context=None):
+        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             with self._lock:
                 self.submit_calls += 1
             self._reconcile_started.wait(timeout=5)

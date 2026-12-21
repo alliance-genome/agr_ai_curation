@@ -87,8 +87,9 @@ class AllelePaperEvidenceSubmissionAdapter(ReadOnlyHandoffSubmissionAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
-        _ = auth_context
+        _ = auth_context, confirmed_warnings
         payload_json = (
             payload.payload_json if isinstance(payload.payload_json, Mapping) else {}
         )

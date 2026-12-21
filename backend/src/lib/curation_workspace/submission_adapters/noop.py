@@ -46,8 +46,9 @@ class NoOpSubmissionAdapter(SubmissionTransportAdapter):
         payload: SubmissionPayloadContract,
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
+        confirmed_warnings: frozenset[str] | None = None,
     ) -> SubmissionTransportResult:
-        _ = auth_context
+        _ = auth_context, confirmed_warnings
         if self._error is not None:
             raise self._error
 
