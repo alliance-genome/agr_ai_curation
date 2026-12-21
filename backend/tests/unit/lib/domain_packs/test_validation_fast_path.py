@@ -9,6 +9,7 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
+from unittest.mock import patch
 
 import pytest
 
@@ -1779,6 +1780,85 @@ def test_remaining_validator_agent_batches_respect_batch_max_size(monkeypatch):
     assert res.validator_agent_run_count == 3
 
 
+def test_fast_path_authorization_reports_database_outage_once(caplog):
+    from sqlalchemy.exc import OperationalError
+    from src.lib.agent_studio.catalog_service import resolve_system_validator_fast_path_authorization
+
+    outage = OperationalError(
+        "SELECT * FROM private_agents",
+        {"user_id": 987654},
+        RuntimeError("password=fake-db-secret"),
+    )
+    with (
+        patch("src.lib.agent_studio.agent_service.get_agent_by_key", side_effect=outage),
+        patch("src.lib.observability.runtime.report_runtime_exception") as report,
+    ):
+        result = resolve_system_validator_fast_path_authorization(
+            "private-agent", authenticated_groups=("private-group",), user_id=987654,
+        )
+
+    assert result == (False, frozenset(), "agent_runtime_unavailable")
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert error.__traceback__ is not None
+    assert error.__cause__ is error.__context__ is None
+    assert report.call_args.kwargs == {
+        "component": "validation_fast_path",
+        "operation": "validator_fast_path_authorization_failed",
+        "level": "warning",
+        "include_request": False,
+    }
+    for sensitive in (
+        "SELECT", "private_agents", "987654", "fake-db-secret", "private-agent", "private-group",
+    ):
+        assert sensitive not in str(error) + caplog.text
+
+
+def test_fast_path_authorization_reporter_failure_preserves_ordinary_routing(monkeypatch, caplog):
+    from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
+    import src.lib.agent_studio.catalog_service as cat_mod
+
+    monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
+    transport = _patch_transport(monkeypatch, _FakeDecisionsTransport(_clear_winner_responder()))
+    with (
+        patch(
+            "src.lib.agent_studio.agent_service.get_agent_by_key",
+            side_effect=DatabaseTimeoutError("private-db"),
+        ),
+        patch(
+            "src.lib.observability.runtime.report_runtime_exception",
+            side_effect=RuntimeError("private-report"),
+        ) as report,
+    ):
+        result = _execute_validator_run_group_uncaptured(
+            _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+            grouped_jobs=[[_make_gene_job("auth-outage", "daf-16")]],
+            agent_runner=lambda request, *, binding: _terra_gene_result(request, "WB:ORDINARY"),
+            batch_runner=lambda *_a, **_kw: [],
+            event_emitter=None,
+        )
+
+    report.assert_called_once()
+    assert not transport.calls
+    assert result.validator_agent_run_count == 1
+    assert result.dedupe_group_results[0][0].resolved_values["gene_id"] == "WB:ORDINARY"
+    (warning,) = [record for record in caplog.records if record.name == cat_mod.__name__]
+    assert warning.levelname == "WARNING"
+    assert warning.sentry_skip_event is True
+    assert warning.exc_info is None
+    assert "private-db" not in caplog.text
+    assert "private-report" not in caplog.text
+
+
+@pytest.fixture
+def expect_no_runtime_reports():
+    with patch("src.lib.observability.runtime.report_runtime_exception") as report:
+        yield
+        report.assert_not_called()
+
+
+@pytest.mark.usefixtures("expect_no_runtime_reports")
 def test_runtime_authorization_prompt_override_and_empty_tools_bypass_fast_path(monkeypatch):
     _capture_trace_events(monkeypatch)
     monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", "enforce")
@@ -1798,11 +1878,7 @@ def test_runtime_authorization_prompt_override_and_empty_tools_bypass_fast_path(
     job = _make_gene_job("auth-1", "daf-16")
 
     # 1. Unauthorized/inactive DB agent -> bypasses fast-path AND does not run on-demand prefetch.
-    monkeypatch.setattr(
-        cat_mod,
-        "resolve_system_validator_fast_path_authorization",
-        lambda *_a, **_kw: (False, frozenset(), "agent_unauthorized_or_inactive"),
-    )
+    monkeypatch.setattr(cat_mod, "_get_db_agent_row", lambda *_a, **_kw: None)
     res_unauth = _execute_validator_run_group_uncaptured(
         _ValidatorRunGroup(dedupe_group_indexes=(0,)),
         grouped_jobs=[[job]],
@@ -3626,6 +3702,7 @@ def _seed_allele_prefetch_store(
     return store
 
 
+@pytest.mark.usefixtures("expect_no_runtime_reports")
 def test_file_backed_base_prompt_override_bypasses_fast_path_and_runs_ordinary_validator(
     monkeypatch, tmp_path
 ):
@@ -3726,6 +3803,7 @@ def test_file_backed_base_prompt_override_bypasses_fast_path_and_runs_ordinary_v
         prompt_loader.reset_cache()
 
 
+@pytest.mark.usefixtures("expect_no_runtime_reports")
 def test_file_backed_group_rule_override_bypasses_fast_path_only_for_active_overridden_group(
     monkeypatch, tmp_path
 ):
@@ -3897,6 +3975,7 @@ def test_file_backed_group_rule_override_bypasses_fast_path_only_for_active_over
         prompt_loader.reset_cache()
 
 
+@pytest.mark.usefixtures("expect_no_runtime_reports")
 def test_unproven_or_mismatched_prompt_provenance_fails_closed(monkeypatch, tmp_path):
     """Unproven bundle provenance, missing cache templates, and stale/mismatched cache entries fail closed."""
     import src.lib.agent_studio.catalog_service as cat_mod
