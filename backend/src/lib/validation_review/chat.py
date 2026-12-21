@@ -174,26 +174,37 @@ def _render_verified_quote(entry: dict[str, Any]) -> str:
         if isinstance(fragment, dict) and fragment.get("text")
     ]
     if fragments:
-        blocks: list[str] = []
-        for idx, fragment in enumerate(fragments):
-            location = _format_quote_location(
-                page=fragment.get("page"),
-                section=fragment.get("section"),
-                subsection=fragment.get("subsection"),
-                figure_reference=fragment.get("figure_reference"),
-                file_name=fragment.get("file_name") or entry.get("file_name"),
-            ) or _format_quote_location(
-                page=entry.get("page"),
-                section=entry.get("section"),
-                subsection=entry.get("subsection"),
-                figure_reference=entry.get("figure_reference"),
-                file_name=entry.get("file_name"),
+        fallback_location = _format_quote_location(
+            page=entry.get("page"),
+            section=entry.get("section"),
+            subsection=entry.get("subsection"),
+            figure_reference=entry.get("figure_reference"),
+            file_name=entry.get("file_name"),
+        )
+        groups: list[tuple[str, list[str]]] = []
+        for fragment in fragments:
+            location = (
+                _format_quote_location(
+                    page=fragment.get("page"),
+                    section=fragment.get("section"),
+                    subsection=fragment.get("subsection"),
+                    figure_reference=fragment.get("figure_reference"),
+                    file_name=fragment.get("file_name") or entry.get("file_name"),
+                )
+                or fallback_location
             )
+            text = str(fragment["text"])
+            if groups and groups[-1][0] == location:
+                groups[-1][1].append(text)
+            else:
+                groups.append((location, [text]))
+        blocks: list[str] = []
+        for idx, (location, texts) in enumerate(groups):
             if idx == 0 and entity:
                 header = f"**{entity}** — {location}" if location else f"**{entity}**"
             else:
                 header = f"**{location}**" if location else ""
-            quote_block = _format_blockquote(str(fragment["text"]))
+            quote_block = _format_blockquote("\n\n".join(texts))
             blocks.append(f"{header}\n{quote_block}" if header else quote_block)
         return "\n\n".join(blocks)
 
@@ -325,6 +336,10 @@ class ChatReview:
             get_agent_cost_identity,
             attach_agent_cost_identity,
         )
+        from src.lib.openai_agents.model_settings_contract import (
+            model_settings_contract,
+        )
+        from src.lib.openai_agents.tool_surface import apply_tool_surface
         from src.lib.prompts.assembly import _bundle, _make_layer
         from src.lib.prompts.context import (
             set_pending_prompts,
@@ -369,14 +384,22 @@ class ChatReview:
             layer_manifest=bundle.to_manifest(),
         )
         bind_prompt_run(phase_agent, prompt_id)
+        apply_tool_surface(phase_agent, runtime="validation_reviewer")
         commit_pending_prompts(phase_agent)
         log_agent_config(
             agent_name=phase_agent.name,
-            instructions=instructions,
+            instructions=phase_agent.instructions,
             model=str(phase_agent.model),
-            tools=[],
+            tools=[tool.name for tool in phase_agent.tools],
+            model_settings=(
+                model_settings_contract(phase_agent.model_settings)
+                if getattr(phase_agent, "model_settings", None)
+                else {}
+            ),
             metadata={
                 "chosen_extractor": extractor_id,
+                "tool_surface_runtime": "validation_reviewer",
+                "effective_prompt_hash": bundle.hash,
                 "layer_manifest": bundle.to_manifest(),
             },
         )
@@ -536,8 +559,8 @@ class ChatReview:
             "deterministically below your prose, so do not re-type or paraphrase verbatim quotes "
             "into answer); "
             "(3) include_saved_values: set true ONLY when the curator explicitly asks for raw "
-            "JSON, full saved records, or a plain continuation/overview of all current saved "
-            "values; otherwise set false so full saved-record JSON stays out of the response. "
+            "JSON or full saved records; otherwise set false so plain overviews, continuations, "
+            "and follow-up answers stay in readable prose without dumping full saved-record JSON. "
             "Do not include routing explanations or meta-commentary about why extraction was "
             "not rerun. "
             "When a saved record draws on multiple distinct verified quotes (such as a primary "
@@ -602,12 +625,25 @@ class ChatReview:
         }
         rendered_quotes: list[str] = []
         seen_quote_ids: set[str] = set()
+        invalid_quote_ids: list[str] = []
         for raw_id in decision.selected_evidence_record_ids:
             qid = str(raw_id or "").strip()
-            if not qid or qid in seen_quote_ids or qid not in quote_by_id:
+            if not qid:
+                invalid_quote_ids.append(str(raw_id))
+                continue
+            if qid in seen_quote_ids:
                 continue
             seen_quote_ids.add(qid)
+            if qid not in quote_by_id:
+                invalid_quote_ids.append(qid)
+                continue
             rendered_quotes.append(_render_verified_quote(quote_by_id[qid]))
+
+        if decision.selected_evidence_record_ids and not rendered_quotes:
+            raise ValueError(
+                "Direct continue_review response selected no valid authorized evidence "
+                f"references (unresolved count: {len(invalid_quote_ids)})."
+            )
 
         parts: list[str] = []
         answer_text = decision.answer.strip()
@@ -615,6 +651,13 @@ class ChatReview:
             parts.append(answer_text)
         if rendered_quotes:
             parts.append("\n\n".join(rendered_quotes))
+        if invalid_quote_ids:
+            count = len(invalid_quote_ids)
+            noun = "reference" if count == 1 else "references"
+            parts.append(
+                f"Note: {count} selected evidence {noun} could not be resolved from "
+                "the current authorized saved evidence."
+            )
         if decision.include_saved_values:
             parts.append(_render_selected_values_block(review_data["selected_results"]))
 
@@ -1540,14 +1583,22 @@ def refresh_saved_response(*, owner_id, session_id, status, original):
 
 def refresh_saved_evidence(*, owner_id, session_id, status):
     """Refresh visible evidence for direct-chat replay from current projections."""
-    if not status or status.get("presentation") not in {
-        "selected_values",
-        "continue_review",
-    }:
+    if not status:
+        return None
+    presentation = status.get("presentation")
+    if presentation not in {"selected_values", "continue_review"}:
         return None
     context = ChatReview(
         owner_id, status["document_id"], session_id, "read-only", None, (), ""
     )
-    return context.selected_evidence_delivery(
+    delivery = context.selected_evidence_delivery(
         result_refs={item["result_ref"] for item in status["results"]}
     )
+    if delivery is None and presentation == "continue_review":
+        return {
+            "evidence_records": [],
+            "audit_evidence_ids": set(),
+            "protected_evidence_ids": set(),
+            "curation_metadata": {},
+        }
+    return delivery
