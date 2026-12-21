@@ -63,6 +63,25 @@ class SupervisorRoutingAnalyzer:
             current = obs_by_id.get(parent_id)
         return str(obs.get("name") or "")
 
+    @staticmethod
+    def _extract_text_from_message_items(items: List) -> str:
+        """Extract assistant text parts from an OpenAI Responses message item list."""
+        text_parts: List[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in {"output_text", "text"} and isinstance(
+                    part.get("text"), str
+                ):
+                    text_parts.append(part["text"])
+        return "\n".join(text_parts)
+
     @classmethod
     def extract_raw_from_output(cls, output: any) -> Optional[str]:
         """Extract raw or structured text payload from observation output."""
@@ -72,10 +91,13 @@ class SupervisorRoutingAnalyzer:
         try:
             if isinstance(output, str):
                 output_data = json.loads(output)
-            elif isinstance(output, dict):
+            elif isinstance(output, (dict, list)):
                 output_data = output
             else:
                 return None
+
+            if isinstance(output_data, list):
+                return cls._extract_text_from_message_items(output_data)
 
             if not isinstance(output_data, dict):
                 return None
@@ -90,22 +112,7 @@ class SupervisorRoutingAnalyzer:
             # OpenAI Responses API output payload (list of assistant message items)
             response_items = output_data.get("output")
             if isinstance(response_items, list):
-                text_parts: List[str] = []
-                for item in response_items:
-                    if not isinstance(item, dict):
-                        continue
-                    content = item.get("content")
-                    if not isinstance(content, list):
-                        continue
-                    for part in content:
-                        if not isinstance(part, dict):
-                            continue
-                        if part.get("type") in {"output_text", "text"} and isinstance(
-                            part.get("text"), str
-                        ):
-                            text_parts.append(part["text"])
-                if text_parts:
-                    return "\n".join(text_parts)
+                return cls._extract_text_from_message_items(response_items)
 
             return ""
         except (json.JSONDecodeError, TypeError, AttributeError):

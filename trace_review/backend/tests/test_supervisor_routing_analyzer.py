@@ -1,11 +1,36 @@
-"""Tests for DirectContinueResponse extraction in SupervisorRoutingAnalyzer."""
+"""Tests for DirectContinueResponse extraction in SupervisorRoutingAnalyzer and TraceReview pipeline."""
 
 import json
 
+import pytest
+
 from src.analyzers.supervisor_routing import SupervisorRoutingAnalyzer
+from src.api.traces import ALL_VIEWS, _compact_trace_bundle
+from src.services.trace_analysis import build_trace_cache_entry
 
 
-def test_supervisor_routing_extracts_direct_continue_response_from_openai_responses_output():
+def _direct_continue_message_items(structured_payload: dict) -> list[dict]:
+    return [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": json.dumps(structured_payload),
+                }
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "output_format",
+    ["wrapped_json", "wrapped_dict", "sdk_array", "sdk_array_json"],
+)
+def test_supervisor_routing_extracts_direct_continue_response_from_sdk_representations(
+    output_format,
+):
     structured_payload = {
         "answer": (
             "The larval arrest phenotype appears in Results, while rearing conditions "
@@ -14,6 +39,16 @@ def test_supervisor_routing_extracts_direct_continue_response_from_openai_respon
         "selected_evidence_record_ids": ["ev-results-p3", "ev-methods-p2"],
         "include_saved_values": False,
     }
+    items = _direct_continue_message_items(structured_payload)
+    if output_format == "wrapped_json":
+        obs_output = json.dumps({"id": "resp_1", "output": items})
+    elif output_format == "wrapped_dict":
+        obs_output = {"id": "resp_1", "output": items}
+    elif output_format == "sdk_array":
+        obs_output = items
+    else:
+        obs_output = json.dumps(items)
+
     observations = [
         {
             "id": "obs-agent",
@@ -36,23 +71,7 @@ def test_supervisor_routing_extracts_direct_continue_response_from_openai_respon
             "parentObservationId": "obs-turn",
             "startTime": "2026-12-21T10:00:00Z",
             "model": "gpt-test",
-            "output": json.dumps(
-                {
-                    "id": "resp_1",
-                    "output": [
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": json.dumps(structured_payload),
-                                }
-                            ],
-                        }
-                    ],
-                }
-            ),
+            "output": obs_output,
         },
     ]
 
@@ -107,3 +126,78 @@ def test_supervisor_routing_preserves_distinct_direct_continue_responses_with_sa
     assert result["direct_continue_responses"][0]["include_saved_values"] is False
     assert result["direct_continue_responses"][1]["selected_evidence_record_ids"] == []
     assert result["direct_continue_responses"][1]["include_saved_values"] is True
+
+
+def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
+    structured_payload = {
+        "answer": "Page 3 reports larval arrest; Page 2 describes the rearing conditions.",
+        "selected_evidence_record_ids": ["ev-p3", "ev-p2"],
+        "include_saved_values": False,
+    }
+    observations = [
+        {
+            "id": "obs-agent",
+            "type": "AGENT",
+            "name": "Direct Chat Supervisor Review Response",
+            "parentObservationId": None,
+            "startTime": "2026-12-21T10:00:00Z",
+            "endTime": "2026-12-21T10:00:01Z",
+            "output": None,
+        },
+        {
+            "id": "obs-gen",
+            "type": "GENERATION",
+            "name": "response",
+            "parentObservationId": "obs-agent",
+            "startTime": "2026-12-21T10:00:00Z",
+            "endTime": "2026-12-21T10:00:01Z",
+            "model": "gpt-test",
+            "output": _direct_continue_message_items(structured_payload),
+        },
+    ]
+    trace_data = {
+        "trace_id_short": "trace123",
+        "raw_trace": {
+            "id": "trace1234567890",
+            "name": "chat: show quote",
+            "input": {"query": "Show the quote for larval arrest"},
+            "output": {"response": structured_payload["answer"]},
+            "metadata": {},
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+        "observations": observations,
+        "scores": [],
+        "domain_envelope_analysis": {"present": False, "envelopes": []},
+        "metadata": {
+            "trace_name": "chat: show quote",
+            "duration_seconds": 1.0,
+            "total_cost": 0.001,
+            "total_tokens": 100,
+            "observation_count": len(observations),
+            "score_count": 0,
+            "timestamp": "2026-12-21T10:00:00Z",
+        },
+    }
+
+    cache_entry = build_trace_cache_entry(
+        "trace1234567890",
+        trace_data,
+        effective_source="local",
+    )
+
+    assert "supervisor_routing" in ALL_VIEWS
+    routing = cache_entry["analysis"]["supervisor_routing"]
+    assert routing["found"] is True
+    assert len(routing["direct_continue_responses"]) == 1
+    assert routing["direct_continue_responses"][0]["selected_evidence_record_ids"] == [
+        "ev-p3",
+        "ev-p2",
+    ]
+    assert routing["direct_continue_responses"][0]["include_saved_values"] is False
+
+    bundle = _compact_trace_bundle(
+        "trace1234567890",
+        {"id": "trace1234567890", "name": "chat: show quote"},
+        cache_entry,
+    )
+    assert bundle["analyzer_outputs"]["supervisor_routing"] == routing

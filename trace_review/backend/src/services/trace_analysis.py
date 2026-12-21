@@ -9,6 +9,7 @@ from ..analyzers.document_hierarchy import DocumentHierarchyAnalyzer
 from ..analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
 from ..analyzers.extraction_timeline import ANALYZER_SCHEMA_VERSION, ExtractionTimelineAnalyzer
 from ..analyzers.pdf_citations import PDFCitationsAnalyzer
+from ..analyzers.supervisor_routing import SupervisorRoutingAnalyzer
 from ..analyzers.token_analysis import TokenAnalysisAnalyzer
 from ..analyzers.tool_calls import ToolCallAnalyzer
 from ..analyzers.trace_summary import TraceSummaryAnalyzer
@@ -53,6 +54,7 @@ def build_trace_cache_entry(
     domain_envelope = trace_summary["domain_envelope"]
     document_hierarchy = DocumentHierarchyAnalyzer.analyze(trace_data, observations)
     agent_configs = AgentConfigAnalyzer.extract_agent_configs(observations)
+    supervisor_routing = SupervisorRoutingAnalyzer.analyze(observations)
     extraction_timeline = ExtractionTimelineAnalyzer.analyze(
         trace_id=trace_id,
         raw_trace=raw_trace,
@@ -95,6 +97,7 @@ def build_trace_cache_entry(
             "domain_envelope": domain_envelope,
             "document_hierarchy": document_hierarchy,
             "agent_configs": agent_configs,
+            "supervisor_routing": supervisor_routing,
             "extraction_timeline": extraction_timeline,
             "group_context": group_context_from_metadata(raw_metadata),
         },

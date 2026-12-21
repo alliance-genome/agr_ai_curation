@@ -42,8 +42,8 @@ router = APIRouter()
 ALL_VIEWS = [
     "summary", "conversation", "tool_calls",
     "pdf_citations", "token_analysis", "agent_context", "trace_summary",
-    "document_hierarchy", "agent_configs", "group_context", "domain_envelope",
-    "extraction_timeline", "evidence_revisions",
+    "document_hierarchy", "agent_configs", "supervisor_routing", "group_context",
+    "domain_envelope", "extraction_timeline", "evidence_revisions",
 ]
 
 
@@ -213,6 +213,7 @@ def _compact_trace_bundle(trace_id: str, listed_trace: Dict[str, Any], cache_dat
             "domain_envelope": analysis["domain_envelope"],
             "document_hierarchy": analysis["document_hierarchy"],
             "agent_configs": analysis["agent_configs"],
+            "supervisor_routing": analysis.get("supervisor_routing"),
             "group_context": analysis["group_context"],
         },
     }
