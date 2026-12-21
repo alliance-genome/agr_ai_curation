@@ -44,6 +44,7 @@ from src.lib.document_sources.models import (
     DocumentSourceMarkdownValidatorUnavailable,
     DocumentSourceProvider,
     DocumentSourceUnavailable,
+    ProviderBearerKind,
     SourceAccessScope,
     SourceArtifact,
     SourceConversionFileStatus,
@@ -819,7 +820,14 @@ async def run_supplement_stage(
                 ),
                 provenance_unavailable_count=outage_counts["provenance_unavailable_count"],
             )
-    except DocumentSourceLoginExpired:
+    except DocumentSourceLoginExpired as exc:
+        if plan.request_context.bearer_kind is ProviderBearerKind.SERVICE:
+            _report_stage_failure(
+                exc,
+                operation="supplement_stage_service_bearer_rejected",
+                message="Document-source service bearer was rejected",
+                context={"bearer_kind": plan.request_context.bearer_kind.value},
+            )
         # The add unwinds its anonymous spools before returning a refused login.
         for key in stage.ids_in(SupplementState.ADDING):
             stage.entries[key].state = SupplementState.QUEUED
@@ -1434,10 +1442,12 @@ def start_supplement_stage(
 def _report_stage_failure(
     exc: BaseException,
     *,
+    operation: str = "supplement_stage",
     message: str = "Supplement stage failed",
+    context: Mapping[str, str] | None = None,
     phase: str | None = None,
 ) -> None:
-    """Best-effort sanitized Sentry report for unexpected supplement-stage failures."""
+    """Best-effort sanitized Sentry report for operational supplement-stage failures."""
     tags: dict[str, str] = {"failure_type": type(exc).__name__}
     if phase is not None:
         tags["phase"] = phase
@@ -1445,8 +1455,9 @@ def _report_stage_failure(
         report_runtime_exception(
             sanitized_runtime_error(message),
             component="document_sources",
-            operation="supplement_stage",
+            operation=operation,
             tags=tags,
+            context=context,
             include_request=False,
         )
     except Exception:

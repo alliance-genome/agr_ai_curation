@@ -514,6 +514,56 @@ async def test_failed_reads_end_the_wait_after_the_tolerated_count_a_refused_log
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "reporter_fails"), [
+    (ProviderBearerKind.CURATOR, False),
+    (ProviderBearerKind.SERVICE, False),
+    (ProviderBearerKind.SERVICE, True),
+])
+async def test_poll_401_pauses_and_reports_only_service_rejection(job, monkeypatch, caplog, kind, reporter_fails):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
+
+    reporter = Mock(wraps=stage.report_runtime_exception)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError("private-reporter-detail")
+    monkeypatch.setattr(stage, "report_runtime_exception", reporter)
+    rejection = _http(401)
+    rejection.__cause__ = RuntimeError("private-poll-payload Authorization: Bearer private-poll-header")
+    with _capture_sentry_events(monkeypatch, "/private/wait/request") as events:
+        client, add, outcomes = await _run(
+            chosen=[_chosen("30")], paper=_Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")]),
+            last_answer_payload=RUNNING, clock=_Clock(), read_error=rejection,
+            context=replace(_context(), bearer_kind=kind, curator_token="private-poll-token"),
+        )
+
+    assert client.reads == 1 and not add.calls
+    assert job.status == "paused" and not outcomes.ended
+    assert _final_entries(job) == {"30": ("waiting", None)}
+    for marker in ("private-poll-", "private-reporter-detail", "AGRKB:101", "/private/", DOCUMENT_ID, JOB_ID):
+        assert marker not in repr((reporter.call_args_list, events, caplog.text))
+    if kind is ProviderBearerKind.CURATOR:
+        reporter.assert_not_called()
+        assert events == []
+        return
+    reporter.assert_called_once()
+    error, = reporter.call_args.args
+    assert str(error) == "Document-source service bearer was rejected"
+    assert error.__cause__ is None and error.__context__ is None
+    assert reporter.call_args.kwargs["include_request"] is False
+    if reporter_fails:
+        assert events == []
+    else:
+        event, = events
+        assert "request" not in event and event["level"] == "error"
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "document_sources", "operation": "supplement_stage_service_bearer_rejected",
+            "bearer_kind": "service",
+        }
+
+
+@pytest.mark.asyncio
 async def test_a_cancel_during_the_wait_ends_the_job_cancelled_and_adds_nothing(job):
     clock = _Clock()
     paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])

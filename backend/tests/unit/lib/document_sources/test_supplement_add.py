@@ -1372,20 +1372,38 @@ async def test_401_on_converted_text_or_pdf_download_propagates_login_expired_wi
 
 
 @pytest.mark.asyncio
-async def test_manual_add_job_catches_login_expired_and_records_per_file_outcomes(monkeypatch, storage):
+@pytest.mark.parametrize(("kind", "reporter_fails"), [
+    (ProviderBearerKind.CURATOR, False),
+    (ProviderBearerKind.SERVICE, False),
+    (ProviderBearerKind.SERVICE, True),
+])
+async def test_manual_add_job_catches_login_expired_and_records_per_file_outcomes(
+    monkeypatch, storage, caplog, kind, reporter_fails,
+):
     """ALL-1751 review: a 401 during a manual run_supplement_add_job records login_expired
     cleanly for every chosen file without generic add_failed or re-raising."""
+    from dataclasses import replace
+
     from src.lib.document_sources.file_listing_service import provider_observations_from_jobs
+    from src.lib.observability import runtime
+    from tests.unit.api.test_document_source_file_listing_endpoints import _capture_sentry_events
     from tests.unit.lib.document_sources.test_file_listing import _http_error
 
     _paper_lookup(monkeypatch)
-    # Warm stored checks (as the curator's listing already did) so the 401 fires during add download.
+    monkeypatch.setattr(
+        "src.lib.observability.cost_context.execution_context",
+        lambda **_: {"activity": "background", "run_id": str(JOB_ID)},
+    )
+    context = replace(CONTEXT, bearer_kind=kind, curator_token="private-add-token")
+    # Warm stored checks so the 401 fires during add download.
     _, warm_provider = _provider(ROWS, GOOD)
     await file_listing_service.list_files_for_paper(
-        DOCUMENT_ID, owner_user_id=7, provider=warm_provider, context=CONTEXT,
+        DOCUMENT_ID, owner_user_id=7, provider=warm_provider, context=context,
     )
 
-    client, provider = _provider(ROWS, {"21": _http_error(401), "31": GOOD["31"], "41": GOOD["41"]})
+    rejection = _http_error(401)
+    rejection.__cause__ = RuntimeError("private-add-payload Authorization: Bearer private-add-header")
+    client, provider = _provider(ROWS, {**GOOD, "21": rejection})
     monkeypatch.setattr(
         "src.lib.document_sources.registry.get_configured_document_source_provider",
         lambda: provider,
@@ -1393,20 +1411,17 @@ async def test_manual_add_job_catches_login_expired_and_records_per_file_outcome
     monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **_kwargs: object())
     monkeypatch.setattr("src.lib.pdf_jobs.service.is_cancel_requested", lambda **_kwargs: False)
     monkeypatch.setattr("src.lib.pdf_jobs.service.update_progress", lambda **_kwargs: None)
-    reports = []
-    monkeypatch.setattr(
-        "src.lib.observability.runtime.report_runtime_exception",
-        lambda exc, **kwargs: reports.append(kwargs),
-    )
+    reporter = Mock(wraps=runtime.report_runtime_exception)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError("private-reporter-detail")
+    monkeypatch.setattr(runtime, "report_runtime_exception", reporter)
     failed = []
     monkeypatch.setattr("src.lib.pdf_jobs.service.mark_failed", lambda **kwargs: failed.append(kwargs))
 
-    await supplement_add.run_supplement_add_job(supplement_add.SupplementAddJobRequest(
-        job_id=JOB_ID, document_id=DOCUMENT_ID, user_id="owner-subject", owner_user_id=7,
-        context=CONTEXT, files=(_chosen(20), _chosen(40)),
-    ))
+    request = replace(_job_request((_chosen(20), _chosen(40))), context=context)
+    with _capture_sentry_events(monkeypatch, "/private/add/request") as events:
+        await supplement_add.run_supplement_add_job(request)
 
-    assert reports == []
     assert len(failed) == 1
     meta = failed[0]["metadata"]
     assert meta["error_code"] == FileReason.LOGIN_EXPIRED.value
@@ -1416,6 +1431,29 @@ async def test_manual_add_job_catches_login_expired_and_records_per_file_outcome
     ]
     assert provider_observations_from_jobs([meta]) == {}
     assert [kwargs["artifact_id"] for name, kwargs in client.calls if name == "download_referencefile"] == ["21"]
+
+    for marker in (
+        "private-add-", "private-reporter-detail", "made-up error", "/private/", "owner-subject", str(DOCUMENT_ID),
+    ):
+        assert marker not in repr((reporter.call_args_list, events, caplog.text))
+    if kind is ProviderBearerKind.CURATOR:
+        reporter.assert_not_called()
+        assert events == []
+        return
+    reporter.assert_called_once()
+    error, = reporter.call_args.args
+    assert str(error) == "Document-source service bearer was rejected"
+    assert error.__cause__ is None and error.__context__ is None
+    assert reporter.call_args.kwargs["include_request"] is False
+    if reporter_fails:
+        assert events == []
+    else:
+        event, = events
+        assert "request" not in event and event["level"] == "error"
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "document_files", "operation": "supplement_add_service_bearer_rejected",
+            "bearer_kind": "service", "exception_type": "DocumentSourceLoginExpired",
+        }
 
 
 @pytest.mark.asyncio

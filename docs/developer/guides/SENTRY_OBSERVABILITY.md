@@ -1314,6 +1314,15 @@ when all entries fit. These diagnostics are available in both content-redaction
 modes. The warning omits the request, filenames, references, curator information
 and raw text.
 
+When a provider rejects a service-reader bearer, the worker that handles
+`DocumentSourceLoginExpired` reports one error. A standalone add reports
+`supplement_add_service_bearer_rejected` under `document_files`. A supplement
+wait reports `supplement_stage_service_bearer_rejected` under `document_sources`.
+Both use a fixed, chain-free error, include the exception class and
+`bearer_kind="service"`, and omit the request. Expired curator logins stay
+quiet. For either bearer, the add records `login_expired` for unfinished files
+and the wait pauses with `auth_expired`, even if reporting fails.
+
 `run_supplement_add_job` and `add_files_to_paper` own sanitized runtime
 reporting under component `document_files` (omitting request metadata, grouping
 by operation, using fixed chain-free messages with only the exception
