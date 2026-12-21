@@ -60,8 +60,9 @@ reviewed, bounded by `FLOW_STEP_SAVED_ARTIFACT_MAX_CANDIDATES`, and broken by
 any intervening step). Single-target (`batchable=false`) lookup steps accept at
 most one target per invocation and withhold multi-candidate inputs
 (`single_target_step_multiple_candidates`). Partial or withheld handoffs are
-recorded in `saved_artifact_input_coverage` on the step receipt and surfaced as
-`Input coverage: ...` in `get_tool_calls_summary` / `get_tool_call_detail`.
+recorded in `saved_artifact_input_coverage` on the step receipt (readable via
+`get_tool_call_detail`) and surfaced as `Input coverage: ...` in
+`get_tool_calls_summary`.
 
 **Initial Instructions should specify:**
 - What to extract (e.g., "Extract all alleles mentioned in this paper")

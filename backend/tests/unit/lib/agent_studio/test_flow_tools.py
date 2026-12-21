@@ -2138,7 +2138,7 @@ def test_get_available_agents_recovers_oversized_escape_heavy_record(monkeypatch
     assert hashlib.sha256(detail["content"].encode()).hexdigest() == detail["sha256"]
 
 
-def test_get_available_agents_reports_batchable_from_supervisor_and_registry(monkeypatch):
+def test_get_available_agents_and_templates_report_batchable_from_supervisor(monkeypatch):
     monkeypatch.setattr(
         flow_tools,
         "AGENT_REGISTRY",
@@ -2173,7 +2173,7 @@ def test_get_available_agents_reports_batchable_from_supervisor_and_registry(mon
                 "description": "Accepts multiple targets",
                 "category": "Validation",
                 "requires_document": False,
-                "supervisor": {"enabled": True},
+                "supervisor": {"enabled": True, "batchable": True},
                 "frontend": {"show_in_palette": True},
             },
             {
@@ -2197,7 +2197,7 @@ def test_get_available_agents_reports_batchable_from_supervisor_and_registry(mon
             {
                 "agent_id": "ca_custom_validator",
                 "display_name": "Custom Validator",
-                "description": "Custom single-target",
+                "description": "Custom batchable validator",
                 "category": "Validation",
                 "requires_document": False,
                 "supervisor": {"enabled": True, "batchable": True},
@@ -2206,21 +2206,39 @@ def test_get_available_agents_reports_batchable_from_supervisor_and_registry(mon
         ],
     )
 
-    handler = flow_tools._get_available_agents_handler()
-    result = handler(category="Validation")
+    available_handler = flow_tools._get_available_agents_handler()
+    available_result = available_handler(category="Validation")
     by_id = {
         agent["agent_id"]: agent
-        for agent in result["categories"]["Validation"]
+        for agent in available_result["categories"]["Validation"]
     }
     assert by_id["batchable_lookup"]["batchable"] is True
     assert by_id["single_target_override"]["batchable"] is False
     assert by_id["single_target_lookup"]["batchable"] is False
     assert by_id["ca_custom_validator"]["batchable"] is True
 
-    detail = handler(category="Validation", detail_index=0)
+    detail = available_handler(category="Validation", detail_index=0)
     detail_record = json.loads(detail["content"])
     assert detail_record["agent_id"] == "batchable_lookup"
     assert detail_record["batchable"] is True
+
+    templates_handler = flow_tools._get_flow_templates_handler()
+    templates_result = templates_handler(section="agents", category="Validation")
+    templates_by_id = {
+        agent["agent_id"]: agent
+        for agent in templates_result["available_agents"]
+    }
+    assert templates_by_id["batchable_lookup"]["batchable"] is True
+    assert templates_by_id["single_target_override"]["batchable"] is False
+    assert templates_by_id["single_target_lookup"]["batchable"] is False
+    assert templates_by_id["ca_custom_validator"]["batchable"] is True
+
+    template_detail = templates_handler(
+        section="agents", category="Validation", detail_kind="agent", detail_index=0
+    )
+    template_detail_record = json.loads(template_detail["content"])
+    assert template_detail_record["agent_id"] == "batchable_lookup"
+    assert template_detail_record["batchable"] is True
 
 
 def test_get_flow_templates_handler_filters_by_query(monkeypatch):
@@ -2387,6 +2405,7 @@ def test_get_flow_templates_recovers_oversized_unicode_records_without_provider_
                 "description": "🧬値" * 2_000,
                 "category": "Extraction",
                 "requires_document": False,
+                "batchable": False,
             },
         ),
     ):
