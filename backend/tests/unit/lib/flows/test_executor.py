@@ -621,14 +621,17 @@ def _make_evidence_record(
     chunk_id: str = "chunk-1",
 ):
     """Build a normalized evidence-record fixture."""
+    from src.lib.openai_agents.evidence_summary import build_evidence_record_id
 
-    return {
+    record = {
         "entity": entity,
         "verified_quote": verified_quote,
         "page": page,
         "section": section,
         "chunk_id": chunk_id,
     }
+    record["evidence_record_id"] = build_evidence_record_id(evidence_record=record)
+    return record
 
 
 def _structured_step_output(
@@ -638,18 +641,22 @@ def _structured_step_output(
     destination: str = "gene_expression",
     evidence_records=None,
 ):
-    """Build a minimal structured extraction payload with optional evidence."""
+    """Build a single finding that references every supplied evidence record."""
 
+    records = list(evidence_records or [])
     return {
         "actor": actor,
         "destination": destination,
         "confidence": 0.9,
         "reasoning": "done",
-        "items": [{"label": label}],
+        "items": [{
+            "label": label,
+            "evidence_record_ids": [record["evidence_record_id"] for record in records],
+        }],
         "raw_mentions": [],
         "exclusions": [],
         "ambiguities": [],
-        "evidence_records": list(evidence_records or []),
+        "evidence_records": records,
         "run_summary": {
             "candidate_count": 1,
             "kept_count": 1,
@@ -2533,7 +2540,9 @@ class TestGetAllAgentToolsStepOrderRuntime:
 
         assert result == "Validated domain envelope result for gene."
         completed_step = execution_state["completed_steps"][0]
-        assert completed_step["candidate"].payload_json["items"][0]["label"] == "TP53"
+        item = completed_step["candidate"].payload_json["items"][0]
+        assert item["label"] == "TP53"
+        assert item["evidence_record_ids"] == [evidence_record["evidence_record_id"]]
         assert completed_step["evidence_count"] == 1
         assert completed_step["evidence_records"][0]["entity"] == "TP53"
         assert "template_variables" not in execution_state
