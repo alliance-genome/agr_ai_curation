@@ -128,6 +128,9 @@ def capture_lookup(contract, tool_name, arguments, payload):
     count = payload.get("returned_count", len(entries))
     if type(count) is not int or count < len(entries):
         raise ValueError("Lookup returned_count must be a nonnegative count of returned records")
+    # Normalize only the aggregate. A bulk display cap can hide every row of a successful input.
+    if count == 0 and outcome == "success":
+        outcome = "not_found"
     coverage = deepcopy(payload.get("coverage"))
     if tool_name == "go_api_call":
         coverage = {key: deepcopy(payload[key]) for key in (
@@ -178,8 +181,6 @@ def capture_lookup(contract, tool_name, arguments, payload):
                     "complete": all(bool(item["coverage"].get("complete")) for item in scoped_items),
                     "result_capped": any(bool(item["coverage"].get("result_capped")) for item in scoped_items),
                 }
-    if count == 0 and outcome == "success":
-        outcome = "not_found"
     attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
                                      result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema

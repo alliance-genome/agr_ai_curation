@@ -421,9 +421,13 @@ async def test_live_bulk_gene_audit_matches_scoped_prefetch():
             "input": "GeneB", "lookup_status": "success", "results": [{"curie": "MGI:200000", "symbol": "GeneB"}],
             "coverage": {"returned_count": 1, "complete": True},
         },
+        {
+            "input": "GeneC", "lookup_status": "success", "results": [], "match_total_before_cap": 1,
+            "coverage": {"returned_count": 0, "complete": False, "bulk_display_capped": True, "result_capped": True},
+        },
     ]
     symbols = [item["input"] for item in items]
-    request_ids = ["r_miss", "r_error", "r_hit"]
+    request_ids = ["r_miss", "r_error", "r_hit", "r_capped"]
     requests = [
         _req(rid, "gene_validation", selected_inputs={"mention": symbol})
         for rid, symbol in zip(request_ids, symbols, strict=True)
@@ -452,12 +456,12 @@ async def test_live_bulk_gene_audit_matches_scoped_prefetch():
         ("r_hit", "/data/items/2/results/0")
     ]
 
-    # Compare capture directly because the cache must reject transient inputs for reuse.
+    # Compare capture directly because the cache excludes transient and truncated inputs.
     planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
     scoped, remaps = {}, {}
     for request, item in zip(requests, items, strict=True):
         plan = planner.plan_request(request)
-        if request.request_id == "r_error":
+        if request.request_id in {"r_error", "r_capped"}:
             assert not planner.matches_bulk_record(plan[0], record)
         result = planner.scope_bulk_record_for_request(plan, record)
         assert result is not None
@@ -468,7 +472,8 @@ async def test_live_bulk_gene_audit_matches_scoped_prefetch():
         call_id=record.prefetch_id, per_request_payloads=scoped, per_request_ledger_path_remaps=remaps,
     )
 
-    for rid, item, expected in zip(request_ids, items, ["not_found", "error", "success"], strict=True):
+    expected_outcomes = ["not_found", "error", "success", "success"]
+    for rid, item, expected in zip(request_ids, items, expected_outcomes, strict=True):
         [attempt] = live.workspace.lookup_attempts_for(rid, ["call_live"])
         assert (attempt.outcome, attempt.result_count, attempt.coverage) == (
             expected, len(item["results"]), item["coverage"]
