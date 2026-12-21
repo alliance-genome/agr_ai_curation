@@ -873,7 +873,6 @@ class ChatReview:
         projections (so mixed-turn non-reviewed evidence is preserved), and
         curation launch metadata derived from the published records.
         """
-        import logging
         from src.lib.domain_packs.evidence_snapshot import (
             EvidenceSnapshot,
             evidence_records as snapshot_evidence_records,
@@ -915,11 +914,11 @@ class ChatReview:
                 )
             return ids
 
-        logger = logging.getLogger(__name__)
         resolved_records = []
         seen_ids: set[str] = set()
         audit_ids: set[str] = set()
         published_records = []
+        missing_count = ambiguous_count = 0
         for record, selected in projections:
             published_records.append(record)
             selected_payload = selected.model_dump(mode="json")
@@ -947,17 +946,15 @@ class ChatReview:
                         entity_fallbacks[evidence_id] = fallback
 
             for evidence_id in surviving_ids:
-                if evidence_id in seen_ids:
-                    continue
+                # Resolution is snapshot-specific even when delivery shares an ID.
                 resolved, error = snapshot.resolve(evidence_id)
                 if resolved is None:
-                    logger.warning(
-                        "Skipping unresolved surviving evidence reference during chat review delivery",
-                        extra={
-                            "evidence_record_id": evidence_id,
-                            "resolution_error": error,
-                        },
-                    )
+                    if error == "missing":
+                        missing_count += 1
+                    elif error == "ambiguous":
+                        ambiguous_count += 1
+                    continue
+                if evidence_id in seen_ids:
                     continue
                 normalized = _normalize_evidence_record(
                     resolved,
@@ -971,6 +968,9 @@ class ChatReview:
                 seen_ids.add(evidence_id)
                 seen_ids.add(normalized_id)
                 resolved_records.append(normalized)
+        if missing_count or ambiguous_count:
+            _report_unresolved_published_evidence(missing_count, ambiguous_count)
+
         published_result_ids = {record.extraction_result_id for record in published_records}
         protected_ids: set[str] = set()
         for record in matched:
@@ -1097,6 +1097,34 @@ def refresh_saved_status(*, owner_id, session_id, saved_status):
         "results": items,
         "pending_count": sum(not item["ready"] for item in items),
     }
+
+
+def _report_unresolved_published_evidence(missing_count: int, ambiguous_count: int) -> None:
+    """Report only the two resolution counts across this delivery's published snapshots."""
+    import logging
+
+    logger = logging.getLogger(__name__)
+    counts = {"missing_count": missing_count, "ambiguous_count": ambiguous_count}
+    logger.warning(
+        "Omitting unresolved published evidence from chat review delivery",
+        extra={"sentry_skip_event": True, **counts},
+    )
+    try:
+        from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
+
+        report_runtime_exception(
+            sanitized_runtime_error("Chat review could not resolve published evidence"),
+            component="validation_review",
+            operation="published_evidence_unresolved",
+            context=counts,
+            fingerprint=["validation_review", "published_evidence_unresolved"],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to report unresolved published evidence",
+            extra={"sentry_skip_event": True},
+        )
 
 
 def _curation_metadata_for_review_records(records) -> dict[str, Any]:

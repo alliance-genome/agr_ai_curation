@@ -939,6 +939,17 @@ log-event promotion (`extra={"sentry_skip_event": True}`), non-verified or
 discarded results stay quiet, and reporting failures never interrupt summary
 processing.
 
+When a surviving object references evidence that its published snapshot cannot
+resolve, chat review reports `published_evidence_unresolved` under
+`validation_review` once per affected delivery, including saved replays.
+The only failure details are `missing_count` and `ambiguous_count`. Each
+projection checks each surviving ID once, even if another snapshot supplied
+that ID for display. Chat displays each resolved ID at most once per delivery.
+The fixed, chain-free error omits the request, identifiers and evidence content.
+Companion warnings skip log promotion. Chat still omits unresolved evidence if
+reporting fails. Retirement, discarded records and secondary normalization
+remain quiet.
+
 If a request is cancelled while the transaction marking a file removed is
 running, an unexpected transaction failure reports once under `document_files`
 with operation and fingerprint `file_removal_mark_failed`. The event uses a

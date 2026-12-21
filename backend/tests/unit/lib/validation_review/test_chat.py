@@ -867,6 +867,133 @@ def _saved_review_record(
     )
 
 
+def _published_evidence_projection(name, ids, records):
+    record = _saved_review_record(name, "turn", f"artifact-{name}")
+    envelope = _envelope_with_objects(
+        name,
+        objects=[{
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+            "pending_ref_id": "ref-1",
+            "payload": {"evidence_record_ids": ids},
+            "evidence_record_ids": ids,
+        }],
+        audit_evidence=records,
+    )
+    return record, envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing, ambiguous, reporter_raises",
+    [(2, 0, False), (0, 1, False), (2, 1, False), (2, 1, True)],
+)
+async def test_published_evidence_reports_unresolved_once_per_delivery(
+    monkeypatch, caplog, missing, ambiguous, reporter_raises,
+):
+    from src.lib.observability import runtime
+    from src.lib.observability.sentry import _redact_runtime_exception_context
+    from src.lib.openai_agents import runner
+    from src.lib.validation_review.chat import ChatReview
+
+    context = ChatReview("owner", "private-document", "private-session", "turn", None, (), "private-request")
+    valid = _evidence_entry("private-valid", "private-entity", "private-quote")
+    absent = [_evidence_entry(f"private-missing-{i}", "private-entity", "private-held") for i in range(missing)]
+    ids = [entry["evidence_record_id"] for entry in [valid, *absent]]
+    projections = [_published_evidence_projection("private-first", ids, [valid])]
+    held = list(absent)
+    if ambiguous:
+        conflict = _evidence_entry("private-conflict", "private-entity", "private-original")
+        held.append(conflict)
+        conflicting_records = [conflict, dict(conflict, verified_quote="private-other")]
+        projections.append(_published_evidence_projection("private-second", ["private-conflict"], conflicting_records))
+    records = [record for record, _ in projections]
+    monkeypatch.setattr(context, "_selected_projections", lambda **_: (records, projections))
+    monkeypatch.setattr(runner, "write_stream_event", MagicMock())
+    report = MagicMock(side_effect=RuntimeError("private-reporter") if reporter_raises else None)
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+
+    summary = await runner._reconcile_chat_review_evidence_summary(
+        review_context=context, held_event={"type": "evidence_summary", "evidence_records": held}, trace_id=None,
+    )
+
+    assert summary is not None
+    assert [entry["evidence_record_id"] for entry in summary["evidence_records"]] == ["private-valid"]
+    report.assert_called_once()
+    (exc,), kwargs = report.call_args
+    assert isinstance(exc, RuntimeError) and exc.__traceback__ is not None
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert kwargs["component"] == "validation_review"
+    assert kwargs["operation"] == "published_evidence_unresolved"
+    assert kwargs["fingerprint"] == ["validation_review", "published_evidence_unresolved"]
+    assert kwargs["include_request"] is False
+    assert kwargs["context"] == {"missing_count": missing, "ambiguous_count": ambiguous}
+    assert _redact_runtime_exception_context(kwargs["context"]) == kwargs["context"]
+    assert "private-" not in repr(report.call_args)
+    warnings = [r for r in caplog.records if r.name == "src.lib.validation_review.chat"]
+    assert warnings and all(r.sentry_skip_event for r in warnings)
+    assert "private-" not in repr([vars(r) for r in warnings])
+
+
+@pytest.mark.parametrize("valid_first", [True, False], ids=["valid-first", "valid-last"])
+@pytest.mark.parametrize("failure", ["missing", "ambiguous"])
+def test_published_evidence_shared_id_resolves_in_each_snapshot(monkeypatch, valid_first, failure):
+    from src.lib.observability import runtime
+    from src.lib.validation_review.chat import ChatReview
+
+    context = ChatReview("owner", "doc", "session", "turn", None, (), "request")
+    valid = _evidence_entry("shared", "entity", "valid quote")
+    unresolved = []
+    if failure == "ambiguous":
+        unresolved = [dict(valid, verified_quote="first"), dict(valid, verified_quote="second")]
+    projections = [
+        _published_evidence_projection("valid", ["shared"], [valid]),
+        _published_evidence_projection("duplicate", ["shared"], [valid]),
+        _published_evidence_projection("unresolved", ["shared"], unresolved),
+    ]
+    if not valid_first:
+        projections.reverse()
+    records = [record for record, _ in projections]
+    monkeypatch.setattr(context, "_selected_projections", lambda **_: (records, projections))
+    report = MagicMock()
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+
+    delivery = context.selected_evidence_delivery()
+
+    assert delivery is not None
+    (visible,) = delivery["evidence_records"]
+    assert visible["evidence_record_id"] == "shared"
+    assert visible["verified_quote"] == "valid quote"
+    report.assert_called_once()
+    assert report.call_args.kwargs["context"] == {
+        "missing_count": int(failure == "missing"),
+        "ambiguous_count": int(failure == "ambiguous"),
+    }
+
+
+def test_published_evidence_retired_discarded_and_secondary_drops_stay_quiet(monkeypatch):
+    from src.lib.observability import runtime
+    from src.lib.validation_review.chat import ChatReview
+
+    context = ChatReview("owner", "doc", "session", "turn", None, (), "request")
+    discarded = dict(_evidence_entry("discarded", "entity", "quote"), workspace_status="discarded")
+    malformed = dict(_evidence_entry("malformed", "entity", ""), status="verified")
+    retired = _evidence_entry("retired", "entity", "quote")
+    record, envelope = _published_evidence_projection(
+        "quiet", ["discarded", "malformed"], [discarded, malformed, retired],
+    )
+    monkeypatch.setattr(context, "_selected_projections", lambda **_: ([record], [(record, envelope)]))
+    report = MagicMock()
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+
+    delivery = context.selected_evidence_delivery()
+
+    assert delivery is not None
+    assert delivery["evidence_records"] == []
+    assert delivery["audit_evidence_ids"] == {"discarded", "malformed", "retired"}
+    report.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_chat_review_selected_evidence_excludes_retired_keeps_shared_and_preserves_audit(
     monkeypatch,
