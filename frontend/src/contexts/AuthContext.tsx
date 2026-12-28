@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
+import { resetChatRoutePreferenceState } from '../services/chatRoutePreferenceService';
 import { logger } from '../services/logger';
 import { getBuildEnvFlag } from '../utils/env';
 import {
@@ -83,8 +84,15 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [user, setUser] = useState<AuthUser | null>(
     devMode ? getDevUser() : null
   );
+  const activeUserIdRef = useRef<string | null>(user?.uid ?? null);
   const [isLoading, setIsLoading] = useState<boolean>(!devMode); // Skip loading in dev mode
   const [authUnavailable, setAuthUnavailable] = useState<boolean>(false);
+  const syncChatRoutePreferenceAuthIdentity = (nextUserId: string | null): void => {
+    if (activeUserIdRef.current !== nextUserId) {
+      activeUserIdRef.current = nextUserId;
+      resetChatRoutePreferenceState();
+    }
+  };
   const setJustLoggedOutFlag = (): void => {
     safeSetItem(() => window.sessionStorage, 'justLoggedOut', 'true', {
       owner: 'auth',
@@ -120,6 +128,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         const userData = await response.json();
         // Use auth_sub (provider subject claim) as the unique user identifier
         const newUserId = userData.auth_sub;
+        const normalizedUserId = typeof newUserId === 'string' && newUserId.length > 0 ? newUserId : null;
+        syncChatRoutePreferenceAuthIdentity(normalizedUserId);
 
         setUser({
           uid: newUserId,
@@ -142,6 +152,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         cleanupAiCurationLocalCache();
       } else if (response.status === 401) {
         // Not authenticated - clear state
+        syncChatRoutePreferenceAuthIdentity(null);
         setUser(null);
         setIsAuthenticated(false);
         setAuthUnavailable(false);
@@ -256,6 +267,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       setJustLoggedOutFlag();
 
       // Clear client-side state
+      syncChatRoutePreferenceAuthIdentity(null);
       setUser(null);
       setIsAuthenticated(false);
 
@@ -284,6 +296,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       setJustLoggedOutFlag();
 
       // Even if logout fails, clear local state and redirect to home
+      syncChatRoutePreferenceAuthIdentity(null);
       setUser(null);
       setIsAuthenticated(false);
       clearAllNamespacedChatLocalStorage();

@@ -35,36 +35,73 @@ type ChatRoutePreferenceListener = (
   source: ChatRoutePreferenceUpdateSource,
 ) => void
 
-const preferenceListeners = new Set<ChatRoutePreferenceListener>()
-let preferenceVersion = 0
-let inFlightPreferenceFetch: Promise<ChatRoutePreference> | null = null
+interface ChatRoutePreferenceScope {
+  version: number
+  inFlightFetch: Promise<ChatRoutePreference> | null
+  listeners: Set<ChatRoutePreferenceListener>
+}
 
-export function getChatRoutePreferenceVersion(): number {
-  return preferenceVersion
+let activeAuthGeneration = 0
+let versionCounter = 0
+const preferenceScopes = new Map<string, ChatRoutePreferenceScope>()
+
+function getPreferenceScope(userId: string): ChatRoutePreferenceScope {
+  let scope = preferenceScopes.get(userId)
+  if (!scope) {
+    scope = {
+      version: versionCounter,
+      inFlightFetch: null,
+      listeners: new Set(),
+    }
+    preferenceScopes.set(userId, scope)
+  }
+  return scope
+}
+
+export function getChatRoutePreferenceAuthGeneration(): number {
+  return activeAuthGeneration
+}
+
+export function resetChatRoutePreferenceState(): void {
+  activeAuthGeneration += 1
+  versionCounter += 1
+  preferenceScopes.clear()
+}
+
+export function getChatRoutePreferenceVersion(userId: string): number {
+  return getPreferenceScope(userId).version
 }
 
 export function subscribeChatRoutePreference(
+  userId: string,
   listener: ChatRoutePreferenceListener,
 ): () => void {
-  preferenceListeners.add(listener)
+  const scope = getPreferenceScope(userId)
+  scope.listeners.add(listener)
   return () => {
-    preferenceListeners.delete(listener)
+    scope.listeners.delete(listener)
   }
 }
 
 function notifyChatRoutePreferenceListeners(
+  scope: ChatRoutePreferenceScope,
   preference: ChatRoutePreference,
   source: ChatRoutePreferenceUpdateSource,
 ): void {
-  for (const listener of preferenceListeners) {
+  for (const listener of scope.listeners) {
     listener(preference, source)
   }
 }
 
-export function publishChatRoutePreference(preference: ChatRoutePreference): void {
-  inFlightPreferenceFetch = null
-  preferenceVersion += 1
-  notifyChatRoutePreferenceListeners(preference, 'mutation')
+export function publishChatRoutePreference(
+  userId: string,
+  preference: ChatRoutePreference,
+): void {
+  const scope = getPreferenceScope(userId)
+  scope.inFlightFetch = null
+  versionCounter += 1
+  scope.version = versionCounter
+  notifyChatRoutePreferenceListeners(scope, preference, 'mutation')
 }
 
 export class ChatRoutePreferenceApiError extends Error {
@@ -81,11 +118,13 @@ async function readResponse<T>(response: Response, message: string): Promise<T> 
   return response.json()
 }
 
-export function fetchChatRoutePreference(): Promise<ChatRoutePreference> {
-  if (inFlightPreferenceFetch !== null) {
-    return inFlightPreferenceFetch
+export function fetchChatRoutePreference(userId: string): Promise<ChatRoutePreference> {
+  const scope = getPreferenceScope(userId)
+  if (scope.inFlightFetch !== null) {
+    return scope.inFlightFetch
   }
-  const requestVersion = preferenceVersion
+  const requestGeneration = activeAuthGeneration
+  const requestVersion = scope.version
   const request = (async () => {
     const response = await fetch(PREFERENCE_URL, { credentials: 'include' })
     const result = await readResponse<ChatRoutePreference>(
@@ -93,17 +132,18 @@ export function fetchChatRoutePreference(): Promise<ChatRoutePreference> {
       'Could not load your chat default.',
     )
     if (
-      preferenceVersion === requestVersion
+      activeAuthGeneration === requestGeneration
+      && scope.version === requestVersion
       && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
     ) {
-      notifyChatRoutePreferenceListeners(result, 'read')
+      notifyChatRoutePreferenceListeners(scope, result, 'read')
     }
     return result
   })()
-  inFlightPreferenceFetch = request
+  scope.inFlightFetch = request
   const clearInFlight = () => {
-    if (inFlightPreferenceFetch === request) {
-      inFlightPreferenceFetch = null
+    if (scope.inFlightFetch === request) {
+      scope.inFlightFetch = null
     }
   }
   request.then(clearInFlight, clearInFlight)
@@ -120,8 +160,10 @@ export async function fetchChatRouteTargets(): Promise<ChatRouteTarget[]> {
 }
 
 export async function saveChatRoutePreference(
+  userId: string,
   update: ChatRoutePreferenceUpdate,
 ): Promise<ChatRoutePreference> {
+  const requestGeneration = activeAuthGeneration
   const response = await fetch(PREFERENCE_URL, {
     method: 'PUT',
     credentials: 'include',
@@ -132,11 +174,16 @@ export async function saveChatRoutePreference(
     response,
     "We couldn't save your chat default.",
   )
-  publishChatRoutePreference(result)
+  if (activeAuthGeneration === requestGeneration) {
+    publishChatRoutePreference(userId, result)
+  }
   return result
 }
 
-export async function clearChatRoutePreference(): Promise<ChatRoutePreference> {
+export async function clearChatRoutePreference(
+  userId: string,
+): Promise<ChatRoutePreference> {
+  const requestGeneration = activeAuthGeneration
   const response = await fetch(PREFERENCE_URL, {
     method: 'DELETE',
     credentials: 'include',
@@ -145,6 +192,8 @@ export async function clearChatRoutePreference(): Promise<ChatRoutePreference> {
     response,
     "We couldn't clear your chat default.",
   )
-  publishChatRoutePreference(result)
+  if (activeAuthGeneration === requestGeneration) {
+    publishChatRoutePreference(userId, result)
+  }
   return result
 }

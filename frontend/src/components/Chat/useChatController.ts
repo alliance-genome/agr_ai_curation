@@ -28,6 +28,7 @@ import { submitFeedback } from '@/services/feedbackService'
 import {
   clearChatRoutePreference,
   fetchChatRoutePreference,
+  getChatRoutePreferenceAuthGeneration,
   getChatRoutePreferenceVersion,
   subscribeChatRoutePreference,
   type ChatRoutePreference,
@@ -191,12 +192,14 @@ export function useChatController({
       : loadMessagesFromStorage(chatStorageKeys, propSessionId)
   ))
   const [inputMessage, setInputMessage] = useState('')
+  const [chatRouteStateUserId, setChatRouteStateUserId] = useState<string | null>(storageUserId)
   const [chatRoutePreference, setChatRoutePreference] = useState<ChatRoutePreference | null>(null)
   const [chatRouteLoadError, setChatRouteLoadError] = useState<string | null>(null)
   const [isResettingChatRoute, setIsResettingChatRoute] = useState(false)
   const [liveExplicitFlowSessionId, setLiveExplicitFlowSessionId] = useState<string | null>(null)
   const resettingChatRouteRef = useRef(false)
   const chatRouteLoadRequestSeqRef = useRef(0)
+  const chatRouteResetRequestSeqRef = useRef(0)
   const [progressMessage, setProgressMessage] = useState<string>('')
   const flowProgress = useMemo(
     () => deriveFlowRunProgress(events, propSessionId),
@@ -2541,6 +2544,7 @@ export function useChatController({
 
   const loadChatRoutePreference = useCallback(async () => {
     if (!storageUserId) {
+      chatRouteLoadRequestSeqRef.current += 1
       setChatRoutePreference(null)
       setChatRouteLoadError(null)
       return
@@ -2548,15 +2552,17 @@ export function useChatController({
 
     const requestSeq = chatRouteLoadRequestSeqRef.current + 1
     chatRouteLoadRequestSeqRef.current = requestSeq
-    const requestVersion = getChatRoutePreferenceVersion()
+    const requestVersion = getChatRoutePreferenceVersion(storageUserId)
+    const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     setChatRouteLoadError(null)
 
     try {
-      const result = await fetchChatRoutePreference()
+      const result = await fetchChatRoutePreference(storageUserId)
       if (
         !mountedRef.current
         || chatRouteLoadRequestSeqRef.current !== requestSeq
-        || getChatRoutePreferenceVersion() !== requestVersion
+        || getChatRoutePreferenceVersion(storageUserId) !== requestVersion
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
       }
@@ -2571,7 +2577,8 @@ export function useChatController({
       if (
         !mountedRef.current
         || chatRouteLoadRequestSeqRef.current !== requestSeq
-        || getChatRoutePreferenceVersion() !== requestVersion
+        || getChatRoutePreferenceVersion(storageUserId) !== requestVersion
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
       }
@@ -2581,33 +2588,58 @@ export function useChatController({
     }
   }, [storageUserId])
 
-  useEffect(() => (
-    subscribeChatRoutePreference((nextPreference) => {
+  useEffect(() => {
+    if (!storageUserId) {
+      return undefined
+    }
+    return subscribeChatRoutePreference(storageUserId, (nextPreference) => {
       setChatRoutePreference(nextPreference)
       setChatRouteLoadError(null)
     })
-  ), [])
+  }, [storageUserId])
 
   useEffect(() => {
+    chatRouteResetRequestSeqRef.current += 1
+    resettingChatRouteRef.current = false
+    setIsResettingChatRoute(false)
+    setChatRouteStateUserId(storageUserId)
     setChatRoutePreference(null)
+    setChatRouteLoadError(null)
     void loadChatRoutePreference()
-  }, [loadChatRoutePreference])
+  }, [loadChatRoutePreference, storageUserId])
 
   const handleRetryChatRouteLoad = useCallback(() => {
     void loadChatRoutePreference()
   }, [loadChatRoutePreference])
 
   const handleResetChatRoutePreference = useCallback(async () => {
-    if (resettingChatRouteRef.current) {
+    if (!storageUserId || resettingChatRouteRef.current) {
       return
     }
+    const requestSeq = chatRouteResetRequestSeqRef.current + 1
+    chatRouteResetRequestSeqRef.current = requestSeq
+    const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     resettingChatRouteRef.current = true
     setIsResettingChatRoute(true)
     try {
-      const result = await clearChatRoutePreference()
+      const result = await clearChatRoutePreference(storageUserId)
+      if (
+        !mountedRef.current
+        || chatRouteResetRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
       setChatRoutePreference(result)
       setChatRouteLoadError(null)
     } catch (error) {
+      if (
+        !mountedRef.current
+        || chatRouteResetRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
       emitGlobalToast({
         message: error instanceof Error
           ? error.message
@@ -2615,15 +2647,21 @@ export function useChatController({
         severity: 'error',
       })
     } finally {
-      resettingChatRouteRef.current = false
-      setIsResettingChatRoute(false)
+      if (mountedRef.current && chatRouteResetRequestSeqRef.current === requestSeq) {
+        resettingChatRouteRef.current = false
+        setIsResettingChatRoute(false)
+      }
     }
-  }, [])
+  }, [storageUserId])
+
+  const scopedChatRoutePreference = chatRouteStateUserId === storageUserId ? chatRoutePreference : null
+  const scopedChatRouteLoadError = chatRouteStateUserId === storageUserId ? chatRouteLoadError : null
+  const scopedIsResettingChatRoute = chatRouteStateUserId === storageUserId ? isResettingChatRoute : false
 
   return {
     activeDocument,
-    chatRouteLoadError,
-    chatRoutePreference,
+    chatRouteLoadError: scopedChatRouteLoadError,
+    chatRoutePreference: scopedChatRoutePreference,
     conversationStatus,
     effectivePrepPreview,
     feedbackDialogOpen,
@@ -2639,7 +2677,7 @@ export function useChatController({
     isReadingSelectionEmpty,
     isReadingSendBlocked,
     isResetting,
-    isResettingChatRoute,
+    isResettingChatRoute: scopedIsResettingChatRoute,
     isUnloadingPDF,
     limitNotices,
     messages,

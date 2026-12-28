@@ -18,11 +18,13 @@ import {
   Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
+import { useAuth } from '@/contexts/AuthContext'
 import {
   ChatRoutePreferenceApiError,
   clearChatRoutePreference,
   fetchChatRoutePreference,
   fetchChatRouteTargets,
+  getChatRoutePreferenceAuthGeneration,
   getChatRoutePreferenceVersion,
   saveChatRoutePreference,
   subscribeChatRoutePreference,
@@ -50,7 +52,7 @@ function updateForTarget(target: ChatRouteTarget): ChatRoutePreferenceUpdate {
     : { mode: 'flow', agent_id: null, flow_id: target.id }
 }
 
-const ChatDefault: React.FC = () => {
+const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
   const theme = useTheme()
   const [confirmed, setConfirmed] = useState<ChatRoutePreference | null>(null)
   const [draftMode, setDraftMode] = useState<ChatRouteMode>('automatic')
@@ -65,16 +67,35 @@ const ChatDefault: React.FC = () => {
   const [savedMessage, setSavedMessage] = useState('')
   const [helpOpen, setHelpOpen] = useState(false)
   const [pickerQuery, setPickerQuery] = useState('')
+  const mountedRef = useRef(true)
   const savingRef = useRef(false)
   const confirmedRef = useRef<ChatRoutePreference | null>(null)
+  const loadRequestSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const loadPreference = useCallback(async () => {
-    const requestVersion = getChatRoutePreferenceVersion()
+    const requestSeq = loadRequestSeqRef.current + 1
+    loadRequestSeqRef.current = requestSeq
+    const requestVersion = getChatRoutePreferenceVersion(userId)
+    const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     setIsLoading(true)
     setLoadError(null)
     try {
-      const result = await fetchChatRoutePreference()
-      if (getChatRoutePreferenceVersion() !== requestVersion) return
+      const result = await fetchChatRoutePreference(userId)
+      if (
+        !mountedRef.current
+        || loadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion(userId) !== requestVersion
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
       const hadConfirmed = confirmedRef.current !== null
       confirmedRef.current = result
       setConfirmed(result)
@@ -82,19 +103,25 @@ const ChatDefault: React.FC = () => {
         setDraftMode(result.mode)
       }
     } catch (error) {
-      if (getChatRoutePreferenceVersion() !== requestVersion || confirmedRef.current !== null) return
+      if (
+        !mountedRef.current
+        || loadRequestSeqRef.current !== requestSeq
+        || getChatRoutePreferenceVersion(userId) !== requestVersion
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+        || confirmedRef.current !== null
+      ) {
+        return
+      }
       setLoadError(error instanceof Error ? error.message : 'Could not load your chat default.')
     } finally {
-      setIsLoading(false)
+      if (mountedRef.current && loadRequestSeqRef.current === requestSeq) {
+        setIsLoading(false)
+      }
     }
-  }, [])
-
-  useEffect(() => {
-    void loadPreference()
-  }, [loadPreference])
+  }, [userId])
 
   useEffect(() => (
-    subscribeChatRoutePreference((nextPreference, source) => {
+    subscribeChatRoutePreference(userId, (nextPreference, source) => {
       const hadConfirmed = confirmedRef.current !== null
       confirmedRef.current = nextPreference
       setConfirmed(nextPreference)
@@ -110,17 +137,37 @@ const ChatDefault: React.FC = () => {
         }
       }
     })
-  ), [])
+  ), [userId])
+
+  useEffect(() => {
+    void loadPreference()
+  }, [loadPreference])
 
   const loadTargets = useCallback(async () => {
+    const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     setIsPickerLoading(true)
     setPickerError(null)
     try {
-      setTargets(await fetchChatRouteTargets())
+      const result = await fetchChatRouteTargets()
+      if (
+        !mountedRef.current
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
+      setTargets(result)
     } catch (error) {
+      if (
+        !mountedRef.current
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
       setPickerError(error instanceof Error ? error.message : 'Could not load chat default choices.')
     } finally {
-      setIsPickerLoading(false)
+      if (mountedRef.current) {
+        setIsPickerLoading(false)
+      }
     }
   }, [])
 
@@ -132,20 +179,34 @@ const ChatDefault: React.FC = () => {
 
   const save = useCallback(async (update: ChatRoutePreferenceUpdate | 'automatic') => {
     if (savingRef.current) return
+    const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     savingRef.current = true
     setIsSaving(true)
     setSaveError(null)
     setSavedMessage('')
     try {
       const result = update === 'automatic'
-        ? await clearChatRoutePreference()
-        : await saveChatRoutePreference(update)
+        ? await clearChatRoutePreference(userId)
+        : await saveChatRoutePreference(userId, update)
+      if (
+        !mountedRef.current
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
+      confirmedRef.current = result
       setConfirmed(result)
       setDraftMode(result.mode)
       setPickerQuery('')
       setFailedUpdate(null)
       setSavedMessage(`Saved: ${preferenceSummary(result)}`)
     } catch (error) {
+      if (
+        !mountedRef.current
+        || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
+      ) {
+        return
+      }
       const rejectedTarget = update !== 'automatic'
         && error instanceof ChatRoutePreferenceApiError
         && error.status === 404
@@ -160,12 +221,14 @@ const ChatDefault: React.FC = () => {
         setFailedUpdate(update)
         setSaveError("We couldn't save your chat default. Your previous selection is still active.")
       }
-      setDraftMode(confirmed?.mode ?? 'automatic')
+      setDraftMode(confirmedRef.current?.mode ?? 'automatic')
     } finally {
-      savingRef.current = false
-      setIsSaving(false)
+      if (mountedRef.current) {
+        savingRef.current = false
+        setIsSaving(false)
+      }
     }
-  }, [confirmed])
+  }, [userId])
 
   const visibleTargets = useMemo(
     () => (targets ?? []).filter((target) => target.kind === draftMode && target.available),
@@ -389,6 +452,15 @@ const ChatDefault: React.FC = () => {
       </Dialog>
     </Box>
   );
+}
+
+const ChatDefault: React.FC = () => {
+  const { user } = useAuth()
+  const userId = user?.uid ?? null
+  if (!userId) {
+    return null
+  }
+  return <AuthenticatedChatDefault key={userId} userId={userId} />
 }
 
 export default ChatDefault
