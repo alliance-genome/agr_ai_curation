@@ -13,6 +13,7 @@ from src.lib.lookup_status import (
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.observability.sentry import hash_sentry_identifier
 
+LOOKUP_DEPENDENCY_FAILURE = "lookup_dependency_failure"
 PARTIAL_LOOKUP_FAILURE = "lookup_partial_source_failure"
 LOOKUP_CONFIGURATION_FAILURES = frozenset({
     LOOKUP_PROVIDER_MAPPING_FAILED,
@@ -82,7 +83,7 @@ def classify_tool_result(output: Any, *, studio: bool = False) -> ToolOutcome:
     # schema. A status field alone (or nested biological data) is not a contract.
     if "lookup_status" in value and "failure_classification" in value:
         if value.get("lookup_status") == "transient":
-            return ToolOutcome(False, "lookup_dependency_failure")
+            return ToolOutcome(False, LOOKUP_DEPENDENCY_FAILURE)
         if code := lookup_configuration_failure(value):
             return ToolOutcome(False, None if value.get("lookup_failure_handled") is True else code)
         return ToolOutcome(value.get("status") != "error")
