@@ -347,6 +347,26 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         ]
         assert all("request" not in event for event in events[1:])
         assert "private" not in repr(events[1:]) and "SELECT" not in repr(events[1:])
+
+        # The shared detail helper also serves single searches, which have
+        # no bulk reporting owner when per-ID retrieval recovers.
+        class SetupFailureDB(DB):
+            def create_session(self):
+                raise TimeoutError("SELECT private_sql FROM private_provider")
+
+        agr.get_curation_resolver = lambda: SimpleNamespace(get_db_client=SetupFailureDB)
+        single = query(method="search_genes", gene_symbol="hit")
+        assert single.lookup_status == "success" and single.count == 1
+        assert single.coverage["source_failed"] is True
+        assert tool_results.classify_tool_result(single).operational_code is None
+        sentry_sdk.flush(timeout=1)
+        assert len(events) == 4 and events[-1]["level"] == "warning", events[3:]
+        assert "private" not in repr(events[3:]) and "SELECT" not in repr(events[3:])
+
+        bulk = query(**args)
+        assert bulk.partial_source_failure is True
+        sentry_sdk.flush(timeout=1)
+        assert len(events) == 4, events[4:]
     """)
     result = subprocess.run(
         [sys.executable, "-c", script], text=True, capture_output=True

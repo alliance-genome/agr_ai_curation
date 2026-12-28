@@ -54,7 +54,7 @@ def classify_tool_result(output: Any, *, studio: bool = False) -> ToolOutcome:
         and value.get("code") == "flow_authoring_compile_failed"
     ):
         return ToolOutcome(False, "flow_authoring_compile_failed")
-    if has_partial_lookup_failure(value):
+    if has_partial_lookup_failure(value) and value.get("partial_source_failure_handled") is not True:
         return ToolOutcome(success=True, operational_code=PARTIAL_LOOKUP_FAILURE)
     # Lookup/builder result contract: both fields are declared in the result
     # schema. A status field alone (or nested biological data) is not a contract.

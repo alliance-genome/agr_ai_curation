@@ -547,7 +547,8 @@ def test_search_genes_bulk_uses_batched_detail_lookup(monkeypatch):
         def get_db_client():
             return FakeDb()
 
-    def _fake_batch_fetch(_db, curies):
+    def _fake_batch_fetch(_db, curies, *, bulk_result_owns_reporting):
+        assert bulk_result_owns_reporting
         captured["calls"].append(list(curies))
         return {
             "FB:FBgn0000117": {
@@ -644,6 +645,59 @@ def test_search_genes_uses_batched_detail_lookup(monkeypatch):
     assert result.status == "ok"
     assert captured["calls"] == [["FB:FBgn0000044", "FB:FBgn0000046"]]
     assert [entry["symbol"] for entry in result.data] == ["Act57B", "Act87E"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True])
+async def test_groq_partial_outage_reports_once_per_fresh_lookup(monkeypatch, reporter_raises):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from src.lib.observability import tool_results
+    from tests.sdk_tool_context_support import tool_context
+
+    class DB:
+        def search_entities(self, search_pattern, **kwargs):
+            if search_pattern == "hit":
+                return [{"entity_curie": "FB:1", "entity": "hit"}]
+            raise TimeoutError("SELECT private_sql FROM private_provider")
+
+        def get_gene(self, curie):
+            return SimpleNamespace(primaryExternalId=curie)
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=DB))
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", None)
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    state = tool_results.ToolFailureState()
+    tool = agr_curation.create_groq_agr_curation_query_tool()
+
+    async def invoke(call_id, **view):
+        payload = {"gene_symbols": ["hit", "private-query"], "data_provider": "FB", **view}
+        args = json.dumps({"method": "search_genes_bulk", "payload_json": json.dumps(payload)})
+        output = await tool.on_invoke_tool(tool_context(tool.name, args, tool_call_id=call_id), args)
+        outcome = tool_results.classify_tool_result(output)
+        assert outcome.success and outcome.operational_code == "lookup_partial_source_failure"
+        state.capture(code=outcome.operational_code, tool_name=tool.name,
+                      invocation_id=call_id, trace_id=None, session_id=None)
+        result = tool_results.result_mapping(output)
+        assert result is not None
+        return result
+
+    full = await invoke("full")
+    detail = await invoke("detail", detail_path="data.items.0")
+    assert json.loads(detail["detail"]["content"]) == full["data"]["items"][0]
+    page = await invoke("page", result_offset=1, result_sha256=detail["result_sha256"])
+    assert page["count"] == full["count"] == 1
+    assert page["data"]["items"] == full["data"]["items"][1:]
+    stale = await invoke("stale", result_sha256="stale")
+    assert stale["status"] == "invalid_request" and stale["error_code"] == "stale_result_cursor"
+    invalid = await invoke("invalid", result_offset=-1)
+    assert invalid["error_code"] == "invalid_result_cursor"
+    assert report.call_count == 5
+    assert all(call.kwargs["include_request"] is False for call in report.call_args_list)
+    assert "private" not in repr(report.call_args_list)
 
 
 def test_groq_wrapper_pages_unicode_and_preserves_full_capture(monkeypatch):

@@ -1030,7 +1030,8 @@ def test_search_genes_bulk_caps_total_matches_and_reports_truncation(monkeypatch
         def get_db_client():
             return FakeDb()
 
-    def fake_fetch_gene_details_bulk(_db, curies):
+    def fake_fetch_gene_details_bulk(_db, curies, *, bulk_result_owns_reporting):
+        assert bulk_result_owns_reporting
         details = {
             curie: {"curie": curie, "symbol": curie, "name": curie}
             for curie in curies

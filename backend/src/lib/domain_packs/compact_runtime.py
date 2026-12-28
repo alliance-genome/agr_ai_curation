@@ -142,6 +142,7 @@ class CompactValidatorRuntime:
                 # Only the original provider invocation owns the outage report.
                 replay = self._bounded_lookup_view(stored, view)
                 replay.pop("partial_source_failure", None)
+                replay.pop("partial_source_failure_handled", None)
                 return json.dumps(replay)
             if view:
                 raise ValueError("Continue a paged lookup with the lookup_ref from its result")

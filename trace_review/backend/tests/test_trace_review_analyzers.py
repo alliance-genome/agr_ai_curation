@@ -605,6 +605,26 @@ class TraceReviewAnalyzerTests(unittest.TestCase):
             "Bulk symbols truncated: processed first 2 of 3",
         )
 
+    def test_partial_source_failure_survives_tool_and_sdk_output_extraction(self):
+        payload = {"status": "ok", "lookup_status": "success", "count": 1,
+                   "partial_source_failure": True, "partial_source_failure_handled": True}
+        tool = {"type": "TOOL", "name": "lookup", "id": "tool-1",
+                "metadata": {"tool_call_id": "lookup-1"}, "output": payload}
+        generation = {"type": "GENERATION", "name": "OpenAI-generation", "id": "gen-1",
+                      "input": [
+                          {"type": "function_call", "name": "lookup", "call_id": "lookup-1",
+                           "arguments": "{}", "status": "completed"},
+                          {"type": "function_call_output", "call_id": "lookup-1",
+                           "output": str(payload)},
+                      ]}
+        for observation in (tool, generation):
+            with self.subTest(source=observation["type"]):
+                data = ToolCallAnalyzer.extract_tool_calls([observation])
+                call, = data["tool_calls"]
+                self.assertEqual(call["call_id"], "lookup-1")
+                self.assertEqual(call["tool_result"]["parsed"]["json_data"], payload)
+                self.assertIn("Partial source failure", call["tool_result"]["summary"])
+
     def test_structured_warnings_stay_in_json_data_only(self):
         fields = {"status": "ok", "warnings": [{"code": "partial"}]}
         result = ToolResultParser.parse(json.dumps(fields))

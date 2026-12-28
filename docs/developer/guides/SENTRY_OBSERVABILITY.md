@@ -818,9 +818,14 @@ misses and expected policy denials stay quiet. Failed prefetch work leaves the
 lookup to the live validator even if reporting fails.
 
 When a bulk lookup returns matches alongside a source outage, the package sets
-`partial_source_failure=true` on the successful response. Live package execution
-reports `lookup_partial_source_failure` under `tool_result` and removes the signal
-from the SDK copy to prevent duplicate capture. The canonical response retains it.
+`partial_source_failure=true` on the successful response. The catalog reports
+`lookup_partial_source_failure` under `tool_result` before paging. It keeps the
+signal visible to Langfuse and TraceReview and marks the SDK copy with
+`partial_source_failure_handled=true` so streaming callbacks skip a second
+attempt even if delivery failed. Direct provider adapters pass the signal to
+the streaming callback for every fresh lookup, including page and detail reads
+and rejected cursors. Bulk detail warnings skip log promotion. Single searches
+retain their sanitized warnings under the configured log event level.
 Background prefetch reports `prefetch_lookup_partial_failure` under
 `validation_prefetch` before applying the usual cache rules. Both paths report
 once per invocation, omit request data, queries, SQL and provider payloads, and

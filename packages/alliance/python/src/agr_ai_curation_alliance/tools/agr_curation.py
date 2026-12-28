@@ -2605,7 +2605,7 @@ def agr_curation_query(
             gene_details_by_taxon: Dict[str, Dict[str, Dict[str, Any]]] = {}
             gene_detail_failures_by_taxon: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
             for tid, curies in gene_curies_by_taxon.items():
-                details, detail_failures = _fetch_gene_details_bulk(db, curies)
+                details, detail_failures = _fetch_gene_details_bulk(db, curies, bulk_result_owns_reporting=True)
                 gene_details_by_taxon[tid] = details
                 gene_detail_failures_by_taxon[tid] = detail_failures
 
@@ -5298,7 +5298,11 @@ def create_groq_agr_curation_query_tool():
                 detail_cursor=payload.get("detail_cursor"),
             )
         except ValueError as exc:
-            return invalid_cursor(str(exc))
+            bounded = invalid_cursor(str(exc))
+        # Even a rejected cursor follows a fresh lookup. Preserve its outcome
+        # for the host without changing the cursor error or the result digest.
+        if bounded is not None and result.partial_source_failure and bounded["status"] == "invalid_request":
+            bounded.update(lookup_status=result.lookup_status, partial_source_failure=True)
         return result if bounded is None else bounded
 
     return agr_curation_query_groq

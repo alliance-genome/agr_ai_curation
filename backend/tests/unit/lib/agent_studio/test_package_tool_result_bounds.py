@@ -143,8 +143,17 @@ async def test_partial_lookup_reports_before_presentation_once(monkeypatch, reso
     assert "private" not in repr(report.call_args)
     assert result["data"] == state["result"]["data"]
     assert result["count"] == 1
+    assert result["partial_source_failure"] is True
     # Streaming consumers receiving this result must not capture it a second time.
     assert tool_results.classify_tool_result(result) == tool_results.ToolOutcome(success=True)
+    assert tool_results.classify_tool_result(json.dumps(result)).operational_code is None
+
+    for view in ({"result_offset": 1}, {"detail_path": "data.items.0"}, {"result_sha256": "stale"}):
+        page = await _call(tool, method="search_bulk", symbols=["private query"], **view)
+        assert page["partial_source_failure"] is True
+        assert tool_results.classify_tool_result(page).operational_code is None
+    assert report.call_count == len(state["calls"]) == 4
+    assert "private" not in repr(report.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -300,6 +309,25 @@ class _LookupThenAnswer(Model):
     async def stream_response(self, *args, **kwargs):
         raise AssertionError("Non-streaming run expected")
         yield  # pragma: no cover
+
+
+@pytest.mark.asyncio
+async def test_partial_outage_survives_sdk_function_output(monkeypatch, resolved_query_tool):
+    import ast
+    from src.lib.observability import tool_results
+
+    report = Mock(return_value=True)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    tool, state = resolved_query_tool
+    state["result"]["partial_source_failure"] = True
+    model = _LookupThenAnswer()
+    agent = Agent(name="curation", model=model, tools=[tool])
+    await Runner.run(agent, "lookup", run_config=RunConfig(tracing_disabled=True))
+
+    output, = [item for item in model.inputs[1] if item.get("type") == "function_call_output"]
+    assert output["call_id"] == "lookup-1"
+    assert ast.literal_eval(output["output"])["partial_source_failure"] is True
+    report.assert_called_once()
 
 
 @pytest.mark.asyncio
