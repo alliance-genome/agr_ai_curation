@@ -4176,6 +4176,51 @@ def test_current_empty_result_guidance_applies_without_rewriting_saved_prompt(to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True], ids=["ordered-flow", "chat"])
+async def test_validator_batching_reminder_at_threshold_one(monkeypatch, chat):
+    from src.lib.domain_packs import validator_result_storage
+    from src.lib.flows.executor import _attach_saved_artifact_input_coverage_to_result
+    from src.schemas.domain_validator import DomainValidatorResultBase
+
+    tool_name = "ask_fixture_specialist"
+    monkeypatch.setenv("BATCHING_NUDGE_THRESHOLD", "1")
+    monkeypatch.setattr(streaming_tools, "BATCHING_NUDGE_THRESHOLD", streaming_tools.get_batching_nudge_threshold())
+    monkeypatch.setattr(streaming_tools, "get_batching_config", lambda: {
+        tool_name: {"entity": "items", "example": "Batch fixture items together."},
+    })
+    streaming_tools.reset_consecutive_call_tracker()
+    typed = DomainValidatorResultBase.model_validate(
+        _validator_result_payload(status="unresolved", missing_expected_fields=["results"])
+    )
+    monkeypatch.setattr(streaming_tools, "commit_pending_prompts", lambda *_: None)
+    monkeypatch.setattr(streaming_tools, "_structured_specialist_finalization_required", lambda *a, **k: False)
+    monkeypatch.setattr(streaming_tools.Runner, "run_streamed", lambda *a, **k: _FakeRunResult(final_output=typed))
+    monkeypatch.setattr(validator_result_storage, "persist_validator_result", lambda *a, **k: "validator-result:fixture")
+    agent = SimpleNamespace(
+        name="Fixture validator", tools=[], output_type=DomainValidatorResultBase, instructions="", model="gpt-4o",
+    )
+    receipt = await streaming_tools.run_specialist_with_events(
+        agent, "validate this", agent.name, max_turns=3, tool_name=tool_name, inline_chat_persistence=chat,
+    )
+    if chat:
+        assert "Batch fixture items together." in receipt
+        return
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from trace_review.backend.src.analyzers.tool_calls import ToolResultParser
+
+    coverage = {"total_candidate_count": 4, "returned_candidate_count": 2, "candidates_truncated": True}
+    enriched = _attach_saved_artifact_input_coverage_to_result(receipt, coverage)
+    parsed = ToolResultParser.parse(enriched, tool_name=tool_name)
+    assert parsed["parse_status"] == "full"
+    assert parsed["parsed"]["saved_artifact_input_coverage"] == coverage
+    assert parsed["parsed"]["json_data"] == {
+        **json.loads(receipt.split("\n", 1)[1]), "saved_artifact_input_coverage": coverage,
+    }
+    assert "2/4 (truncated)" in parsed["summary"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("storage_fails", [False, True])
 async def test_nested_validator_original_is_durable_before_compact_handoff(monkeypatch, storage_fails):
     from src.schemas.domain_validator import DomainValidatorResultBase
