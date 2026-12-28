@@ -485,6 +485,415 @@ async def test_live_bulk_gene_audit_matches_scoped_prefetch():
             )
 
 
+@pytest.mark.asyncio
+async def test_live_bulk_gene_context_only_collision_matches_scoped_prefetch():
+    from agents import function_tool
+    from agents.tool_context import ToolContext
+    from agr_ai_curation_alliance.domain_packs import load_alliance_domain_pack_registry
+    from agr_ai_curation_alliance.domain_packs.disease import DISEASE_DOMAIN_PACK_ID
+    from src.lib.config.schema_discovery import discover_agent_schemas
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.domain_packs.validation_registry import (
+        DomainPackValidationRegistry,
+        ValidationBindingState,
+    )
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+    pack = load_alliance_domain_pack_registry().get_pack(DISEASE_DOMAIN_PACK_ID)
+    assert pack is not None
+    pack_registry = DomainPackValidationRegistry.from_domain_pack(pack)
+    envelope = DomainEnvelope(
+        envelope_id="disease-context-collision-env",
+        domain_pack_id="agr.alliance.disease",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_type="GeneDiseaseAnnotation",
+                pending_ref_id="gene-disease-collision-1",
+                payload={
+                    "data_provider": {"mention": "MGI"},
+                    "source_mentions": ["GeneB"],
+                    "with_gene_identifiers": [
+                        {"mention": "Missing"},
+                        {"mention": "GeneB"},
+                    ],
+                },
+            )
+        ],
+    )
+    matches = [
+        match
+        for match in pack_registry.match_bindings(envelope, states=[ValidationBindingState.ACTIVE])
+        if match.binding.binding_id == "disease_with_gene_validation"
+        and match.field_definition is not None
+    ]
+    requests = [build_domain_validation_request(match).request for match in matches]
+    assert len(requests) == 2
+    r_miss, r_hit = requests
+    assert r_miss is not None and r_hit is not None
+    assert r_miss.selected_inputs["mention"] == "Missing"
+    assert r_miss.selected_inputs["source_mentions"] == ["GeneB"]
+    assert r_miss.input_selectors["source_mentions"].get("context_only") is True
+    assert r_miss.input_selectors["data_provider"].get("context_only") is True
+    assert r_hit.selected_inputs["mention"] == "GeneB"
+
+    bulk_payload = {
+        "status": "ok",
+        "lookup_status": "success",
+        "returned_count": 1,
+        "count": 1,
+        "data": {
+            "total_matches": 1,
+            "resolved_count": 1,
+            "items": [
+                {
+                    "input": "Missing",
+                    "lookup_status": "not_found",
+                    "results": [],
+                    "coverage": {"returned_count": 0, "complete": True},
+                },
+                {
+                    "input": "GeneB",
+                    "lookup_status": "success",
+                    "results": [
+                        {
+                            "curie": "MGI:200000",
+                            "symbol": "GeneB",
+                            "name": "gene beta",
+                            "taxon": "NCBITaxon:10090",
+                        }
+                    ],
+                    "coverage": {"returned_count": 1, "complete": True},
+                },
+            ],
+        },
+    }
+    schema = discover_agent_schemas()["GeneResultEnvelope"]
+    live = build_compact_validator_runtime(requests, result_schema=schema)
+    prefetched = build_compact_validator_runtime(requests, result_schema=schema)
+
+    @function_tool(strict_mode=False)
+    async def agr_curation_query(method: str, gene_symbols: list[str], data_provider: str | None = None) -> dict:
+        return bulk_payload
+
+    lookup = live.wrap_lookup_tool(agr_curation_query)
+    live_args = {
+        "method": "search_genes_bulk",
+        "gene_symbols": ["Missing", "GeneB"],
+        "data_provider": "MGI",
+        "validator_request_ids": [r_miss.request_id, r_hit.request_id],
+    }
+    encoded_args = json.dumps(live_args)
+    context = ToolContext(context=None, tool_name=lookup.name, tool_call_id="call_live", tool_arguments=encoded_args)
+    live_view = json.loads(await lookup.on_invoke_tool(context, encoded_args))
+
+    # Run the real prefetch pipeline end-to-end on the exact same requests and response.
+    adapter_registry = load_curation_adapter_registry()
+    store = PrefetchStore()
+    calls: list[dict[str, Any]] = []
+    runner = _fake_runner_factory({"search_genes_bulk": bulk_payload}, calls)
+    execute_prefetch_for_requests(
+        requests,
+        store=store,
+        runner=runner,
+        registry=adapter_registry,
+        tool_policy_checker=_allow_all_policies,
+    )
+    provider_payload: dict[str, Any] = {}
+    seeded = attach_prefetched_lookups(
+        prefetched,
+        provider_payload,
+        requests,
+        store=store,
+        registry=adapter_registry,
+        allowed_tool_names={"agr_curation_query"},
+        tool_policy_checker=_allow_all_policies,
+    )
+    assert seeded == [r_miss.request_id, r_hit.request_id]
+    prefetch_call_id = provider_payload["prefetched_lookups"][0]["lookup_ref"]
+
+    # Both live and prefetch views expose only r_hit's record at its original response index.
+    expected_refs = [(r_hit.request_id, "/data/items/1/results/0")]
+    assert [(ref["request_id"], ref["source_path"]) for ref in live_view["validator_record_refs"]] == expected_refs
+    assert [
+        (ref["request_id"], ref["source_path"])
+        for ref in provider_payload["prefetched_lookups"][0]["result"]["validator_record_refs"]
+    ] == expected_refs
+    assert {ref["request_id"]: ref["lookup_ref"] for ref in live_view["validator_lookup_refs"]} == {
+        r_miss.request_id: "call_live",
+        r_hit.request_id: "call_live",
+    }
+
+    # Ledger attempts, records, original source_paths, and call identifiers match between live and prefetch.
+    for req_id, expected_outcome, expected_count, expected_paths in (
+        (r_miss.request_id, "not_found", 0, []),
+        (r_hit.request_id, "success", 1, ["/data/items/1/results/0"]),
+    ):
+        [live_attempt] = live.workspace.lookup_attempts_for(req_id, ["call_live"])
+        [prefetch_attempt] = prefetched.workspace.lookup_attempts_for(req_id, [prefetch_call_id])
+        assert (live_attempt.method, live_attempt.outcome, live_attempt.result_count, live_attempt.coverage) == (
+            "search_genes_bulk",
+            expected_outcome,
+            expected_count,
+            bulk_payload["data"]["items"][0 if req_id == r_miss.request_id else 1]["coverage"],
+        )
+        assert (prefetch_attempt.method, prefetch_attempt.outcome, prefetch_attempt.result_count, prefetch_attempt.coverage) == (
+            live_attempt.method,
+            live_attempt.outcome,
+            live_attempt.result_count,
+            live_attempt.coverage,
+        )
+        assert [row.source_path for row in live.workspace.records(req_id)] == expected_paths
+        assert [row.source_path for row in prefetched.workspace.records(req_id)] == expected_paths
+
+
+@pytest.mark.asyncio
+async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_context_and_extra_fields():
+    from agents import function_tool
+    from agents.tool_context import ToolContext
+    from src.lib.config.schema_discovery import discover_agent_schemas
+
+    schema = discover_agent_schemas()["GeneResultEnvelope"]
+    bulk_payload = {
+        "status": "ok",
+        "lookup_status": "success",
+        "returned_count": 1,
+        "count": 1,
+        "data": {
+            "items": [
+                {
+                    "input": "Missing",
+                    "lookup_status": "not_found",
+                    "results": [],
+                    "coverage": {"returned_count": 0, "complete": True},
+                },
+                {
+                    "input": "GeneB",
+                    "lookup_status": "success",
+                    "results": [{"curie": "MGI:200000", "symbol": "GeneB"}],
+                    "coverage": {"returned_count": 1, "complete": True},
+                },
+            ]
+        },
+    }
+
+    @function_tool(strict_mode=False)
+    async def agr_curation_query(method: str, gene_symbols: list[str]) -> dict:
+        return bulk_payload
+
+    # Non-query fields (gene_name, species) and whitespace-padded gene_symbol still
+    # select only the structural query fields.
+    r_extra = _req(
+        "r_extra",
+        "gene_validation",
+        selected_inputs={
+            "mention": "Missing",
+            "gene_name": "GeneB",
+            "species": "GeneB",
+        },
+    )
+    r_gene_symbol = _req(
+        "r_gene_symbol",
+        "gene_validation",
+        selected_inputs={
+            "gene_symbol": "  Missing  ",
+            "evidence_quotes": [{"verified_quote": "GeneB"}],
+        },
+    )
+    r_hit = _req("r_hit", "gene_validation", selected_inputs={"mention": "GeneB"})
+    live = build_compact_validator_runtime([r_extra, r_gene_symbol, r_hit], result_schema=schema)
+    lookup = live.wrap_lookup_tool(agr_curation_query)
+    args = json.dumps({
+        "method": "search_genes_bulk",
+        "gene_symbols": ["Missing", "GeneB"],
+        "validator_request_ids": ["r_extra", "r_gene_symbol", "r_hit"],
+    })
+    ctx = ToolContext(context=None, tool_name=lookup.name, tool_call_id="call_extra", tool_arguments=args)
+    view = json.loads(await lookup.on_invoke_tool(ctx, args))
+    assert [(ref["request_id"], ref["source_path"]) for ref in view["validator_record_refs"]] == [
+        ("r_hit", "/data/items/1/results/0")
+    ]
+    for rid in ("r_extra", "r_gene_symbol"):
+        [attempt] = live.workspace.lookup_attempts_for(rid, ["call_extra"])
+        assert (attempt.outcome, attempt.result_count) == ("not_found", 0)
+        assert live.workspace.records(rid) == []
+
+    # A request's own non-context proposed_symbol remains an owned structural query in live bulk calls.
+    r_proposed = _req(
+        "r_proposed",
+        "gene_validation",
+        selected_inputs={"mention": "Missing", "proposed_symbol": "GeneB"},
+    )
+    proposed_rt = build_compact_validator_runtime([r_proposed], result_schema=schema)
+    proposed_lookup = proposed_rt.wrap_lookup_tool(agr_curation_query)
+    proposed_args = json.dumps({"method": "search_genes_bulk", "gene_symbols": ["Missing", "GeneB"]})
+    proposed_view = json.loads(
+        await proposed_lookup.on_invoke_tool(
+            ToolContext(
+                context=None,
+                tool_name=proposed_lookup.name,
+                tool_call_id="call_proposed",
+                tool_arguments=proposed_args,
+            ),
+            proposed_args,
+        )
+    )
+    assert [(ref["request_id"], ref["source_path"]) for ref in proposed_view["validator_record_refs"]] == [
+        ("r_proposed", "/data/items/1/results/0")
+    ]
+    [proposed_attempt] = proposed_rt.workspace.lookup_attempts_for("r_proposed", ["call_proposed"])
+    assert (proposed_attempt.outcome, proposed_attempt.result_count) == ("success", 1)
+    assert [row.source_path for row in proposed_rt.workspace.records("r_proposed")] == ["/data/items/1/results/0"]
+
+    # When multiple owned inputs return zero rows, preserve transient/capped outcomes instead of false not_found.
+    for first_status, first_cov, expected_outcome in (
+        ("transient", {"returned_count": 0, "complete": False, "source_failed": True}, "error"),
+        ("success", {"returned_count": 0, "complete": False, "bulk_display_capped": True, "result_capped": True}, "success"),
+    ):
+        mixed_payload = {
+            "status": "ok",
+            "lookup_status": first_status,
+            "returned_count": 0,
+            "data": {
+                "items": [
+                    {"input": "Missing", "lookup_status": first_status, "results": [], "coverage": first_cov},
+                    {
+                        "input": "GeneB",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"returned_count": 0, "complete": True},
+                    },
+                ]
+            },
+        }
+
+        @function_tool(strict_mode=False)
+        async def agr_mixed_query(method: str, gene_symbols: list[str]) -> dict:
+            return mixed_payload
+
+        agr_mixed_query.name = "agr_curation_query"
+        mixed_rt = build_compact_validator_runtime([r_proposed], result_schema=schema)
+        mixed_lookup = mixed_rt.wrap_lookup_tool(agr_mixed_query)
+        await mixed_lookup.on_invoke_tool(
+            ToolContext(
+                context=None,
+                tool_name=mixed_lookup.name,
+                tool_call_id=f"call_mixed_{first_status}",
+                tool_arguments=proposed_args,
+            ),
+            proposed_args,
+        )
+        [mixed_attempt] = mixed_rt.workspace.lookup_attempts_for("r_proposed", [f"call_mixed_{first_status}"])
+        assert (mixed_attempt.outcome, mixed_attempt.result_count) == (expected_outcome, 0)
+        assert mixed_attempt.coverage["complete"] is False
+
+    # If a request marks its only gene field context_only, both prefetch and live reject ownership.
+    r_ctx_only = DomainValidationRequest(
+        request_id="r_ctx_only",
+        validator_binding_id="binding_gene_validation",
+        validator_agent={"package_id": ALLIANCE_PACKAGE_ID, "agent_id": "gene_validation"},
+        target={"domain_pack_id": "gene", "object_id": "obj_ctx"},
+        selected_inputs={"mention": "GeneB"},
+        input_selectors={"mention": {"source": "payload", "path": "mention", "context_only": True}},
+        expected_result_fields={"identifier": "id"},
+    )
+    assert ALLIANCE_VALIDATION_PREFETCH_PLANNER.plan_request(r_ctx_only) == []
+    ctx_runtime = build_compact_validator_runtime([r_ctx_only], result_schema=schema)
+    ctx_lookup = ctx_runtime.wrap_lookup_tool(agr_curation_query)
+    ctx_args = json.dumps({"method": "search_genes_bulk", "gene_symbols": ["Missing", "GeneB"]})
+    with pytest.raises(ValueError, match="no input group belonging to this validator request"):
+        await ctx_lookup.on_invoke_tool(
+            ToolContext(context=None, tool_name=ctx_lookup.name, tool_call_id="call_ctx", tool_arguments=ctx_args),
+            ctx_args,
+        )
+
+    # Standalone gene requests without structured mention/gene_symbol keys still capture bulk groups.
+    standalone_runtime = build_compact_validator_runtime(None, result_schema=schema, input_text="GeneB")
+    standalone_lookup = standalone_runtime.wrap_lookup_tool(agr_curation_query)
+    standalone_args = json.dumps({"method": "search_genes_bulk", "gene_symbols": ["Missing", "GeneB"]})
+    standalone_view = json.loads(
+        await standalone_lookup.on_invoke_tool(
+            ToolContext(
+                context=None,
+                tool_name=standalone_lookup.name,
+                tool_call_id="call_standalone",
+                tool_arguments=standalone_args,
+            ),
+            standalone_args,
+        )
+    )
+    assert [ref["source_path"] for ref in standalone_view["validator_record_refs"]] == ["/data/items/1/results/0"]
+
+    # Context-only selectors are also excluded for bulk allele lookup ownership.
+    allele_schema = discover_agent_schemas()["AlleleResultEnvelope"]
+    allele_payload = {
+        "status": "ok",
+        "lookup_status": "ambiguous",
+        "returned_count": 1,
+        "data": {
+            "items": [
+                {
+                    "input": "MissingAllele",
+                    "lookup_status": "not_found",
+                    "results": [],
+                    "coverage": {"discovered_count": 0, "returned_count": 0},
+                },
+                {
+                    "input": "AlleleB",
+                    "lookup_status": "ambiguous",
+                    "results": [{"curie": "MGI:999999", "symbol": "AlleleB<tm1>"}],
+                    "coverage": {"discovered_count": 1, "returned_count": 1},
+                },
+            ]
+        },
+    }
+
+    @function_tool(strict_mode=False)
+    async def agr_allele_query(method: str, allele_symbols: list[str]) -> dict:
+        return allele_payload
+
+    agr_allele_query.name = "agr_curation_query"
+    a_miss = DomainValidationRequest(
+        request_id="a_miss",
+        validator_binding_id="disease_subject_validation",
+        validator_agent={"package_id": ALLIANCE_PACKAGE_ID, "agent_id": "allele_validation"},
+        target={"domain_pack_id": "agr.alliance.disease", "object_id": "obj_a1"},
+        selected_inputs={"mention": "MissingAllele", "source_mentions": ["AlleleB"]},
+        input_selectors={
+            "mention": {"source": "payload", "path": "disease_annotation_subject.mention"},
+            "source_mentions": {"source": "payload", "path": "source_mentions", "allow_multiple": True, "context_only": True},
+        },
+        expected_result_fields={"curie": "disease_annotation_subject.subject_identifier"},
+    )
+    a_hit = DomainValidationRequest(
+        request_id="a_hit",
+        validator_binding_id="disease_subject_validation",
+        validator_agent={"package_id": ALLIANCE_PACKAGE_ID, "agent_id": "allele_validation"},
+        target={"domain_pack_id": "agr.alliance.disease", "object_id": "obj_a2"},
+        selected_inputs={"mention": "AlleleB"},
+        input_selectors={"mention": {"source": "payload", "path": "disease_annotation_subject.mention"}},
+        expected_result_fields={"curie": "disease_annotation_subject.subject_identifier"},
+    )
+    allele_rt = build_compact_validator_runtime([a_miss, a_hit], result_schema=allele_schema)
+    allele_lookup = allele_rt.wrap_lookup_tool(agr_allele_query)
+    allele_args = json.dumps({
+        "method": "search_alleles_bulk",
+        "allele_symbols": ["MissingAllele", "AlleleB"],
+        "validator_request_ids": ["a_miss", "a_hit"],
+    })
+    allele_view = json.loads(
+        await allele_lookup.on_invoke_tool(
+            ToolContext(context=None, tool_name=allele_lookup.name, tool_call_id="call_allele", tool_arguments=allele_args),
+            allele_args,
+        )
+    )
+    assert [(ref["request_id"], ref["source_path"]) for ref in allele_view["validator_record_refs"]] == [
+        ("a_hit", "/data/items/1/results/0")
+    ]
+    [allele_miss_attempt] = allele_rt.workspace.lookup_attempts_for("a_miss", ["call_allele"])
+    assert (allele_miss_attempt.outcome, allele_miss_attempt.result_count) == ("not_found", 0)
+    assert allele_rt.workspace.records("a_miss") == []
+
+
 def test_bulk_gene_scope_rejects_missing_input_status():
     planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
     plan = planner.plan_request(_req("r_a", "gene_validation", selected_inputs={"mention": "GeneA"}))
