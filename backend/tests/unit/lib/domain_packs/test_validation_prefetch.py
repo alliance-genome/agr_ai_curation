@@ -427,6 +427,35 @@ def _assert_prefetch_report(report, operation, failure_type):
     }
 
 
+@pytest.mark.parametrize("code", [
+    "lookup_provider_mapping_failed", "lookup_client_initialization_failed", None, "policy_denied",
+])
+@pytest.mark.parametrize("is_bulk", [False, True])
+@pytest.mark.parametrize("reporter_raises", [True, False])
+def test_blocked_prefetch_only_reports_configuration_failures(prefetch_report, code, is_bulk, reporter_raises):
+    if reporter_raises:
+        prefetch_report.side_effect = RuntimeError("private reporter error")
+    payload = {
+        "status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+        "message": "private provider error",
+    }
+    if code is not None:
+        payload["lookup_failure_code"] = code
+    result = PackageToolExecutionResult(ok=True, result=json.dumps(payload) if is_bulk else payload)
+    store = PrefetchStore()
+    call = PrefetchCall("fixture", {"query": "private query"}, FIXTURE_PACKAGE_ID, is_bulk=is_bulk)
+    _execute_single_prefetch_call(
+        call, store=store, runner=SimpleNamespace(execute_tool=Mock(return_value=result)),
+        timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+    )
+    if code in (None, "policy_denied"):
+        prefetch_report.assert_not_called()
+    else:
+        _assert_prefetch_report(prefetch_report, f"prefetch_{code}", code)
+    assert store.get(call.tool_id, call.arguments) is None
+    assert store.snapshot_stats()["skipped_transient"] == 1
+
+
 @pytest.mark.parametrize("transient_attempt", [True, False])
 @pytest.mark.parametrize("reporter_raises", [True, False])
 def test_partial_bulk_outage_reports_once_without_changing_cache_eligibility(

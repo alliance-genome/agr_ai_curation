@@ -85,6 +85,14 @@ from src.lib.observability import tool_results, runtime
         ({"status": "error", "data": {"success": False}}, False, True, None),
         ({"lookup_status": "success", "partial_source_failure": "true"}, False, True, None),
         ({"lookup_status": "success", "data": {"partial_source_failure": True}}, False, True, None),
+        ({"status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+          "lookup_failure_code": "private unknown error"}, False, False, None),
+        ({"status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+          "lookup_failure_code": ["lookup_provider_mapping_failed"]}, False, False, None),
+        ({"status": "error", "lookup_status": "blocked", "failure_classification": "validation_failed",
+          "lookup_failure_code": "lookup_provider_mapping_failed"}, False, False, None),
+        ({"status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+          "data": {"lookup_failure_code": "lookup_client_initialization_failed"}}, False, False, None),
         ({"lookup_status": "transient", "failure_classification": "transient",
           "partial_source_failure": True}, False, False, "lookup_dependency_failure"),
         ("ERROR timeout secret arbitrary text", False, True, None),
@@ -183,6 +191,32 @@ async def test_studio_automatic_explicit_and_linked_terminal_capture_once(monkey
         "propose_flow_draft_update", {}, tool_call_id="call-2", **args
     )
     assert capture.call_count == 2
+
+
+@pytest.mark.parametrize("reporter_raises", [True, False])
+@pytest.mark.parametrize("code", ["lookup_client_initialization_failed", "lookup_provider_mapping_failed"])
+def test_blocked_configuration_failure_reports_once_per_invocation(monkeypatch, reporter_raises, code):
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    state = tool_results.ToolFailureState()
+    payload = {
+        "status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+        "lookup_failure_code": code, "message": "private provider error",
+    }
+    assert tool_results.classify_tool_result(json.dumps(payload)) == tool_results.ToolOutcome(False, code)
+    for invocation in ("one", "one", "two"):
+        _, queued = state.capture(
+            code=code, tool_name="fixture_lookup", invocation_id=invocation,
+            trace_id="private trace", session_id="private session",
+        )
+        assert queued is not reporter_raises
+    assert report.call_count == 2
+    for call in report.call_args_list:
+        (exc,) = call.args
+        assert exc.__cause__ is exc.__context__ is None
+        assert str(exc) == call.kwargs["operation"] == code
+        assert call.kwargs["include_request"] is False
+        assert "private" not in repr(call)
 
 
 @pytest.mark.parametrize("reporter_raises", [True, False])
@@ -367,6 +401,55 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         assert bulk.partial_source_failure is True
         sentry_sdk.flush(timeout=1)
         assert len(events) == 4, events[4:]
+
+        # Exercise both real failure boundaries with log promotion at WARNING.
+        from src.lib.database.curation_resolver import CurationConnectionResolver
+        from agr_ai_curation_alliance.provider_mappings import load_provider_mapping_state
+        def unavailable(*args):
+            raise RuntimeError("private configuration detail")
+        _, agr.PROVIDER_TO_TAXON, agr._GROUP_MAPPING_LOAD_ERROR = load_provider_mapping_state(unavailable)
+        mapping = query(**args)
+        sys.modules["agr_curation_api.db_methods"] = SimpleNamespace(
+            DatabaseConfig=SimpleNamespace, DatabaseMethods=unavailable,
+        )
+        resolver = CurationConnectionResolver(SimpleNamespace(
+            get_connection_url=lambda: "postgresql://private-host.invalid/db",
+        ))
+        agr.get_curation_resolver = lambda: resolver
+        client = query(**args)
+        resolver.get_connection_url = lambda: None
+        optional = query(**args)
+        assert tool_results.classify_tool_result(optional) == tool_results.ToolOutcome(False)
+        for output in (mapping, client):
+            assert "private" not in str(output)
+            outcome = tool_results.classify_tool_result(output)
+            assert not outcome.success and outcome.operational_code
+            state.capture(code=outcome.operational_code, tool_name="agr_curation_query",
+                          invocation_id=outcome.operational_code, trace_id=None, session_id=None)
+            _execute_single_prefetch_call(
+                PrefetchCall("fixture", args, is_bulk=True), store=store, runner=runner,
+                timeout_seconds=1, tool_policy_checker=lambda _: None,
+            )
+        sentry_sdk.flush(timeout=1)
+        assert [event["tags"]["operation"] for event in events[4:]] == [
+            "lookup_provider_mapping_failed", "prefetch_lookup_provider_mapping_failed",
+            "lookup_client_initialization_failed", "prefetch_lookup_client_initialization_failed",
+        ]
+        assert all("request" not in event for event in events[4:])
+        assert "private" not in repr(events[4:])
+
+        assert resolver.get_health_status()["status"] == "not_configured"
+        resolver.get_connection_url = lambda: "postgresql://private-host.invalid/db"
+        assert resolver.get_health_status()["status"] == "error"
+        resolver._db_client = SimpleNamespace(get_data_providers=unavailable, close=lambda: None)
+        assert resolver.get_health_status()["status"] == "disconnected"
+        sentry_sdk.flush(timeout=1)
+        assert [event["tags"]["runtime_component"] for event in events[8:]] == [
+            "curation_db_health", "curation_db_health",
+        ]
+        assert all(event["tags"]["operation"] == "lookup_client_initialization_failed" for event in events[8:])
+        assert all("request" not in event for event in events[8:])
+        assert "private" not in repr(events[8:])
     """)
     result = subprocess.run(
         [sys.executable, "-c", script], text=True, capture_output=True

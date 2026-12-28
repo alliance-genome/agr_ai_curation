@@ -191,8 +191,8 @@ def load_groups(
                     group.name,
                     group.provider_groups,
                 )
-            except Exception as exc:
-                logger.error("Failed to load group %s: %s", group_id, exc)
+            except Exception:
+                logger.error("Failed to load group definition", extra={"sentry_skip_event": True})
                 raise
 
         _initialized = True

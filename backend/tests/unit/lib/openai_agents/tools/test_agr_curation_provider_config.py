@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from agr_ai_curation_alliance.tools import agr_curation
 from src.lib import identifier_validation
+from src.lib.observability.tool_results import ToolOutcome, classify_tool_result
 
 
 @pytest.fixture(autouse=True)
@@ -32,29 +33,24 @@ def test_non_provider_method_does_not_require_mapping(monkeypatch):
     assert result is None
 
 
-def test_provider_method_requires_mapping(monkeypatch):
-    """Provider-fanout methods should return a clear error when map is missing."""
+@pytest.mark.parametrize("method", [
+    "get_gene_by_exact_symbol", "search_genes", "search_genes_bulk",
+    "get_allele_by_exact_symbol", "search_alleles", "search_alleles_bulk",
+])
+@pytest.mark.parametrize("load_error", ["private mapping path", None])
+def test_provider_method_requires_mapping(monkeypatch, method, load_error):
+    """Both a failed load and an empty taxon map block provider fanout."""
     monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {})
-    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", "missing file")
+    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", load_error)
 
-    result = agr_curation._ensure_provider_mappings("search_genes")
+    result = agr_curation._ensure_provider_mappings(method)
 
     assert result is not None
     assert result.status == "error"
     assert "Provider mappings are unavailable" in result.message
-    assert "missing file" in result.message
-
-
-def test_provider_bulk_method_requires_mapping(monkeypatch):
-    """Bulk provider methods should also require provider mappings."""
-    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {})
-    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", "missing file")
-
-    result = agr_curation._ensure_provider_mappings("search_genes_bulk")
-
-    assert result is not None
-    assert result.status == "error"
-    assert "Provider mappings are unavailable" in result.message
+    assert "private" not in str(result)
+    assert result.lookup_status == result.failure_classification == "blocked"
+    assert classify_tool_result(result) == ToolOutcome(False, "lookup_provider_mapping_failed")
 
 
 def test_provider_method_succeeds_when_mapping_present(monkeypatch):
@@ -122,8 +118,8 @@ def _unwrap_function_tool(tool):
     return agr_curation._unwrap_function_tool_callable(tool, "agr_curation_query")
 
 
-def test_module_load_fallback_on_missing_groups_file(monkeypatch):
-    """Module should not crash when groups config path is invalid at import time."""
+def test_missing_groups_file_does_not_expose_configuration(monkeypatch, caplog):
+    """The host owns reporting when an invocation actually needs the map."""
     from src.lib.config import groups_loader as gl_module
 
     module = importlib.import_module("agr_ai_curation_alliance.tools.agr_curation")
@@ -134,7 +130,11 @@ def test_module_load_fallback_on_missing_groups_file(monkeypatch):
     reloaded = importlib.reload(module)
 
     assert reloaded.PROVIDER_TO_TAXON == {}
-    assert reloaded._GROUP_MAPPING_LOAD_ERROR is not None
+    assert reloaded._GROUP_MAPPING_LOAD_ERROR == "lookup_provider_mapping_failed"
+    assert "does-not-exist" not in str(reloaded._provider_metadata_warnings())
+    assert "does-not-exist" not in caplog.text
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records
+               if record.levelname in {"WARNING", "ERROR"})
     monkeypatch.delenv("GROUPS_CONFIG_PATH", raising=False)
     gl_module.reset_cache()
     importlib.reload(module)
@@ -158,6 +158,8 @@ def test_query_returns_db_not_configured_error(monkeypatch):
 
     assert result.status == "error"
     assert "not configured" in (result.message or "").lower()
+    assert result.lookup_status == result.failure_classification == "blocked"
+    assert classify_tool_result(result) == ToolOutcome(False)
 
 
 def test_query_returns_runtime_unavailable_error_when_db_is_configured(monkeypatch):
@@ -179,6 +181,9 @@ def test_query_returns_runtime_unavailable_error_when_db_is_configured(monkeypat
     assert result.status == "error"
     assert "configured" in (result.message or "").lower()
     assert "runtime" in (result.message or "").lower()
+    assert result.lookup_status == result.failure_classification == "blocked"
+    assert "db.invalid" not in str(result)
+    assert classify_tool_result(str(result)) == ToolOutcome(False, "lookup_client_initialization_failed")
 
 
 def test_query_returns_mapping_error_for_provider_methods(monkeypatch):
@@ -698,6 +703,20 @@ async def test_groq_partial_outage_reports_once_per_fresh_lookup(monkeypatch, re
     assert report.call_count == 5
     assert all(call.kwargs["include_request"] is False for call in report.call_args_list)
     assert "private" not in repr(report.call_args_list)
+
+
+@pytest.mark.parametrize("view", [{"result_offset": 0}, {"detail_path": "message"}, {"result_sha256": "stale"}])
+def test_groq_configuration_failure_survives_fresh_lookup_views(monkeypatch, view):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=object))
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {})
+    tool = agr_curation.create_groq_agr_curation_query_tool()
+    wrapped = agr_curation._unwrap_function_tool_callable(tool, "agr_curation_query_groq")
+    output = wrapped(method="search_genes", payload_json=json.dumps(view))
+    assert classify_tool_result(output) == ToolOutcome(False, "lookup_provider_mapping_failed")
+    if "result_sha256" in view:
+        assert output["error_code"] == "stale_result_cursor"
 
 
 def test_groq_wrapper_pages_unicode_and_preserves_full_capture(monkeypatch):

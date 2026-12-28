@@ -121,6 +121,43 @@ async def _call(tool, **arguments):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reporter_raises", [False, True])
+@pytest.mark.parametrize("code", [
+    "lookup_provider_mapping_failed", "lookup_client_initialization_failed", None, "policy_denied",
+])
+async def test_blocked_lookup_reporting_ownership(monkeypatch, resolved_query_tool, reporter_raises, code):
+    from src.lib.observability import tool_results
+
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    tool, state = resolved_query_tool
+    state["result"] = {
+        "status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+        "message": "private detail",
+    }
+    if code is not None:
+        state["result"]["lookup_failure_code"] = code
+    result = await _call(tool, gene_symbol="private query")
+    assert result["lookup_status"] == result["failure_classification"] == "blocked"
+    assert tool_results.classify_tool_result(json.dumps(result)) == tool_results.ToolOutcome(False)
+    if code in (None, "policy_denied"):
+        assert result == state["result"]
+        report.assert_not_called()
+        return
+
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == code
+    assert report.call_args.kwargs["include_request"] is False
+    assert result["lookup_failure_code"] == code and result["lookup_failure_handled"] is True
+    stale = await _call(tool, result_sha256="stale")
+    assert stale["error_code"] == "stale_result_cursor"
+    assert stale["lookup_failure_code"] == code
+    assert tool_results.classify_tool_result(stale).operational_code is None
+    assert report.call_count == 2
+    assert "private" not in repr(report.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True])
 async def test_partial_lookup_reports_before_presentation_once(monkeypatch, resolved_query_tool, reporter_raises):
     from src.lib.observability import tool_results
 
