@@ -2692,18 +2692,6 @@ def test_mixed_rubric_batch_emits_one_runner_receipt_per_distinct_rubric(monkeyp
         assert "diabetes mellitus" not in serialized
 
 
-def test_missing_allele_group_rules_directory_raises_file_not_found(monkeypatch, tmp_path):
-    from agr_ai_curation_alliance import compact_contracts as cc
-
-    cc._load_allele_group_rule_content.cache_clear()
-    monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", tmp_path / "does_not_exist")
-    try:
-        with pytest.raises(FileNotFoundError, match="Allele group rules directory not found"):
-            cc._load_allele_group_rule_content("MGI")
-    finally:
-        cc._load_allele_group_rule_content.cache_clear()
-
-
 def test_all_alliance_fast_path_rubrics_encode_valid_gemini_question_ids():
     """Every Alliance rubric family must produce valid Gemini Decisions question IDs."""
     from agr_ai_curation_alliance import compact_contracts as cc
@@ -4510,6 +4498,9 @@ def test_allele_bundled_group_rules_reject_filename_group_id_mismatch_and_tolera
     fake_pkg_root = tmp_path / "alliance_pkg"
     allele_rules = fake_pkg_root / "agents" / "allele" / "group_rules"
     allele_rules.mkdir(parents=True)
+    (allele_rules.parent / "prompt.yaml").write_text(
+        "content: Allele validation prompt.\n", encoding="utf-8"
+    )
 
     # Valid MGI rule
     (allele_rules / "mgi.yaml").write_text(
@@ -4529,19 +4520,17 @@ def test_allele_bundled_group_rules_reject_filename_group_id_mismatch_and_tolera
 
     monkeypatch.setattr(cc, "_ALLIANCE_PACKAGE_ROOT", fake_pkg_root)
     monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", allele_rules)
-    cc._load_bundled_group_rule_assets.cache_clear()
-    cc._load_allele_group_rule_content.cache_clear()
-    try:
-        supported = cc._bundled_group_rule_source_files("allele")
-        assert dict(supported) == {
-            "MGI": "packages/agr.alliance/agents/allele/group_rules/mgi.yaml"
-        }
-        assert cc._load_allele_group_rule_content("MGI") == "Canonical MGI allele rules."
-        assert cc._load_allele_group_rule_content("WB") is None
-        assert cc._load_allele_group_rule_content("FB") is None
-    finally:
-        cc._load_bundled_group_rule_assets.cache_clear()
-        cc._load_allele_group_rule_content.cache_clear()
+
+    job = _make_allele_job("allele-rules", "Arntl<tm1Bra>", data_provider="MGI")
+    rubric = cc._build_fast_path_rubric(
+        "AlleleResultEnvelope", job.request, authenticated_groups=("MGI",)
+    )
+    assert rubric is not None
+    assert rubric.group_rules_context == "Canonical MGI allele rules."
+    assert rubric.supported_group_rule_source_files == {
+        "MGI": "packages/agr.alliance/agents/allele/group_rules/mgi.yaml"
+    }
+    assert set(rubric.supported_group_rule_content_hashes) == {"MGI"}
 
 
 def test_compact_contracts_rejects_in_package_rule_symlink_redirect_and_supports_symlinked_root(
@@ -4636,7 +4625,6 @@ def test_rubric_disk_content_drift_after_cache_init_fails_closed(monkeypatch, tm
         monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", allele_rules_dir)
         cc._load_bundled_prompt_asset.cache_clear()
         cc._load_bundled_group_rule_assets.cache_clear()
-        cc._load_allele_group_rule_content.cache_clear()
 
         transport = _patch_transport(
             monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
@@ -4657,7 +4645,6 @@ def test_rubric_disk_content_drift_after_cache_init_fails_closed(monkeypatch, tm
     finally:
         cc._load_bundled_prompt_asset.cache_clear()
         cc._load_bundled_group_rule_assets.cache_clear()
-        cc._load_allele_group_rule_content.cache_clear()
         prompt_cache._active_cache = saved_active
         prompt_cache._version_cache = saved_version
         prompt_cache._initialized = saved_initialized
@@ -4753,44 +4740,39 @@ def test_missing_allele_rules_dir_marks_screening_ineligible_without_crashing_or
     monkeypatch.setenv("VALIDATION_FAST_PATH_MODE", mode)
     monkeypatch.setenv("VALIDATION_FAST_PATH_ON_DEMAND_PREFETCH_ENABLED", "false")
     monkeypatch.setattr(cc, "_ALLELE_GROUP_RULES_DIR", tmp_path / "missing_allele_rules")
-    cc._load_bundled_group_rule_assets.cache_clear()
-    cc._load_allele_group_rule_content.cache_clear()
-    try:
-        allele_schema = get_agent_schema("AlleleResultEnvelope")
-        job = _make_allele_job("missing-dir-1", "Arntl<tm1Bra>", data_provider="MGI")
 
-        # Direct compact runtime construction (used by ordinary validation too) succeeds cleanly
-        # with fast_path_rubric=None even when authenticated_groups is empty.
-        rt = runtime_for_schema(
-            [job.request],
-            result_schema=allele_schema,
-            authenticated_groups=(),
-        )
-        assert rt is not None
-        assert rt.contracts["missing-dir-1"].fast_path_rubric is None
+    allele_schema = get_agent_schema("AlleleResultEnvelope")
+    job = _make_allele_job("missing-dir-1", "Arntl<tm1Bra>", data_provider="MGI")
 
-        # Dispatch with empty groups and both mode=off / mode=enforce routes to ordinary validator
-        # with zero screening calls.
-        transport = _patch_transport(
-            monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+    # Direct compact runtime construction (used by ordinary validation too) succeeds cleanly
+    # with fast_path_rubric=None even when authenticated_groups is empty.
+    rt = runtime_for_schema(
+        [job.request],
+        result_schema=allele_schema,
+        authenticated_groups=(),
+    )
+    assert rt is not None
+    assert rt.contracts["missing-dir-1"].fast_path_rubric is None
+
+    # Dispatch with empty groups and both mode=off / mode=enforce routes to ordinary validator
+    # with zero screening calls.
+    transport = _patch_transport(
+        monkeypatch, _FakeDecisionsTransport(_clear_winner_responder())
+    )
+    with active_prefetch_store(_seed_allele_prefetch_store()):
+        res = _execute_validator_run_group_uncaptured(
+            _ValidatorRunGroup(dedupe_group_indexes=(0,)),
+            grouped_jobs=[[job]],
+            agent_runner=lambda req, *, binding: _terra_allele_result(
+                req, f"MGI:ORDINARY_{mode.upper()}"
+            ),
+            batch_runner=lambda *_a, **_kw: [],
+            event_emitter=None,
+            runtime_context=ValidatorRuntimeContext(authenticated_groups=()),
         )
-        with active_prefetch_store(_seed_allele_prefetch_store()):
-            res = _execute_validator_run_group_uncaptured(
-                _ValidatorRunGroup(dedupe_group_indexes=(0,)),
-                grouped_jobs=[[job]],
-                agent_runner=lambda req, *, binding: _terra_allele_result(
-                    req, f"MGI:ORDINARY_{mode.upper()}"
-                ),
-                batch_runner=lambda *_a, **_kw: [],
-                event_emitter=None,
-                runtime_context=ValidatorRuntimeContext(authenticated_groups=()),
-            )
-        assert len(transport.calls) == 0
-        assert res.validator_agent_run_count == 1
-        assert (
-            res.dedupe_group_results[0][0].resolved_values["allele_id"]
-            == f"MGI:ORDINARY_{mode.upper()}"
-        )
-    finally:
-        cc._load_bundled_group_rule_assets.cache_clear()
-        cc._load_allele_group_rule_content.cache_clear()
+    assert len(transport.calls) == 0
+    assert res.validator_agent_run_count == 1
+    assert (
+        res.dedupe_group_results[0][0].resolved_values["allele_id"]
+        == f"MGI:ORDINARY_{mode.upper()}"
+    )

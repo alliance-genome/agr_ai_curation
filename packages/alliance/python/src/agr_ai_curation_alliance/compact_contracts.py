@@ -208,8 +208,6 @@ def _load_bundled_group_rule_assets(
     agent_folder: str,
     rules_dir: Path,
     package_root: Path,
-    *,
-    require_dir: bool = False,
 ) -> Mapping[str, tuple[str, str, str]]:
     """Load verified bundled group-rule ``(source_file, content, content_hash)`` keyed by group ID.
 
@@ -219,10 +217,6 @@ def _load_bundled_group_rule_assets(
     aborts rubric construction for unrelated active groups.
     """
     if not rules_dir.is_dir():
-        if require_dir:
-            raise FileNotFoundError(
-                f"Allele group rules directory not found: {rules_dir}"
-            )
         return MappingProxyType({})
     assets: dict[str, tuple[str, str, str]] = {}
     for rule_path in sorted(rules_dir.glob("*.yaml")):
@@ -265,14 +259,8 @@ def _bundled_group_rule_provenance(
     agent_folder: str,
 ) -> tuple[Mapping[str, str], Mapping[str, str]]:
     """Return canonical ``(source_files, content_hashes)`` maps for an agent's bundled group rules."""
-    rules_dir = (
-        _ALLELE_GROUP_RULES_DIR
-        if agent_folder == "allele"
-        else _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
-    )
-    assets = _load_bundled_group_rule_assets(
-        agent_folder, rules_dir, _ALLIANCE_PACKAGE_ROOT, require_dir=False
-    )
+    rules_dir = _ALLIANCE_PACKAGE_ROOT / "agents" / agent_folder / "group_rules"
+    assets = _load_bundled_group_rule_assets(agent_folder, rules_dir, _ALLIANCE_PACKAGE_ROOT)
     return (
         MappingProxyType(
             {group_id: source_file for group_id, (source_file, _c, _h) in assets.items()}
@@ -282,24 +270,6 @@ def _bundled_group_rule_provenance(
         ),
     )
 
-
-def _bundled_group_rule_source_files(agent_folder: str) -> Mapping[str, str]:
-    """Return canonical package provenance strings for an agent's bundled group rules."""
-    source_files, _ = _bundled_group_rule_provenance(agent_folder)
-    return source_files
-
-
-@lru_cache(maxsize=16)
-def _load_allele_group_rule_content(group_id: str) -> str | None:
-    """Load the authoritative allele group-rule YAML content used by the allele agent."""
-    assets = _load_bundled_group_rule_assets(
-        "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=True
-    )
-    normalized = str(group_id or "").strip().upper()
-    if not normalized or "/" in normalized or "\\" in normalized or ".." in normalized:
-        return None
-    entry = assets.get(normalized)
-    return entry[1] if entry is not None else None
 
 _GO_ASPECT_TO_NAMESPACE = {
     "p": "biological_process",
@@ -1072,10 +1042,11 @@ def _build_fast_path_rubric(
 
     if name == "AlleleResultEnvelope":
         allele_prompt_source, allele_prompt_hash = _bundled_prompt_provenance("allele")
+        # Missing assets disable screening via a None rubric, leaving ordinary validation available.
         if not allele_prompt_source or not allele_prompt_hash or not _ALLELE_GROUP_RULES_DIR.is_dir():
             return None
         allele_assets = _load_bundled_group_rule_assets(
-            "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT, require_dir=False
+            "allele", _ALLELE_GROUP_RULES_DIR, _ALLIANCE_PACKAGE_ROOT
         )
         allele_group_sources = MappingProxyType(
             {gid: src for gid, (src, _c, _h) in allele_assets.items()}
