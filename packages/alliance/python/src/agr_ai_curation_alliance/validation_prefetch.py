@@ -20,7 +20,13 @@ from agr_ai_curation_alliance.provider_mappings import (
     provider_taxon_mapping,
     taxon_provider_mapping,
 )
-from agr_ai_curation_alliance.tools.agr_lookup import select_gene_query
+from agr_ai_curation_alliance.tools.agr_lookup import (
+    allele_bulk_lookup_status,
+    gene_bulk_lookup_status,
+    scoped_bulk_coverage,
+    scoped_input_cap_skips,
+    select_gene_query,
+)
 from src.lib.domain_packs.validation_prefetch import (
     PrefetchCall,
     PrefetchPlanItem,
@@ -641,62 +647,24 @@ class AllianceValidationPrefetchPlanner:
         search_limit = _prefetch_search_limit()
 
         for (family, group), group_items in by_bulk.items():
-            if family == "gene_search":
-                # search_genes_bulk deduplicates case-insensitively on the provider side,
-                # so keep conflicting case variants (e.g. "Shh" vs "SHH") separate so
-                # every request's exact input string appears in data.items[].input.
-                primary_by_lower: dict[str, str] = {}
-                bulk_eligible: list[PrefetchPlanItem] = []
-                for it in group_items:
-                    val = it.bulk_value or ""
-                    low = val.lower()
-                    if low not in primary_by_lower:
-                        primary_by_lower[low] = val
-                        bulk_eligible.append(it)
-                    elif primary_by_lower[low] == val:
-                        bulk_eligible.append(it)
-                    else:
-                        singles.append(it)
-                unique_vals = list(dict.fromkeys(it.bulk_value for it in bulk_eligible if it.bulk_value))
-                if len(unique_vals) >= 2:
-                    for chunk in _chunked(unique_vals, cap):
-                        chunk_set = set(chunk)
-                        chunk_items = [it for it in bulk_eligible if it.bulk_value in chunk_set]
-                        if len(chunk) == 1:
-                            singles.extend(chunk_items)
-                            continue
-                        args: dict[str, Any] = {
-                            "method": "search_genes_bulk",
-                            "gene_symbols": chunk,
-                            "include_synonyms": True,
-                            "limit": search_limit,
-                        }
-                        if group:
-                            args["data_provider"] = group
-                        calls.append(
-                            PrefetchCall(
-                                "agr_curation_query",
-                                args,
-                                ALLIANCE_PACKAGE_ID,
-                                is_bulk=True,
-                                owner_revisions=_collect_owners(chunk_items),
-                                source_items=tuple(chunk_items),
-                            )
-                        )
-                    continue
-                singles.extend(bulk_eligible)
-                continue
-
             unique_vals = list(dict.fromkeys(it.bulk_value for it in group_items if it.bulk_value))
             if len(unique_vals) >= 2:
-                if family == "allele_search":
+                if family in {"gene_search", "allele_search"}:
                     for chunk in _chunked(unique_vals, cap):
                         chunk_set = set(chunk)
                         chunk_items = [it for it in group_items if it.bulk_value in chunk_set]
                         if len(chunk) == 1:
                             singles.extend(chunk_items)
                             continue
-                        args = {"method": "search_alleles_bulk", "allele_symbols": chunk}
+                        if family == "gene_search":
+                            args: dict[str, Any] = {
+                                "method": "search_genes_bulk",
+                                "gene_symbols": chunk,
+                                "include_synonyms": True,
+                                "limit": search_limit,
+                            }
+                        else:
+                            args = {"method": "search_alleles_bulk", "allele_symbols": chunk}
                         if group:
                             args["data_provider"] = group
                         calls.append(
@@ -827,13 +795,7 @@ class AllianceValidationPrefetchPlanner:
         """
         method = record.arguments.get("method")
         if method in {"search_genes_bulk", "search_alleles_bulk"}:
-            from .tools.agr_lookup import allele_bulk_lookup_status, gene_bulk_lookup_status
-
-            wanted_inputs = {
-                (it.bulk_value.strip() if method == "search_alleles_bulk" else it.bulk_value)
-                for it in items
-                if it.bulk_value
-            }
+            wanted_inputs = {it.bulk_value.strip() for it in items if it.bulk_value}
             data = record.payload.get("data")
             raw_items = data.get("items") if isinstance(data, Mapping) else None
             if not isinstance(raw_items, list):
@@ -873,9 +835,11 @@ class AllianceValidationPrefetchPlanner:
             scoped_payload["returned_count"] = total_results
             scoped_payload["count"] = total_results
             if method == "search_genes_bulk":
-                scoped_payload["lookup_status"] = gene_bulk_lookup_status(scoped_items, total_results=total_results)
-                if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), Mapping):
-                    scoped_payload["coverage"] = deepcopy(dict(scoped_items[0]["coverage"]))
+                skipped = scoped_input_cap_skips(record.payload.get("coverage"), wanted_inputs)
+                scoped_payload["lookup_status"] = gene_bulk_lookup_status(
+                    scoped_items, total_results=total_results, skipped=skipped, expected_inputs=wanted_inputs,
+                )
+                scoped_payload["coverage"] = scoped_bulk_coverage(scoped_items, skipped=skipped)
             elif scoped_items:
                 scoped_status = allele_bulk_lookup_status(scoped_items, inputs_skipped=False)
                 scoped_payload["lookup_status"] = scoped_status

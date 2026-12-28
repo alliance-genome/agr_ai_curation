@@ -1913,7 +1913,8 @@ def agr_curation_query(
     Args:
         method: The query method (search_genes, search_genes_bulk, search_alleles, search_alleles_bulk, etc.)
         gene_symbol: Gene symbol to search for
-        gene_symbols: List of gene symbols for bulk lookup methods
+        gene_symbols: Bulk search inputs. Case variants retain separate groups. The response
+            lists unsearched symbols beyond the input cap in coverage.input_cap_skipped.
         gene_id: Gene ID/CURIE for direct lookup
         allele_symbol: Allele symbol to search for
         allele_symbols: List of allele symbols for bulk lookup methods
@@ -2492,17 +2493,9 @@ def agr_curation_query(
                     attempted_query=_attempt_query(method, gene_symbols=gene_symbols),
                 )
 
-            normalized_symbols: List[str] = []
-            seen_inputs: set[str] = set()
-            for raw_symbol in gene_symbols:
-                symbol = str(raw_symbol).strip()
-                if not symbol:
-                    continue
-                key = symbol.lower()
-                if key in seen_inputs:
-                    continue
-                seen_inputs.add(key)
-                normalized_symbols.append(symbol)
+            # Bulk receipts are keyed by the exact trimmed input, even when searches match the same rows.
+            trimmed_symbols = (str(raw).strip() for raw in gene_symbols)
+            normalized_symbols = list(dict.fromkeys(symbol for symbol in trimmed_symbols if symbol))
 
             if not normalized_symbols:
                 return _err(
@@ -2526,7 +2519,8 @@ def agr_curation_query(
                 taxon_ids = [taxon]
             else:
                 taxon_ids = list(PROVIDER_TO_TAXON.values())
-            normalized_symbols, cap_warnings = _apply_bulk_symbol_soft_cap(normalized_symbols)
+            searched_symbols, cap_warnings = _apply_bulk_symbol_soft_cap(normalized_symbols)
+            skipped = normalized_symbols[len(searched_symbols):]
             warnings.extend(cap_warnings)
 
             pending_matches: Dict[str, List[Dict[str, Any]]] = {}
@@ -2534,7 +2528,7 @@ def agr_curation_query(
             lookup_attempts_by_symbol: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             taxon_capped_by_symbol: Dict[str, bool] = defaultdict(bool)
 
-            for symbol in normalized_symbols:
+            for symbol in searched_symbols:
                 symbol_matches: List[Dict[str, Any]] = []
                 for tid in taxon_ids:
                     try:
@@ -2613,7 +2607,7 @@ def agr_curation_query(
 
             bulk_items: List[Dict[str, Any]] = []
 
-            for symbol in normalized_symbols:
+            for symbol in searched_symbols:
                 item_warnings: List[str] = []
                 genes_data: List[Dict[str, Any]] = []
                 for match in pending_matches.get(symbol, []):
@@ -2747,17 +2741,20 @@ def agr_curation_query(
                 warnings=warnings,
                 attempted_query=_attempt_query(
                     method,
-                    gene_symbols=normalized_symbols,
+                    gene_symbols=searched_symbols,
                     data_provider=data_provider,
                     include_synonyms=include_synonyms,
                     limit=limit_value,
                 ),
                 attempts=[
                     attempt
-                    for symbol in normalized_symbols
+                    for symbol in searched_symbols
                     for attempt in lookup_attempts_by_symbol.get(symbol, [])
                 ],
             )
+            # This is batch coverage. Individual search attempts describe only the inputs searched.
+            if skipped:
+                result.coverage = {"input_cap_skipped": skipped}
             # Keep successful records and their lookup status independent of source availability.
             result.partial_source_failure = result.lookup_status == LOOKUP_STATUS_SUCCESS and any(
                 item["coverage"]["source_failed"] for item in bulk_items

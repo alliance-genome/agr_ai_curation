@@ -338,13 +338,14 @@ def test_search_genes_bulk_applies_symbol_soft_cap_and_warning(monkeypatch):
 
     result = query_fn(
         method="search_genes_bulk",
-        gene_symbols=["alpha", "beta", "gamma", "alpha"],
+        gene_symbols=["alpha", "beta", " gamma ", "alpha", "GAMMA", "gamma"],
         data_provider="FB",
         limit=10,
     )
 
     assert result.status == "ok"
-    assert result.warnings == ["bulk_symbol_cap_applied:2:3"]
+    assert result.warnings == ["bulk_symbol_cap_applied:2:4"]
+    assert result.coverage == {"input_cap_skipped": ["gamma", "GAMMA"]}
     assert searched_symbols == ["alpha", "beta"]
     assert [item["input"] for item in result.data["items"]] == ["alpha", "beta"]
     assert result.data["requested_count"] == 2

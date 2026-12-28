@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 import re
@@ -16,6 +17,8 @@ from .tools.agr_lookup import (
     allele_bulk_lookup_status,
     gene_bulk_lookup_status,
     non_context_request_inputs,
+    scoped_bulk_coverage,
+    scoped_input_cap_skips,
     select_gene_query,
 )
 
@@ -108,7 +111,7 @@ def build_compact_validator_runtime(
     return runtime
 
 
-def capture_lookup(contract, tool_name, arguments, payload):
+def capture_lookup(contract, tool_name, arguments, payload, *, request_scoped: bool = False):
     status = payload.get("lookup_status") or payload.get("status")
     outcomes = {"ok": "success", "success": "success", "not_found": "not_found",
                 "ambiguous": "ambiguous", "conflict": "conflict", "blocked": "blocked",
@@ -126,9 +129,12 @@ def capture_lookup(contract, tool_name, arguments, payload):
     items = data.get("items") if isinstance(data, dict) else None
     allele_groups = (isinstance(items, list) and method == "search_alleles_bulk"
                      and contract.result_schema.__name__ == "AlleleResultEnvelope")
+    gene_groups = isinstance(items, list) and method == "search_genes_bulk"
+    # A scoped request can own both a returned group and a blocked, input-capped symbol.
+    capped_genes = gene_groups and bool((payload.get("coverage") or {}).get("input_cap_skipped"))
     # Partial allele retrieval can return authoritative rows along with a transient failure.
     partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
-    has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles
+    has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles or capped_genes
     entries = source_record_entries(tool_name, payload) if has_records else []
     count = payload.get("returned_count", len(entries))
     if type(count) is not int or count < len(entries):
@@ -136,7 +142,7 @@ def capture_lookup(contract, tool_name, arguments, payload):
     # Normalize only the aggregate. A bulk display cap can hide every row of a successful input.
     if count == 0 and outcome == "success":
         outcome = "not_found"
-    coverage = deepcopy(payload.get("coverage"))
+    coverage: dict[str, Any] | None = deepcopy(payload.get("coverage"))
     if tool_name == "go_api_call":
         coverage = {key: deepcopy(payload[key]) for key in (
             "source_cursor", "source_limit", "returned_count", "next_source_cursor",
@@ -144,8 +150,9 @@ def capture_lookup(contract, tool_name, arguments, payload):
     message = payload.get("message")
     if isinstance(items, list):
         skipped = []
-        if method == "search_genes_bulk":
+        if gene_groups:
             inputs = _bulk_gene_owned_inputs(contract.request)
+            inputs.intersection_update(symbol.strip() for symbol in arguments["gene_symbols"])
         else:
             inputs = set(
                 _strings(
@@ -159,9 +166,10 @@ def capture_lookup(contract, tool_name, arguments, payload):
         if allele_groups:
             # The provider trims symbols before partitioning the bulk inputs.
             inputs = {value.strip() for value in inputs}
-            skipped = [value for value in (coverage or {}).get("input_cap_skipped", []) if value in inputs]
+        if allele_groups or gene_groups:
+            skipped = scoped_input_cap_skips(coverage, inputs)
         matching = [index for index, item in enumerate(items) if item.get("input") in inputs]
-        if not matching and not skipped:
+        if not gene_groups and not matching and not skipped:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
@@ -180,23 +188,14 @@ def capture_lookup(contract, tool_name, arguments, payload):
                 note = f"The bulk input cap skipped {len(skipped)} input(s) for this request."
                 message = f"{message} {note}" if message else note
         else:
-            if method == "search_genes_bulk":
-                outcome = lookup_outcome(gene_bulk_lookup_status(scoped_items, total_results=count))
-            if len(scoped_items) == 1 and isinstance(scoped_items[0].get("coverage"), dict):
-                coverage = deepcopy(scoped_items[0]["coverage"])
-            elif scoped_items and all(isinstance(item.get("coverage"), dict) for item in scoped_items):
-                coverage = {
-                    "items": [
-                        {
-                            "input": item.get("input"),
-                            "coverage": deepcopy(item.get("coverage")),
-                            "returned_count": len(item.get("results") or ()),
-                        }
-                        for item in scoped_items
-                    ],
-                    "complete": all(bool(item["coverage"].get("complete")) for item in scoped_items),
-                    "result_capped": any(bool(item["coverage"].get("result_capped")) for item in scoped_items),
-                }
+            if gene_groups:
+                outcome = lookup_outcome(gene_bulk_lookup_status(
+                    scoped_items, total_results=count, skipped=skipped,
+                    expected_inputs=None if request_scoped else inputs,
+                ))
+            item_coverage = scoped_bulk_coverage(scoped_items, skipped=skipped)
+            if gene_groups or item_coverage is not None:
+                coverage = item_coverage
     attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
                                      result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema

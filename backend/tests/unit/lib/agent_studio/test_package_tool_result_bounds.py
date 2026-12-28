@@ -271,7 +271,7 @@ def _contract(identifier: str) -> DecisionContract:
     )
 
 
-def _capture(contract, name, arguments, payload):
+def _capture(contract, name, arguments, payload, *, request_scoped: bool = False):
     return CapturedValidatorLookup(
         attempt=ValidatorLookupAttempt(
             provider=name, method=arguments["method"], query=arguments,

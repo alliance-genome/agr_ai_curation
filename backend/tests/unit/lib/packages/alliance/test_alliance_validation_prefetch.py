@@ -291,11 +291,11 @@ def test_alliance_planner_covers_all_eight_validator_families_and_biological_sco
     assert cond[0].bulk_family is None
 
 
-def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejection(monkeypatch):
+def test_bulk_chunking_case_variants_and_skipped_or_failed_item_rejection(monkeypatch):
     monkeypatch.setenv("AGR_BULK_SYMBOL_SOFT_CAP", "2")
     planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
 
-    # 3 distinct MGI genes + 1 case variant ("SHH") -> 1 bulk chunk of 2 + 2 singles.
+    # Case variants can share a bulk call, with each exact input consuming one slot.
     items = (
         planner.plan_request(_req("r1", "gene_validation", selected_inputs={"mention": "Shh", "data_provider": "MGI"}))
         + planner.plan_request(_req("r2", "gene_validation", selected_inputs={"mention": "Gli1", "data_provider": "MGI"}))
@@ -303,11 +303,8 @@ def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejecti
         + planner.plan_request(_req("r4", "gene_validation", selected_inputs={"mention": "SHH", "data_provider": "MGI"}))
     )
     calls = planner.coalesce(items)
-    bulk_calls = [c for c in calls if c.is_bulk]
-    single_calls = [c for c in calls if not c.is_bulk]
-    assert len(bulk_calls) == 1
-    assert bulk_calls[0].arguments["gene_symbols"] == ["Shh", "Gli1"]
-    assert {c.arguments["gene_symbol"] for c in single_calls} == {"Ptch1", "SHH"}
+    assert all(call.is_bulk for call in calls)
+    assert [call.arguments["gene_symbols"] for call in calls] == [["Shh", "Gli1"], ["Ptch1", "SHH"]]
 
     # matches_bulk_record inspects actual data.items + input_cap_skipped + per-item status.
     bulk_rec = PrefetchRecord(
@@ -400,6 +397,164 @@ def test_bulk_chunking_case_variant_isolation_and_skipped_or_failed_item_rejecti
     assert scoped_a2_view is not None
     assert scoped_a2_view["lookup_status"] == "not_found"
     assert scoped_a2_view["failure_classification"] == "not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symbols", [["alpha", "beta", "gamma", "delta"], ["Shh", "SHH"]])
+async def test_live_bulk_gene_provider_receipts_match_prefetch(monkeypatch, symbols):
+    from agr_ai_curation_alliance.tools import agr_curation
+    from src.lib import identifier_validation
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from tests.sdk_tool_context_support import tool_context
+
+    retained, skipped = symbols[:2], symbols[2:]
+    curies = dict(zip(retained, ["MGI:100001", "MGI:100002"], strict=True))
+
+    class DB:
+        def search_entities(self, search_pattern, **kwargs):
+            return [{"entity_curie": curies[search_pattern], "entity": search_pattern, "match_type": "exact"}]
+
+        def get_gene(self, curie):
+            return SimpleNamespace(primaryExternalId=curie)
+
+    monkeypatch.setenv("AGR_BULK_SYMBOL_SOFT_CAP", "2")
+    monkeypatch.setattr(identifier_validation, "load_prefixes", lambda: {"MGI"})
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=DB))
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {"MGI": "NCBITaxon:10090"})
+    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", None)
+    requests = [
+        _req(f"r{i}", "gene_validation", selected_inputs={"mention": symbol, "data_provider": "MGI"})
+        for i, symbol in enumerate(symbols)
+    ]
+    ids = [req.request_id for req in requests]
+    schema = resolve_output_schema("GeneResultEnvelope")
+    live = build_compact_validator_runtime(requests, result_schema=schema)
+    tool = live.wrap_lookup_tool(agr_curation.agr_curation_query)
+    query = {"method": "search_genes_bulk", "gene_symbols": symbols, "data_provider": "MGI"}
+    args = json.dumps({**query, "validator_request_ids": ids})
+    ctx = tool_context(tool.name, args, tool_call_id="call_bulk")
+    view = json.loads(await tool.on_invoke_tool(ctx, args))
+    assert view["validator_lookup_refs"] == [{"request_id": rid, "lookup_ref": "call_bulk"} for rid in ids]
+    assert [item["input"] for item in view["data"]["items"]] == retained
+    assert [(ref["request_id"], ref["value"], ref["source_path"]) for ref in view["validator_record_refs"]] == [
+        (ids[i], curies[symbol], f"/data/items/{i}/results/0") for i, symbol in enumerate(retained)
+    ]
+
+    record = PrefetchRecord(
+        tool_id=tool.name, arguments=query, payload=live.workspace.source_payloads(ids[0])["call_bulk"],
+        duration_ms=5.0, is_bulk=True,
+    )
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    scoped, remaps = {}, {}
+    for req, symbol in zip(requests, symbols, strict=True):
+        rid = req.request_id
+        plan = planner.plan_request(req)
+        # A skipped input is auditable but cannot satisfy a cache hit.
+        assert planner.matches_bulk_record(plan[0], record) == (symbol in retained)
+        scoped[rid], remaps[rid], _ = planner.scope_bulk_record_for_request(plan, record)
+        [attempt] = live.workspace.lookup_attempts_for(rid, ["call_bulk"])
+        if symbol in skipped:
+            assert (attempt.outcome, attempt.result_count) == ("blocked", 0)
+            assert attempt.coverage["complete"] is False
+            assert attempt.coverage["input_cap_skipped"] == [symbol]
+            assert scoped[rid]["lookup_status"] == "blocked"
+            assert scoped[rid]["coverage"] == attempt.coverage
+            assert live.workspace.records(rid) == []
+        else:
+            assert (attempt.outcome, attempt.result_count) == ("success", 1)
+            assert attempt.coverage["complete"] is True
+            assert "input_cap_skipped" not in attempt.coverage
+
+    prefetched = build_compact_validator_runtime(requests, result_schema=schema)
+    prefetched.seed_prefetched_lookup(
+        ids, tool_name=tool.name, arguments=query, payload=record.payload, call_id=record.prefetch_id,
+        per_request_payloads=scoped, per_request_ledger_path_remaps=remaps,
+    )
+    for rid in ids:
+        assert prefetched.workspace.lookup_attempts_for(rid, [record.prefetch_id]) == (
+            live.workspace.lookup_attempts_for(rid, ["call_bulk"])
+        )
+        assert prefetched.workspace.records(rid) == live.workspace.records(rid)
+
+
+def test_bulk_gene_partial_skip_preserves_owned_row_and_blocks_complete_coverage():
+    from src.lib.config.schema_discovery import resolve_output_schema
+
+    request = _req("mixed", "gene_validation", selected_inputs={"mention": "Shh", "proposed_symbol": "SHH"})
+    runtime = build_compact_validator_runtime([request], result_schema=resolve_output_schema("GeneResultEnvelope"))
+    record = PrefetchRecord(
+        tool_id="agr_curation_query", arguments={"method": "search_genes_bulk", "gene_symbols": ["Shh", "SHH"]},
+        payload={
+            "status": "ok", "coverage": {"input_cap_skipped": ["SHH"]},
+            "data": {"items": [{
+                "input": "Shh", "lookup_status": "success", "coverage": {"complete": True},
+                "results": [{"curie": "MGI:100001", "symbol": "Shh"}],
+            }]},
+        },
+        duration_ms=5.0, is_bulk=True,
+    )
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    plans = [
+        planner.plan_request(_req(s, "gene_validation", selected_inputs={"mention": s}))[0]
+        for s in record.arguments["gene_symbols"]
+    ]
+    scoped, _, _ = planner.scope_bulk_record_for_request(plans, record)
+    for payload in (record.payload, scoped):
+        capture = runtime.adapter(runtime.contracts["mixed"], record.tool_id, record.arguments, payload)
+        assert (capture.attempt.outcome, capture.attempt.result_count) == ("blocked", 1)
+        assert capture.attempt.coverage == {"complete": False, "input_cap_skipped": ["SHH"]}
+        assert [row.candidate.value for row in capture.records] == ["MGI:100001"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_input", [None, "gamma", "alpha"], ids=["peer-skip", "owned-skip", "owned-group"])
+async def test_live_bulk_gene_rejects_unexplained_omission_despite_other_skips(other_input):
+    from agents import function_tool
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from tests.sdk_tool_context_support import tool_context
+
+    @function_tool(strict_mode=False)
+    async def agr_curation_query(method: str, gene_symbols: list[str]) -> dict:
+        return {
+            "status": "ok", "coverage": {"input_cap_skipped": ["gamma"]},
+            "data": {"items": [{"input": "alpha", "lookup_status": "not_found", "results": []}]},
+        }
+
+    requests = [
+        _req("peer", "gene_validation", selected_inputs={"mention": "alpha"}),
+        _req("missing", "gene_validation", selected_inputs={"mention": "beta", "proposed_symbol": other_input}),
+    ]
+    if other_input != "gamma":
+        requests.append(_req("capped", "gene_validation", selected_inputs={"mention": "gamma"}))
+    ids = [request.request_id for request in requests]
+    live = build_compact_validator_runtime(requests, result_schema=resolve_output_schema("GeneResultEnvelope"))
+    tool = live.wrap_lookup_tool(agr_curation_query)
+    args = json.dumps({
+        "method": "search_genes_bulk", "gene_symbols": ["alpha", " beta ", "gamma"], "validator_request_ids": ids,
+    })
+    with pytest.raises(ValueError, match="input group"):
+        await tool.on_invoke_tool(tool_context(tool.name, args, tool_call_id="call_missing"), args)
+    assert not any(live.workspace.has_lookup_call(rid, "call_missing") for rid in ids)
+
+
+@pytest.mark.parametrize("other_input", ["gamma", "alpha"], ids=["planned-skip", "planned-group"])
+def test_bulk_gene_prefetch_rejects_unexplained_omission_in_planned_inputs(other_input):
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    plans = [
+        planner.plan_request(_req("mixed", "gene_validation", selected_inputs={"mention": symbol}))[0]
+        for symbol in ("beta", other_input)
+    ]
+    record = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["alpha", "beta", "gamma"]},
+        payload={
+            "status": "ok", "coverage": {"input_cap_skipped": ["gamma"]},
+            "data": {"items": [{"input": "alpha", "lookup_status": "not_found", "results": []}]},
+        },
+        duration_ms=5.0, is_bulk=True,
+    )
+    with pytest.raises(ValueError, match="missing input group"):
+        planner.scope_bulk_record_for_request(plans, record)
 
 
 @pytest.mark.asyncio
@@ -687,6 +842,7 @@ async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_conte
         "gene_validation",
         selected_inputs={
             "mention": "Missing",
+            "proposed_symbol": "NotSubmitted",
             "gene_name": "GeneB",
             "species": "GeneB",
         },
@@ -908,7 +1064,8 @@ def test_bulk_gene_scope_rejects_missing_input_status():
         planner.scope_bulk_record_for_request(plan, record)
 
 
-def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
+@pytest.mark.parametrize("extra_field", ["gene_name", "proposed_symbol"])
+def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count(extra_field):
     from src.lib.config.schema_discovery import discover_agent_schemas
     GeneResultEnvelope = discover_agent_schemas()["GeneResultEnvelope"]
 
@@ -950,7 +1107,7 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
     r_a = _req(
         "r_a",
         "gene_validation",
-        selected_inputs={"mention": "GeneA", "gene_name": "GeneB", "data_provider": "MGI"},
+        selected_inputs={"mention": "GeneA", extra_field: "GeneB", "data_provider": "MGI"},
     )
     r_b = _req(
         "r_b",
