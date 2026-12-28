@@ -316,13 +316,34 @@ def select_gene_query(
 
 
 def gene_bulk_lookup_status(items: Sequence[Mapping[str, Any]], *, total_results: int) -> str:
-    """Keep a single input's declared status. Multi-input views summarize the retained rows."""
+    """Keep a single input's declared status; preserve zero-row outages, blocks, or capped hits."""
     if len(items) == 1:
         status = items[0].get("lookup_status")
         if not isinstance(status, str) or not status.strip():
             raise ValueError("Bulk gene input lacks a lookup_status")
         return status.strip().lower()
-    return "ok" if total_results > 0 else LOOKUP_STATUS_NOT_FOUND
+    if total_results > 0:
+        return "ok"
+    statuses = {
+        status.strip().lower()
+        for item in items
+        if isinstance((status := item.get("lookup_status")), str) and status.strip()
+    }
+    for candidate in (
+        LOOKUP_STATUS_TRANSIENT,
+        "error",
+        "upstream_error",
+        LOOKUP_STATUS_BLOCKED,
+        "invalid_input",
+        "unsupported_identifier",
+        "conflict",
+        LOOKUP_STATUS_AMBIGUOUS,
+        "success",
+        "ok",
+    ):
+        if candidate in statuses:
+            return candidate
+    return LOOKUP_STATUS_NOT_FOUND
 
 
 # Candidate searches never establish a resolved identity. Order the aggregate

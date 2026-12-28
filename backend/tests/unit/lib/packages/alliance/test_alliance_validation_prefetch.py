@@ -744,6 +744,48 @@ async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_conte
     assert (proposed_attempt.outcome, proposed_attempt.result_count) == ("success", 1)
     assert [row.source_path for row in proposed_rt.workspace.records("r_proposed")] == ["/data/items/1/results/0"]
 
+    # When multiple owned inputs return zero rows, preserve transient/capped outcomes instead of false not_found.
+    for first_status, first_cov, expected_outcome in (
+        ("transient", {"returned_count": 0, "complete": False, "source_failed": True}, "error"),
+        ("success", {"returned_count": 0, "complete": False, "bulk_display_capped": True, "result_capped": True}, "success"),
+    ):
+        mixed_payload = {
+            "status": "ok",
+            "lookup_status": first_status,
+            "returned_count": 0,
+            "data": {
+                "items": [
+                    {"input": "Missing", "lookup_status": first_status, "results": [], "coverage": first_cov},
+                    {
+                        "input": "GeneB",
+                        "lookup_status": "not_found",
+                        "results": [],
+                        "coverage": {"returned_count": 0, "complete": True},
+                    },
+                ]
+            },
+        }
+
+        @function_tool(strict_mode=False)
+        async def agr_mixed_query(method: str, gene_symbols: list[str]) -> dict:
+            return mixed_payload
+
+        agr_mixed_query.name = "agr_curation_query"
+        mixed_rt = build_compact_validator_runtime([r_proposed], result_schema=schema)
+        mixed_lookup = mixed_rt.wrap_lookup_tool(agr_mixed_query)
+        await mixed_lookup.on_invoke_tool(
+            ToolContext(
+                context=None,
+                tool_name=mixed_lookup.name,
+                tool_call_id=f"call_mixed_{first_status}",
+                tool_arguments=proposed_args,
+            ),
+            proposed_args,
+        )
+        [mixed_attempt] = mixed_rt.workspace.lookup_attempts_for("r_proposed", [f"call_mixed_{first_status}"])
+        assert (mixed_attempt.outcome, mixed_attempt.result_count) == (expected_outcome, 0)
+        assert mixed_attempt.coverage["complete"] is False
+
     # If a request marks its only gene field context_only, both prefetch and live reject ownership.
     r_ctx_only = DomainValidationRequest(
         request_id="r_ctx_only",
