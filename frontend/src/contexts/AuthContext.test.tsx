@@ -245,13 +245,16 @@ describe('AuthProvider dev-mode bootstrap', () => {
     })
 
     const listenerCurator1 = vi.fn()
-    const unsubscribeCurator1 = subscribeChatRoutePreference('curator-1', listenerCurator1)
+    const listenerCurator2 = vi.fn()
+    let unsubscribeCurator1: (() => void) | null = null
+    let unsubscribeCurator2: (() => void) | null = null
 
     try {
       render(<AuthProvider><AuthProbe /></AuthProvider>)
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
       expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-1')
 
+      unsubscribeCurator1 = subscribeChatRoutePreference('curator-1', listenerCurator1)
       const generationAfterLogin = getChatRoutePreferenceAuthGeneration()
       const pendingCurator1Pref = fetchChatRoutePreference('curator-1')
 
@@ -267,6 +270,7 @@ describe('AuthProvider dev-mode bootstrap', () => {
       const generationAfterSwitch = getChatRoutePreferenceAuthGeneration()
       expect(generationAfterSwitch).toBe(generationAfterLogin + 1)
 
+      unsubscribeCurator2 = subscribeChatRoutePreference('curator-2', listenerCurator2)
       resolveCurator1Pref(new Response(JSON.stringify({
         mode: 'agent',
         agent_id: 'agent-1',
@@ -283,13 +287,15 @@ describe('AuthProvider dev-mode bootstrap', () => {
       }), { status: 200 }))
       await pendingCurator1Pref
       expect(listenerCurator1).not.toHaveBeenCalled()
+      expect(listenerCurator2).not.toHaveBeenCalled()
 
       // Subsequent 401 also advances auth generation.
       await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
       expect(screen.getByTestId('auth-status')).toHaveTextContent('anonymous')
       expect(getChatRoutePreferenceAuthGeneration()).toBe(generationAfterSwitch + 1)
     } finally {
-      unsubscribeCurator1()
+      unsubscribeCurator1?.()
+      unsubscribeCurator2?.()
     }
   })
 })

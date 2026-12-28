@@ -71,8 +71,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
   const savingRef = useRef(false)
   const confirmedRef = useRef<ChatRoutePreference | null>(null)
   const loadRequestSeqRef = useRef(0)
-  const targetsRequestSeqRef = useRef(0)
-  const saveRequestSeqRef = useRef(0)
 
   useEffect(() => {
     mountedRef.current = true
@@ -146,8 +144,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
   }, [loadPreference])
 
   const loadTargets = useCallback(async () => {
-    const requestSeq = targetsRequestSeqRef.current + 1
-    targetsRequestSeqRef.current = requestSeq
     const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     setIsPickerLoading(true)
     setPickerError(null)
@@ -155,7 +151,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
       const result = await fetchChatRouteTargets()
       if (
         !mountedRef.current
-        || targetsRequestSeqRef.current !== requestSeq
         || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
@@ -164,14 +159,13 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
     } catch (error) {
       if (
         !mountedRef.current
-        || targetsRequestSeqRef.current !== requestSeq
         || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
       }
       setPickerError(error instanceof Error ? error.message : 'Could not load chat default choices.')
     } finally {
-      if (mountedRef.current && targetsRequestSeqRef.current === requestSeq) {
+      if (mountedRef.current) {
         setIsPickerLoading(false)
       }
     }
@@ -185,8 +179,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
 
   const save = useCallback(async (update: ChatRoutePreferenceUpdate | 'automatic') => {
     if (savingRef.current) return
-    const requestSeq = saveRequestSeqRef.current + 1
-    saveRequestSeqRef.current = requestSeq
     const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
     savingRef.current = true
     setIsSaving(true)
@@ -198,7 +190,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
         : await saveChatRoutePreference(userId, update)
       if (
         !mountedRef.current
-        || saveRequestSeqRef.current !== requestSeq
         || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
@@ -212,7 +203,6 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
     } catch (error) {
       if (
         !mountedRef.current
-        || saveRequestSeqRef.current !== requestSeq
         || getChatRoutePreferenceAuthGeneration() !== requestAuthGeneration
       ) {
         return
@@ -233,7 +223,7 @@ const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
       }
       setDraftMode(confirmedRef.current?.mode ?? 'automatic')
     } finally {
-      if (mountedRef.current && saveRequestSeqRef.current === requestSeq) {
+      if (mountedRef.current) {
         savingRef.current = false
         setIsSaving(false)
       }
