@@ -267,8 +267,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       setJustLoggedOutFlag();
 
       // Clear client-side state
-      activeUserIdRef.current = null;
-      resetChatRoutePreferenceState();
+      syncChatRoutePreferenceAuthIdentity(null);
       setUser(null);
       setIsAuthenticated(false);
 
@@ -297,8 +296,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       setJustLoggedOutFlag();
 
       // Even if logout fails, clear local state and redirect to home
-      activeUserIdRef.current = null;
-      resetChatRoutePreferenceState();
+      syncChatRoutePreferenceAuthIdentity(null);
       setUser(null);
       setIsAuthenticated(false);
       clearAllNamespacedChatLocalStorage();

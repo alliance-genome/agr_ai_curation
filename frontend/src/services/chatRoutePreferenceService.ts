@@ -42,13 +42,14 @@ interface ChatRoutePreferenceScope {
 }
 
 let activeAuthGeneration = 0
+let versionCounter = 0
 const preferenceScopes = new Map<string, ChatRoutePreferenceScope>()
 
 function getPreferenceScope(userId: string): ChatRoutePreferenceScope {
   let scope = preferenceScopes.get(userId)
   if (!scope) {
     scope = {
-      version: 0,
+      version: versionCounter,
       inFlightFetch: null,
       listeners: new Set(),
     }
@@ -63,10 +64,8 @@ export function getChatRoutePreferenceAuthGeneration(): number {
 
 export function resetChatRoutePreferenceState(): void {
   activeAuthGeneration += 1
-  for (const scope of preferenceScopes.values()) {
-    scope.inFlightFetch = null
-    scope.version += 1
-  }
+  versionCounter += 1
+  preferenceScopes.clear()
 }
 
 export function getChatRoutePreferenceVersion(userId: string): number {
@@ -100,7 +99,8 @@ export function publishChatRoutePreference(
 ): void {
   const scope = getPreferenceScope(userId)
   scope.inFlightFetch = null
-  scope.version += 1
+  versionCounter += 1
+  scope.version = versionCounter
   notifyChatRoutePreferenceListeners(scope, preference, 'mutation')
 }
 

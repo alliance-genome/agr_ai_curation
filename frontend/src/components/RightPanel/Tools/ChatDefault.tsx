@@ -52,15 +52,12 @@ function updateForTarget(target: ChatRouteTarget): ChatRoutePreferenceUpdate {
     : { mode: 'flow', agent_id: null, flow_id: target.id }
 }
 
-const ChatDefault: React.FC = () => {
+const AuthenticatedChatDefault: React.FC<{ userId: string }> = ({ userId }) => {
   const theme = useTheme()
-  const { user } = useAuth()
-  const userId = user?.uid ?? null
-  const [loadedUserId, setLoadedUserId] = useState<string | null>(userId)
   const [confirmed, setConfirmed] = useState<ChatRoutePreference | null>(null)
   const [draftMode, setDraftMode] = useState<ChatRouteMode>('automatic')
   const [targets, setTargets] = useState<ChatRouteTarget[] | null>(null)
-  const [isLoading, setIsLoading] = useState(Boolean(userId))
+  const [isLoading, setIsLoading] = useState(true)
   const [isPickerLoading, setIsPickerLoading] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -85,12 +82,6 @@ const ChatDefault: React.FC = () => {
   }, [])
 
   const loadPreference = useCallback(async () => {
-    if (!userId) {
-      loadRequestSeqRef.current += 1
-      setIsLoading(false)
-      setLoadError(null)
-      return
-    }
     const requestSeq = loadRequestSeqRef.current + 1
     loadRequestSeqRef.current = requestSeq
     const requestVersion = getChatRoutePreferenceVersion(userId)
@@ -131,11 +122,8 @@ const ChatDefault: React.FC = () => {
     }
   }, [userId])
 
-  useEffect(() => {
-    if (!userId) {
-      return undefined
-    }
-    return subscribeChatRoutePreference(userId, (nextPreference, source) => {
+  useEffect(() => (
+    subscribeChatRoutePreference(userId, (nextPreference, source) => {
       const hadConfirmed = confirmedRef.current !== null
       confirmedRef.current = nextPreference
       setConfirmed(nextPreference)
@@ -151,36 +139,13 @@ const ChatDefault: React.FC = () => {
         }
       }
     })
-  }, [userId])
+  ), [userId])
 
   useEffect(() => {
-    loadRequestSeqRef.current += 1
-    targetsRequestSeqRef.current += 1
-    saveRequestSeqRef.current += 1
-    confirmedRef.current = null
-    savingRef.current = false
-    setLoadedUserId(userId)
-    setConfirmed(null)
-    setDraftMode('automatic')
-    setTargets(null)
-    setIsPickerLoading(false)
-    setIsSaving(false)
-    setLoadError(null)
-    setPickerError(null)
-    setSaveError(null)
-    setFailedUpdate(null)
-    setSavedMessage('')
-    setPickerQuery('')
     void loadPreference()
-  }, [loadPreference, userId])
+  }, [loadPreference])
 
   const loadTargets = useCallback(async () => {
-    if (!userId) {
-      targetsRequestSeqRef.current += 1
-      setIsPickerLoading(false)
-      setPickerError(null)
-      return
-    }
     const requestSeq = targetsRequestSeqRef.current + 1
     targetsRequestSeqRef.current = requestSeq
     const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
@@ -210,23 +175,16 @@ const ChatDefault: React.FC = () => {
         setIsPickerLoading(false)
       }
     }
-  }, [userId])
+  }, [])
 
   useEffect(() => {
-    if (
-      userId
-      && loadedUserId === userId
-      && draftMode !== 'automatic'
-      && targets === null
-      && !isPickerLoading
-      && !pickerError
-    ) {
+    if (draftMode !== 'automatic' && targets === null && !isPickerLoading && !pickerError) {
       void loadTargets()
     }
-  }, [draftMode, isPickerLoading, loadTargets, loadedUserId, pickerError, targets, userId])
+  }, [draftMode, isPickerLoading, loadTargets, pickerError, targets])
 
   const save = useCallback(async (update: ChatRoutePreferenceUpdate | 'automatic') => {
-    if (!userId || savingRef.current) return
+    if (savingRef.current) return
     const requestSeq = saveRequestSeqRef.current + 1
     saveRequestSeqRef.current = requestSeq
     const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
@@ -300,11 +258,7 @@ const ChatDefault: React.FC = () => {
     setDraftMode(nextMode)
   }
 
-  if (!userId) {
-    return null
-  }
-
-  if (isLoading || loadedUserId !== userId) {
+  if (isLoading) {
     return (
       <Box aria-label="Loading chat default" sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
         <CircularProgress size={24} />
@@ -508,6 +462,15 @@ const ChatDefault: React.FC = () => {
       </Dialog>
     </Box>
   );
+}
+
+const ChatDefault: React.FC = () => {
+  const { user } = useAuth()
+  const userId = user?.uid ?? null
+  if (!userId) {
+    return null
+  }
+  return <AuthenticatedChatDefault key={userId} userId={userId} />
 }
 
 export default ChatDefault

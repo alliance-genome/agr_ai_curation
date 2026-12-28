@@ -194,10 +194,14 @@ describe('chatRoutePreferenceService', () => {
   })
 
   it('isolates pending save and clear mutations across users and invalidates them on auth reset', async () => {
-    const listenerA = vi.fn()
-    const listenerB = vi.fn()
-    const unsubscribeA = subscribeChatRoutePreference('user-a', listenerA)
-    const unsubscribeB = subscribeChatRoutePreference('user-b', listenerB)
+    const preResetListenerA = vi.fn()
+    const preResetListenerB = vi.fn()
+    const postResetListenerA = vi.fn()
+    const postResetListenerB = vi.fn()
+    const unsubscribePreResetA = subscribeChatRoutePreference('user-a', preResetListenerA)
+    const unsubscribePreResetB = subscribeChatRoutePreference('user-b', preResetListenerB)
+    let unsubscribePostResetA: (() => void) | null = null
+    let unsubscribePostResetB: (() => void) | null = null
 
     let resolveUserASave!: (value: Response) => void
     let resolveUserAClear!: (value: Response) => void
@@ -208,6 +212,7 @@ describe('chatRoutePreferenceService', () => {
       .mockReturnValueOnce(new Promise<Response>((resolve) => { resolveUserAClear = resolve }))
       .mockReturnValueOnce(new Promise<Response>((resolve) => { resolvePreResetGet = resolve }))
       .mockReturnValueOnce(new Promise<Response>((resolve) => { resolvePostResetGet = resolve }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(automatic), { status: 200 }))
 
     try {
       const startVersionB = getChatRoutePreferenceVersion('user-b')
@@ -223,6 +228,10 @@ describe('chatRoutePreferenceService', () => {
 
       resetChatRoutePreferenceState()
       expect(getChatRoutePreferenceAuthGeneration()).toBe(startGeneration + 1)
+      expect(getChatRoutePreferenceVersion('user-b')).toBeGreaterThan(startVersionB)
+
+      unsubscribePostResetA = subscribeChatRoutePreference('user-a', postResetListenerA)
+      unsubscribePostResetB = subscribeChatRoutePreference('user-b', postResetListenerB)
 
       // Same-user fetch after an auth reset must not reuse the pre-reset pending promise.
       const postResetGet = fetchChatRoutePreference('user-a')
@@ -233,18 +242,28 @@ describe('chatRoutePreferenceService', () => {
       resolvePreResetGet(new Response(JSON.stringify(agentPreference), { status: 200 }))
       await Promise.all([pendingSave, pendingClear, preResetGet])
 
-      expect(listenerA).not.toHaveBeenCalled()
-      expect(listenerB).not.toHaveBeenCalled()
-      expect(getChatRoutePreferenceVersion('user-b')).toBe(startVersionB + 1)
+      expect(preResetListenerA).not.toHaveBeenCalled()
+      expect(preResetListenerB).not.toHaveBeenCalled()
+      expect(postResetListenerA).not.toHaveBeenCalled()
+      expect(postResetListenerB).not.toHaveBeenCalled()
 
       resolvePostResetGet(new Response(JSON.stringify(flowPreference), { status: 200 }))
       await expect(postResetGet).resolves.toEqual(flowPreference)
-      expect(listenerA).toHaveBeenCalledTimes(1)
-      expect(listenerA).toHaveBeenCalledWith(flowPreference, 'read')
-      expect(listenerB).not.toHaveBeenCalled()
+      expect(postResetListenerA).toHaveBeenCalledTimes(1)
+      expect(postResetListenerA).toHaveBeenCalledWith(flowPreference, 'read')
+      expect(preResetListenerA).not.toHaveBeenCalled()
+      expect(postResetListenerB).not.toHaveBeenCalled()
+
+      await clearChatRoutePreference('user-a')
+      expect(postResetListenerA).toHaveBeenCalledTimes(2)
+      expect(postResetListenerA).toHaveBeenLastCalledWith(automatic, 'mutation')
+      expect(preResetListenerA).not.toHaveBeenCalled()
+      expect(postResetListenerB).not.toHaveBeenCalled()
     } finally {
-      unsubscribeA()
-      unsubscribeB()
+      unsubscribePreResetA()
+      unsubscribePreResetB()
+      unsubscribePostResetA?.()
+      unsubscribePostResetB?.()
     }
   })
 })

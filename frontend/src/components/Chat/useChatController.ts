@@ -2545,7 +2545,6 @@ export function useChatController({
   const loadChatRoutePreference = useCallback(async () => {
     if (!storageUserId) {
       chatRouteLoadRequestSeqRef.current += 1
-      setChatRouteStateUserId(null)
       setChatRoutePreference(null)
       setChatRouteLoadError(null)
       return
@@ -2555,7 +2554,6 @@ export function useChatController({
     chatRouteLoadRequestSeqRef.current = requestSeq
     const requestVersion = getChatRoutePreferenceVersion(storageUserId)
     const requestAuthGeneration = getChatRoutePreferenceAuthGeneration()
-    setChatRouteStateUserId(storageUserId)
     setChatRouteLoadError(null)
 
     try {
@@ -2572,7 +2570,6 @@ export function useChatController({
         result
         && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
       ) {
-        setChatRouteStateUserId(storageUserId)
         setChatRoutePreference(result)
       }
       setChatRouteLoadError(null)
@@ -2585,7 +2582,6 @@ export function useChatController({
       ) {
         return
       }
-      setChatRouteStateUserId(storageUserId)
       setChatRouteLoadError(
         'Could not check your chat default. Retry to see whether a saved agent or flow is active.',
       )
@@ -2597,7 +2593,6 @@ export function useChatController({
       return undefined
     }
     return subscribeChatRoutePreference(storageUserId, (nextPreference) => {
-      setChatRouteStateUserId(storageUserId)
       setChatRoutePreference(nextPreference)
       setChatRouteLoadError(null)
     })
@@ -2635,7 +2630,6 @@ export function useChatController({
       ) {
         return
       }
-      setChatRouteStateUserId(storageUserId)
       setChatRoutePreference(result)
       setChatRouteLoadError(null)
     } catch (error) {
