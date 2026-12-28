@@ -1374,7 +1374,10 @@ uses `manual_supplement_conversion_poll_unavailable` with phase
 omit the request and use a fixed message. Recovered reads, expired logins,
 and ordinary file refusals stay quiet.
 A failed artifact listing leaves a status outage pending unless the listing
-itself reports a newer outage. A successful poll clears the pending phase.
+itself reports a newer outage. A successful status read clears a pending
+status outage. When the wait or import deadline skips the last status read,
+the final listing resolves that outage only if it contains the converted
+artifact for this upload.
 If the wait expires during a read or retry sleep, the poll reports the last
 unresolved outage once and keeps the `not_converted_in_time` reason even if reporting fails.
 
