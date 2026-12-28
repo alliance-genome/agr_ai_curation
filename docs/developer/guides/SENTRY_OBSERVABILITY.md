@@ -811,11 +811,14 @@ recognized keys such as `artifact_id`, `batch_id`, `document_id`, `episode_id`,
 Background validation prefetch reports package infrastructure failures under
 `validation_prefetch` as `prefetch_worker_failed`. Unexpected closed-profile
 resolution failures, including database timeouts, use
-`prefetch_profile_resolution_failed`. Both omit request data and use fixed,
-chain-free messages. Only an allowlisted runner code or exception class appears
-in `runtime_exception.type`. Lookup budget timeouts, owner changes, ordinary
-misses and expected policy denials stay quiet. Failed prefetch work leaves the
-lookup to the live validator even if reporting fails.
+`prefetch_profile_resolution_failed`. When a worker succeeds but returns a
+lookup classified as `lookup_dependency_failure`, prefetch reports
+`prefetch_lookup_dependency_failure` once and skips caching the result.
+These reports omit request data and use fixed, chain-free messages. Only an
+allowlisted failure code or exception class appears in `runtime_exception.type`.
+Lookup budget timeouts, owner changes, ordinary misses and expected policy
+denials stay quiet. Failed prefetch work leaves the lookup to the live
+validator even if reporting fails.
 
 A required provider map that fails to load or has no usable mappings sets
 `lookup_failure_code=lookup_provider_mapping_failed`. A configured database

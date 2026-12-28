@@ -450,6 +450,28 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         assert all(event["tags"]["operation"] == "lookup_client_initialization_failed" for event in events[8:])
         assert all("request" not in event for event in events[8:])
         assert "private" not in repr(events[8:])
+
+        # Prefetch owns the report when the worker returns a failed single lookup.
+        class OfflineDB:
+            def get_gene(self, curie):
+                raise TimeoutError("SELECT private_sql FROM private_provider")
+
+        def execute_single(tool_id, *, kwargs, **options):
+            return SimpleNamespace(ok=True, result=query(**kwargs).model_dump_json())
+
+        agr.get_curation_resolver = lambda: SimpleNamespace(get_db_client=OfflineDB)
+        args = {"method": "get_gene_by_id", "gene_id": "private-identifier"}
+        start = len(events)
+        _execute_single_prefetch_call(
+            PrefetchCall("fixture", args), store=store, runner=SimpleNamespace(execute_tool=execute_single),
+            timeout_seconds=1, tool_policy_checker=lambda _: None,
+        )
+        sentry_sdk.flush(timeout=1)
+        event, = events[start:]
+        assert event["tags"]["operation"] == "prefetch_lookup_dependency_failure"
+        assert event["contexts"]["runtime_exception"]["type"] == "lookup_dependency_failure"
+        assert "request" not in event
+        assert "private" not in repr(event) and "SELECT" not in repr(event)
     """)
     result = subprocess.run(
         [sys.executable, "-c", script], text=True, capture_output=True

@@ -531,26 +531,40 @@ def test_prefetch_worker_failure_reports_only_runner_code(code, prefetch_report)
     assert store.snapshot_stats()["executed_calls"] == 0
 
 
+class _PrivateWorkerName(Exception):
+    pass
+
+
 @pytest.mark.asyncio
-async def test_prefetch_worker_exception_allows_live_lookup_even_if_reporting_fails(prefetch_report, caplog):
-    prefetch_report.side_effect = RuntimeError("private reporter failure")
+@pytest.mark.parametrize("reporter_raises", [False, True])
+@pytest.mark.parametrize("response, operation, failure_type", [
+    (_PrivateWorkerName("private worker output"), "prefetch_worker_failed", "Exception"),
+    ({
+        "status": "error", "lookup_status": "transient", "failure_classification": "transient",
+        "message": "SELECT private_sql FROM private_provider",
+        "lookup_attempts": [{"attempted_query": {"scope": "private argument"}}],
+    }, "prefetch_lookup_dependency_failure", "lookup_dependency_failure"),
+])
+async def test_prefetch_failure_allows_live_lookup(
+    prefetch_report, caplog, response, operation, failure_type, reporter_raises,
+):
+    if reporter_raises:
+        prefetch_report.side_effect = RuntimeError("private reporter failure")
     store = PrefetchStore()
     registry = _registry_with_fixture_planner()
     request = _req("private_request", "scope_lookup", {"scope": "private argument"})
     arguments = {"method": "get_scope", "scope": "private argument"}
 
-    class PrivateWorkerName(Exception):
-        pass
-
-    runner = _fake_runner_factory({"get_scope": PrivateWorkerName("private worker output")}, [])
+    runner = _fake_runner_factory({"get_scope": response}, [])
     with caplog.at_level("DEBUG", logger="src.lib.domain_packs.validation_prefetch"):
         _execute_single_prefetch_call(
             PrefetchCall("fixture_lookup_tool", arguments, FIXTURE_PACKAGE_ID),
             store=store, runner=runner, timeout_seconds=1, tool_policy_checker=_allow_all_policies,
         )
-    _assert_prefetch_report(prefetch_report, "prefetch_worker_failed", "Exception")
+    _assert_prefetch_report(prefetch_report, operation, failure_type)
     assert "private" not in caplog.text.lower()
     assert store.snapshot_stats()["skipped_transient"] == 1
+    assert store.snapshot_stats()["executed_calls"] == 0
     assert store.try_claim_in_flight("fixture_lookup_tool", arguments)
     store.release_in_flight("fixture_lookup_tool", arguments)
 
@@ -583,6 +597,9 @@ async def test_prefetch_worker_exception_allows_live_lookup_even_if_reporting_fa
     (PackageToolExecutionResult(ok=False, error=PackageRunnerError("execution_aborted", "private")), 0),
     (PackageToolExecutionResult(ok=False, error=PackageRunnerError("private_unknown_code", "private")), 1),
     (PackageToolExecutionResult(ok=True, result={"status": "ok", "data": []}), 0),
+    (PackageToolExecutionResult(ok=True, result={
+        "status": "success", "lookup_status": "not_found", "failure_classification": "not_found", "data": [],
+    }), 0),
 ])
 def test_prefetch_worker_expected_outcomes_stay_quiet(outcome, skips, prefetch_report):
     store = PrefetchStore()
