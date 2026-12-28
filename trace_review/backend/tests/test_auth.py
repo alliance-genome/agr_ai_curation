@@ -196,7 +196,7 @@ async def test_provider_outage_is_unavailable(provider, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_fails", [False, True])
 @pytest.mark.parametrize("operation", ["auth_callback", "auth_proactive_refresh"])
-@pytest.mark.parametrize("status", [200, 404, 405])
+@pytest.mark.parametrize("status", [200, 404, 405, 408])
 async def test_token_endpoint_failure_preserves_auth_outcome(
     provider, monkeypatch, caplog, report_fails, operation, status,
 ):

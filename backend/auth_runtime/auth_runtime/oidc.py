@@ -70,8 +70,8 @@ def _optional_refresh_token(payload: Dict[str, Any]) -> Optional[str]:
 
 
 def _token_endpoint_payload(response: httpx.Response) -> Dict[str, Any]:
-    # A missing route or unsupported POST is a provider failure for either grant.
-    if response.status_code in (404, 405):
+    # A missing route, unsupported POST or request timeout is a provider failure for either grant.
+    if response.status_code in (404, 405, 408):
         raise OIDCProviderResponseError("OIDC token endpoint unavailable")
     response.raise_for_status()
     return _response_object(response)

@@ -263,6 +263,7 @@ async def test_auth_outages_report_once_without_sensitive_context(
 @pytest.mark.parametrize("status,error,operation", [
     (401, "invalid_client", "auth_callback_invalid_client"),
     (400, "invalid_grant", None),
+    (408, "invalid_grant", "auth_callback"),
     (429, "invalid_grant", "auth_callback"),
     (503, "invalid_grant", "auth_callback"),
 ])

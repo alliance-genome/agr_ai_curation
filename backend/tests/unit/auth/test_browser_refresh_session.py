@@ -221,6 +221,7 @@ def test_transient_503_preserves_refresh_cookie_while_invalid_grant_clears_it(mo
 @pytest.mark.parametrize("status,body,failure_type,clear_refresh", [
     (404, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
     (405, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
+    (408, {"error": "invalid_grant"}, "OIDCProviderResponseError", False),
     (503, {"error": "invalid_grant"}, "HTTPStatusError", False),
     (200, {"id_token": None}, "OIDCProviderResponseError", False),
     (200, {"id_token": "private-id", "refresh_token": {"key": "private-value"}}, "OIDCProviderResponseError", False),
@@ -275,6 +276,7 @@ async def test_main_proactive_refresh_failure(
             "context": {"type": failure_type}, "include_request": False,
         }
     assert "private-" not in caplog.text
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
 
 
 @pytest.mark.asyncio
