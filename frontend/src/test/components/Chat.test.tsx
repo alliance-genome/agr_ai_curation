@@ -4469,4 +4469,130 @@ describe('Chat route preference indicator', () => {
       'Chat default: Flow · User Two Flow',
     )
   })
+
+  it('surfaces a retryable load warning instead of defaulting to Automatic when a 200 preference GET is malformed', async () => {
+    const user = userEvent.setup()
+    let preferenceCalls = 0
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        preferenceCalls += 1
+        if (preferenceCalls === 1) {
+          return new Response(JSON.stringify({}), { status: 200 })
+        }
+        if (preferenceCalls === 2) {
+          return new Response(JSON.stringify({
+            mode: 'automatic',
+            agent_id: null,
+            flow_id: null,
+            status: 'invalid',
+            target: null,
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          mode: 'agent',
+          agent_id: 'allele_extractor',
+          flow_id: null,
+          status: 'available',
+          target: {
+            id: 'allele_extractor',
+            kind: 'agent',
+            display_name: 'Allele/Variant Extraction Agent',
+            description: null,
+            category: 'Extraction',
+            available: true,
+          },
+        }), { status: 200 })
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    renderChat({ sessionId: 'session-route-malformed-get' })
+
+    const loadWarning = await screen.findByTestId('chat-route-load-error')
+    expect(loadWarning).toHaveAttribute('role', 'alert')
+    expect(loadWarning).toHaveTextContent('Could not check your chat default')
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+
+    // Second malformed 200 response keeps the warning visible instead of clearing it.
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => {
+      expect(preferenceCalls).toBe(2)
+    })
+    expect(await screen.findByTestId('chat-route-load-error')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+
+    // Third valid response recovers cleanly.
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Agent · Allele/Variant Extraction Agent')
+    expect(screen.queryByTestId('chat-route-load-error')).not.toBeInTheDocument()
+  })
+
+  it('keeps confirmed Chat and ChatDefault state intact when a 200 DELETE response is malformed', async () => {
+    const user = userEvent.setup()
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'agent',
+        agent_id: 'allele_extractor',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'allele_extractor',
+          kind: 'agent',
+          display_name: 'Allele/Variant Extraction Agent',
+          description: null,
+          category: 'Extraction',
+          available: true,
+        },
+      },
+      clearChatRouteResponse: new Response(JSON.stringify({}), { status: 200 }),
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-route-malformed-delete"
+            events={[]}
+            eventStreamVersion={0}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+          <ChatDefault />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent',
+    )
+    expect(await screen.findByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+
+    await waitFor(() => {
+      expect(emitGlobalToastMock).toHaveBeenCalledWith({
+        message: "We couldn't clear your chat default.",
+        severity: 'error',
+      })
+    })
+    expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent',
+    )
+    expect(screen.getByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
+  })
 })

@@ -111,11 +111,154 @@ export class ChatRoutePreferenceApiError extends Error {
   }
 }
 
-async function readResponse<T>(response: Response, message: string): Promise<T> {
-  if (!response.ok) {
-    throw new ChatRoutePreferenceApiError(message, response.status)
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isChatRouteMode(value: unknown): value is ChatRouteMode {
+  return value === 'automatic' || value === 'agent' || value === 'flow'
+}
+
+function isChatRouteTargetKind(value: unknown): value is ChatRouteTarget['kind'] {
+  return value === 'agent' || value === 'flow'
+}
+
+function isChatRouteStatus(value: unknown): value is ChatRoutePreference['status'] {
+  return value === 'available' || value === 'unavailable'
+}
+
+function parseChatRouteTarget(value: unknown): ChatRouteTarget | null {
+  if (!isPlainObject(value)) {
+    return null
   }
-  return response.json()
+  const { id, kind, display_name, description, category, available } = value
+  if (
+    !isNonEmptyString(id)
+    || !isChatRouteTargetKind(kind)
+    || !isNonEmptyString(display_name)
+    || !isNullableString(description)
+    || !isNullableString(category)
+    || typeof available !== 'boolean'
+  ) {
+    return null
+  }
+  return {
+    id,
+    kind,
+    display_name,
+    description,
+    category,
+    available,
+  }
+}
+
+function parseChatRoutePreference(value: unknown): ChatRoutePreference | null {
+  if (!isPlainObject(value)) {
+    return null
+  }
+  const { mode, agent_id, flow_id, status, target } = value
+  if (
+    !isChatRouteMode(mode)
+    || !isNullableString(agent_id)
+    || !isNullableString(flow_id)
+    || !isChatRouteStatus(status)
+  ) {
+    return null
+  }
+
+  let parsedTarget: ChatRouteTarget | null = null
+  if (target !== null) {
+    parsedTarget = parseChatRouteTarget(target)
+    if (parsedTarget === null) {
+      return null
+    }
+  }
+
+  if (mode === 'automatic') {
+    if (
+      agent_id !== null
+      || flow_id !== null
+      || status !== 'available'
+      || parsedTarget !== null
+    ) {
+      return null
+    }
+  } else if (mode === 'agent') {
+    if (
+      !isNonEmptyString(agent_id)
+      || flow_id !== null
+      || (parsedTarget !== null && (
+        parsedTarget.kind !== 'agent'
+        || parsedTarget.id !== agent_id
+        || parsedTarget.available !== (status === 'available')
+      ))
+    ) {
+      return null
+    }
+  } else if (
+    agent_id !== null
+    || !isNonEmptyString(flow_id)
+    || (parsedTarget !== null && (
+      parsedTarget.kind !== 'flow'
+      || parsedTarget.id !== flow_id
+      || parsedTarget.available !== (status === 'available')
+    ))
+  ) {
+    return null
+  }
+
+  return {
+    mode,
+    agent_id,
+    flow_id,
+    status,
+    target: parsedTarget,
+  }
+}
+
+function parseChatRouteTargetsResponse(value: unknown): ChatRouteTarget[] | null {
+  if (!isPlainObject(value) || !Array.isArray(value.targets)) {
+    return null
+  }
+  const parsedTargets: ChatRouteTarget[] = []
+  for (const item of value.targets) {
+    const parsedTarget = parseChatRouteTarget(item)
+    if (parsedTarget === null) {
+      return null
+    }
+    parsedTargets.push(parsedTarget)
+  }
+  return parsedTargets
+}
+
+async function readResponse<T>(
+  response: Response,
+  message: string,
+  parse: (payload: unknown) => T | null,
+): Promise<T> {
+  const status = typeof response.status === 'number' ? response.status : 0
+  if (!response.ok) {
+    throw new ChatRoutePreferenceApiError(message, status)
+  }
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    throw new ChatRoutePreferenceApiError(message, status)
+  }
+  const parsed = parse(payload)
+  if (parsed === null) {
+    throw new ChatRoutePreferenceApiError(message, status)
+  }
+  return parsed
 }
 
 export function fetchChatRoutePreference(userId: string): Promise<ChatRoutePreference> {
@@ -127,15 +270,13 @@ export function fetchChatRoutePreference(userId: string): Promise<ChatRoutePrefe
   const requestVersion = scope.version
   const request = (async () => {
     const response = await fetch(PREFERENCE_URL, { credentials: 'include' })
-    const result = await readResponse<ChatRoutePreference>(
+    const result = await readResponse(
       response,
       'Could not load your chat default.',
+      parseChatRoutePreference,
     )
-    if (
-      activeAuthGeneration === requestGeneration
-      && scope.version === requestVersion
-      && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
-    ) {
+    // Typed API response validation in readResponse superseded silent mode-check defaulting.
+    if (activeAuthGeneration === requestGeneration && scope.version === requestVersion) {
       notifyChatRoutePreferenceListeners(scope, result, 'read')
     }
     return result
@@ -152,11 +293,11 @@ export function fetchChatRoutePreference(userId: string): Promise<ChatRoutePrefe
 
 export async function fetchChatRouteTargets(): Promise<ChatRouteTarget[]> {
   const response = await fetch(TARGETS_URL, { credentials: 'include' })
-  const result = await readResponse<ChatRouteTargetsResponse>(
+  return readResponse(
     response,
     'Could not load chat default choices.',
+    parseChatRouteTargetsResponse,
   )
-  return result.targets
 }
 
 export async function saveChatRoutePreference(
@@ -170,9 +311,10 @@ export async function saveChatRoutePreference(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(update),
   })
-  const result = await readResponse<ChatRoutePreference>(
+  const result = await readResponse(
     response,
     "We couldn't save your chat default.",
+    parseChatRoutePreference,
   )
   if (activeAuthGeneration === requestGeneration) {
     publishChatRoutePreference(userId, result)
@@ -188,9 +330,10 @@ export async function clearChatRoutePreference(
     method: 'DELETE',
     credentials: 'include',
   })
-  const result = await readResponse<ChatRoutePreference>(
+  const result = await readResponse(
     response,
     "We couldn't clear your chat default.",
+    parseChatRoutePreference,
   )
   if (activeAuthGeneration === requestGeneration) {
     publishChatRoutePreference(userId, result)

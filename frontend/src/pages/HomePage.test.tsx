@@ -24,6 +24,7 @@ import {
 } from '@/features/documents/pdfUploadFlow'
 import { CHAT_HISTORY_TRANSCRIPT_PAGE_SIZE } from '@/features/history/chatHistoryTranscript'
 import HistoryPage from '@/features/history/HistoryPage'
+import { resetChatRoutePreferenceState } from '@/services/chatRoutePreferenceService'
 import HomePage from './HomePage'
 
 const mockUseAuth = vi.hoisted(() => vi.fn())
@@ -167,6 +168,7 @@ describe('HomePage durable session bootstrap', () => {
   beforeEach(() => {
     authState = { user: { uid: 'user-1' } }
     actualChatMode.enabled = false
+    resetChatRoutePreferenceState()
     localStorage.clear()
     sessionStorage.clear()
     Element.prototype.scrollIntoView = vi.fn()
@@ -616,6 +618,16 @@ describe('HomePage durable session bootstrap', () => {
         return jsonResponse({ services: { weaviate: 'connected', curation_db: 'connected' } })
       }
 
+      if (url === '/api/users/me/chat-route-preference') {
+        return jsonResponse({
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
+        })
+      }
+
       if (url === '/api/pdf-viewer/documents/doc-upload') {
         return jsonResponse({ filename: 'upload.pdf', page_count: 4 })
       }
@@ -766,6 +778,16 @@ describe('HomePage durable session bootstrap', () => {
             weaviate: 'connected',
             curation_db: 'connected',
           },
+        })
+      }
+
+      if (url === '/api/users/me/chat-route-preference') {
+        return jsonResponse({
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
         })
       }
 
@@ -1122,6 +1144,16 @@ describe('HomePage durable session bootstrap', () => {
           })
         }
 
+        if (url === '/api/users/me/chat-route-preference') {
+          return jsonResponse({
+            mode: 'automatic',
+            agent_id: null,
+            flow_id: null,
+            status: 'available',
+            target: null,
+          })
+        }
+
         if (url === '/api/pdf-viewer/documents/doc-42') {
           return jsonResponse({
             filename: 'resume.pdf',
@@ -1430,6 +1462,15 @@ function realChatSupportResponse(url: string, init?: RequestInit): Response | nu
   if (url === '/health/deep') {
     return jsonResponse({ services: { weaviate: 'connected', curation_db: 'connected' } })
   }
+  if (url === '/api/users/me/chat-route-preference') {
+    return jsonResponse({
+      mode: 'automatic',
+      agent_id: null,
+      flow_id: null,
+      status: 'available',
+      target: null,
+    })
+  }
   return null
 }
 
@@ -1466,6 +1507,7 @@ describe('HomePage resumed transcript hydration', () => {
 
   beforeEach(() => {
     actualChatMode.enabled = true
+    resetChatRoutePreferenceState()
     localStorage.clear()
     sessionStorage.clear()
     Element.prototype.scrollIntoView = vi.fn()
@@ -1870,6 +1912,7 @@ describe('flow document selection', () => {
 
   beforeEach(() => {
     actualChatMode.enabled = true
+    resetChatRoutePreferenceState()
     selectedDocument = { id: 'selected-paper', filename: 'paper.pdf' }
     resetResponse = null
     textOnly = false

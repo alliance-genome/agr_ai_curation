@@ -2566,12 +2566,8 @@ export function useChatController({
       ) {
         return
       }
-      if (
-        result
-        && (result.mode === 'automatic' || result.mode === 'agent' || result.mode === 'flow')
-      ) {
-        setChatRoutePreference(result)
-      }
+      // Typed API response validation in chatRoutePreferenceService superseded silent defaulting.
+      setChatRoutePreference(result)
       setChatRouteLoadError(null)
     } catch {
       if (
