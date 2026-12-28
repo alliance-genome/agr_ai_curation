@@ -113,7 +113,7 @@ export interface ToolCallsData {
 export interface RoutingPlan {
   needs_pdf: boolean;
   ontologies_needed: string[];
-  genes_to_lookup: string[];
+  entities_to_lookup: string[];
   execution_order: string[];
 }
 

@@ -273,7 +273,7 @@ Match the existing curation site:
 - Routing plan:
   - needs_pdf (badge)
   - ontologies_needed (chips)
-  - genes_to_lookup (chips)
+  - entities_to_lookup (chips)
   - execution_order (numbered list)
 - Metadata: destination, confidence, query_type
 - Immediate response (if present)
@@ -558,7 +558,7 @@ Keep the existing extraction logic but enhance with new specialized analyzers.
   "routing_plan": {
     "needs_pdf": false,
     "ontologies_needed": ["WormBase"],
-    "genes_to_lookup": ["ent-1"],
+    "entities_to_lookup": ["ent-1"],
     "execution_order": ["gene_lookup", "ontology_term_validation"]
   },
   "metadata": {

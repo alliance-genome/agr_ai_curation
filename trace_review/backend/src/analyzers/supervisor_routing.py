@@ -463,7 +463,8 @@ class SupervisorRoutingAnalyzer:
                 "routing_plan": {
                     "needs_pdf": routing_plan.get("needs_pdf", False),
                     "ontologies_needed": routing_plan.get("ontologies_needed", []),
-                    "genes_to_lookup": routing_plan.get("genes_to_lookup", []),
+                    # The generic RoutingPlan entity list superseded the gene-only field.
+                    "entities_to_lookup": routing_plan.get("entities_to_lookup", []),
                     "execution_order": routing_plan.get("execution_order", [])
                 },
                 "metadata": {
