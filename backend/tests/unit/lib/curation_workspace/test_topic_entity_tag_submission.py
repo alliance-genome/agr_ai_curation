@@ -2172,8 +2172,25 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
         )
     ).all()
     assert len(executed_logs) == 1
-    assert executed_logs[0].action_metadata["submission_status"] == "conflict"
-    assert executed_logs[0].action_metadata["idempotency_key"] == first_request.idempotency_key
+    conflict_log = executed_logs[0]
+    assert conflict_log.previous_session_status is None
+    assert conflict_log.new_session_status is None
+    conflict_metadata = conflict_log.action_metadata
+    assert conflict_metadata == {
+        "target_key": first_request.target_key,
+        "mode": first_request.mode.value,
+        "submission_status": "conflict",
+        "submitted_candidate_ids": first_request.candidate_ids,
+        "submitted_candidate_count": 1,
+        "external_reference": None,
+        "validation_error_count": len(stored.validation_errors),
+        "submission_state": stored.submission_state,
+        "target_result_history_count": len(stored.target_result_history),
+        "submission_id": str(stored.id),
+        "idempotency_key": first_request.idempotency_key,
+        "attempt_state": "failed",
+        "idempotent_replay": False,
+    }
     session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
     assert session_row is not None
     assert session_row.status is not CurationSessionStatus.SUBMITTED
@@ -2252,6 +2269,12 @@ def test_execute_submission_blocks_before_post_when_final_prepost_check_finds_ne
     )
     assert executed.submission.status is CurationSubmissionStatus.ACCEPTED
     assert executed.submission.external_reference == "55511"
+    accepted_log = executed.action_log_entry
+    assert accepted_log.new_session_status is CurationSessionStatus.SUBMITTED
+    assert accepted_log.metadata.keys() == conflict_metadata.keys()
+    assert accepted_log.metadata["submission_status"] == "accepted"
+    assert accepted_log.metadata["external_reference"] == "55511"
+    assert accepted_log.metadata["idempotent_replay"] is False
     assert post_calls == 1
 
 
@@ -2542,6 +2565,8 @@ def test_resumed_pending_delivery_replays_succeeded_when_concurrent_request_wins
     assert replayed.submission.status is CurationSubmissionStatus.ACCEPTED
     assert replayed.submission.attempt_state is CurationSubmissionAttemptState.SUCCEEDED
     assert replayed.submission.external_reference == "55515"
+    assert replayed.action_log_entry.metadata["idempotent_replay"] is True
+    assert replayed.action_log_entry.metadata["external_reference"] == "55515"
     assert post_calls == 0
 
 
@@ -2689,6 +2714,8 @@ def test_retry_submission_blocks_before_post_when_final_prepost_check_finds_new_
     ).all()
     assert len(retried_logs) == 1
     assert retried_logs[0].action_metadata["submission_status"] == "conflict"
+    assert retried_logs[0].action_metadata["original_submission_id"] == failed.submission.submission_id
+    assert retried_logs[0].action_metadata["retry_reason"] == "Retry after refreshed login"
 
     # Retrying again on the invalidated attempt still raises 409 without another POST or audit row.
     with pytest.raises(HTTPException) as second_retry_exc:
