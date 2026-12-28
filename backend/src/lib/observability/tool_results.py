@@ -5,10 +5,19 @@ import json
 from typing import Any
 from uuid import uuid4
 
+from src.lib.lookup_status import (
+    LOOKUP_CLIENT_INITIALIZATION_FAILED,
+    LOOKUP_PROVIDER_MAPPING_FAILED,
+    LOOKUP_STATUS_BLOCKED,
+)
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.observability.sentry import hash_sentry_identifier
 
 PARTIAL_LOOKUP_FAILURE = "lookup_partial_source_failure"
+LOOKUP_CONFIGURATION_FAILURES = frozenset({
+    LOOKUP_PROVIDER_MAPPING_FAILED,
+    LOOKUP_CLIENT_INITIALIZATION_FAILED,
+})
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,19 @@ def has_partial_lookup_failure(value: dict) -> bool:
     )
 
 
+def lookup_configuration_failure(value: dict) -> str | None:
+    """Only explicit blocked lookup codes can identify a configuration failure."""
+    code = value.get("lookup_failure_code")
+    if (
+        isinstance(code, str)
+        and code in LOOKUP_CONFIGURATION_FAILURES
+        and value.get("lookup_status") == LOOKUP_STATUS_BLOCKED
+        and value.get("failure_classification") == LOOKUP_STATUS_BLOCKED
+    ):
+        return code
+    return None
+
+
 def classify_tool_result(output: Any, *, studio: bool = False) -> ToolOutcome:
     value = result_mapping(output)
     if value is None:
@@ -61,6 +83,8 @@ def classify_tool_result(output: Any, *, studio: bool = False) -> ToolOutcome:
     if "lookup_status" in value and "failure_classification" in value:
         if value.get("lookup_status") == "transient":
             return ToolOutcome(False, "lookup_dependency_failure")
+        if code := lookup_configuration_failure(value):
+            return ToolOutcome(False, None if value.get("lookup_failure_handled") is True else code)
         return ToolOutcome(value.get("status") != "error")
     if (
         (
@@ -111,7 +135,7 @@ class ToolFailureState:
                 exc,
                 component="tool_result",
                 operation=code,
-                include_request=code != PARTIAL_LOOKUP_FAILURE,
+                include_request=code != PARTIAL_LOOKUP_FAILURE and code not in LOOKUP_CONFIGURATION_FAILURES,
                 tags={
                     "tool_name": tool_name,
                     "ai_curation.trace.id_hash": hash_sentry_identifier(trace_id),

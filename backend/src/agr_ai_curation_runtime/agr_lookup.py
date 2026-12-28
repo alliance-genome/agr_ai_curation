@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from src.lib.lookup_status import (
+    LOOKUP_CLIENT_INITIALIZATION_FAILED,
+    LOOKUP_PROVIDER_MAPPING_FAILED,
     LOOKUP_STATUS_AMBIGUOUS,
     LOOKUP_STATUS_BLOCKED,
     LOOKUP_STATUS_NOT_FOUND,
@@ -864,6 +866,8 @@ __all__ = [
     "DEFAULT_PROVIDER_DATA_KEYS",
     "DEFAULT_BULK_TOTAL_MATCH_CAP",
     "LookupProjectionMetadata",
+    "LOOKUP_CLIENT_INITIALIZATION_FAILED",
+    "LOOKUP_PROVIDER_MAPPING_FAILED",
     "LOOKUP_STATUS_SUCCESS",
     "LOOKUP_STATUS_NOT_FOUND",
     "LOOKUP_STATUS_AMBIGUOUS",

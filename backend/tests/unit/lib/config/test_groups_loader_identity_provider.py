@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from src.lib.config.groups_loader import (
     get_group_claim_key,
     get_identity_provider_type,
@@ -12,6 +14,22 @@ from src.lib.config.groups_loader import (
 
 
 CONFIG_PATH = Path(__file__).resolve().parents[5] / "config"
+
+
+def test_invalid_group_propagates_without_promoting_configuration_details(tmp_path, caplog):
+    groups_yaml = tmp_path / "groups.yaml"
+    groups_yaml.write_text(
+        "identity_provider: {type: oidc, group_claim: groups}\n"
+        "groups: {private-group: {provider_groups: invalid}}\n",
+        encoding="utf-8",
+    )
+    try:
+        with pytest.raises(ValueError, match="provider_groups"):
+            load_groups(groups_yaml, force_reload=True)
+        assert "private-group" not in caplog.text
+        assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+    finally:
+        reset_cache()
 
 
 def test_get_group_claim_key_for_oidc_groups_yaml(tmp_path):

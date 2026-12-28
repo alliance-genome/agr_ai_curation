@@ -817,6 +817,18 @@ in `runtime_exception.type`. Lookup budget timeouts, owner changes, ordinary
 misses and expected policy denials stay quiet. Failed prefetch work leaves the
 lookup to the live validator even if reporting fails.
 
+A required provider map that fails to load or has no usable mappings sets
+`lookup_failure_code=lookup_provider_mapping_failed`. A configured database
+client that cannot initialize sets `lookup_client_initialization_failed`.
+Both keep `lookup_status` and `failure_classification` set to `blocked`.
+The catalog reports the code under `tool_result` before paging and marks the
+SDK copy with `lookup_failure_handled=true` even if reporting fails. Streaming
+reports direct calls that lack this marker. Prefetch reports under
+`validation_prefetch` with `prefetch_` before the code and skips caching.
+Each invocation reports once without request data, configuration values or raw
+exceptions. Stored reads, missing optional database URLs and policy denials
+stay quiet.
+
 When a bulk lookup returns matches alongside a source outage, the package sets
 `partial_source_failure=true` on the successful response. The catalog reports
 `lookup_partial_source_failure` under `tool_result` before paging. It keeps the

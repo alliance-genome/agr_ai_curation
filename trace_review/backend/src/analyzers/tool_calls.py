@@ -308,6 +308,8 @@ class ToolResultParser:
                     parts.append(f"Count: {json_data['count']}")
                 if json_data.get("partial_source_failure") is True:
                     parts.append("Partial source failure")
+                if isinstance(json_data.get("lookup_failure_code"), str):
+                    parts.append(f"Lookup failure: {json_data['lookup_failure_code']}")
                 parts.extend(cls._warning_summaries(cls._text_warnings(json_data)))
                 return " | ".join(parts)
             # Generic dict summary

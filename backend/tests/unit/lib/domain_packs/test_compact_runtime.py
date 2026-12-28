@@ -91,6 +91,23 @@ def test_batch_finalizer_retains_safe_peers_of_foreign_record_and_later_bad_retr
 
 
 @pytest.mark.asyncio
+async def test_replaying_blocked_lookup_does_not_repeat_configuration_failure():
+    from src.lib.observability.tool_results import classify_tool_result
+
+    async def invoke(context, arguments):
+        return {"returned_count": 0, "data": [], "status": "error", "lookup_status": "blocked",
+                "failure_classification": "blocked", "lookup_failure_code": "lookup_provider_mapping_failed"}
+
+    tool = SimpleNamespace(name="lookup", params_json_schema={"type": "object"}, on_invoke_tool=invoke)
+    wrapped = CompactValidatorRuntime([contract("a")], adapter).wrap_lookup_tool(tool)
+    first = await wrapped.on_invoke_tool(tool_context("lookup", tool_call_id="original"), '{"method":"search"}')
+    replay = await wrapped.on_invoke_tool(tool_context("lookup", tool_call_id="replay"), '{"lookup_ref":"original"}')
+    assert classify_tool_result(first).operational_code == "lookup_provider_mapping_failed"
+    assert classify_tool_result(replay).operational_code is None
+    assert json.loads(replay)["lookup_status"] == "blocked"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("handled", [False, True])
 async def test_partial_failure_signal_only_accompanies_the_original_lookup(handled):
     from src.lib.observability.tool_results import classify_tool_result

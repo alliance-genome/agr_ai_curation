@@ -69,18 +69,20 @@ def test_get_db_client_returns_cached_instance():
     assert resolver.get_db_client() is cached
 
 
-def test_get_db_client_handles_missing_agr_package(monkeypatch):
+def test_get_db_client_handles_missing_agr_package(monkeypatch, caplog):
     resolver = CurationConnectionResolver()
     monkeypatch.setattr(resolver, "get_connection_url", lambda: _db_url("user", "pw", "host", "5432", "db"))
     original_import = __import__
 
     def _fake_import(name, *args, **kwargs):
         if name == "agr_curation_api.db_methods":
-            raise ImportError("package missing")
+            raise ImportError("private package path")
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr("builtins.__import__", _fake_import)
     assert resolver.get_db_client() is None
+    assert "private" not in caplog.text
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
 
 
 def test_get_db_client_success_sets_tmp_path_and_builds_client(monkeypatch):
@@ -140,7 +142,7 @@ def test_curation_db_client_proxies_public_delegate_only():
         getattr(client, "_delegate")
 
 
-def test_get_db_client_returns_none_on_constructor_error(monkeypatch):
+def test_get_db_client_returns_none_on_constructor_error(monkeypatch, caplog):
     resolver = CurationConnectionResolver()
     monkeypatch.setattr(
         resolver,
@@ -155,13 +157,15 @@ def test_get_db_client_returns_none_on_constructor_error(monkeypatch):
 
     class _DatabaseMethods:
         def __init__(self, _config):
-            raise RuntimeError("construction failed")
+            raise RuntimeError("private credentials and SQL")
 
     fake_module.DatabaseConfig = _DatabaseConfig
     fake_module.DatabaseMethods = _DatabaseMethods
     monkeypatch.setitem(sys.modules, "agr_curation_api.db_methods", fake_module)
 
     assert resolver.get_db_client() is None
+    assert "private" not in caplog.text
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
 
 
 def test_probe_connectivity_raises_when_no_provider_data():

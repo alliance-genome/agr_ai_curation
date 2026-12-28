@@ -659,7 +659,8 @@ print(
 
     payload = json.loads(completed.stdout)
     assert payload["provider_to_taxon"] == {}
-    assert "missing-groups.yaml" in (payload["load_error"] or "")
+    assert payload["load_error"] == "lookup_provider_mapping_failed"
+    assert "missing-groups.yaml" not in completed.stderr
 
 
 def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(

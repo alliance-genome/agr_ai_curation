@@ -95,13 +95,9 @@ class CurationConnectionResolver:
                 logger.info("Created curation DB client instance")
                 return self._db_client
 
-            except ImportError:
-                logger.warning(
-                    "agr_curation_api package not installed — curation DB client unavailable"
-                )
-                return None
-            except Exception as e:
-                logger.error("Failed to create curation DB client: %s", e)
+            except Exception:
+                # The lookup host owns reporting, including missing dependencies.
+                logger.warning("Failed to initialize curation DB client", extra={"sentry_skip_event": True})
                 return None
 
     def is_configured(self) -> bool:

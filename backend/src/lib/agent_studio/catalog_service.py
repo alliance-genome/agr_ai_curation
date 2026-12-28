@@ -41,7 +41,13 @@ from src.lib.config.agent_loader import (
 from src.lib.file_outputs import FileValidationError, sanitize_output_descriptor
 from src.lib.group_tool_policy import resolve_group_tool_policy
 from src.lib.database.curation_resolver import get_curation_resolver
-from src.lib.observability.tool_results import PARTIAL_LOOKUP_FAILURE, ToolFailureState, has_partial_lookup_failure
+from src.lib.observability.tool_results import (
+    PARTIAL_LOOKUP_FAILURE,
+    ToolFailureState,
+    has_partial_lookup_failure,
+    lookup_configuration_failure,
+    result_mapping,
+)
 from src.lib.prompts.assembly import (
     PromptLayer,
     PromptLayerBundle,
@@ -957,11 +963,19 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
         await record_runtime_payload("canonical_tool_result", result.result, tool_name=tool_id,
                                      call_id=getattr(ctx, "tool_call_id", None))
         model_result = _document_model_result(tool_id, result.result)
-        partial_failure = isinstance(model_result, dict) and has_partial_lookup_failure(model_result)
-        if partial_failure:
+        lookup = result_mapping(model_result)
+        failure_code = None
+        if lookup is not None:
+            failure_code = (
+                PARTIAL_LOOKUP_FAILURE if has_partial_lookup_failure(lookup)
+                else lookup_configuration_failure(lookup)
+            )
+            if failure_code:
+                model_result = lookup
+        if failure_code:
             # Non-streaming validators have no tool-output callback.
             ToolFailureState().capture(
-                code=PARTIAL_LOOKUP_FAILURE, tool_name=tool_id,
+                code=failure_code, tool_name=tool_id,
                 invocation_id=getattr(ctx, "tool_call_id", None) or uuid4().hex,
                 trace_id=request_context.get("trace_id"), session_id=request_context.get("session_id"),
             )
@@ -972,10 +986,12 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
             model_result = _bounded_package_result(
                 tool_id, model_result, view_arguments, result_ref=result_ref,
             )
-        if partial_failure:
+        if failure_code == PARTIAL_LOOKUP_FAILURE:
             # Keep the diagnostic in SDK/Langfuse output even on cursor errors.
             # Ownership is independent of delivery success and outside the digest.
             return {**model_result, "partial_source_failure": True, "partial_source_failure_handled": True}
+        if failure_code:
+            return {**model_result, "lookup_failure_code": failure_code, "lookup_failure_handled": True}
         return model_result
 
     if not requery_pages:

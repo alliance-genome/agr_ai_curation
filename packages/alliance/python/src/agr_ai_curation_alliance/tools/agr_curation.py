@@ -20,6 +20,8 @@ from typing_extensions import TypeAliasType
 from agr_ai_curation_runtime.function_tools import function_tool
 
 from agr_ai_curation_runtime.agr_lookup import (
+    LOOKUP_CLIENT_INITIALIZATION_FAILED,
+    LOOKUP_PROVIDER_MAPPING_FAILED,
     LOOKUP_STATUS_AMBIGUOUS,
     LOOKUP_STATUS_BLOCKED,
     LOOKUP_STATUS_NOT_FOUND,
@@ -157,6 +159,7 @@ class AgrQueryResult(BaseModel):
     message: Optional[str] = None
     lookup_status: Optional[str] = None
     failure_classification: Optional[str] = None
+    lookup_failure_code: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
     partial_source_failure: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     explanation: Optional[str] = None
     lookup_attempts: Optional[List[Dict[str, Any]]] = None
@@ -1788,6 +1791,7 @@ def _err(
     method: Optional[str] = None,
     attempted_query: Optional[Dict[str, Any]] = None,
     failure_classification: str = LOOKUP_STATUS_BLOCKED,
+    lookup_failure_code: Optional[str] = None,
     error: Optional[BaseException] = None,
     warnings: Optional[List[str]] = None,
     coverage: Optional[Dict[str, Any]] = None,
@@ -1812,6 +1816,7 @@ def _err(
         warnings=warnings or None,
         lookup_status=failure_classification,
         failure_classification=failure_classification,
+        lookup_failure_code=lookup_failure_code,
         explanation=explanation,
         lookup_attempts=lookup_attempts,
         coverage=dict(coverage) if coverage is not None else None,
@@ -1833,17 +1838,13 @@ def _ensure_provider_mappings(method: str) -> Optional[AgrQueryResult]:
     if PROVIDER_TO_TAXON:
         return None
 
-    msg = (
-        "Provider mappings are unavailable. Ensure config/groups.yaml is present "
-        "and defines groups with taxon IDs."
-    )
-    if _GROUP_MAPPING_LOAD_ERROR:
-        msg += f" Load error: {_GROUP_MAPPING_LOAD_ERROR}"
     return _err(
-        msg,
+        "Provider mappings are unavailable. Ensure config/groups.yaml is present "
+        "and defines groups with taxon IDs.",
         method=method,
         attempted_query=_attempt_query(method),
         failure_classification=LOOKUP_STATUS_BLOCKED,
+        lookup_failure_code=LOOKUP_PROVIDER_MAPPING_FAILED,
     )
 
 
@@ -2098,6 +2099,7 @@ def agr_curation_query(
                     method=method,
                     attempted_query=_attempt_query(method),
                     failure_classification=LOOKUP_STATUS_BLOCKED,
+                    lookup_failure_code=LOOKUP_CLIENT_INITIALIZATION_FAILED,
                 )
             return _err(
                 'AGR Curation Database is not configured. This tool is unavailable.',
@@ -5303,6 +5305,12 @@ def create_groq_agr_curation_query_tool():
         # for the host without changing the cursor error or the result digest.
         if bounded is not None and result.partial_source_failure and bounded["status"] == "invalid_request":
             bounded.update(lookup_status=result.lookup_status, partial_source_failure=True)
+        if bounded is not None and result.lookup_failure_code is not None:
+            bounded.update(
+                lookup_status=result.lookup_status,
+                failure_classification=result.failure_classification,
+                lookup_failure_code=result.lookup_failure_code,
+            )
         return result if bounded is None else bounded
 
     return agr_curation_query_groq

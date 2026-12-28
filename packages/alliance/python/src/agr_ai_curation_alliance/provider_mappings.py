@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from agr_ai_curation_runtime import list_groups
-
-logger = logging.getLogger(__name__)
+from agr_ai_curation_runtime.agr_lookup import LOOKUP_PROVIDER_MAPPING_FAILED
 
 
 def load_group_provider_metadata(
@@ -79,7 +77,7 @@ def load_provider_mapping_state(
     """Load configured provider metadata and ``{provider_id: taxon_id}`` mappings."""
     try:
         provider_metadata = load_group_provider_metadata(groups_loader=groups_loader)
-    except Exception as exc:
-        logger.error("Failed to load group-to-taxon mappings: %s", exc)
-        return {}, {}, str(exc)
+    except Exception:
+        # Import can precede any lookup. Only affected invocations report.
+        return {}, {}, LOOKUP_PROVIDER_MAPPING_FAILED
     return provider_metadata, provider_taxon_mapping(provider_metadata), None

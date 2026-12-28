@@ -625,6 +625,15 @@ class TraceReviewAnalyzerTests(unittest.TestCase):
                 self.assertEqual(call["tool_result"]["parsed"]["json_data"], payload)
                 self.assertIn("Partial source failure", call["tool_result"]["summary"])
 
+    def test_blocked_lookup_summary_identifies_configuration_failure(self):
+        for code in ("lookup_provider_mapping_failed", "lookup_client_initialization_failed"):
+            payload = {"status": "error", "lookup_status": "blocked", "failure_classification": "blocked",
+                       "lookup_failure_code": code, "lookup_failure_handled": True}
+            for serialized in (json.dumps(payload), str(payload)):
+                result = ToolResultParser.parse(serialized)
+                self.assertEqual(result["parsed"]["json_data"], payload)
+                self.assertEqual(result["summary"], f"Status: error | Lookup failure: {code}")
+
     def test_structured_warnings_stay_in_json_data_only(self):
         fields = {"status": "ok", "warnings": [{"code": "partial"}]}
         result = ToolResultParser.parse(json.dumps(fields))
