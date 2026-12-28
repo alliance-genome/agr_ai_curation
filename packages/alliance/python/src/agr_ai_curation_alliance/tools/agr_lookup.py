@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import logging
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 
 from agr_ai_curation_runtime.agr_lookup import (
     DEFAULT_BULK_TOTAL_MATCH_CAP,
@@ -315,20 +316,59 @@ def select_gene_query(
     )
 
 
-def gene_bulk_lookup_status(items: Sequence[Mapping[str, Any]], *, total_results: int) -> str:
+def scoped_input_cap_skips(coverage: Mapping[str, Any] | None, inputs: Collection[str]) -> list[str]:
+    skipped = (coverage or {}).get("input_cap_skipped", [])
+    if not isinstance(skipped, list) or not all(isinstance(value, str) for value in skipped):
+        raise ValueError("Bulk input_cap_skipped must be a list of input strings")
+    return [value for value in skipped if value in inputs]
+
+
+def scoped_bulk_coverage(
+    items: Sequence[Mapping[str, Any]], *, skipped: list[str],
+) -> dict[str, Any] | None:
+    """Describe only the returned groups and explicit omissions owned by this request."""
+    coverage = None
+    if len(items) == 1 and isinstance(items[0].get("coverage"), Mapping):
+        coverage = deepcopy(dict(items[0]["coverage"]))
+    elif items and all(isinstance(item.get("coverage"), Mapping) for item in items):
+        coverage = {
+            "items": [
+                {
+                    "input": item.get("input"),
+                    "coverage": deepcopy(item["coverage"]),
+                    "returned_count": len(item.get("results") or ()),
+                }
+                for item in items
+            ],
+            "complete": all(bool(item["coverage"].get("complete")) for item in items),
+            "result_capped": any(bool(item["coverage"].get("result_capped")) for item in items),
+        }
+    if skipped:
+        return {**(coverage or {}), "input_cap_skipped": skipped, "complete": False}
+    return coverage
+
+
+def gene_bulk_lookup_status(
+    items: Sequence[Mapping[str, Any]], *, total_results: int, inputs_skipped: bool,
+) -> str:
     """Keep a single input's declared status; preserve zero-row outages, blocks, or capped hits."""
+    if not items and not inputs_skipped:
+        raise ValueError("Bulk response has no input group belonging to this validator request")
     if len(items) == 1:
         status = items[0].get("lookup_status")
         if not isinstance(status, str) or not status.strip():
             raise ValueError("Bulk gene input lacks a lookup_status")
-        return status.strip().lower()
-    if total_results > 0:
+        if not inputs_skipped:
+            return status.strip().lower()
+    if total_results > 0 and not inputs_skipped:
         return "ok"
     statuses = {
         status.strip().lower()
         for item in items
         if isinstance((status := item.get("lookup_status")), str) and status.strip()
     }
+    if inputs_skipped:
+        statuses.add(LOOKUP_STATUS_BLOCKED)
     for candidate in (
         LOOKUP_STATUS_TRANSIENT,
         "error",
