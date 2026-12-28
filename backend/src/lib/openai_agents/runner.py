@@ -1131,20 +1131,13 @@ async def _stream_chat_review(review_context):
             set_live_event_list(previous)
 
 
-async def _reconcile_chat_review_evidence_summary(
+def _reconcile_chat_review_evidence_summary(
     *,
-    review_context: Any,
+    delivery: Dict[str, Any] | None,
     held_event: Dict[str, Any] | None,
     trace_id: str | None,
-    current_turn_only: bool = True,
-    result_refs: set[str] | None = None,
 ) -> Dict[str, Any] | None:
     """Reconcile visible chat evidence against surviving reviewed objects."""
-    delivery = await asyncio.to_thread(
-        review_context.selected_evidence_delivery,
-        result_refs=result_refs,
-        current_turn_only=current_turn_only,
-    )
     if delivery is None:
         if held_event is not None:
             write_stream_event(held_event, trace_id=trace_id)
@@ -1187,7 +1180,7 @@ async def _reconcile_chat_review_evidence_summary(
     return reconciled
 
 
-async def _run_agent_with_chat_review(*, review_context, **kwargs):
+async def _run_agent_with_chat_review(*, review_context, **kwargs) -> AsyncGenerator[Dict[str, Any], None]:
     """Keep chat-only capability out of flow, benchmark and Studio execution."""
     from src.lib.validation_review.stops import ReviewInterrupted
     from src.lib.validation_review import chat_dispatch
@@ -1205,18 +1198,18 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                     async with aclosing(_stream_chat_review(review_context)) as review_stream:
                         async for review_event in review_stream:
                             yield review_event
-                response, status = await review_context.direct_continue_response(
+                continuation = await review_context.direct_continue_response(
                     kwargs["agent"], kwargs.get("input_items", [])
                 )
                 terminal, _ = _chat_review_terminal(
-                    {"type": "RUN_FINISHED", "data": {"response": response, "trace_id": kwargs["trace_id"]}}, status)
+                    {"type": "RUN_FINISHED", "data": {"response": continuation.response, "trace_id": kwargs["trace_id"]}},
+                    continuation.status,
+                )
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"], "observer_reconcile": True}}
-                reconciled_evidence = await _reconcile_chat_review_evidence_summary(
-                    review_context=review_context,
+                reconciled_evidence = _reconcile_chat_review_evidence_summary(
+                    delivery=continuation.evidence,
                     held_event=None,
                     trace_id=kwargs.get("trace_id"),
-                    current_turn_only=False,
-                    result_refs={item["result_ref"] for item in status["results"]},
                 )
                 if reconciled_evidence is not None:
                     yield reconciled_evidence
@@ -1257,11 +1250,10 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                 terminal = {**terminal, "data": {**terminal["data"], "response": response}}
                 terminal, _ = _chat_review_terminal(terminal, status)
                 yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": terminal["data"]["response"]}}
-                reconciled_evidence = await _reconcile_chat_review_evidence_summary(
-                    review_context=review_context,
+                reconciled_evidence = _reconcile_chat_review_evidence_summary(
+                    delivery=await asyncio.to_thread(review_context.load_selected_evidence, current_turn_only=True),
                     held_event=None,
                     trace_id=kwargs.get("trace_id"),
-                    current_turn_only=True,
                 )
                 if reconciled_evidence is not None:
                     yield reconciled_evidence
@@ -1302,11 +1294,10 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
                         yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": event["data"]["response"], "observer_reconcile": True}}
                     elif note:
                         yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": note}}
-                    reconciled_evidence = await _reconcile_chat_review_evidence_summary(
-                        review_context=review_context,
+                    reconciled_evidence = _reconcile_chat_review_evidence_summary(
+                        delivery=await asyncio.to_thread(review_context.load_selected_evidence, current_turn_only=True),
                         held_event=held_evidence_summary,
                         trace_id=kwargs.get("trace_id"),
-                        current_turn_only=True,
                     )
                     if reconciled_evidence is not None:
                         yield reconciled_evidence

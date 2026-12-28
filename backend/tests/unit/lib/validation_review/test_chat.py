@@ -122,7 +122,7 @@ async def test_pending_terminal_is_authoritative_even_if_model_claims_complete(
         status=lambda: {"pending_count": 1, "results": []},
         supervisor_handoff=lambda: {"review_outcomes": []},
         render_review_notes=lambda **kwargs: "",
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     events = [
         event
@@ -178,7 +178,7 @@ async def test_direct_terminal_uses_current_selection_not_original_response(
             "Accepted ECO:selected",
             {"pending_count": 0, "results": []},
         ),
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     agent = Agent(name="extractor")
     attach_agent_cost_identity(agent, {"agent_id": "extractor"})
@@ -201,7 +201,7 @@ async def test_direct_terminal_uses_current_selection_not_original_response(
 @pytest.mark.asyncio
 async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
     from src.lib.openai_agents import runner
-    from src.lib.validation_review.chat import DirectChatAction
+    from src.lib.validation_review.chat import DirectChatAction, DirectReviewDelivery
 
     extractor = Agent(name="chosen extractor")
 
@@ -218,20 +218,10 @@ async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
                 action="continue_review", explanation="Continuing the saved review."
             )
         ),
-        status=lambda: {
-            "pending_count": 1,
-            "results": [
-                {
-                    "result_ref": "saved-original",
-                    "episode_id": "same-episode",
-                    "ready": False,
-                }
-            ],
-        },
         direct_continue_response=AsyncMock(
-            return_value=(
-                "Direct answer from saved review.",
-                {
+            return_value=DirectReviewDelivery(
+                response="Direct answer from saved review.",
+                status={
                     "pending_count": 1,
                     "results": [
                         {
@@ -241,9 +231,9 @@ async def test_direct_saved_review_turn_never_calls_extractor(monkeypatch):
                         }
                     ],
                 },
+                evidence=None,
             )
         ),
-        selected_evidence_delivery=lambda **kwargs: None,
     )
     events = [
         event
@@ -322,7 +312,7 @@ async def test_direct_lookup_preserves_own_answer_and_never_claims_extraction(
         status=lambda: {"pending_count": 0, "results": []},
         supervisor_handoff=lambda: {"review_outcomes": []},
         render_review_notes=lambda **kwargs: "",
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     events = [
         event
@@ -392,7 +382,7 @@ async def test_named_resume_without_extractor_delivers_actual_review_notes(monke
         turn_id="current-turn",
         supervisor_handoff=lambda: {"review_outcomes": [{"turn_id": "current-turn", "outcome": {"output": note}}]},
         render_review_notes=lambda **kwargs: "\n\nReviewer's notes:\n" + note,
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     events = [
         event
@@ -419,7 +409,7 @@ async def test_later_unrelated_turn_does_not_repeat_previous_review_notes(monkey
         review_notes=lambda **kwargs: [] if kwargs.get("current_turn_only") else [
             {"turn_id": "first-turn", "outcome": {"output": note}}
         ],
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     context.render_review_notes = lambda **kwargs: ChatReview.render_review_notes(context, **kwargs)
 
@@ -794,7 +784,7 @@ async def test_final_answer_gets_the_review_facts_and_is_followed_by_the_removal
         review_request=lambda record: "What transgenic flies are used?" if record is result else None,
         noted_records=lambda **kwargs: [(result, note)],
         review_notes=lambda **kwargs: [note],
-        selected_evidence_delivery=lambda **kwargs: None,
+        load_selected_evidence=lambda **kwargs: None,
     )
     context.supervisor_handoff = lambda: ChatReview.supervisor_handoff(context)
     context.render_review_notes = lambda **kwargs: ChatReview.render_review_notes(context, **kwargs)
@@ -888,12 +878,11 @@ def _published_evidence_projection(name, ids, records):
     return record, envelope
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "missing, ambiguous, reporter_raises",
     [(2, 0, False), (0, 1, False), (2, 1, False), (2, 1, True)],
 )
-async def test_published_evidence_reports_unresolved_once_per_delivery(
+def test_published_evidence_reports_unresolved_once_per_delivery(
     monkeypatch, caplog, missing, ambiguous, reporter_raises,
 ):
     from src.lib.observability import runtime
@@ -918,8 +907,10 @@ async def test_published_evidence_reports_unresolved_once_per_delivery(
     report = MagicMock(side_effect=RuntimeError("private-reporter") if reporter_raises else None)
     monkeypatch.setattr(runtime, "report_runtime_exception", report)
 
-    summary = await runner._reconcile_chat_review_evidence_summary(
-        review_context=context, held_event={"type": "evidence_summary", "evidence_records": held}, trace_id=None,
+    summary = runner._reconcile_chat_review_evidence_summary(
+        delivery=context.load_selected_evidence(current_turn_only=True),
+        held_event={"type": "evidence_summary", "evidence_records": held},
+        trace_id=None,
     )
 
     assert summary is not None
@@ -938,6 +929,109 @@ async def test_published_evidence_reports_unresolved_once_per_delivery(
     warnings = [r for r in caplog.records if r.name == "src.lib.validation_review.chat"]
     assert warnings and all(r.sentry_skip_event for r in warnings)
     assert "private-" not in repr([vars(r) for r in warnings])
+
+
+@pytest.mark.asyncio
+async def test_direct_continuation_reports_unresolved_evidence_once(monkeypatch):
+    import json
+
+    from src.lib.observability import runtime
+    from src.lib.openai_agents import runner
+    from src.lib.validation_history import projection
+    from src.lib.validation_review import admission
+    from src.lib.validation_review.chat import (
+        ChatReview,
+        DirectChatAction,
+        DirectContinueResponse,
+        refresh_saved_evidence,
+    )
+
+    valid = _evidence_entry("private-valid", "private-entity", "private-quote")
+    conflict = _evidence_entry("private-conflict", "private-entity", "private-original")
+    record, envelope = _published_evidence_projection(
+        "private-result", ["private-valid", "private-missing", "private-conflict"],
+        [valid, conflict, dict(conflict, verified_quote="private-other")],
+    )
+    monkeypatch.setattr(ChatReview, "records", lambda self: [record])
+    monkeypatch.setattr(admission, "status", lambda *_: {"ready": True, "state": "complete"})
+    monkeypatch.setattr(projection, "latest_publication_reference", lambda scope, artifact_id: artifact_id)
+    read = MagicMock(return_value=(envelope, {}))
+    monkeypatch.setattr(projection, "read_published_projection", read)
+    report = MagicMock()
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+    monkeypatch.setattr(runner, "write_stream_event", MagicMock())
+    monkeypatch.setattr(runner, "_now_iso", lambda: "2026-12-28T00:00:00Z")
+    monkeypatch.setattr(runner, "is_builder_materializer_agent", lambda agent: True)
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "extractor"})
+    doc_id = "00000000-0000-0000-0000-000000000001"
+    context = ChatReview("owner", doc_id, "private-session", "later-turn", None, (), "private-request")
+    context.direct_action = AsyncMock(return_value=DirectChatAction(action="continue_review", explanation="Continue"))
+    context.resume = AsyncMock()
+    context.review_notes = lambda **_: []
+    context._prepare_direct_supervisor_phase = MagicMock()
+    decision = DirectContinueResponse(
+        answer="Saved passage.",
+        selected_evidence_record_ids=["private-valid"],
+        include_saved_values=False,
+    )
+    responder = AsyncMock(return_value=SimpleNamespace(final_output=decision))
+    monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", responder)
+
+    async def continue_review():
+        events = [
+            event
+            async for event in runner._run_agent_with_chat_review(
+                review_context=context,
+                direct_chat_context=object(),
+                agent=extractor,
+                user_message=context.user_request,
+                trace_id="trace",
+                input_items=[],
+            )
+        ]
+        report.assert_called_once()
+        assert report.call_args.kwargs["operation"] == "published_evidence_unresolved"
+        assert report.call_args.kwargs["context"] == {"missing_count": 1, "ambiguous_count": 1}
+        assert report.call_args.kwargs["include_request"] is False
+        assert "private-" not in repr(report.call_args)
+        read.assert_called_once()
+        assert responder.await_args is not None
+        payload = json.loads(responder.await_args.args[1])
+        assert [q["evidence_record_id"] for q in payload["verified_quotes"]] == ["private-valid"]
+        assert "evidence_delivery" not in payload
+        return events
+
+    events = await continue_review()
+    text, summary, terminal = events
+    assert summary["type"] == "evidence_summary"
+    assert [r["evidence_record_id"] for r in summary["evidence_records"]] == ["private-valid"]
+    assert terminal["type"] == "RUN_FINISHED"
+    assert "evidence_delivery" not in terminal["data"]["validation_review"]
+    assert text["data"]["delta"] == terminal["data"]["response"]
+    assert "> private-quote" in terminal["data"]["response"]
+
+    read.reset_mock()
+    report.reset_mock()
+    report.side_effect = RuntimeError("private-reporter")
+    assert await continue_review() == events
+
+    # A later replay of the same result must see a newly published selection.
+    read.reset_mock()
+    report.reset_mock(side_effect=True)
+    _, updated = _published_evidence_projection(
+        "private-result", ["private-valid"], [dict(valid, verified_quote="updated passage")],
+    )
+    read.return_value = (updated, {})
+    replay = refresh_saved_evidence(
+        owner_id=context.owner_id, session_id=context.session_id, status=terminal["data"]["validation_review"],
+    )
+    assert replay is not None
+    assert [r["verified_quote"] for r in replay["evidence_records"]] == ["updated passage"]
+    read.assert_called_once()
+    report.assert_not_called()
 
 
 @pytest.mark.parametrize("valid_first", [True, False], ids=["valid-first", "valid-last"])
@@ -963,7 +1057,7 @@ def test_published_evidence_shared_id_resolves_in_each_snapshot(monkeypatch, val
     report = MagicMock()
     monkeypatch.setattr(runtime, "report_runtime_exception", report)
 
-    delivery = context.selected_evidence_delivery()
+    delivery = context.load_selected_evidence()
 
     assert delivery is not None
     (visible,) = delivery["evidence_records"]
@@ -991,7 +1085,7 @@ def test_published_evidence_retired_discarded_and_secondary_drops_stay_quiet(mon
     report = MagicMock()
     monkeypatch.setattr(runtime, "report_runtime_exception", report)
 
-    delivery = context.selected_evidence_delivery()
+    delivery = context.load_selected_evidence()
 
     assert delivery is not None
     assert delivery["evidence_records"] == []
@@ -1398,11 +1492,17 @@ async def test_chat_review_continue_review_and_direct_reconnect_include_curation
         "presentation": "selected_values",
     }
     context.direct_delivery = lambda **kwargs: ("Selected values", delivery_status)
-    context.direct_continue_response = AsyncMock(
-        return_value=(
-            "Direct answer citing saved evidence.",
-            {k: v for k, v in delivery_status.items() if k != "presentation"},
-        )
+    context.status = lambda: delivery_status
+    context.review_notes = lambda **_: []
+    context._prepare_direct_supervisor_phase = MagicMock()
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        runner, "run_agent_with_owned_openai_resources",
+        AsyncMock(return_value=SimpleNamespace(final_output={
+            "answer": "Direct answer citing saved evidence.",
+            "selected_evidence_record_ids": ["ev-crb"],
+            "include_saved_values": False,
+        })),
     )
     context.direct_action = AsyncMock(
         return_value=DirectChatAction(
@@ -1991,7 +2091,8 @@ async def test_direct_continue_review_renders_multi_fragment_quotes_and_optional
 
     monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", fake_responder)
 
-    response, status = await context.direct_continue_response(extractor, [])
+    delivery = await context.direct_continue_response(extractor, [])
+    response, status = delivery.response, delivery.status
 
     serialized_quote = captured["payload"]["verified_quotes"][0]
     assert serialized_quote["file_name"] == "study.pdf"
@@ -2120,7 +2221,7 @@ async def test_direct_continue_response_handles_invalid_evidence_record_ids(monk
             )
         ),
     )
-    partial_response, _ = await context.direct_continue_response(extractor, [])
+    partial_response = (await context.direct_continue_response(extractor, [])).response
     assert "> Overexpression caused early larval arrest." in partial_response
     assert (
         "Note: 1 selected evidence reference could not be resolved from the current "
@@ -2351,7 +2452,8 @@ async def test_direct_continue_response_separates_earlier_and_current_turn_notes
         runner, "run_agent_with_owned_openai_resources", fake_responder
     )
 
-    response, status = await context.direct_continue_response(extractor, [])
+    delivery = await context.direct_continue_response(extractor, [])
+    response, status = delivery.response, delivery.status
 
     assert captured["payload"]["selected_results"] == []
     assert captured["payload"]["verified_quotes"] == []
