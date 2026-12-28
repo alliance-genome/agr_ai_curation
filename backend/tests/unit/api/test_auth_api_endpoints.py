@@ -591,6 +591,7 @@ def callback_sentry_events(monkeypatch):
     (403, {"error": "access_denied"}, None),
     (404, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
     (405, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
+    (408, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
     (429, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
     (503, {"error": "invalid_grant"}, "OIDCProviderResponseError"),
     (200, {"id_token": "private-id", "refresh_token": ["private-value"]}, "OIDCProviderResponseError"),
@@ -630,6 +631,7 @@ async def test_callback_token_endpoint_rejection(
     assert (caught.value.status_code, caught.value.detail) == (400, "Authentication callback failed")
     validate.assert_not_awaited()
     assert "private-" not in caplog.text
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
     if category is None or report_fails:
         assert callback_sentry_events == []
     else:
