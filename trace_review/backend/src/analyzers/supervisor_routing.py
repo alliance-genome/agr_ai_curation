@@ -266,14 +266,13 @@ class SupervisorRoutingAnalyzer:
     @classmethod
     def deduplicate_decisions(cls, decisions: List[Dict]) -> List[Dict]:
         """
-        Remove duplicate decisions (same content from different observations)
+        Deduplicate direct-chat events by observation ID and conventional routing by content.
 
         CrewAI creates multiple observations for the same decision:
         - Crew_<uuid>.kickoff (CHAIN)
         - TaskName._execute_core (GENERATION/AGENT)
 
-        Direct-chat actions and answers use their own structured fields for identity.
-        Prefer decisions with valid models and _execute_core observations.
+        For CrewAI, prefer decisions with valid models and _execute_core observations.
 
         Args:
             decisions: List of all decisions
@@ -283,26 +282,19 @@ class SupervisorRoutingAnalyzer:
         """
         seen = {}
 
-        for decision in decisions:
-            # Create a unique key based on decision content (NOT timestamp, NOT model)
+        for index, decision in enumerate(decisions):
+            if cls.is_direct_chat_action(decision) or cls.is_direct_continue_response(decision):
+                # Separate turns can repeat the same output. Without an ID, keep each occurrence.
+                observation_id = decision.get("observation_id")
+                event_key = ("direct_chat", observation_id) if observation_id else ("unidentified", index)
+                seen.setdefault(event_key, decision)
+                continue
+
             actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
             destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
             reasoning = decision["reasoning"] if isinstance(decision.get("reasoning"), str) else ""
             final_response = decision["final_response"] if isinstance(decision.get("final_response"), str) else ""
-            
-            # Key uses content only
-            if cls.is_direct_chat_action(decision):
-                key = ("direct_chat_action", decision["action"], decision["explanation"])
-            elif cls.is_direct_continue_response(decision):
-                key = (
-                    actor,
-                    destination,
-                    decision.get("answer", "")[:200],
-                    tuple(decision.get("selected_evidence_record_ids") or ()),
-                    bool(decision.get("include_saved_values", False)),
-                )
-            else:
-                key = (actor, destination, reasoning[:200], final_response[:200])
+            key = (actor, destination, reasoning[:200], final_response[:200])
 
             if key not in seen:
                 seen[key] = decision

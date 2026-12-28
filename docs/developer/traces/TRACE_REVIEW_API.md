@@ -475,7 +475,8 @@ In `supervisor_routing`, `direct_chat_actions` records the Intent phase's `actio
 (`continue_review` or `new_extraction`) and original `explanation`.
 `direct_continue_responses` records each answer, selected evidence IDs and saved-values flag
 separately. Both lists retain observation IDs, phase names, models and timestamps in
-chronological order. An intent alone sets `found` to true and leaves
+chronological order. Repeated decisions and answers remain separate unless they
+share an observation ID. An intent alone sets `found` to true and leaves
 `immediate_response` null.
 
 #### Request Examples

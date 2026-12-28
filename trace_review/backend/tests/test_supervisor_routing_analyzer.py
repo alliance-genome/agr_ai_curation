@@ -213,6 +213,62 @@ def test_new_extraction_after_a_response_keeps_the_earlier_answer_out_of_the_sum
     assert result["direct_continue_responses"][0]["answer"] == "Prior answer"
 
 
+def test_repeated_intent_preserves_chronology_and_latest_summary_in_either_input_order():
+    intent = {
+        "id": "intent-0",
+        "type": "GENERATION",
+        "name": "Direct Chat Supervisor Intent",
+        "startTime": "2026-12-21T10:00:00Z",
+        "model": "gpt-test",
+        "output": {"action": "new_extraction", "explanation": "Start over."},
+    }
+    observations = [
+        intent,
+        {
+            **intent,
+            "id": "intent-1",
+            "startTime": "2026-12-21T10:01:00Z",
+            "output": {"action": "continue_review", "explanation": "Discuss saved results."},
+        },
+        {
+            "id": "response",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Review Response",
+            "startTime": "2026-12-21T10:01:30Z",
+            "model": "gpt-test",
+            "output": {"answer": "Prior answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+        },
+        {**intent, "id": "intent-2", "startTime": "2026-12-21T10:02:00Z"},
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert result == SupervisorRoutingAnalyzer.analyze(list(reversed(observations)))
+    assert [item["observation_id"] for item in result["direct_chat_actions"]] == [
+        "intent-0", "intent-1", "intent-2",
+    ]
+    (response,) = result["direct_continue_responses"]
+    assert response["observation_id"] == "response"
+    assert response["answer"] == "Prior answer"
+    assert result["metadata"]["destination"] == "new_extraction"
+    assert result["immediate_response"] is None
+
+
+def test_direct_chat_deduplicates_only_repeated_observation_ids():
+    response = {
+        "type": "GENERATION",
+        "name": "Direct Chat Supervisor Review Response",
+        "output": {"answer": "Same answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+    }
+    observations = [{**response, "id": obs_id} for obs_id in ("first", "first", "second", None, None)]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert [item["observation_id"] for item in result["direct_continue_responses"]] == [
+        "first", "second", None, None,
+    ]
+
+
 def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
     structured_payload = {
         "answer": "Page 3 reports larval arrest; Page 2 describes the rearing conditions.",
