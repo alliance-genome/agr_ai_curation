@@ -394,8 +394,11 @@ def test_bulk_symbol_soft_cap_invalid_env_fails_loudly(monkeypatch, cap_value):
         agr_curation._bulk_symbol_soft_cap()
 
 
-def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
-    """Mixed resolved and not-found gene inputs should be explicit partial resolution."""
+@pytest.mark.parametrize("peer_status", ["no_matches", "transient_failure", "detail_failure"])
+def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch, caplog, peer_status):
+    """Only a source failure alongside a hit signals an operational problem."""
+    from src.lib.observability.tool_results import classify_tool_result
+
     query_fn = _unwrap_function_tool(agr_curation.agr_curation_query)
 
     class _Display:
@@ -415,6 +418,11 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
         @staticmethod
         def search_entities(entity_type, search_pattern, taxon_curie, include_synonyms, limit):
             _ = include_synonyms, limit
+            if search_pattern == "private-query":
+                if peer_status == "transient_failure":
+                    raise TimeoutError("SELECT private_sql FROM private_provider")
+                if peer_status == "detail_failure":
+                    return [{"entity_curie": "FB:private", "entity": search_pattern}]
             if (
                 entity_type == "gene"
                 and taxon_curie == "NCBITaxon:7227"
@@ -425,6 +433,8 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
 
         @staticmethod
         def get_gene(curie):
+            if curie == "FB:private":
+                raise TimeoutError("SELECT private_sql FROM private_provider")
             if curie == "FB:FBgn0000117":
                 return gene
             return None
@@ -440,7 +450,7 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
 
     result = query_fn(
         method="search_genes_bulk",
-        gene_symbols=["crb", "missing"],
+        gene_symbols=["crb", "private-query"],
         data_provider="FB",
         limit=10,
     )
@@ -452,11 +462,23 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
     assert result.data["resolved_input_count"] == 1
     assert result.data["unresolved_input_count"] == 1
     assert result.data["resolution_status"] == "partial"
-    assert result.data["status_counts"] == {"resolved": 1, "no_matches": 1}
+    assert result.data["status_counts"] == {"resolved": 1, peer_status: 1}
     assert result.data["items"][0]["status"] == "resolved"
     assert result.data["items"][0]["results"][0]["symbol"] == "crb"
-    assert result.data["items"][1]["status"] == "no_matches"
+    assert result.data["items"][1]["status"] == peer_status
     assert result.data["items"][1]["count"] == 0
+    assert result.lookup_status == "success"
+    assert result.failure_classification is None
+    failed = peer_status != "no_matches"
+    assert result.data["items"][1]["coverage"]["source_failed"] is failed
+    assert result.model_dump().get("partial_source_failure") is (True if failed else None)
+    outcome = classify_tool_result(result)
+    assert outcome.success
+    assert outcome.operational_code == ("lookup_partial_source_failure" if failed else None)
+    assert classify_tool_result(str(result)) == outcome
+    assert "private-query" not in caplog.text
+    assert "private_sql" not in caplog.text
+    assert "private_provider" not in caplog.text
 
 
 def test_query_search_genes_bulk_searches_spaced_symbols(monkeypatch):
@@ -525,7 +547,8 @@ def test_search_genes_bulk_uses_batched_detail_lookup(monkeypatch):
         def get_db_client():
             return FakeDb()
 
-    def _fake_batch_fetch(_db, curies):
+    def _fake_batch_fetch(_db, curies, *, bulk_result_owns_reporting):
+        assert bulk_result_owns_reporting
         captured["calls"].append(list(curies))
         return {
             "FB:FBgn0000117": {
@@ -622,6 +645,59 @@ def test_search_genes_uses_batched_detail_lookup(monkeypatch):
     assert result.status == "ok"
     assert captured["calls"] == [["FB:FBgn0000044", "FB:FBgn0000046"]]
     assert [entry["symbol"] for entry in result.data] == ["Act57B", "Act87E"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True])
+async def test_groq_partial_outage_reports_once_per_fresh_lookup(monkeypatch, reporter_raises):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from src.lib.observability import tool_results
+    from tests.sdk_tool_context_support import tool_context
+
+    class DB:
+        def search_entities(self, search_pattern, **kwargs):
+            if search_pattern == "hit":
+                return [{"entity_curie": "FB:1", "entity": "hit"}]
+            raise TimeoutError("SELECT private_sql FROM private_provider")
+
+        def get_gene(self, curie):
+            return SimpleNamespace(primaryExternalId=curie)
+
+    monkeypatch.setattr(agr_curation, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=DB))
+    monkeypatch.setattr(agr_curation, "PROVIDER_TO_TAXON", {"FB": "NCBITaxon:7227"})
+    monkeypatch.setattr(agr_curation, "_GROUP_MAPPING_LOAD_ERROR", None)
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    state = tool_results.ToolFailureState()
+    tool = agr_curation.create_groq_agr_curation_query_tool()
+
+    async def invoke(call_id, **view):
+        payload = {"gene_symbols": ["hit", "private-query"], "data_provider": "FB", **view}
+        args = json.dumps({"method": "search_genes_bulk", "payload_json": json.dumps(payload)})
+        output = await tool.on_invoke_tool(tool_context(tool.name, args, tool_call_id=call_id), args)
+        outcome = tool_results.classify_tool_result(output)
+        assert outcome.success and outcome.operational_code == "lookup_partial_source_failure"
+        state.capture(code=outcome.operational_code, tool_name=tool.name,
+                      invocation_id=call_id, trace_id=None, session_id=None)
+        result = tool_results.result_mapping(output)
+        assert result is not None
+        return result
+
+    full = await invoke("full")
+    detail = await invoke("detail", detail_path="data.items.0")
+    assert json.loads(detail["detail"]["content"]) == full["data"]["items"][0]
+    page = await invoke("page", result_offset=1, result_sha256=detail["result_sha256"])
+    assert page["count"] == full["count"] == 1
+    assert page["data"]["items"] == full["data"]["items"][1:]
+    stale = await invoke("stale", result_sha256="stale")
+    assert stale["status"] == "invalid_request" and stale["error_code"] == "stale_result_cursor"
+    invalid = await invoke("invalid", result_offset=-1)
+    assert invalid["error_code"] == "invalid_result_cursor"
+    assert report.call_count == 5
+    assert all(call.kwargs["include_request"] is False for call in report.call_args_list)
+    assert "private" not in repr(report.call_args_list)
 
 
 def test_groq_wrapper_pages_unicode_and_preserves_full_capture(monkeypatch):

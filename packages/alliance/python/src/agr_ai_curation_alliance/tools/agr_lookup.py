@@ -411,6 +411,8 @@ def _append_batch_detail_failures(
 def fetch_gene_details_bulk(
     db: Any,
     gene_curies: list[str],
+    *,
+    bulk_result_owns_reporting: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Fetch Alliance gene details and classify unresolved per-CURIE lookups."""
     unique_curies = list(dict.fromkeys(curie for curie in gene_curies if curie))
@@ -418,12 +420,13 @@ def fetch_gene_details_bulk(
         return {}, {}
 
     detail_failures: dict[str, list[dict[str, Any]]] = {}
+    warning_extra = {"sentry_skip_event": bulk_result_owns_reporting}
     try:
         from sqlalchemy import text
 
         session = create_db_session(db)
     except Exception as exc:
-        logger.warning("Batch gene detail setup failed: %s", exc)
+        logger.warning("Batch gene detail setup failed", extra=warning_extra)
         _append_batch_detail_failures(
             detail_failures,
             unique_curies,
@@ -484,8 +487,8 @@ def fetch_gene_details_bulk(
             return details, detail_failures
         except Exception as exc:
             logger.warning(
-                "Batch gene detail fetch failed; retrying per-CURIE: %s",
-                exc,
+                "Batch gene detail fetch failed. Retrying per CURIE.",
+                extra=warning_extra,
             )
             _append_batch_detail_failures(
                 detail_failures,
@@ -499,7 +502,7 @@ def fetch_gene_details_bulk(
         try:
             gene = db.get_gene(curie)
         except Exception as exc:
-            logger.warning("Failed to fetch gene details for %s: %s", curie, exc)
+            logger.warning("Failed to fetch gene details", extra=warning_extra)
             _append_detail_failure(
                 detail_failures,
                 curie,

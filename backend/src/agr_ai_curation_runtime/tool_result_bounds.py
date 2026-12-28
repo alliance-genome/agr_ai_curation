@@ -306,6 +306,7 @@ RESULT_IDENTITY_KEYS = (
     "status_code",
     "lookup_status",
     "failure_classification",
+    "partial_source_failure",
     "count",
     "error_code",
 )

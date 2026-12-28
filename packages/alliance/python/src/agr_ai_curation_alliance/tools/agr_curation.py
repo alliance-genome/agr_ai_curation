@@ -157,6 +157,7 @@ class AgrQueryResult(BaseModel):
     message: Optional[str] = None
     lookup_status: Optional[str] = None
     failure_classification: Optional[str] = None
+    partial_source_failure: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     explanation: Optional[str] = None
     lookup_attempts: Optional[List[Dict[str, Any]]] = None
     candidate_matches: Optional[List[Dict[str, Any]]] = None
@@ -2579,7 +2580,7 @@ def agr_curation_query(
                             })
                             gene_curies_by_taxon[tid].append(curie)
                     except Exception as e:
-                        logger.warning("Failed to fuzzy search genes in bulk for '%s' taxon %s: %s", symbol, tid, e)
+                        logger.warning("Bulk gene search failed for one source", extra={"sentry_skip_event": True})
                         lookup_attempts_by_symbol[symbol].append(
                             _lookup_attempt(
                                 method=method,
@@ -2604,7 +2605,7 @@ def agr_curation_query(
             gene_details_by_taxon: Dict[str, Dict[str, Dict[str, Any]]] = {}
             gene_detail_failures_by_taxon: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
             for tid, curies in gene_curies_by_taxon.items():
-                details, detail_failures = _fetch_gene_details_bulk(db, curies)
+                details, detail_failures = _fetch_gene_details_bulk(db, curies, bulk_result_owns_reporting=True)
                 gene_details_by_taxon[tid] = details
                 gene_detail_failures_by_taxon[tid] = detail_failures
 
@@ -2732,7 +2733,7 @@ def agr_curation_query(
                     item_cov["result_capped"] = True
                     item_cov["complete"] = False
             summary = _bulk_resolution_summary(bulk_items)
-            return _lookup_response(
+            result = _lookup_response(
                 method=method,
                 data={
                     "items": bulk_items,
@@ -2755,6 +2756,11 @@ def agr_curation_query(
                     for attempt in lookup_attempts_by_symbol.get(symbol, [])
                 ],
             )
+            # Keep successful records and their lookup status independent of source availability.
+            result.partial_source_failure = result.lookup_status == LOOKUP_STATUS_SUCCESS and any(
+                item["coverage"]["source_failed"] for item in bulk_items
+            )
+            return result
 
         # GET GENE BY ID
         elif method == "get_gene_by_id":
@@ -5292,7 +5298,11 @@ def create_groq_agr_curation_query_tool():
                 detail_cursor=payload.get("detail_cursor"),
             )
         except ValueError as exc:
-            return invalid_cursor(str(exc))
+            bounded = invalid_cursor(str(exc))
+        # Even a rejected cursor follows a fresh lookup. Preserve its outcome
+        # for the host without changing the cursor error or the result digest.
+        if bounded is not None and result.partial_source_failure and bounded["status"] == "invalid_request":
+            bounded.update(lookup_status=result.lookup_status, partial_source_failure=True)
         return result if bounded is None else bounded
 
     return agr_curation_query_groq

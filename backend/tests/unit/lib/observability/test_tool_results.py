@@ -83,6 +83,10 @@ from src.lib.observability import tool_results, runtime
         ({"status": {"nested": "needs_source_read"}, "error_code": ["invalid_tool_arguments"], "saved": False},
          False, True, None),
         ({"status": "error", "data": {"success": False}}, False, True, None),
+        ({"lookup_status": "success", "partial_source_failure": "true"}, False, True, None),
+        ({"lookup_status": "success", "data": {"partial_source_failure": True}}, False, True, None),
+        ({"lookup_status": "transient", "failure_classification": "transient",
+          "partial_source_failure": True}, False, False, "lookup_dependency_failure"),
         ("ERROR timeout secret arbitrary text", False, True, None),
     ],
 )
@@ -181,6 +185,38 @@ async def test_studio_automatic_explicit_and_linked_terminal_capture_once(monkey
     assert capture.call_count == 2
 
 
+@pytest.mark.parametrize("reporter_raises", [True, False])
+def test_partial_lookup_success_reports_once_per_invocation(monkeypatch, reporter_raises):
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    state = tool_results.ToolFailureState()
+    payload = {
+        "status": "ok", "lookup_status": "success", "failure_classification": None,
+        "partial_source_failure": True, "count": 1,
+        "data": {"items": [
+            {"results": [{"name": "private record"}]},
+            {"input": "private query", "error": "SELECT private_sql"},
+            {"error": "private provider response"},
+        ]},
+    }
+    outcome = tool_results.classify_tool_result(json.dumps(payload))
+    assert outcome.success and outcome.operational_code == "lookup_partial_source_failure"
+    for invocation in ("one", "one", "two"):
+        _, queued = state.capture(
+            code=outcome.operational_code, tool_name="fixture_lookup", invocation_id=invocation,
+            trace_id="private trace", session_id="private session",
+        )
+        assert queued is not reporter_raises
+    assert report.call_count == 2
+    for call in report.call_args_list:
+        (exc,) = call.args
+        assert exc.__cause__ is exc.__context__ is None
+        assert str(exc) == call.kwargs["operation"] == "lookup_partial_source_failure"
+        assert call.kwargs["include_request"] is False
+        assert "private" not in repr(call)
+        assert "SELECT" not in repr(call)
+
+
 def test_reporter_failure_does_not_mark_chain_captured(monkeypatch):
     monkeypatch.setattr(
         tool_results,
@@ -257,7 +293,7 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         events = []
         sentry_sdk.init(dsn="http://public@example.invalid/1", transport=events.append,
             before_send=sentry.before_send, include_local_variables=False,
-            integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+            integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.WARNING)],
             default_integrations=False)
         def broken():
             raise RuntimeError("private database details")
@@ -276,6 +312,61 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         assert events[0]["contexts"]["runtime_exception"]["failure_id"] == sentry.hash_sentry_identifier(identity)
         assert "private database details" not in repr(events)
         assert "private-identifier" not in repr(events)
+
+        from types import SimpleNamespace
+        from src.lib.domain_packs.validation_prefetch import (
+            PrefetchCall, PrefetchStore, _execute_single_prefetch_call,
+        )
+        class DB:
+            def search_entities(self, search_pattern, **kwargs):
+                if search_pattern == "hit":
+                    return [{"entity_curie": "EX:1", "entity": "hit"}]
+                raise TimeoutError("SELECT private_sql FROM private_provider")
+            def get_gene(self, curie):
+                return SimpleNamespace(primaryExternalId=curie)
+
+        agr.get_curation_resolver = lambda: SimpleNamespace(get_db_client=DB)
+        agr.PROVIDER_TO_TAXON = {"EX": "EX:taxon"}
+        agr.is_valid_curie = lambda curie: True
+        args = {"method": "search_genes_bulk", "gene_symbols": ["hit", "private-query", "private-peer"]}
+        output = query(**args)
+        outcome = tool_results.classify_tool_result(output)
+        assert outcome.success and output.count == 1
+        state.capture(code=outcome.operational_code, tool_name="agr_curation_query",
+                      invocation_id="call-two", trace_id=None, session_id=None)
+        store = PrefetchStore()
+        runner = SimpleNamespace(execute_tool=lambda *a, **kw: SimpleNamespace(ok=True, result=output.model_dump()))
+        _execute_single_prefetch_call(
+            PrefetchCall("fixture", args, is_bulk=True), store=store, runner=runner,
+            timeout_seconds=1, tool_policy_checker=lambda _: None,
+        )
+        assert store.snapshot_stats()["skipped_transient"] == 1
+        sentry_sdk.flush(timeout=1)
+        assert [event["tags"]["operation"] for event in events[1:]] == [
+            "lookup_partial_source_failure", "prefetch_lookup_partial_failure",
+        ]
+        assert all("request" not in event for event in events[1:])
+        assert "private" not in repr(events[1:]) and "SELECT" not in repr(events[1:])
+
+        # The shared detail helper also serves single searches, which have
+        # no bulk reporting owner when per-ID retrieval recovers.
+        class SetupFailureDB(DB):
+            def create_session(self):
+                raise TimeoutError("SELECT private_sql FROM private_provider")
+
+        agr.get_curation_resolver = lambda: SimpleNamespace(get_db_client=SetupFailureDB)
+        single = query(method="search_genes", gene_symbol="hit")
+        assert single.lookup_status == "success" and single.count == 1
+        assert single.coverage["source_failed"] is True
+        assert tool_results.classify_tool_result(single).operational_code is None
+        sentry_sdk.flush(timeout=1)
+        assert len(events) == 4 and events[-1]["level"] == "warning", events[3:]
+        assert "private" not in repr(events[3:]) and "SELECT" not in repr(events[3:])
+
+        bulk = query(**args)
+        assert bulk.partial_source_failure is True
+        sentry_sdk.flush(timeout=1)
+        assert len(events) == 4, events[4:]
     """)
     result = subprocess.run(
         [sys.executable, "-c", script], text=True, capture_output=True

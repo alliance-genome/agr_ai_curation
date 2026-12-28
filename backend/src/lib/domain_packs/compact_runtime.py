@@ -139,7 +139,11 @@ class CompactValidatorRuntime:
                 stored = self._lookup_views.get(view.pop("lookup_ref"))
                 if stored is None:
                     raise ValueError("Unknown lookup_ref for this validator run")
-                return json.dumps(self._bounded_lookup_view(stored, view))
+                # Only the original provider invocation owns the outage report.
+                replay = self._bounded_lookup_view(stored, view)
+                replay.pop("partial_source_failure", None)
+                replay.pop("partial_source_failure_handled", None)
+                return json.dumps(replay)
             if view:
                 raise ValueError("Continue a paged lookup with the lookup_ref from its result")
             # The lookup receives the arguments left after the view keys are removed;
