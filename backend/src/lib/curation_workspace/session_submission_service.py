@@ -2585,6 +2585,65 @@ def _apply_preview_conflict_no_write(
     return finalized_result, completed_at
 
 
+def _persist_submission_action_log(
+    *,
+    db: Session,
+    session_row: ReviewSessionModel,
+    submission_row: SubmissionModel,
+    payload: SubmissionPayloadContract,
+    result: SubmissionTransportResult,
+    completed_at: datetime,
+    external_reference: str | None,
+    idempotent_replay: bool,
+    previous_session_status: CurationSessionStatus | None,
+    new_session_status: CurationSessionStatus | None,
+    actor_claims: dict[str, Any],
+    action_type: CurationActionType,
+    target_key: str,
+    mode: SubmissionMode,
+    idempotency_key: str,
+    action_metadata: Mapping[str, Any] | None,
+) -> SessionActionLogModel:
+    action_log_payload = {
+        "target_key": target_key,
+        "mode": mode.value,
+        "submission_status": result.status.value,
+        "submitted_candidate_ids": list(payload.candidate_ids),
+        "submitted_candidate_count": len(payload.candidate_ids),
+        "external_reference": external_reference,
+        "validation_error_count": len(result.validation_errors),
+        "submission_state": dict(result.submission_state or {}),
+        "target_result_history_count": len(result.target_result_history),
+        "submission_id": str(submission_row.id),
+        "idempotency_key": idempotency_key,
+        "attempt_state": submission_row.attempt_state.value,
+        "idempotent_replay": idempotent_replay,
+    }
+    if action_metadata:
+        action_log_payload.update(dict(action_metadata))
+
+    action_log_row = SessionActionLogModel(
+        session_id=session_row.id,
+        action_type=action_type,
+        actor_type=CurationActorType.USER,
+        actor=_actor_claims_payload(actor_claims),
+        occurred_at=completed_at,
+        previous_session_status=previous_session_status,
+        new_session_status=new_session_status,
+        message=_submission_action_message(
+            result_status=result.status,
+            target_key=target_key,
+        ),
+        action_metadata=action_log_payload,
+    )
+
+    db.add(session_row)
+    db.add(submission_row)
+    db.add(action_log_row)
+    db.flush()
+    return action_log_row
+
+
 def _record_preview_conflict_audit_and_commit(
     *,
     db: Session,
@@ -2605,42 +2664,24 @@ def _record_preview_conflict_audit_and_commit(
     session_row.last_worked_at = completed_at
     session_row.session_version += 1
 
-    action_log_payload = {
-        "target_key": target_key,
-        "mode": mode.value,
-        "submission_status": finalized_result.status.value,
-        "submitted_candidate_ids": list(payload.candidate_ids),
-        "submitted_candidate_count": len(payload.candidate_ids),
-        "external_reference": None,
-        "validation_error_count": len(finalized_result.validation_errors),
-        "submission_state": dict(finalized_result.submission_state or {}),
-        "target_result_history_count": len(finalized_result.target_result_history),
-        "submission_id": str(submission_row.id),
-        "idempotency_key": idempotency_key,
-        "attempt_state": submission_row.attempt_state.value,
-        "idempotent_replay": False,
-    }
-    if action_metadata:
-        action_log_payload.update(dict(action_metadata))
-
-    action_log_row = SessionActionLogModel(
-        session_id=session_row.id,
-        action_type=action_type,
-        actor_type=CurationActorType.USER,
-        actor=_actor_claims_payload(actor_claims),
-        occurred_at=completed_at,
+    _persist_submission_action_log(
+        db=db,
+        session_row=session_row,
+        submission_row=submission_row,
+        payload=payload,
+        result=finalized_result,
+        completed_at=completed_at,
+        external_reference=None,
+        idempotent_replay=False,
         previous_session_status=None,
         new_session_status=None,
-        message=_submission_action_message(
-            result_status=finalized_result.status,
-            target_key=target_key,
-        ),
-        action_metadata=action_log_payload,
+        actor_claims=actor_claims,
+        action_type=action_type,
+        target_key=target_key,
+        mode=mode,
+        idempotency_key=idempotency_key,
+        action_metadata=action_metadata,
     )
-    db.add(session_row)
-    db.add(submission_row)
-    db.add(action_log_row)
-    db.flush()
     _append_domain_envelope_submission_history(
         db=db,
         domain_context=domain_context,
@@ -3214,47 +3255,25 @@ def _execute_direct_submission_attempt(
         session_row.last_worked_at = completed_at
         session_row.session_version += 1
 
-    action_log_payload = {
-        "target_key": target_key,
-        "mode": mode.value,
-        "submission_status": result.status.value,
-        "submitted_candidate_ids": list(payload.candidate_ids),
-        "submitted_candidate_count": len(payload.candidate_ids),
-        "external_reference": result.external_reference,
-        "validation_error_count": len(result.validation_errors),
-        "submission_state": dict(result.submission_state or {}),
-        "target_result_history_count": len(result.target_result_history),
-        "submission_id": str(submission_row.id),
-        "idempotency_key": idempotency_key,
-        "attempt_state": submission_row.attempt_state.value,
-        "idempotent_replay": replayed_terminal_attempt,
-    }
-    if action_metadata:
-        action_log_payload.update(dict(action_metadata))
-
-    action_log_row = SessionActionLogModel(
-        session_id=session_row.id,
+    status_changed = previous_session_status != session_row.status
+    action_log_row = _persist_submission_action_log(
+        db=db,
+        session_row=session_row,
+        submission_row=submission_row,
+        payload=payload,
+        result=result,
+        completed_at=completed_at,
+        external_reference=result.external_reference,
+        idempotent_replay=replayed_terminal_attempt,
+        previous_session_status=previous_session_status if status_changed else None,
+        new_session_status=session_row.status if status_changed else None,
+        actor_claims=actor_claims,
         action_type=action_type,
-        actor_type=CurationActorType.USER,
-        actor=_actor_claims_payload(actor_claims),
-        occurred_at=completed_at,
-        previous_session_status=(
-            previous_session_status if previous_session_status != session_row.status else None
-        ),
-        new_session_status=(
-            session_row.status if previous_session_status != session_row.status else None
-        ),
-        message=_submission_action_message(
-            result_status=result.status,
-            target_key=target_key,
-        ),
-        action_metadata=action_log_payload,
+        target_key=target_key,
+        mode=mode,
+        idempotency_key=idempotency_key,
+        action_metadata=action_metadata,
     )
-
-    db.add(session_row)
-    db.add(submission_row)
-    db.add(action_log_row)
-    db.flush()
     if not replayed_terminal_attempt and result.status != CurationSubmissionStatus.PENDING:
         _append_domain_envelope_submission_history(
             db=db,
