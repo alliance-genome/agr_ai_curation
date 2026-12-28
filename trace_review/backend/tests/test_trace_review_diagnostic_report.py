@@ -447,7 +447,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         request.app.state.cache_manager.set(
             "trace-extraction-123",
             {
-                "analyzer_schema_version": "extraction_timeline_analyzer.v8",
+                "analyzer_schema_version": "extraction_timeline_analyzer.v9",
                 "analysis": {"summary": {"trace_id": "trace-extraction-123"}},
             },
             source="local",
@@ -458,19 +458,19 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
             AnalyzeTraceRequest(trace_id="trace-extraction-123", source="auto"),
             request,
         )
+        extractor_cls.assert_called_once_with(source="local")
         view_response = await traces.get_trace_view(
             "trace-extraction-123",
             "extraction_timeline",
             request,
             source="auto",
-            refresh=True,
+            refresh=False,
             user={"sub": "user-1", "email": "curator@example.org"},
         )
 
-        extractor_cls.assert_called_with(source="local")
         self.assertEqual(analyze_response["status"], "success")
         self.assertEqual(view_response["view"], "extraction_timeline")
-        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v9")
+        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v10")
         self.assertEqual(view_response["data"]["reasoning_summary"]["status"], "unavailable")
 
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events")

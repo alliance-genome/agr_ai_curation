@@ -1,4 +1,4 @@
-"""Tests for direct-chat extraction in SupervisorRoutingAnalyzer and TraceReview pipeline."""
+"""Tests for supervisor routing and direct-chat extraction in TraceReview."""
 
 import json
 from datetime import datetime, timezone
@@ -473,6 +473,12 @@ def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_
     t2 = datetime(2026, 12, 21, 10, 1, 0, tzinfo=timezone.utc)
     t3 = datetime(2026, 12, 21, 10, 2, 0, tzinfo=timezone.utc)
     t4 = datetime(2026, 12, 21, 10, 3, 0, tzinfo=timezone.utc)
+    initial_plan = {
+        "needs_pdf": True,
+        "ontologies_needed": ["chemical"],
+        "entities_to_lookup": ["uridine", "cytidine"],
+        "execution_order": ["pdf_extraction", "chemical_ontology"],
+    }
 
     observations = [
         {
@@ -510,6 +516,7 @@ def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_
                         "actor": "supervisor",
                         "destination": "pdf_extraction",
                         "reasoning": "Earliest initial routing",
+                        "routing_plan": initial_plan,
                     }
                 )
             },
@@ -526,6 +533,7 @@ def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_
                         "actor": "supervisor",
                         "destination": "pdf_extraction",
                         "reasoning": "Later supervisor routing",
+                        "routing_plan": {"entities_to_lookup": ["guanosine"]},
                     }
                 )
             },
@@ -570,5 +578,6 @@ def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_
 
     assert result["found"] is True
     assert result["reasoning"] == "Earliest initial routing"
+    assert result["routing_plan"] == initial_plan
     assert result["direct_chat_actions"][0]["action"] == "new_extraction"
     assert result["final_synthesis"]["final_response"] == "Latest synthesis"
