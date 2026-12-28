@@ -473,8 +473,10 @@ Retrieve a single analysis view for a previously analyzed trace.
 
 In `supervisor_routing`, `direct_chat_actions` records the Intent phase's `action`
 (`continue_review` or `new_extraction`) and original `explanation`.
-`direct_continue_responses` records each answer, selected evidence IDs and saved-values flag
-separately. Both lists retain observation IDs, phase names, models and timestamps in
+`direct_continue_responses` records each answer, ordered `selected_quote_handles`
+and `include_saved_values` flag. Match a handle to `quote_handle` in that same
+response's `verified_quotes` input to find the saved result and evidence ID.
+Both lists retain observation IDs, phase names, models and timestamps in
 chronological order. Repeated decisions and answers remain separate unless they
 share an observation ID. An intent alone sets `found` to true and leaves
 `immediate_response` null.

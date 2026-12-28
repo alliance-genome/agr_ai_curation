@@ -878,6 +878,12 @@ def _published_evidence_projection(name, ids, records):
     return record, envelope
 
 
+def _quote_handles(input_value):
+    import json
+
+    return [quote["quote_handle"] for quote in json.loads(input_value)["verified_quotes"]]
+
+
 @pytest.mark.parametrize(
     "missing, ambiguous, reporter_raises",
     [(2, 0, False), (0, 1, False), (2, 1, False), (2, 1, True)],
@@ -932,6 +938,68 @@ def test_published_evidence_reports_unresolved_once_per_delivery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("selected", [("first",), ("second",), ("second", "first")])
+async def test_direct_continuation_quotes_snapshot_revisions(monkeypatch, reverse, selected):
+    import json
+
+    from src.lib.openai_agents import runner
+    from src.lib.validation_review.chat import ChatReview
+
+    revisions = {
+        "first": _evidence_entry("shared", "Example", "Original passage.", page=2),
+        "second": _evidence_entry("shared", "Example", "Revised passage.", page=7),
+    }
+    projections = [
+        _published_evidence_projection(name, ["shared"], [entry])
+        for name, entry in revisions.items()
+    ]
+    if reverse:
+        projections.reverse()
+    records = [record for record, _ in projections]
+    context = ChatReview("owner", "doc", "session", "turn", None, (), "Show the passage")
+    context.status = lambda: {
+        "results": [{"result_ref": f"extraction-result:{name}"} for name in revisions],
+        "pending_count": 0,
+    }
+    context._selected_projections = MagicMock(return_value=(records, projections))
+    context.review_notes = lambda **_: []
+    context._prepare_direct_supervisor_phase = MagicMock()
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
+    extractor = Agent(name="Extractor")
+    attach_agent_cost_identity(extractor, {"agent_id": "extractor"})
+
+    async def select_quotes(agent, input_value, **kwargs):
+        payload = json.loads(input_value)
+        quotes = payload["verified_quotes"]
+        assert len(quotes) == 2
+        assert {q["evidence_record_id"] for q in quotes} == {"shared"}
+        handles = {q["result_ref"]: q["quote_handle"] for q in quotes}
+        assert set(handles) == {r["result_ref"] for r in payload["selected_results"]}
+        assert len(set(handles.values())) == 2
+        chosen = [handles[f"extraction-result:{name}"] for name in selected]
+        return SimpleNamespace(final_output={
+            "answer": "Saved evidence.",
+            "selected_quote_handles": [*chosen, chosen[0]],
+            "include_saved_values": False,
+        })
+
+    monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", select_quotes)
+    delivery = await context.direct_continue_response(extractor, [])
+    context._selected_projections.assert_called_once()
+    assert [line for line in delivery.response.splitlines() if line.startswith("> ")] == [
+        "> " + revisions[name]["verified_quote"] for name in selected
+    ]
+    for name, entry in revisions.items():
+        assert (f"Page {entry['page']}, Results" in delivery.response) == (name in selected)
+    assert delivery.evidence is not None
+    summary = delivery.evidence["evidence_records"]
+    assert [entry["evidence_record_id"] for entry in summary] == ["shared"]
+    assert summary[0]["verified_quote"] == revisions[records[0].extraction_result_id]["verified_quote"]
+    assert "quote_handle" not in summary[0]
+
+
+@pytest.mark.asyncio
 async def test_direct_continuation_reports_unresolved_evidence_once(monkeypatch):
     import json
 
@@ -972,12 +1040,15 @@ async def test_direct_continuation_reports_unresolved_evidence_once(monkeypatch)
     context.resume = AsyncMock()
     context.review_notes = lambda **_: []
     context._prepare_direct_supervisor_phase = MagicMock()
-    decision = DirectContinueResponse(
-        answer="Saved passage.",
-        selected_evidence_record_ids=["private-valid"],
-        include_saved_values=False,
-    )
-    responder = AsyncMock(return_value=SimpleNamespace(final_output=decision))
+
+    def select_valid_quote(agent, input_value, **kwargs):
+        return SimpleNamespace(final_output=DirectContinueResponse(
+            answer="Saved passage.",
+            selected_quote_handles=_quote_handles(input_value),
+            include_saved_values=False,
+        ))
+
+    responder = AsyncMock(side_effect=select_valid_quote)
     monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", responder)
 
     async def continue_review():
@@ -1498,9 +1569,9 @@ async def test_chat_review_continue_review_and_direct_reconnect_include_curation
     install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
     monkeypatch.setattr(
         runner, "run_agent_with_owned_openai_resources",
-        AsyncMock(return_value=SimpleNamespace(final_output={
+        AsyncMock(side_effect=lambda agent, input_value, **kwargs: SimpleNamespace(final_output={
             "answer": "Direct answer citing saved evidence.",
-            "selected_evidence_record_ids": ["ev-crb"],
+            "selected_quote_handles": _quote_handles(input_value),
             "include_saved_values": False,
         })),
     )
@@ -1910,11 +1981,7 @@ async def test_direct_continue_review_answers_quote_request_without_routing_or_j
                     "The larval arrest phenotype is stated in Results, while stock provenance "
                     "and rearing temperature appear separately in Materials and methods."
                 ),
-                selected_evidence_record_ids=[
-                    "ev-results-p3",
-                    "ev-methods-p2-reagent",
-                    "ev-methods-p2-temp",
-                ],
+                selected_quote_handles=[q["quote_handle"] for q in captured["payload"]["verified_quotes"]],
                 include_saved_values=False,
             )
         )
@@ -1939,7 +2006,7 @@ async def test_direct_continue_review_answers_quote_request_without_routing_or_j
     assert captured["agent"].handoffs == []
     assert captured["agent"].output_type is DirectContinueResponse
     assert captured["agent"].tool_surface_runtime == "validation_reviewer"
-    assert "selected_evidence_record_ids" in captured["agent"].instructions
+    assert "selected_quote_handles" in captured["agent"].instructions
     assert "raw JSON or full saved records" in captured["agent"].instructions
     assert "plain continuation/overview" not in captured["agent"].instructions
     payload = captured["payload"]
@@ -2084,7 +2151,7 @@ async def test_direct_continue_review_renders_multi_fragment_quotes_and_optional
         return SimpleNamespace(
             final_output=DirectContinueResponse(
                 answer="Model prose intentionally omits verbatim text.",
-                selected_evidence_record_ids=["ev-multi-span"],
+                selected_quote_handles=[captured["payload"]["verified_quotes"][0]["quote_handle"]],
                 include_saved_values=include_saved_values,
             )
         )
@@ -2166,7 +2233,7 @@ def test_direct_supervisor_phase_disables_session_wide_history_reader(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_direct_continue_response_handles_invalid_evidence_record_ids(monkeypatch):
+async def test_direct_continue_response_rejects_unknown_and_stale_quote_handles(monkeypatch):
     from src.lib.openai_agents import runner
     from src.lib.validation_review.chat import ChatReview, DirectContinueResponse
 
@@ -2180,13 +2247,7 @@ async def test_direct_continue_response_handles_invalid_evidence_record_ids(monk
     extractor = Agent(name="Extractor")
     attach_agent_cost_identity(extractor, {"agent_id": "phenotype_extractor"})
 
-    ev_valid = {
-        "evidence_record_id": "ev-valid-1",
-        "entity": "driver-A",
-        "verified_quote": "Overexpression caused early larval arrest.",
-        "page": 3,
-        "section": "Results and discussion",
-    }
+    ev_valid = _evidence_entry("ev-valid-1", "driver-A", "Overexpression caused early larval arrest.", page=3)
     context = ChatReview(
         "owner", doc_id, "session-invalid-ev", "turn-2", supervisor, (), "Show quote"
     )
@@ -2202,34 +2263,34 @@ async def test_direct_continue_response_handles_invalid_evidence_record_ids(monk
         ],
         "pending_count": 0,
     }
-    context._selected_projections = lambda **_: ([], [])
-    context.selected_evidence_delivery = lambda **_: {"evidence_records": [dict(ev_valid)]}
+    projection = _published_evidence_projection("res-inv", ["ev-valid-1"], [ev_valid])
+    context._selected_projections = lambda **_: ([projection[0]], [projection])
     context.review_notes = lambda **_: []
     install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
 
     # Partial invalid: preserves valid quote AND discloses unresolved reference count.
-    monkeypatch.setattr(
-        runner,
-        "run_agent_with_owned_openai_resources",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                final_output=DirectContinueResponse(
-                    answer="Here is the supporting passage.",
-                    selected_evidence_record_ids=["ev-valid-1", "ev-retired-99"],
-                    include_saved_values=False,
-                )
-            )
-        ),
-    )
+    issued = []
+
+    async def select_partial(agent, input_value, **kwargs):
+        issued.extend(_quote_handles(input_value))
+        return SimpleNamespace(final_output=DirectContinueResponse(
+            answer="Here is the supporting passage.",
+            selected_quote_handles=[*issued, "unknown-handle"],
+            include_saved_values=False,
+        ))
+
+    monkeypatch.setattr(runner, "run_agent_with_owned_openai_resources", select_partial)
     partial_response = (await context.direct_continue_response(extractor, [])).response
     assert "> Overexpression caused early larval arrest." in partial_response
     assert (
         "Note: 1 selected evidence reference could not be resolved from the current "
         "authorized saved evidence."
     ) in partial_response
-    assert "ev-retired-99" not in partial_response
+    assert "unknown-handle" not in partial_response
+    assert issued[0] not in partial_response
 
-    # All invalid: raises ValueError loudly instead of returning a fake-complete prose stub.
+    # Neither a previous turn's handle nor a real raw evidence ID authorizes a quote.
+    context.turn_id = "turn-3"
     monkeypatch.setattr(
         runner,
         "run_agent_with_owned_openai_resources",
@@ -2237,13 +2298,13 @@ async def test_direct_continue_response_handles_invalid_evidence_record_ids(monk
             return_value=SimpleNamespace(
                 final_output=DirectContinueResponse(
                     answer="Here is the supporting passage.",
-                    selected_evidence_record_ids=["ev-retired-99"],
+                    selected_quote_handles=[issued[0], "ev-valid-1"],
                     include_saved_values=False,
                 )
             )
         ),
     )
-    with pytest.raises(ValueError, match="no valid authorized evidence references"):
+    with pytest.raises(ValueError, match="no valid authorized evidence references .*unresolved count: 2"):
         await context.direct_continue_response(extractor, [])
 
 
@@ -2443,7 +2504,7 @@ async def test_direct_continue_response_separates_earlier_and_current_turn_notes
         return SimpleNamespace(
             final_output=DirectContinueResponse(
                 answer="No reviewed selection is published yet.",
-                selected_evidence_record_ids=[],
+                selected_quote_handles=[],
                 include_saved_values=False,
             )
         )

@@ -168,7 +168,7 @@ export interface SupervisorRoutingData {
   })[];
   direct_continue_responses: (DirectChatObservation & {
     answer: string;
-    selected_evidence_record_ids: string[];
+    selected_quote_handles: string[];
     include_saved_values: boolean;
   })[];
 }
