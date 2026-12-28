@@ -111,7 +111,7 @@ def build_compact_validator_runtime(
     return runtime
 
 
-def capture_lookup(contract, tool_name, arguments, payload):
+def capture_lookup(contract, tool_name, arguments, payload, *, request_scoped: bool = False):
     status = payload.get("lookup_status") or payload.get("status")
     outcomes = {"ok": "success", "success": "success", "not_found": "not_found",
                 "ambiguous": "ambiguous", "conflict": "conflict", "blocked": "blocked",
@@ -152,6 +152,7 @@ def capture_lookup(contract, tool_name, arguments, payload):
         skipped = []
         if gene_groups:
             inputs = _bulk_gene_owned_inputs(contract.request)
+            inputs.intersection_update(symbol.strip() for symbol in arguments["gene_symbols"])
         else:
             inputs = set(
                 _strings(
@@ -168,7 +169,7 @@ def capture_lookup(contract, tool_name, arguments, payload):
         if allele_groups or gene_groups:
             skipped = scoped_input_cap_skips(coverage, inputs)
         matching = [index for index, item in enumerate(items) if item.get("input") in inputs]
-        if not matching and not skipped:
+        if not gene_groups and not matching and not skipped:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
@@ -189,7 +190,8 @@ def capture_lookup(contract, tool_name, arguments, payload):
         else:
             if gene_groups:
                 outcome = lookup_outcome(gene_bulk_lookup_status(
-                    scoped_items, total_results=count, inputs_skipped=bool(skipped),
+                    scoped_items, total_results=count, skipped=skipped,
+                    expected_inputs=None if request_scoped else inputs,
                 ))
             item_coverage = scoped_bulk_coverage(scoped_items, skipped=skipped)
             if gene_groups or item_coverage is not None:

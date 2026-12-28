@@ -507,7 +507,8 @@ def test_bulk_gene_partial_skip_preserves_owned_row_and_blocks_complete_coverage
 
 
 @pytest.mark.asyncio
-async def test_live_bulk_gene_rejects_unexplained_omission_despite_other_skips():
+@pytest.mark.parametrize("other_input", [None, "gamma", "alpha"], ids=["peer-skip", "owned-skip", "owned-group"])
+async def test_live_bulk_gene_rejects_unexplained_omission_despite_other_skips(other_input):
     from agents import function_tool
     from src.lib.config.schema_discovery import resolve_output_schema
     from tests.sdk_tool_context_support import tool_context
@@ -519,14 +520,41 @@ async def test_live_bulk_gene_rejects_unexplained_omission_despite_other_skips()
             "data": {"items": [{"input": "alpha", "lookup_status": "not_found", "results": []}]},
         }
 
-    symbols = ["alpha", "beta", "gamma"]
-    requests = [_req(s, "gene_validation", selected_inputs={"mention": s}) for s in symbols]
+    requests = [
+        _req("peer", "gene_validation", selected_inputs={"mention": "alpha"}),
+        _req("missing", "gene_validation", selected_inputs={"mention": "beta", "proposed_symbol": other_input}),
+    ]
+    if other_input != "gamma":
+        requests.append(_req("capped", "gene_validation", selected_inputs={"mention": "gamma"}))
+    ids = [request.request_id for request in requests]
     live = build_compact_validator_runtime(requests, result_schema=resolve_output_schema("GeneResultEnvelope"))
     tool = live.wrap_lookup_tool(agr_curation_query)
-    args = json.dumps({"method": "search_genes_bulk", "gene_symbols": symbols, "validator_request_ids": symbols})
-    with pytest.raises(ValueError, match="no input group belonging"):
+    args = json.dumps({
+        "method": "search_genes_bulk", "gene_symbols": ["alpha", " beta ", "gamma"], "validator_request_ids": ids,
+    })
+    with pytest.raises(ValueError, match="input group"):
         await tool.on_invoke_tool(tool_context(tool.name, args, tool_call_id="call_missing"), args)
-    assert not any(live.workspace.has_lookup_call(rid, "call_missing") for rid in symbols)
+    assert not any(live.workspace.has_lookup_call(rid, "call_missing") for rid in ids)
+
+
+@pytest.mark.parametrize("other_input", ["gamma", "alpha"], ids=["planned-skip", "planned-group"])
+def test_bulk_gene_prefetch_rejects_unexplained_omission_in_planned_inputs(other_input):
+    planner = ALLIANCE_VALIDATION_PREFETCH_PLANNER
+    plans = [
+        planner.plan_request(_req("mixed", "gene_validation", selected_inputs={"mention": symbol}))[0]
+        for symbol in ("beta", other_input)
+    ]
+    record = PrefetchRecord(
+        tool_id="agr_curation_query",
+        arguments={"method": "search_genes_bulk", "gene_symbols": ["alpha", "beta", "gamma"]},
+        payload={
+            "status": "ok", "coverage": {"input_cap_skipped": ["gamma"]},
+            "data": {"items": [{"input": "alpha", "lookup_status": "not_found", "results": []}]},
+        },
+        duration_ms=5.0, is_bulk=True,
+    )
+    with pytest.raises(ValueError, match="missing input group"):
+        planner.scope_bulk_record_for_request(plans, record)
 
 
 @pytest.mark.asyncio
@@ -814,6 +842,7 @@ async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_conte
         "gene_validation",
         selected_inputs={
             "mention": "Missing",
+            "proposed_symbol": "NotSubmitted",
             "gene_name": "GeneB",
             "species": "GeneB",
         },
@@ -1035,7 +1064,8 @@ def test_bulk_gene_scope_rejects_missing_input_status():
         planner.scope_bulk_record_for_request(plan, record)
 
 
-def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count():
+@pytest.mark.parametrize("extra_field", ["gene_name", "proposed_symbol"])
+def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_per_request_count(extra_field):
     from src.lib.config.schema_discovery import discover_agent_schemas
     GeneResultEnvelope = discover_agent_schemas()["GeneResultEnvelope"]
 
@@ -1077,7 +1107,7 @@ def test_bulk_gene_seeding_prevents_cross_request_grounding_and_records_exact_pe
     r_a = _req(
         "r_a",
         "gene_validation",
-        selected_inputs={"mention": "GeneA", "gene_name": "GeneB", "data_provider": "MGI"},
+        selected_inputs={"mention": "GeneA", extra_field: "GeneB", "data_provider": "MGI"},
     )
     r_b = _req(
         "r_b",

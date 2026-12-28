@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 import json
 import sys
 import importlib
-from typing import Any, Callable, Mapping, NoReturn
+from typing import Any, Mapping, NoReturn, Protocol
 from uuid import uuid4
 
 from agents.tool_context import ToolContext
@@ -44,7 +44,13 @@ class CapturedValidatorLookup:
     records: list[CanonicalValidatorRecord]
 
 
-LookupAdapter = Callable[[DecisionContract, str, Mapping[str, Any], Mapping[str, Any]], CapturedValidatorLookup]
+class LookupAdapter(Protocol):
+    def __call__(
+        self, contract: DecisionContract, tool_name: str, arguments: Mapping[str, Any],
+        payload: Mapping[str, Any], /, *, request_scoped: bool = False,
+    ) -> CapturedValidatorLookup:
+        """Arguments always describe the full call, even when the planner scoped the payload."""
+        ...
 
 
 def fail_compact_assembly() -> NoReturn:
@@ -174,7 +180,7 @@ class CompactValidatorRuntime:
             call_id = getattr(context, "tool_call_id", None) or f"lookup:{uuid4().hex}"
             captures = {
                 request_id: self.adapter(self.contracts[request_id], tool.name,
-                                         deepcopy(supplied), deepcopy(payload))
+                                         deepcopy(supplied), deepcopy(payload), request_scoped=False)
                 for request_id in request_ids
             }
             catalog = []
@@ -242,6 +248,7 @@ class CompactValidatorRuntime:
                 tool_name,
                 deepcopy(dict(arguments)),
                 deepcopy(dict(capture_payload)),
+                request_scoped=scoped is not None,
             )
         # Build the model view and pre-check duplicate call_id registration BEFORE
         # mutating the workspace ledger so failures stay completely atomic.

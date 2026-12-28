@@ -261,7 +261,8 @@ def test_compact_runtime_seed_prefetched_lookup_enables_single_turn_assembly():
             profile_mapped=True,
         )
 
-    def _adapter(contract, name, arguments, payload):
+    def _adapter(contract, name, arguments, payload, *, request_scoped: bool = False):
+        assert not request_scoped  # These seeds carry the full provider payload.
         return CapturedValidatorLookup(
             attempt=ValidatorLookupAttempt(
                 provider=name,
@@ -625,7 +626,7 @@ def test_tool_policy_and_allowed_tool_names_enforce_execution_and_seeding_bounda
     )
     assert len(calls) == 1
 
-    def _adapter(contract, name, arguments, payload):
+    def _adapter(contract, name, arguments, payload, *, request_scoped: bool = False):
         return CapturedValidatorLookup(
             attempt=ValidatorLookupAttempt(
                 provider=name, method=arguments["method"], query=arguments, result_count=1, outcome="success",
@@ -691,7 +692,7 @@ def test_attach_prefetched_lookups_does_not_duplicate_instructions_and_scopes_pa
         tool_policy_checker=_allow_all_policies,
     )
 
-    def _adapter(contract, name, arguments, payload):
+    def _adapter(contract, name, arguments, payload, *, request_scoped: bool = False):
         wanted = contract.request.selected_inputs["symbol"]
         return CapturedValidatorLookup(
             attempt=ValidatorLookupAttempt(

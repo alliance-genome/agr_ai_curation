@@ -20,7 +20,7 @@ def contract(identifier):
     ), profile_mapped=True)
 
 
-def adapter(contract, name, arguments, payload):
+def adapter(contract, name, arguments, payload, *, request_scoped: bool = False):
     return CapturedValidatorLookup(
         attempt=ValidatorLookupAttempt(provider=name, method=arguments["method"], query=arguments,
                                        result_count=payload["returned_count"], outcome="success"),

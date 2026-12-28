@@ -795,11 +795,7 @@ class AllianceValidationPrefetchPlanner:
         """
         method = record.arguments.get("method")
         if method in {"search_genes_bulk", "search_alleles_bulk"}:
-            wanted_inputs = {
-                (it.bulk_value.strip() if method == "search_alleles_bulk" else it.bulk_value)
-                for it in items
-                if it.bulk_value
-            }
+            wanted_inputs = {it.bulk_value.strip() for it in items if it.bulk_value}
             data = record.payload.get("data")
             raw_items = data.get("items") if isinstance(data, Mapping) else None
             if not isinstance(raw_items, list):
@@ -841,7 +837,7 @@ class AllianceValidationPrefetchPlanner:
             if method == "search_genes_bulk":
                 skipped = scoped_input_cap_skips(record.payload.get("coverage"), wanted_inputs)
                 scoped_payload["lookup_status"] = gene_bulk_lookup_status(
-                    scoped_items, total_results=total_results, inputs_skipped=bool(skipped),
+                    scoped_items, total_results=total_results, skipped=skipped, expected_inputs=wanted_inputs,
                 )
                 scoped_payload["coverage"] = scoped_bulk_coverage(scoped_items, skipped=skipped)
             elif scoped_items:

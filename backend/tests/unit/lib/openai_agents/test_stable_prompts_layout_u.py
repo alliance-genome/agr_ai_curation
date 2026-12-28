@@ -582,7 +582,7 @@ def _decision_contract(identifier: str) -> DecisionContract:
     )
 
 
-def _lookup_adapter(contract, name, arguments, payload):
+def _lookup_adapter(contract, name, arguments, payload, *, request_scoped: bool = False):
     return CapturedValidatorLookup(
         attempt=ValidatorLookupAttempt(
             provider=name,

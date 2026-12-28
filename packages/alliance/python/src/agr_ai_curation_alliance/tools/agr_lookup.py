@@ -349,25 +349,30 @@ def scoped_bulk_coverage(
 
 
 def gene_bulk_lookup_status(
-    items: Sequence[Mapping[str, Any]], *, total_results: int, inputs_skipped: bool,
+    items: Sequence[Mapping[str, Any]], *, total_results: int, skipped: Collection[str],
+    expected_inputs: Collection[str] | None,
 ) -> str:
-    """Keep a single input's declared status; preserve zero-row outages, blocks, or capped hits."""
-    if not items and not inputs_skipped:
+    """Check each input before aggregating. Scoped seeds were checked against their plan."""
+    if not items and not skipped:
         raise ValueError("Bulk response has no input group belonging to this validator request")
+    if expected_inputs is not None:
+        accounted_for = {item["input"] for item in items}.union(skipped)
+        if not accounted_for.issuperset(expected_inputs):
+            raise ValueError("Bulk gene response has a missing input group without an explicit cap skip")
     if len(items) == 1:
         status = items[0].get("lookup_status")
         if not isinstance(status, str) or not status.strip():
             raise ValueError("Bulk gene input lacks a lookup_status")
-        if not inputs_skipped:
+        if not skipped:
             return status.strip().lower()
-    if total_results > 0 and not inputs_skipped:
+    if total_results > 0 and not skipped:
         return "ok"
     statuses = {
         status.strip().lower()
         for item in items
         if isinstance((status := item.get("lookup_status")), str) and status.strip()
     }
-    if inputs_skipped:
+    if skipped:
         statuses.add(LOOKUP_STATUS_BLOCKED)
     for candidate in (
         LOOKUP_STATUS_TRANSIENT,
