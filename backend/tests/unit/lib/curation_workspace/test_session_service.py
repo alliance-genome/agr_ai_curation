@@ -32,6 +32,9 @@ from src.lib.curation_workspace import session_queries as query_module
 from src.lib.curation_workspace import session_serializers as serializer_module
 from src.lib.curation_workspace.submission_adapters import (
     NoOpSubmissionAdapter,
+    SubmissionAdapterRegistry,
+    SubmissionReadinessResult,
+    SubmissionTransportAdapter,
     SubmissionTransportError,
 )
 from src.lib.curation_workspace import session_service as module
@@ -2530,6 +2533,10 @@ def test_direct_submission_preview_defaults_when_one_transport_target_is_configu
         def target_keys(self):
             return (DEFAULT_JSON_BUNDLE_TARGET_KEY,)
 
+        def require(self, target_key):
+            # The optional transport is unavailable after target selection.
+            raise KeyError(target_key)
+
     overlapping_payload = {"tags": ["reviewed"], "reference_curie": "catalog-1"}
 
     class CatalogExportAdapter(JsonBundleExportAdapter):
@@ -2566,6 +2573,40 @@ def test_direct_submission_preview_defaults_when_one_transport_target_is_configu
 
     assert response.submission.payload.payload_json == overlapping_payload
     assert response.confirmation_summary is None
+
+
+def test_direct_submission_preview_checks_readiness_when_payload_is_omitted(
+    db_session,
+    monkeypatch,
+):
+    seeded = _create_decision_session(
+        db_session,
+        first_candidate_status=CurationCandidateStatus.ACCEPTED,
+    )
+    adapter = NoOpSubmissionAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "_check_readiness",
+        lambda **kwargs: SubmissionReadinessResult(ready=False, validation_errors=("Unavailable",)),
+    )
+    registry = SubmissionAdapterRegistry((adapter,))
+    monkeypatch.setattr(submission_module, "_submission_adapter_registry", lambda: registry)
+
+    response = submission_module.submission_preview(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionPreviewRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+            target_key=DEFAULT_JSON_BUNDLE_TARGET_KEY,
+            include_payload=False,
+        ),
+        actor_claims={"sub": SESSION_OWNER},
+    )
+
+    assert response.submission.payload is None
+    assert response.submission.status == CurationSubmissionStatus.VALIDATION_ERRORS
+    assert response.submission.validation_errors == ["Unavailable"]
 
 
 def test_direct_submission_preview_requires_target_when_multiple_transports_are_configured(
@@ -4536,13 +4577,11 @@ def test_submission_adapter_registry_is_built_lazily_and_cached(monkeypatch):
 
     build_calls = []
 
-    class StubRegistry:
-        def require(self, target_key):
-            return {"transport_key": target_key}
+    adapter = NoOpSubmissionAdapter(target_key="reference_target")
 
     def _build_registry():
         build_calls.append("built")
-        return StubRegistry()
+        return SubmissionAdapterRegistry((adapter,))
 
     monkeypatch.setattr(submission_module, "build_default_submission_adapter_registry", _build_registry)
 
@@ -4552,8 +4591,7 @@ def test_submission_adapter_registry_is_built_lazily_and_cached(monkeypatch):
     finally:
         submission_module._submission_adapter_registry.cache_clear()
 
-    assert first == {"transport_key": "reference_target"}
-    assert second == {"transport_key": "reference_target"}
+    assert first is second is adapter
     assert build_calls == ["built"]
 
 
@@ -4737,14 +4775,16 @@ def test_submission_retry_reconciles_after_local_finalization_rollback_without_r
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
     db_session.commit()
 
-    class ReconciliableAdapter:
-        transport_key = "reconciliable"
-
-        def __init__(self):
+    class ReconciliableAdapter(SubmissionTransportAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                transport_key="reconciliable",
+                supported_target_keys=(DEFAULT_JSON_BUNDLE_TARGET_KEY,),
+            )
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             persisted = db_session.scalar(
                 select(SubmissionModel).where(
@@ -4755,7 +4795,7 @@ def test_submission_retry_reconciles_after_local_finalization_rollback_without_r
             assert persisted.attempt_state == "sending"
             return {"status": "accepted", "external_reference": "target:accepted"}
 
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
+        def _reconcile(self, *, payload, idempotency_key, auth_context=None):
             self.reconcile_calls += 1
             return {"status": "accepted", "external_reference": "target:accepted"}
 
@@ -4852,6 +4892,22 @@ def test_submission_intent_fingerprint_uses_authored_content_not_derived_state(
     assert fingerprint() != initial
 
 
+class _CountingAdapter(SubmissionTransportAdapter):
+    def __init__(self) -> None:
+        super().__init__(
+            transport_key="counting",
+            supported_target_keys=(DEFAULT_JSON_BUNDLE_TARGET_KEY,),
+        )
+        self.submit_calls = 0
+
+    def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        self.submit_calls += 1
+        return {"status": "accepted"}
+
+    def _reconcile(self, *, payload, idempotency_key, auth_context=None):
+        raise AssertionError("A terminal accepted submission is not reconciled")
+
+
 def test_reused_submission_key_replays_unchanged_non_envelope_intent(
     db_session,
     monkeypatch,
@@ -4865,20 +4921,7 @@ def test_reused_submission_key_replays_unchanged_non_envelope_intent(
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
     db_session.commit()
 
-    class CountingAdapter:
-        transport_key = "counting"
-
-        def __init__(self):
-            self.submit_calls = 0
-
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
-            self.submit_calls += 1
-            return {"status": "accepted"}
-
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
-            raise AssertionError("A terminal accepted submission is not reconciled")
-
-    adapter = CountingAdapter()
+    adapter = _CountingAdapter()
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
@@ -4925,20 +4968,7 @@ def test_reused_submission_key_replays_unchanged_domain_envelope_intent(
         },
     )
 
-    class CountingAdapter:
-        transport_key = "counting"
-
-        def __init__(self):
-            self.submit_calls = 0
-
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
-            self.submit_calls += 1
-            return {"status": "accepted"}
-
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
-            raise AssertionError("A terminal accepted submission is not reconciled")
-
-    adapter = CountingAdapter()
+    adapter = _CountingAdapter()
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
@@ -4985,20 +5015,7 @@ def test_reused_submission_key_rejects_changed_domain_envelope_revision(
         },
     )
 
-    class CountingAdapter:
-        transport_key = "counting"
-
-        def __init__(self):
-            self.submit_calls = 0
-
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
-            self.submit_calls += 1
-            return {"status": "accepted"}
-
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
-            raise AssertionError("A terminal accepted submission is not reconciled")
-
-    adapter = CountingAdapter()
+    adapter = _CountingAdapter()
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
@@ -5049,18 +5066,20 @@ def test_unknown_submission_outcome_is_not_blindly_resent(db_session, monkeypatc
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
     db_session.commit()
 
-    class UnknownOutcomeAdapter:
-        transport_key = "unknown_outcome"
-
-        def __init__(self):
+    class UnknownOutcomeAdapter(SubmissionTransportAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                transport_key="unknown_outcome",
+                supported_target_keys=(DEFAULT_JSON_BUNDLE_TARGET_KEY,),
+            )
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             raise TimeoutError("outcome unavailable")
 
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
+        def _reconcile(self, *, payload, idempotency_key, auth_context=None):
             self.reconcile_calls += 1
             return None
 
@@ -5118,14 +5137,16 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
     session_row.adapter_key = REFERENCE_ADAPTER_KEY
     db_session.commit()
 
-    class FailThenAcceptAdapter:
-        transport_key = "fail_then_accept"
-
-        def __init__(self):
+    class FailThenAcceptAdapter(SubmissionTransportAdapter):
+        def __init__(self) -> None:
+            super().__init__(
+                transport_key="fail_then_accept",
+                supported_target_keys=(DEFAULT_JSON_BUNDLE_TARGET_KEY,),
+            )
             self.keys = []
             self.field_values = []
 
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.keys.append(idempotency_key)
             payload_json = payload.payload_json
             assert isinstance(payload_json, dict)
@@ -5136,10 +5157,12 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
                 raise SubmissionTransportError("Confirmed rejection")
             return {"status": "accepted"}
 
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
+        def _reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("Confirmed failures are safe to retry directly")
 
     adapter = FailThenAcceptAdapter()
+    check_readiness = Mock(wraps=adapter.check_readiness)
+    monkeypatch.setattr(adapter, "check_readiness", check_readiness)
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
@@ -5157,6 +5180,9 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
         actor_claims={"sub": "user-1"},
     )
     db_session.commit()
+    check_readiness.assert_called_once()
+    assert check_readiness.call_args.kwargs["payload"] == execute_response.submission.payload
+    check_readiness.reset_mock()
 
     candidate = db_session.get(CurationCandidate, UUID(seeded["first_candidate_id"]))
     assert candidate is not None
@@ -5180,6 +5206,8 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
 
     assert retry_response.submission.submission_id == execute_response.submission.submission_id
     assert retry_response.submission.attempt_state == "succeeded"
+    check_readiness.assert_called_once()
+    assert check_readiness.call_args.kwargs["payload"] == execute_response.submission.payload
     assert adapter.keys == [idempotency_key, idempotency_key]
     assert adapter.field_values == ["edited-value", "edited-value"]
     reporter.assert_not_called()
@@ -5375,10 +5403,8 @@ def test_execute_submission_records_target_submission_state_and_history(
     db_session.add(session_row)
     db_session.commit()
 
-    class StatefulSubmissionAdapter:
-        transport_key = "stateful_submission"
-
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+    class StatefulSubmissionAdapter(SubmissionTransportAdapter):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {
@@ -5400,7 +5426,9 @@ def test_execute_submission_records_target_submission_state_and_history(
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
-        lambda _target_key: StatefulSubmissionAdapter(),
+        lambda target_key: StatefulSubmissionAdapter(
+            transport_key="stateful_submission", supported_target_keys=(target_key,),
+        ),
     )
 
     response = module.execute_submission(
@@ -5454,10 +5482,8 @@ def test_execute_submission_persists_validation_errors_without_marking_session_s
     db_session.add(session_row)
     db_session.commit()
 
-    class StubSubmissionAdapter:
-        transport_key = "stub_submission"
-
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+    class StubSubmissionAdapter(SubmissionTransportAdapter):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {
@@ -5469,7 +5495,9 @@ def test_execute_submission_persists_validation_errors_without_marking_session_s
     monkeypatch.setattr(
         submission_module,
         "_resolve_submission_transport_adapter",
-        lambda _target_key: StubSubmissionAdapter(),
+        lambda target_key: StubSubmissionAdapter(
+            transport_key="stub_submission", supported_target_keys=(target_key,),
+        ),
     )
 
     response = module.execute_submission(
@@ -5539,9 +5567,12 @@ def test_execute_submission_records_untyped_transport_errors_as_unknown(
 
     sensitive = "fake-private-downstream-token"
     reporter_secret = "fake-private-reporter-detail"
-    adapter = Mock(spec=["transport_key", "submit", "reconcile"], transport_key="private-transport")
-    adapter.submit.side_effect = RuntimeError(sensitive)
-    adapter.reconcile.side_effect = RuntimeError(sensitive)
+    adapter = NoOpSubmissionAdapter()
+    adapter.transport_key = "private-transport"
+    submit = Mock(side_effect=RuntimeError(sensitive))
+    reconcile = Mock(side_effect=RuntimeError(sensitive))
+    monkeypatch.setattr(adapter, "_submit", submit)
+    monkeypatch.setattr(adapter, "_reconcile", reconcile)
     monkeypatch.setattr(submission_module, "_resolve_submission_transport_adapter", lambda _: adapter)
     reporter = Mock(wraps=submission_module.report_runtime_exception)
     if reporter_fails:
@@ -5595,8 +5626,8 @@ def test_execute_submission_records_untyped_transport_errors_as_unknown(
             assert private_value not in caplog.text
             assert all(private_value not in str(vars(record)) for record in records)
 
-    adapter.submit.assert_called_once()
-    adapter.reconcile.assert_called_once()
+    submit.assert_called_once()
+    reconcile.assert_called_once()
     persisted_submission = db_session.scalars(
         select(SubmissionModel).where(SubmissionModel.session_id == UUID(session_id))
     ).one()
