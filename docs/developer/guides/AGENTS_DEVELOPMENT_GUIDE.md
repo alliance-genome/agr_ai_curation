@@ -410,7 +410,15 @@ This table is built from `supervisor_description` fields in the `agents` table.
 
 ### Batching
 
-Agents with `supervisor_batchable=true` and `supervisor_batching_entity` set will receive batching nudges from the supervisor after multiple sequential calls.
+For specialists with batching metadata in the agent registry, the runtime reminds
+the supervisor about batching when consecutive calls to the same tool reach
+`BATCHING_NUDGE_THRESHOLD` (default 3). Setting it to 1 triggers a reminder on
+the first call.
+
+Ordered flows omit this reminder from typed validator receipts. The status
+header is followed by a single JSON object so the executor can add
+`saved_artifact_input_coverage` for truncated or withheld inputs and TraceReview
+can parse the receipt.
 
 ---
 

@@ -10068,6 +10068,13 @@ def test_standalone_validation_step_surfaces_input_coverage_on_receipt_and_compl
     assert receipt_payload["saved_artifact_input_coverage"] == expected_coverage
 
 
+def test_validator_coverage_rejects_prose_after_json():
+    receipt = 'FixtureResult validator result: status=unresolved.\n{"status":"unresolved"}\nReminder'
+    coverage = {"total_candidate_count": 4, "returned_candidate_count": 2, "candidates_truncated": True}
+    with pytest.raises(ValueError):
+        _executor_module()._attach_saved_artifact_input_coverage_to_result(receipt, coverage)
+
+
 def test_saved_artifact_handoff_reads_selected_projection_and_marks_set_aside(monkeypatch):
     """Reviewed preceding extractions hand off accepted values and preserve set-aside status."""
     from src.schemas.domain_envelope import DomainEnvelope

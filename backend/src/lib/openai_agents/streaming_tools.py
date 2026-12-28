@@ -6534,11 +6534,8 @@ async def _stream_specialist(
     # Validator queries/results may contain arbitrary evidence-shaped keys. Keep
     # the accepted typed result before extraction-oriented canonicalization can
     # rewrite those nested values; the durable original is not a projection.
-    validator_original_payload = (
-        json.loads(final_output)
-        if is_domain_validator_result_schema(expected_output_type)
-        else None
-    )
+    is_validator_result = is_domain_validator_result_schema(expected_output_type)
+    validator_original_payload = json.loads(final_output) if is_validator_result else None
     authored_evidence_record_ids = _evidence_reference_ids_from_payload(final_output)
     final_output = _canonicalize_structured_output_text(
         final_output,
@@ -6937,7 +6934,7 @@ async def _stream_specialist(
 
     supervisor_reduction_started_at = time.monotonic()
     validator_result_ref = None
-    if is_domain_validator_result_schema(expected_output_type):
+    if is_validator_result:
         from src.lib.domain_packs.validator_result_storage import persist_validator_result
 
         try:
@@ -7030,8 +7027,8 @@ async def _stream_specialist(
         inline_persistence_result=inline_persistence,
     )
 
-    # Inject batching nudge if threshold was hit (exactly at threshold, not after)
-    if tool_name:
+    # Ordered flows enrich the validator receipt's JSON body after this return.
+    if tool_name and (inline_chat_persistence or not is_validator_result):
         nudge = _generate_batching_nudge(tool_name, consecutive_count)
         if nudge:
             logger.info(

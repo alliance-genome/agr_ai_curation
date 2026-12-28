@@ -890,43 +890,19 @@ def _saved_artifact_input_coverage(
 
 
 def _attach_saved_artifact_input_coverage_to_result(
-    result: Any,
-    coverage: Mapping[str, Any] | None,
-) -> Any:
+    result: str,
+    coverage: Mapping[str, Any],
+) -> str:
     """Expose runtime-owned partial/withheld input coverage on the supervisor-facing step receipt."""
 
-    if coverage is None or not isinstance(result, str):
-        return result
-    coverage_dict = dict(coverage)
-    try:
-        parsed = json.loads(result)
-    except (TypeError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict):
-        return json.dumps(
-            {**parsed, "saved_artifact_input_coverage": coverage_dict},
-            ensure_ascii=False,
-        )
-    head, sep, tail = result.partition("\n")
-    if sep:
-        try:
-            tail_parsed = json.loads(tail)
-        except (TypeError, ValueError):
-            tail_parsed = None
-        if isinstance(tail_parsed, dict):
-            return (
-                head
-                + "\n"
-                + json.dumps(
-                    {**tail_parsed, "saved_artifact_input_coverage": coverage_dict},
-                    ensure_ascii=False,
-                )
-            )
-    return (
-        result
-        + "\nSaved artifact input coverage: "
-        + json.dumps(coverage_dict, ensure_ascii=False)
-    )
+    # Typed validator receipts always carry a status header followed by one
+    # JSON object. Appending coverage as prose would break TraceReview parsing.
+    header, body = result.split("\n", 1)
+    payload = json.loads(body)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object in the validator receipt")
+    payload["saved_artifact_input_coverage"] = dict(coverage)
+    return header + "\n" + json.dumps(payload, ensure_ascii=False)
 
 
 def _build_flow_step_query(
