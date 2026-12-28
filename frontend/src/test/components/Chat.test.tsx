@@ -9,6 +9,7 @@ import { ThemeProvider } from '@mui/material/styles'
 import { getChatLocalStorageKeys, getChatRenderCacheKeys } from '@/lib/chatCacheKeys'
 import {
   publishChatRoutePreference,
+  resetChatRoutePreferenceState,
   type ChatRoutePreference,
 } from '@/services/chatRoutePreferenceService'
 import { CHAT_RUN_TERMINAL_EVENT } from '@/hooks/useChatStream'
@@ -3656,6 +3657,8 @@ describe('Chat route preference indicator', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     localStorage.clear()
+    mockAuthState.user = { uid: 'user-1', email: 'curator@example.org' }
+    resetChatRoutePreferenceState()
   })
 
   it('does not show a route indicator when Chat default is Automatic', async () => {
@@ -3796,7 +3799,7 @@ describe('Chat route preference indicator', () => {
     expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
 
     act(() => {
-      publishChatRoutePreference({
+      publishChatRoutePreference('user-1', {
         mode: 'flow',
         agent_id: null,
         flow_id: 'flow-1',
@@ -3816,7 +3819,7 @@ describe('Chat route preference indicator', () => {
     expect(indicator).toHaveTextContent('Chat default: Flow · Paper Review')
 
     act(() => {
-      publishChatRoutePreference({
+      publishChatRoutePreference('user-1', {
         mode: 'automatic',
         agent_id: null,
         flow_id: null,
@@ -4240,5 +4243,230 @@ describe('Chat route preference indicator', () => {
         'Chat default: Flow · Paper Review — follow-ups in this flow chat use Automatic',
       )
     })
+  })
+
+  it('isolates Chat and ChatDefault preference reads when the authenticated user changes during a pending GET', async () => {
+    const deferredUser1Pref = createDeferredResponse()
+    const deferredUser2Pref = createDeferredResponse()
+    let preferenceGetCount = 0
+
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        preferenceGetCount += 1
+        return preferenceGetCount === 1 ? deferredUser1Pref.promise : deferredUser2Pref.promise
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    const queryClient = createTestQueryClient()
+    const renderPair = () => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-user-switch-read"
+            events={[]}
+            eventStreamVersion={0}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+          <ChatDefault />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    const { rerender } = render(renderPair())
+    // Same-user deduplication: Chat + ChatDefault share one GET for user-1.
+    expect(preferenceGetCount).toBe(1)
+
+    // Switch to user-2 while user-1's GET is still pending.
+    mockAuthState.user = { uid: 'user-2', email: 'other@example.org' }
+    rerender(renderPair())
+
+    // User 2 must issue a separate deduplicated GET rather than joining user 1's promise.
+    await waitFor(() => {
+      expect(preferenceGetCount).toBe(2)
+    })
+
+    // Resolving user 1's stale GET must not deliver user 1's label to user 2.
+    await act(async () => {
+      deferredUser1Pref.resolve({
+        ok: true,
+        json: async () => ({
+          mode: 'agent',
+          agent_id: 'allele_extractor',
+          flow_id: null,
+          status: 'available',
+          target: {
+            id: 'allele_extractor',
+            kind: 'agent',
+            display_name: 'User One Private Agent',
+            description: null,
+            category: 'Extraction',
+            available: true,
+          },
+        }),
+      } as Response)
+      await deferredUser1Pref.promise
+    })
+
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+    expect(screen.queryByText(/User One Private Agent/)).not.toBeInTheDocument()
+
+    // Resolving user 2's GET populates both Chat and ChatDefault with user 2's preference.
+    await act(async () => {
+      deferredUser2Pref.resolve({
+        ok: true,
+        json: async () => ({
+          mode: 'flow',
+          agent_id: null,
+          flow_id: 'flow-user-2',
+          status: 'available',
+          target: {
+            id: 'flow-user-2',
+            kind: 'flow',
+            display_name: 'User Two Flow',
+            description: null,
+            category: null,
+            available: true,
+          },
+        }),
+      } as Response)
+      await deferredUser2Pref.promise
+    })
+
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Flow · User Two Flow',
+    )
+    expect(await screen.findByText('Current: Flow · User Two Flow')).toBeInTheDocument()
+    expect(preferenceGetCount).toBe(2)
+  })
+
+  it('ignores an in-flight Switch to Automatic reset from the prior user when the user changes in place', async () => {
+    const user = userEvent.setup()
+    const deferredUser1Delete = createDeferredResponse()
+    let preferenceGetCount = 0
+
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        if (init?.method === 'DELETE') {
+          return deferredUser1Delete.promise
+        }
+        preferenceGetCount += 1
+        if (preferenceGetCount === 1) {
+          return {
+            ok: true,
+            json: async () => ({
+              mode: 'agent',
+              agent_id: 'allele_extractor',
+              flow_id: null,
+              status: 'available',
+              target: {
+                id: 'allele_extractor',
+                kind: 'agent',
+                display_name: 'User One Agent',
+                description: null,
+                category: 'Extraction',
+                available: true,
+              },
+            }),
+          } as Response
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'flow',
+            agent_id: null,
+            flow_id: 'flow-user-2',
+            status: 'available',
+            target: {
+              id: 'flow-user-2',
+              kind: 'flow',
+              display_name: 'User Two Flow',
+              description: null,
+              category: null,
+              available: true,
+            },
+          }),
+        } as Response
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    const queryClient = createTestQueryClient()
+    const renderChatTree = () => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-user-switch-reset"
+            events={[]}
+            eventStreamVersion={0}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    const { rerender } = render(renderChatTree())
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · User One Agent',
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+    expect(screen.getByRole('button', { name: 'Switching…' })).toBeDisabled()
+
+    // Switch user while user-1's DELETE is still pending.
+    mockAuthState.user = { uid: 'user-2', email: 'other@example.org' }
+    rerender(renderChatTree())
+
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Flow · User Two Flow',
+    )
+    expect(screen.getByRole('button', { name: 'Switch to Automatic' })).toBeEnabled()
+
+    // Resolving user-1's DELETE must not clear user-2's active flow banner.
+    await act(async () => {
+      deferredUser1Delete.resolve({
+        ok: true,
+        json: async () => ({
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
+        }),
+      } as Response)
+      await deferredUser1Delete.promise
+    })
+
+    expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Flow · User Two Flow',
+    )
   })
 })

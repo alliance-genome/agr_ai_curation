@@ -5,9 +5,18 @@ import ChatDefault from './ChatDefault'
 import {
   ChatRoutePreferenceApiError,
   publishChatRoutePreference,
+  resetChatRoutePreferenceState,
   type ChatRoutePreference,
   type ChatRouteTarget,
 } from '@/services/chatRoutePreferenceService'
+
+const mockAuthState = vi.hoisted(() => ({
+  user: { uid: 'user-1', email: 'curator@example.org' } as { uid: string; email?: string } | null,
+}))
+
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => mockAuthState,
+}))
 
 const service = vi.hoisted(() => ({
   fetchChatRoutePreference: vi.fn(),
@@ -63,9 +72,11 @@ async function chooseTarget(name: string) {
 describe('ChatDefault', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetChatRoutePreferenceState()
+    mockAuthState.user = { uid: 'user-1', email: 'curator@example.org' }
     service.fetchChatRoutePreference.mockResolvedValue(automatic)
     service.fetchChatRouteTargets.mockResolvedValue([agent, flow])
-    service.saveChatRoutePreference.mockImplementation(async (update) =>
+    service.saveChatRoutePreference.mockImplementation(async (_userId, update) =>
       update.mode === 'agent' ? agentPreference : flowPreference,
     )
     service.clearChatRoutePreference.mockResolvedValue(automatic)
@@ -93,7 +104,7 @@ describe('ChatDefault', () => {
     render(<ChatDefault />)
     await chooseMode('Agent')
     await chooseTarget('Ontology Curator')
-    await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith({
+    await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith('user-1', {
       mode: 'agent', agent_id: 'ontology-agent', flow_id: null,
     }))
     expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
@@ -107,7 +118,7 @@ describe('ChatDefault', () => {
     await userEvent.click(input)
     expect(screen.queryByRole('option', { name: /Ontology Curator/i })).not.toBeInTheDocument()
     await userEvent.click(await screen.findByRole('option', { name: /Paper Review/i }))
-    await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith({
+    await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith('user-1', {
       mode: 'flow', agent_id: null, flow_id: 'flow-1',
     }))
   })
@@ -234,11 +245,109 @@ describe('ChatDefault', () => {
     expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'true')
 
     act(() => {
-      publishChatRoutePreference(automatic)
+      publishChatRoutePreference('user-1', automatic)
     })
 
     expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('clears confirmed preference and picker state on user change and ignores stale in-flight reads', async () => {
+    const userBTarget: ChatRouteTarget = {
+      id: 'user-b-agent',
+      kind: 'agent',
+      display_name: 'User B Agent',
+      description: 'Only for user B',
+      category: 'Curation',
+      available: true,
+    }
+    let resolveUserATargets!: (value: ChatRouteTarget[]) => void
+    let resolveUserBPreference!: (value: ChatRoutePreference) => void
+    service.fetchChatRoutePreference
+      .mockResolvedValueOnce(agentPreference)
+      .mockReturnValueOnce(new Promise<ChatRoutePreference>((done) => { resolveUserBPreference = done }))
+    service.fetchChatRouteTargets
+      .mockReturnValueOnce(new Promise<ChatRouteTarget[]>((done) => { resolveUserATargets = done }))
+      .mockResolvedValueOnce([userBTarget])
+
+    const { rerender } = render(<ChatDefault />)
+    expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+    const input = await screen.findByRole('combobox')
+    await userEvent.type(input, 'Onto')
+    expect(input).toHaveValue('Onto')
+
+    // Switch authenticated user while user-1's targets request is still pending.
+    mockAuthState.user = { uid: 'user-2', email: 'other@example.org' }
+    rerender(<ChatDefault />)
+
+    expect(screen.getByLabelText('Loading chat default')).toBeInTheDocument()
+    expect(screen.queryByText('Current: Agent · Ontology Curator')).not.toBeInTheDocument()
+
+    // User 1's stale targets response must not populate user 2's picker.
+    await act(async () => {
+      resolveUserATargets([agent])
+    })
+
+    // User 1's published mutation must not leak into user 2's view.
+    act(() => {
+      publishChatRoutePreference('user-1', agentPreference)
+    })
+    expect(screen.getByLabelText('Loading chat default')).toBeInTheDocument()
+
+    await act(async () => {
+      resolveUserBPreference(automatic)
+    })
+
+    expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true')
+
+    await chooseMode('Agent')
+    const userBInput = await screen.findByRole('combobox')
+    expect(userBInput).toHaveValue('')
+    await userEvent.click(userBInput)
+    expect(await screen.findByRole('option', { name: /User B Agent/i })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /Ontology Curator/i })).not.toBeInTheDocument()
+  })
+
+  it('ignores stale in-flight save completion when the authenticated user changes mid-save', async () => {
+    let resolveUserASave!: (value: ChatRoutePreference) => void
+    service.fetchChatRoutePreference
+      .mockResolvedValueOnce(automatic)
+      .mockResolvedValueOnce(flowPreference)
+    service.saveChatRoutePreference.mockReturnValueOnce(
+      new Promise<ChatRoutePreference>((done) => { resolveUserASave = done }),
+    )
+
+    const { rerender } = render(<ChatDefault />)
+    await chooseMode('Agent')
+    await chooseTarget('Ontology Curator')
+    expect(screen.getByText('Saving chat default…')).toBeInTheDocument()
+
+    mockAuthState.user = { uid: 'user-2', email: 'other@example.org' }
+    rerender(<ChatDefault />)
+
+    expect(await screen.findByText('Current: Flow · Paper Review')).toBeInTheDocument()
+    expect(screen.queryByText('Saving chat default…')).not.toBeInTheDocument()
+
+    await act(async () => {
+      resolveUserASave(agentPreference)
+    })
+
+    expect(screen.getByText('Current: Flow · Paper Review')).toBeInTheDocument()
+    expect(screen.queryByText(/Saved: Agent/)).not.toBeInTheDocument()
+  })
+
+  it('clears rendered preference and skips requests when authenticated user becomes null', async () => {
+    service.fetchChatRoutePreference.mockResolvedValueOnce(agentPreference)
+    const { rerender } = render(<ChatDefault />)
+    expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+
+    mockAuthState.user = null
+    rerender(<ChatDefault />)
+
+    expect(screen.queryByText('Current: Agent · Ontology Curator')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(service.fetchChatRoutePreference).toHaveBeenCalledTimes(1)
   })
 })

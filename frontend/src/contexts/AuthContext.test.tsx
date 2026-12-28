@@ -2,6 +2,12 @@ import { act, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getChatLocalStorageKeys } from '@/lib/chatCacheKeys'
+import {
+  fetchChatRoutePreference,
+  getChatRoutePreferenceAuthGeneration,
+  resetChatRoutePreferenceState,
+  subscribeChatRoutePreference,
+} from '@/services/chatRoutePreferenceService'
 import { RUNTIME_CONFIG_GLOBAL } from '@/utils/env'
 import { AuthProvider, useAuth } from './AuthContext'
 
@@ -212,5 +218,78 @@ describe('AuthProvider dev-mode bootstrap', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
     expect(screen.getByTestId('auth-status')).toHaveTextContent('authenticated')
     expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-1')
+  })
+
+  it('resets chat route preference state on in-place user change and 401 without disrupting same-user refreshes', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('VITE_DEV_MODE', 'false')
+    resetChatRoutePreferenceState()
+
+    let resolveCurator1Pref!: (value: Response) => void
+    let authChecks = 0
+    vi.mocked(global.fetch).mockImplementation(async (url) => {
+      if (String(url) === '/api/users/me') {
+        authChecks += 1
+        if (authChecks <= 2) {
+          return new Response(JSON.stringify({ auth_sub: 'curator-1', email: 'c1@example.org' }), { status: 200 })
+        }
+        if (authChecks === 3) {
+          return new Response(JSON.stringify({ auth_sub: 'curator-2', email: 'c2@example.org' }), { status: 200 })
+        }
+        return new Response(null, { status: 401 })
+      }
+      if (String(url) === '/api/users/me/chat-route-preference') {
+        return new Promise<Response>((resolve) => { resolveCurator1Pref = resolve })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const listenerCurator1 = vi.fn()
+    const unsubscribeCurator1 = subscribeChatRoutePreference('curator-1', listenerCurator1)
+
+    try {
+      render(<AuthProvider><AuthProbe /></AuthProvider>)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-1')
+
+      const generationAfterLogin = getChatRoutePreferenceAuthGeneration()
+      const pendingCurator1Pref = fetchChatRoutePreference('curator-1')
+
+      // Same-user periodic refresh preserves auth generation and in-flight preference deduplication.
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
+      expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-1')
+      expect(getChatRoutePreferenceAuthGeneration()).toBe(generationAfterLogin)
+      expect(fetchChatRoutePreference('curator-1')).toBe(pendingCurator1Pref)
+
+      // In-place account change resets preference state so stale reads cannot notify subscribers.
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
+      expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-2')
+      const generationAfterSwitch = getChatRoutePreferenceAuthGeneration()
+      expect(generationAfterSwitch).toBe(generationAfterLogin + 1)
+
+      resolveCurator1Pref(new Response(JSON.stringify({
+        mode: 'agent',
+        agent_id: 'agent-1',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'agent-1',
+          kind: 'agent',
+          display_name: 'Curator One Agent',
+          description: null,
+          category: null,
+          available: true,
+        },
+      }), { status: 200 }))
+      await pendingCurator1Pref
+      expect(listenerCurator1).not.toHaveBeenCalled()
+
+      // Subsequent 401 also advances auth generation.
+      await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
+      expect(screen.getByTestId('auth-status')).toHaveTextContent('anonymous')
+      expect(getChatRoutePreferenceAuthGeneration()).toBe(generationAfterSwitch + 1)
+    } finally {
+      unsubscribeCurator1()
+    }
   })
 })
