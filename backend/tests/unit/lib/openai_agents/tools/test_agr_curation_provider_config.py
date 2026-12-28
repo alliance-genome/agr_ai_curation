@@ -394,8 +394,11 @@ def test_bulk_symbol_soft_cap_invalid_env_fails_loudly(monkeypatch, cap_value):
         agr_curation._bulk_symbol_soft_cap()
 
 
-def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
-    """Mixed resolved and not-found gene inputs should be explicit partial resolution."""
+@pytest.mark.parametrize("peer_status", ["no_matches", "transient_failure", "detail_failure"])
+def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch, caplog, peer_status):
+    """Only a source failure alongside a hit signals an operational problem."""
+    from src.lib.observability.tool_results import classify_tool_result
+
     query_fn = _unwrap_function_tool(agr_curation.agr_curation_query)
 
     class _Display:
@@ -415,6 +418,11 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
         @staticmethod
         def search_entities(entity_type, search_pattern, taxon_curie, include_synonyms, limit):
             _ = include_synonyms, limit
+            if search_pattern == "private-query":
+                if peer_status == "transient_failure":
+                    raise TimeoutError("SELECT private_sql FROM private_provider")
+                if peer_status == "detail_failure":
+                    return [{"entity_curie": "FB:private", "entity": search_pattern}]
             if (
                 entity_type == "gene"
                 and taxon_curie == "NCBITaxon:7227"
@@ -425,6 +433,8 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
 
         @staticmethod
         def get_gene(curie):
+            if curie == "FB:private":
+                raise TimeoutError("SELECT private_sql FROM private_provider")
             if curie == "FB:FBgn0000117":
                 return gene
             return None
@@ -440,7 +450,7 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
 
     result = query_fn(
         method="search_genes_bulk",
-        gene_symbols=["crb", "missing"],
+        gene_symbols=["crb", "private-query"],
         data_provider="FB",
         limit=10,
     )
@@ -452,11 +462,23 @@ def test_query_search_genes_bulk_mixed_results_are_partial(monkeypatch):
     assert result.data["resolved_input_count"] == 1
     assert result.data["unresolved_input_count"] == 1
     assert result.data["resolution_status"] == "partial"
-    assert result.data["status_counts"] == {"resolved": 1, "no_matches": 1}
+    assert result.data["status_counts"] == {"resolved": 1, peer_status: 1}
     assert result.data["items"][0]["status"] == "resolved"
     assert result.data["items"][0]["results"][0]["symbol"] == "crb"
-    assert result.data["items"][1]["status"] == "no_matches"
+    assert result.data["items"][1]["status"] == peer_status
     assert result.data["items"][1]["count"] == 0
+    assert result.lookup_status == "success"
+    assert result.failure_classification is None
+    failed = peer_status != "no_matches"
+    assert result.data["items"][1]["coverage"]["source_failed"] is failed
+    assert result.model_dump().get("partial_source_failure") is (True if failed else None)
+    outcome = classify_tool_result(result)
+    assert outcome.success
+    assert outcome.operational_code == ("lookup_partial_source_failure" if failed else None)
+    assert classify_tool_result(str(result)) == outcome
+    assert "private-query" not in caplog.text
+    assert "private_sql" not in caplog.text
+    assert "private_provider" not in caplog.text
 
 
 def test_query_search_genes_bulk_searches_spaced_symbols(monkeypatch):

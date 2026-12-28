@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from src.lib.observability.tool_results import PARTIAL_LOOKUP_FAILURE, has_partial_lookup_failure
 from src.lib.openai_agents.config import (
     get_validation_prefetch_coalesce_ms,
     get_validation_prefetch_drain_wait_seconds,
@@ -50,7 +51,8 @@ _ACTIVE_PREFETCH_STORE: ContextVar["PrefetchStore | None"] = ContextVar(
     default=None,
 )
 
-_PREFETCH_RUNNER_FAILURE_CODES = frozenset({
+_PREFETCH_FAILURE_CODES = frozenset({
+    PARTIAL_LOOKUP_FAILURE,
     "bad_runner_response", "bootstrap_failure", "execution_failure",
     "import_failure", "invalid_request", "tool_not_found",
 })
@@ -364,7 +366,7 @@ def _resolve_planner(
 def _report_unexpected_prefetch_error(failure: Exception | str, *, operation: str) -> None:
     try:
         if isinstance(failure, str):
-            if failure not in _PREFETCH_RUNNER_FAILURE_CODES:
+            if failure not in _PREFETCH_FAILURE_CODES:
                 return
             failure_type = failure
         else:
@@ -533,6 +535,10 @@ def _execute_single_prefetch_call(
                     except ValueError:
                         payload = None
                 if isinstance(payload, dict):
+                    if active_call.is_bulk and has_partial_lookup_failure(payload):
+                        _report_unexpected_prefetch_error(
+                            PARTIAL_LOOKUP_FAILURE, operation="prefetch_lookup_partial_failure",
+                        )
                     if _is_cacheable_lookup_payload(payload):
                         store.put(
                             PrefetchRecord(

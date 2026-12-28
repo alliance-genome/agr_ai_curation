@@ -423,7 +423,7 @@ def fetch_gene_details_bulk(
 
         session = create_db_session(db)
     except Exception as exc:
-        logger.warning("Batch gene detail setup failed: %s", exc)
+        logger.warning("Batch gene detail setup failed", extra={"sentry_skip_event": True})
         _append_batch_detail_failures(
             detail_failures,
             unique_curies,
@@ -484,8 +484,8 @@ def fetch_gene_details_bulk(
             return details, detail_failures
         except Exception as exc:
             logger.warning(
-                "Batch gene detail fetch failed; retrying per-CURIE: %s",
-                exc,
+                "Batch gene detail fetch failed. Retrying per CURIE.",
+                extra={"sentry_skip_event": True},
             )
             _append_batch_detail_failures(
                 detail_failures,
@@ -499,7 +499,7 @@ def fetch_gene_details_bulk(
         try:
             gene = db.get_gene(curie)
         except Exception as exc:
-            logger.warning("Failed to fetch gene details for %s: %s", curie, exc)
+            logger.warning("Failed to fetch gene details", extra={"sentry_skip_event": True})
             _append_detail_failure(
                 detail_failures,
                 curie,

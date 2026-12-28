@@ -41,6 +41,7 @@ from src.lib.config.agent_loader import (
 from src.lib.file_outputs import FileValidationError, sanitize_output_descriptor
 from src.lib.group_tool_policy import resolve_group_tool_policy
 from src.lib.database.curation_resolver import get_curation_resolver
+from src.lib.observability.tool_results import PARTIAL_LOOKUP_FAILURE, ToolFailureState, has_partial_lookup_failure
 from src.lib.prompts.assembly import (
     PromptLayer,
     PromptLayerBundle,
@@ -956,6 +957,16 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
         await record_runtime_payload("canonical_tool_result", result.result, tool_name=tool_id,
                                      call_id=getattr(ctx, "tool_call_id", None))
         model_result = _document_model_result(tool_id, result.result)
+        if isinstance(model_result, dict) and has_partial_lookup_failure(model_result):
+            # Non-streaming validators have no tool-output callback. Own the report
+            # here and consume the signal only on the copy sent to SDK consumers.
+            ToolFailureState().capture(
+                code=PARTIAL_LOOKUP_FAILURE, tool_name=tool_id,
+                invocation_id=getattr(ctx, "tool_call_id", None) or uuid4().hex,
+                trace_id=request_context.get("trace_id"), session_id=request_context.get("session_id"),
+            )
+            model_result = model_result.copy()
+            del model_result["partial_source_failure"]
         if not requery_pages:
             return model_result
         if is_write and not full_tool_results_are_requested():

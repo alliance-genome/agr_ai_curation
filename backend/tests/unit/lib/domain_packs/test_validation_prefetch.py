@@ -427,6 +427,60 @@ def _assert_prefetch_report(report, operation, failure_type):
     }
 
 
+@pytest.mark.parametrize("transient_attempt", [True, False])
+@pytest.mark.parametrize("reporter_raises", [True, False])
+def test_partial_bulk_outage_reports_once_without_changing_cache_eligibility(
+    prefetch_report, transient_attempt, reporter_raises,
+):
+    if reporter_raises:
+        prefetch_report.side_effect = RuntimeError("private reporter error")
+    payload = {
+        "status": "ok", "lookup_status": "success", "failure_classification": None,
+        "partial_source_failure": True, "count": 1,
+        "data": {"items": [
+            {"lookup_status": "success", "results": [{"id": "private record"}]},
+            {"lookup_status": "transient", "error": "SELECT private_sql"},
+            {"lookup_status": "transient", "error": "private provider response"},
+        ]},
+    }
+    if transient_attempt:
+        payload["lookup_attempts"] = [{"lookup_status": "transient"}]
+    result = PackageToolExecutionResult(ok=True, result=json.dumps(payload) if transient_attempt else payload)
+    store = PrefetchStore()
+    call = PrefetchCall("fixture", {"symbols": ["private query"]}, FIXTURE_PACKAGE_ID, is_bulk=True)
+    _execute_single_prefetch_call(
+        call, store=store, runner=SimpleNamespace(execute_tool=Mock(return_value=result)),
+        timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+    )
+    _assert_prefetch_report(prefetch_report, "prefetch_lookup_partial_failure", "lookup_partial_source_failure")
+    cached = store.get(call.tool_id, call.arguments)
+    if transient_attempt:
+        assert cached is None
+        assert store.snapshot_stats()["skipped_transient"] == 1
+    else:
+        assert cached is not None and cached.payload == payload
+        assert store.snapshot_stats()["skipped_transient"] == 0
+
+
+def test_bulk_hit_with_ordinary_miss_stays_quiet(prefetch_report):
+    payload = {
+        "status": "ok", "lookup_status": "success", "failure_classification": None,
+        "data": {"resolution_status": "partial", "items": [
+            {"lookup_status": "success"}, {"lookup_status": "not_found"},
+        ]},
+    }
+    result = PackageToolExecutionResult(ok=True, result=payload)
+    store = PrefetchStore()
+    call = PrefetchCall("fixture", {"symbols": ["a", "b"]}, FIXTURE_PACKAGE_ID, is_bulk=True)
+    _execute_single_prefetch_call(
+        call, store=store, runner=SimpleNamespace(execute_tool=Mock(return_value=result)),
+        timeout_seconds=1, tool_policy_checker=_allow_all_policies,
+    )
+    prefetch_report.assert_not_called()
+    cached = store.get(call.tool_id, call.arguments)
+    assert cached is not None and cached.payload == payload
+
+
 @pytest.mark.parametrize("code", [
     "bootstrap_failure", "bad_runner_response", "import_failure", "invalid_request",
     "tool_not_found", "execution_failure",

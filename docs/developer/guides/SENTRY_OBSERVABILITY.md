@@ -817,6 +817,16 @@ in `runtime_exception.type`. Lookup budget timeouts, owner changes, ordinary
 misses and expected policy denials stay quiet. Failed prefetch work leaves the
 lookup to the live validator even if reporting fails.
 
+When a bulk lookup returns matches alongside a source outage, the package sets
+`partial_source_failure=true` on the successful response. Live package execution
+reports `lookup_partial_source_failure` under `tool_result` and removes the signal
+from the SDK copy to prevent duplicate capture. The canonical response retains it.
+Background prefetch reports `prefetch_lookup_partial_failure` under
+`validation_prefetch` before applying the usual cache rules. Both paths report
+once per invocation, omit request data, queries, SQL and provider payloads, and
+preserve the successful results if reporting fails. A miss alongside a match
+stays quiet. Reading a stored lookup does not repeat the report.
+
 A database outage during validator fast-path authorization triggers one
 `validator_fast_path_authorization_failed` warning under `validation_fast_path`.
 The report uses a fixed, chain-free error and omits request data, SQL and

@@ -12,6 +12,7 @@ from tests.sdk_tool_context_support import tool_context
 import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from agents import Agent, RunConfig, Runner, function_tool
@@ -116,6 +117,34 @@ def resolved_query_tool(monkeypatch):
 
 async def _call(tool, **arguments):
     return await tool.on_invoke_tool(None, json.dumps({"method": "search_genes", **arguments}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True])
+async def test_partial_lookup_reports_before_presentation_once(monkeypatch, resolved_query_tool, reporter_raises):
+    from src.lib.observability import tool_results
+
+    report = Mock(return_value=True, side_effect=RuntimeError("private reporter") if reporter_raises else None)
+    monkeypatch.setattr(tool_results, "report_runtime_exception", report)
+    tool, state = resolved_query_tool
+    state["result"] = {
+        "status": "ok", "lookup_status": "success", "failure_classification": None,
+        "count": 1, "partial_source_failure": True,
+        "data": {"items": [
+            {"results": [{"id": "private record"}]},
+            {"input": "private query", "error": "SELECT private_sql"},
+            {"error": "private provider response"},
+        ]},
+    }
+    result = await _call(tool, method="search_bulk", symbols=["private query"])
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "lookup_partial_source_failure"
+    assert report.call_args.kwargs["include_request"] is False
+    assert "private" not in repr(report.call_args)
+    assert result["data"] == state["result"]["data"]
+    assert result["count"] == 1
+    # Streaming consumers receiving this result must not capture it a second time.
+    assert tool_results.classify_tool_result(result) == tool_results.ToolOutcome(success=True)
 
 
 @pytest.mark.asyncio
