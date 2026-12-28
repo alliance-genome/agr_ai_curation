@@ -53,7 +53,6 @@ function ChatComposer({
     : null
   const isPinnedRouteUnavailable = pinnedRoute?.status === 'unavailable'
   const pinnedRouteKindLabel = pinnedRoute?.mode === 'agent' ? 'Agent' : 'Flow'
-  const pinnedRouteDisplayName = pinnedRoute?.target?.display_name ?? 'Unavailable selection'
 
   return (
     <Box
@@ -116,9 +115,10 @@ function ChatComposer({
             }
           }}
         >
+          {/* Typed API response validation in chatRoutePreferenceService superseded silent target defaulting. */}
           {isPinnedRouteUnavailable ? 'Chat default unavailable: ' : 'Chat default: '}
           <strong>
-            {pinnedRouteKindLabel} · {pinnedRouteDisplayName}
+            {pinnedRouteKindLabel} · {pinnedRoute.target.display_name}
           </strong>
           {hasExplicitFlowRunInSession
             ? ' — follow-ups in this flow chat use Automatic'

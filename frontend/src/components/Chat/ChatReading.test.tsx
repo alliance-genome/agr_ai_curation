@@ -10,6 +10,7 @@ import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
 import type { ViewerFile, ViewerFilesPayload } from '@/components/pdfViewer/viewerFiles'
 import { paperFilesQueryKey } from '@/components/weaviate/DocumentFilesSection'
 import { buildRestorableChatMessages } from '@/services/chatHistoryApi'
+import { resetChatRoutePreferenceState } from '@/services/chatRoutePreferenceService'
 
 import Chat from '../Chat'
 
@@ -94,6 +95,19 @@ function setupFetchMocks(options?: {
     if (url === '/api/chat/conversation') {
       return new Response(
         JSON.stringify({ is_active: true, conversation_id: SESSION_ID, memory_stats: null, message: 'ok' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === '/api/users/me/chat-route-preference') {
+      return new Response(
+        JSON.stringify({
+          mode: 'automatic',
+          agent_id: null,
+          flow_id: null,
+          status: 'available',
+          target: null,
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       )
     }
@@ -249,6 +263,7 @@ function renderReadingChat(props?: Partial<ComponentProps<typeof Chat>>) {
 describe('Chat Reading menu integration', () => {
   beforeEach(() => {
     localStorage.clear()
+    resetChatRoutePreferenceState()
     emitGlobalToastMock.mockReset()
     Element.prototype.scrollIntoView = vi.fn()
   })

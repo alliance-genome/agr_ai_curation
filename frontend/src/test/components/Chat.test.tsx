@@ -51,6 +51,22 @@ const alternateChatStorageKeys = getChatLocalStorageKeys('user-2')
 const CURATION_DB_WARNING =
   'Curation database connection lost - all database queries unavailable'
 
+const AUTOMATIC_CHAT_ROUTE_PREFERENCE: ChatRoutePreference = {
+  mode: 'automatic',
+  agent_id: null,
+  flow_id: null,
+  status: 'available',
+  target: null,
+}
+
+function automaticChatRoutePreferenceResponse(): Response {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => AUTOMATIC_CHAT_ROUTE_PREFERENCE,
+  } as Response
+}
+
 function mockChatFetch(options?: {
   curationDbStatus?: string
   weaviateStatus?: string
@@ -164,29 +180,25 @@ function mockChatFetch(options?: {
         if (clearChatRouteResponse) {
           return clearChatRouteResponse
         }
-        return {
-          ok: true,
-          json: async () => ({
-            mode: 'automatic',
-            agent_id: null,
-            flow_id: null,
-            status: 'available',
-            target: null,
-          }),
-        } as Response
+        return automaticChatRoutePreferenceResponse()
       }
       if (chatRoutePreferenceResponse) {
         return chatRoutePreferenceResponse
       }
       return {
         ok: true,
-        json: async () => chatRoutePreference ?? {
-          mode: 'automatic',
-          agent_id: null,
-          flow_id: null,
-          status: 'available',
-          target: null,
-        },
+        status: 200,
+        json: async () => chatRoutePreference ?? AUTOMATIC_CHAT_ROUTE_PREFERENCE,
+      } as Response
+    }
+
+    if (url === '/api/users/me/chat-route-targets') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          targets: chatRoutePreference?.target ? [chatRoutePreference.target] : [],
+        }),
       } as Response
     }
 
@@ -935,6 +947,10 @@ describe('Chat persistence', () => {
           return urlResponse.promise
         }
 
+        if (url === '/api/users/me/chat-route-preference') {
+          return automaticChatRoutePreferenceResponse()
+        }
+
         return {
           ok: true,
           json: async () => ({}),
@@ -1004,6 +1020,9 @@ describe('Chat persistence', () => {
             ok: true,
             json: async () => ({ document_id: viewerDocumentId, files: [singleMainPdfFile({ documentId: viewerDocumentId })] }),
           } as Response
+        }
+        if (url === '/api/users/me/chat-route-preference') {
+          return automaticChatRoutePreferenceResponse()
         }
         return { ok: true, json: async () => ({ filename: 'made-up-paper.pdf' }) } as Response
       })
@@ -1089,6 +1108,10 @@ describe('Chat persistence', () => {
               files: [singleMainPdfFile({ documentId: viewerDocumentId, displayName: `${viewerDocumentId}.pdf`, pageCount: 7 })],
             }),
           } as Response
+        }
+
+        if (url === '/api/users/me/chat-route-preference') {
+          return automaticChatRoutePreferenceResponse()
         }
 
         return {
@@ -2386,6 +2409,10 @@ describe('Chat turn reconciliation', () => {
         } as Response
       }
 
+      if (url === '/api/users/me/chat-route-preference') {
+        return automaticChatRoutePreferenceResponse()
+      }
+
       return {
         ok: true,
         json: async () => ({}),
@@ -2480,6 +2507,10 @@ describe('Chat turn reconciliation', () => {
         } as Response
       }
 
+      if (url === '/api/users/me/chat-route-preference') {
+        return automaticChatRoutePreferenceResponse()
+      }
+
       return {
         ok: true,
         json: async () => ({}),
@@ -2566,6 +2597,10 @@ describe('Chat turn reconciliation', () => {
         return await new Promise<Response>((resolve) => {
           resolveRescue = resolve
         })
+      }
+
+      if (url === '/api/users/me/chat-route-preference') {
+        return automaticChatRoutePreferenceResponse()
       }
 
       return {
@@ -2696,6 +2731,10 @@ describe('Chat turn reconciliation', () => {
             is_active: false,
           }),
         } as Response
+      }
+
+      if (url === '/api/users/me/chat-route-preference') {
+        return automaticChatRoutePreferenceResponse()
       }
 
       return {
@@ -3727,10 +3766,10 @@ describe('Chat route preference indicator', () => {
       chatRoutePreference: {
         mode: 'flow',
         agent_id: null,
-        flow_id: 'flow-removed',
+        flow_id: '33333333-3333-4333-8333-333333333333',
         status: 'unavailable',
         target: {
-          id: 'flow-removed',
+          id: '33333333-3333-4333-8333-333333333333',
           kind: 'flow',
           display_name: 'Archived Flow',
           description: null,
@@ -3802,10 +3841,10 @@ describe('Chat route preference indicator', () => {
       publishChatRoutePreference('user-1', {
         mode: 'flow',
         agent_id: null,
-        flow_id: 'flow-1',
+        flow_id: '11111111-1111-4111-8111-111111111111',
         status: 'available',
         target: {
-          id: 'flow-1',
+          id: '11111111-1111-4111-8111-111111111111',
           kind: 'flow',
           display_name: 'Paper Review',
           description: null,
@@ -4015,10 +4054,10 @@ describe('Chat route preference indicator', () => {
       chatRoutePreference: {
         mode: 'flow',
         agent_id: null,
-        flow_id: 'flow-paper-review',
+        flow_id: '44444444-4444-4444-8444-444444444444',
         status: 'available',
         target: {
-          id: 'flow-paper-review',
+          id: '44444444-4444-4444-8444-444444444444',
           kind: 'flow',
           display_name: 'Paper Review',
           description: null,
@@ -4155,10 +4194,10 @@ describe('Chat route preference indicator', () => {
       chatRoutePreference: {
         mode: 'flow',
         agent_id: null,
-        flow_id: 'flow-paper-review',
+        flow_id: '44444444-4444-4444-8444-444444444444',
         status: 'available',
         target: {
-          id: 'flow-paper-review',
+          id: '44444444-4444-4444-8444-444444444444',
           kind: 'flow',
           display_name: 'Paper Review',
           description: null,
@@ -4329,13 +4368,14 @@ describe('Chat route preference indicator', () => {
     await act(async () => {
       deferredUser2Pref.resolve({
         ok: true,
+        status: 200,
         json: async () => ({
           mode: 'flow',
           agent_id: null,
-          flow_id: 'flow-user-2',
+          flow_id: '55555555-5555-4555-8555-555555555555',
           status: 'available',
           target: {
-            id: 'flow-user-2',
+            id: '55555555-5555-4555-8555-555555555555',
             kind: 'flow',
             display_name: 'User Two Flow',
             description: null,
@@ -4393,13 +4433,14 @@ describe('Chat route preference indicator', () => {
         }
         return {
           ok: true,
+          status: 200,
           json: async () => ({
             mode: 'flow',
             agent_id: null,
-            flow_id: 'flow-user-2',
+            flow_id: '55555555-5555-4555-8555-555555555555',
             status: 'available',
             target: {
-              id: 'flow-user-2',
+              id: '55555555-5555-4555-8555-555555555555',
               kind: 'flow',
               display_name: 'User Two Flow',
               description: null,
@@ -4468,5 +4509,131 @@ describe('Chat route preference indicator', () => {
     expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
       'Chat default: Flow · User Two Flow',
     )
+  })
+
+  it('surfaces a retryable load warning instead of defaulting to Automatic when a 200 preference GET is malformed', async () => {
+    const user = userEvent.setup()
+    let preferenceCalls = 0
+    vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/health/deep') {
+        return {
+          ok: true,
+          json: async () => ({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        } as Response
+      }
+      if (url === '/api/users/me/chat-route-preference') {
+        preferenceCalls += 1
+        if (preferenceCalls === 1) {
+          return new Response(JSON.stringify({}), { status: 200 })
+        }
+        if (preferenceCalls === 2) {
+          return new Response(JSON.stringify({
+            mode: 'automatic',
+            agent_id: null,
+            flow_id: null,
+            status: 'invalid',
+            target: null,
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          mode: 'agent',
+          agent_id: 'allele_extractor',
+          flow_id: null,
+          status: 'available',
+          target: {
+            id: 'allele_extractor',
+            kind: 'agent',
+            display_name: 'Allele/Variant Extraction Agent',
+            description: null,
+            category: 'Extraction',
+            available: true,
+          },
+        }), { status: 200 })
+      }
+      if (url === '/api/chat/document') {
+        return { ok: true, json: async () => ({ active: false, document: null }) } as Response
+      }
+      return { ok: true, json: async () => ({}) } as Response
+    })
+
+    renderChat({ sessionId: 'session-route-malformed-get' })
+
+    const loadWarning = await screen.findByTestId('chat-route-load-error')
+    expect(loadWarning).toHaveAttribute('role', 'alert')
+    expect(loadWarning).toHaveTextContent('Could not check your chat default')
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+
+    // Second malformed 200 response keeps the warning visible instead of clearing it.
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => {
+      expect(preferenceCalls).toBe(2)
+    })
+    expect(await screen.findByTestId('chat-route-load-error')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-route-indicator')).not.toBeInTheDocument()
+
+    // Third valid response recovers cleanly.
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    const indicator = await screen.findByTestId('chat-route-indicator')
+    expect(indicator).toHaveTextContent('Chat default: Agent · Allele/Variant Extraction Agent')
+    expect(screen.queryByTestId('chat-route-load-error')).not.toBeInTheDocument()
+  })
+
+  it('keeps confirmed Chat and ChatDefault state intact when a 200 DELETE response is malformed', async () => {
+    const user = userEvent.setup()
+    mockChatFetch({
+      chatRoutePreference: {
+        mode: 'agent',
+        agent_id: 'allele_extractor',
+        flow_id: null,
+        status: 'available',
+        target: {
+          id: 'allele_extractor',
+          kind: 'agent',
+          display_name: 'Allele/Variant Extraction Agent',
+          description: null,
+          category: 'Extraction',
+          available: true,
+        },
+      },
+      clearChatRouteResponse: new Response(JSON.stringify({}), { status: 200 }),
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <Chat
+            sessionId="session-route-malformed-delete"
+            events={[]}
+            eventStreamVersion={0}
+            processedEventCount={0}
+            isLoading={false}
+            sendMessage={vi.fn().mockResolvedValue(undefined)}
+            markEventsProcessed={vi.fn()}
+            onSessionChange={vi.fn()}
+          />
+          <ChatDefault />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent',
+    )
+    expect(await screen.findByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Automatic' }))
+
+    await waitFor(() => {
+      expect(emitGlobalToastMock).toHaveBeenCalledWith({
+        message: "We couldn't clear your chat default.",
+        severity: 'error',
+      })
+    })
+    expect(screen.getByTestId('chat-route-indicator')).toHaveTextContent(
+      'Chat default: Agent · Allele/Variant Extraction Agent',
+    )
+    expect(screen.getByText('Current: Agent · Allele/Variant Extraction Agent')).toBeInTheDocument()
   })
 })

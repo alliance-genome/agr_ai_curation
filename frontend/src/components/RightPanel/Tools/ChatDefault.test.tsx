@@ -25,10 +25,15 @@ const service = vi.hoisted(() => ({
   clearChatRoutePreference: vi.fn(),
 }))
 
+const actualServiceHolder = vi.hoisted(() => ({
+  current: null as null | typeof import('@/services/chatRoutePreferenceService'),
+}))
+
 vi.mock('@/services/chatRoutePreferenceService', async () => {
   const actual = await vi.importActual<typeof import('@/services/chatRoutePreferenceService')>(
     '@/services/chatRoutePreferenceService',
   )
+  actualServiceHolder.current = actual
   return { ...actual, ...service }
 })
 
@@ -40,8 +45,10 @@ const agent: ChatRouteTarget = {
   category: 'Curation',
   available: true,
 }
+const FLOW_ONE_ID = '11111111-1111-4111-8111-111111111111'
+
 const flow: ChatRouteTarget = {
-  id: 'flow-1',
+  id: FLOW_ONE_ID,
   kind: 'flow',
   display_name: 'Paper Review',
   description: 'Reviews a paper',
@@ -72,6 +79,7 @@ async function chooseTarget(name: string) {
 describe('ChatDefault', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(global.fetch).mockReset()
     resetChatRoutePreferenceState()
     mockAuthState.user = { uid: 'user-1', email: 'curator@example.org' }
     service.fetchChatRoutePreference.mockResolvedValue(automatic)
@@ -119,7 +127,7 @@ describe('ChatDefault', () => {
     expect(screen.queryByRole('option', { name: /Ontology Curator/i })).not.toBeInTheDocument()
     await userEvent.click(await screen.findByRole('option', { name: /Paper Review/i }))
     await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith('user-1', {
-      mode: 'flow', agent_id: null, flow_id: 'flow-1',
+      mode: 'flow', agent_id: null, flow_id: FLOW_ONE_ID,
     }))
   })
 
@@ -349,5 +357,86 @@ describe('ChatDefault', () => {
     expect(screen.queryByText('Current: Agent · Ontology Curator')).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(service.fetchChatRoutePreference).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects malformed 200 GET preference responses and recovers on retry', async () => {
+    const actualService = actualServiceHolder.current!
+    service.fetchChatRoutePreference.mockImplementation((userId: string) =>
+      actualService.fetchChatRoutePreference(userId),
+    )
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
+
+    render(<ChatDefault />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your chat default.')
+    expect(screen.queryByText('Current: Automatic routing')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+  })
+
+  it('preserves confirmed state and offers retry when 200 save or clear responses are malformed', async () => {
+    const actualService = actualServiceHolder.current!
+    const listener = vi.fn()
+    const unsubscribe = actualService.subscribeChatRoutePreference('user-1', listener)
+
+    service.saveChatRoutePreference.mockImplementation((userId, update) =>
+      actualService.saveChatRoutePreference(userId, update),
+    )
+    service.clearChatRoutePreference.mockImplementation((userId) =>
+      actualService.clearChatRoutePreference(userId),
+    )
+    service.fetchChatRouteTargets.mockImplementation(() => actualService.fetchChatRouteTargets())
+
+    try {
+      vi.mocked(global.fetch)
+        .mockResolvedValueOnce(new Response(JSON.stringify({ targets: [agent, flow] }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+
+      render(<ChatDefault />)
+      expect(await screen.findByText('Current: Automatic routing')).toBeInTheDocument()
+
+      // Malformed 200 PUT keeps Automatic active and offers Try again without publishing.
+      await chooseMode('Agent')
+      await chooseTarget('Ontology Curator')
+      expect(await screen.findByRole('alert')).toHaveTextContent('previous selection is still active')
+      expect(screen.getByText('Current: Automatic routing')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Automatic' })).toHaveAttribute('aria-pressed', 'true')
+      expect(listener).not.toHaveBeenCalled()
+
+      // Retry succeeds with canonical agent preference.
+      await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      expect(await screen.findByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect(listener).toHaveBeenLastCalledWith(agentPreference, 'mutation')
+
+      // Malformed 200 DELETE preserves confirmed Agent preference without publishing.
+      await userEvent.click(screen.getByRole('button', { name: 'Automatic' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('previous selection is still active')
+      expect(screen.getByText('Current: Agent · Ontology Curator')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Agent' })).toHaveAttribute('aria-pressed', 'true')
+      expect(listener).toHaveBeenCalledTimes(1)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('surfaces a retryable picker error when 200 target responses are malformed', async () => {
+    const actualService = actualServiceHolder.current!
+    service.fetchChatRouteTargets.mockImplementation(() => actualService.fetchChatRouteTargets())
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ targets: [agent] }), { status: 200 }))
+
+    render(<ChatDefault />)
+    await chooseMode('Agent')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load chat default choices.')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByLabelText('Choose agent')).toBeEnabled()
   })
 })

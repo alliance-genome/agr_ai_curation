@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ChatRoutePreferenceApiError,
   clearChatRoutePreference,
   fetchChatRoutePreference,
   fetchChatRouteTargets,
@@ -9,6 +10,7 @@ import {
   saveChatRoutePreference,
   subscribeChatRoutePreference,
   type ChatRoutePreference,
+  type ChatRouteTarget,
 } from './chatRoutePreferenceService'
 
 const mockFetch = vi.fn()
@@ -33,13 +35,15 @@ const agentPreference: ChatRoutePreference = {
   },
 }
 
+const FLOW_TWO_ID = '22222222-2222-4222-8222-222222222222'
+
 const flowPreference: ChatRoutePreference = {
   mode: 'flow',
   agent_id: null,
-  flow_id: 'flow-2',
+  flow_id: FLOW_TWO_ID,
   status: 'available',
   target: {
-    id: 'flow-2',
+    id: FLOW_TWO_ID,
     kind: 'flow',
     display_name: 'Flow Two',
     description: null,
@@ -63,7 +67,14 @@ describe('chatRoutePreferenceService', () => {
   })
 
   it('reads only the server-authorized picker targets', async () => {
-    const targets = [{ id: 'agent-1', kind: 'agent', display_name: 'Agent One', available: true }]
+    const targets: ChatRouteTarget[] = [{
+      id: 'agent-1',
+      kind: 'agent',
+      display_name: 'Agent One',
+      description: null,
+      category: null,
+      available: true,
+    }]
     mockFetch.mockResolvedValue(new Response(JSON.stringify({ targets }), { status: 200 }))
     await expect(fetchChatRouteTargets()).resolves.toEqual(targets)
     expect(mockFetch).toHaveBeenCalledWith('/api/users/me/chat-route-targets', {
@@ -95,6 +106,153 @@ describe('chatRoutePreferenceService', () => {
   it('rejects failed responses', async () => {
     mockFetch.mockResolvedValue(new Response('', { status: 500 }))
     await expect(fetchChatRoutePreference('user-1')).rejects.toThrow('Could not load your chat default.')
+  })
+
+  it.each([
+    ['empty object', {}],
+    ['non-object JSON', null],
+    ['unknown mode', { mode: 'manual', agent_id: null, flow_id: null, status: 'available', target: null }],
+    ['missing status', { mode: 'automatic', agent_id: null, flow_id: null, target: null }],
+    ['invalid status', { mode: 'automatic', agent_id: null, flow_id: null, status: 'ready', target: null }],
+    ['unavailable automatic preference', { mode: 'automatic', agent_id: null, flow_id: null, status: 'unavailable', target: null }],
+    ['automatic preference with target id', { mode: 'automatic', agent_id: 'agent-1', flow_id: null, status: 'available', target: null }],
+    ['agent preference missing agent_id', { mode: 'agent', agent_id: null, flow_id: null, status: 'available', target: null }],
+    ['agent preference with null target', { mode: 'agent', agent_id: 'agent-1', flow_id: null, status: 'available', target: null }],
+    ['agent preference with mixed flow_id', { mode: 'agent', agent_id: 'agent-1', flow_id: FLOW_TWO_ID, status: 'available', target: agentPreference.target }],
+    ['flow preference missing flow_id', { mode: 'flow', agent_id: null, flow_id: null, status: 'available', target: null }],
+    ['flow preference with null target', { mode: 'flow', agent_id: null, flow_id: FLOW_TWO_ID, status: 'available', target: null }],
+    ['flow preference with invalid UUID', {
+      mode: 'flow',
+      agent_id: null,
+      flow_id: 'flow-2',
+      status: 'available',
+      target: {
+        id: 'flow-2',
+        kind: 'flow',
+        display_name: 'Flow Two',
+        description: null,
+        category: null,
+        available: true,
+      },
+    }],
+    ['mismatched target kind', { ...agentPreference, target: { ...flowPreference.target!, id: 'agent-1' } }],
+    ['mismatched target id', { ...agentPreference, target: { ...agentPreference.target!, id: 'other-agent' } }],
+    ['mismatched target availability', { ...agentPreference, status: 'unavailable' }],
+    ['malformed target object', { ...agentPreference, target: { id: 'agent-1', kind: 'agent' } }],
+  ])('rejects malformed 200 GET preference responses (%s) without notifying listeners or sticking in-flight state', async (_label, payload) => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatRoutePreference('user-1', listener)
+    const startVersion = getChatRoutePreferenceVersion('user-1')
+
+    try {
+      mockFetch
+        .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(automatic), { status: 200 }))
+
+      const rejection = fetchChatRoutePreference('user-1')
+      await expect(rejection).rejects.toBeInstanceOf(ChatRoutePreferenceApiError)
+      await expect(rejection).rejects.toMatchObject({
+        message: 'Could not load your chat default.',
+        status: 200,
+      })
+      expect(listener).not.toHaveBeenCalled()
+      expect(getChatRoutePreferenceVersion('user-1')).toBe(startVersion)
+
+      // Subsequent retry starts a fresh GET rather than returning the rejected promise.
+      await expect(fetchChatRoutePreference('user-1')).resolves.toEqual(automatic)
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect(listener).toHaveBeenCalledWith(automatic, 'read')
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('rejects non-JSON 200 preference responses as ChatRoutePreferenceApiError', async () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatRoutePreference('user-1', listener)
+
+    try {
+      mockFetch.mockResolvedValueOnce(new Response('<html>ok</html>', { status: 200 }))
+      await expect(fetchChatRoutePreference('user-1')).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: 'Could not load your chat default.',
+        status: 200,
+      })
+      expect(listener).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('rejects malformed 200 save and clear responses without publishing or advancing version', async () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatRoutePreference('user-1', listener)
+    const startVersion = getChatRoutePreferenceVersion('user-1')
+
+    try {
+      mockFetch
+        .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          mode: 'agent',
+          agent_id: 'agent-1',
+          flow_id: null,
+          status: 'unknown',
+          target: agentPreference.target,
+        }), { status: 200 }))
+
+      await expect(saveChatRoutePreference('user-1', {
+        mode: 'agent',
+        agent_id: 'agent-1',
+        flow_id: null,
+      })).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: "We couldn't save your chat default.",
+        status: 200,
+      })
+      await expect(clearChatRoutePreference('user-1')).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: "We couldn't clear your chat default.",
+        status: 200,
+      })
+      // DELETE must confirm automatic mode rather than publishing a pinned preference.
+      await expect(clearChatRoutePreference('user-1')).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: "We couldn't clear your chat default.",
+        status: 200,
+      })
+      await expect(saveChatRoutePreference('user-1', {
+        mode: 'agent',
+        agent_id: 'agent-1',
+        flow_id: null,
+      })).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: "We couldn't save your chat default.",
+        status: 200,
+      })
+
+      expect(listener).not.toHaveBeenCalled()
+      expect(getChatRoutePreferenceVersion('user-1')).toBe(startVersion)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it.each([
+    ['empty object', {}],
+    ['non-array targets', { targets: null }],
+    ['malformed target entry', { targets: [{ id: 'agent-1', kind: 'agent', display_name: 'Agent One', available: true }] }],
+    ['invalid target kind', { targets: [{ id: 'agent-1', kind: 'automatic', display_name: 'Agent One', description: null, category: null, available: true }] }],
+    ['flow target with invalid UUID', { targets: [{ id: 'flow-2', kind: 'flow', display_name: 'Flow Two', description: null, category: null, available: true }] }],
+  ])('rejects malformed 200 picker target responses (%s)', async (_label, payload) => {
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }))
+    await expect(fetchChatRouteTargets()).rejects.toMatchObject({
+      name: 'ChatRoutePreferenceApiError',
+      message: 'Could not load chat default choices.',
+      status: 200,
+    })
   })
 
   it('notifies subscribers and advances version when preferences are saved or cleared', async () => {

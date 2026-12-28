@@ -42,8 +42,8 @@ const modeLabel: Record<ChatRouteMode, string> = {
 
 function preferenceSummary(preference: ChatRoutePreference): string {
   if (preference.mode === 'automatic') return 'Automatic routing'
-  const label = preference.target?.display_name ?? 'Unavailable selection'
-  return `${modeLabel[preference.mode]} · ${label}`
+  // Typed API response validation in chatRoutePreferenceService superseded silent target defaulting.
+  return `${modeLabel[preference.mode]} · ${preference.target.display_name}`
 }
 
 function updateForTarget(target: ChatRouteTarget): ChatRoutePreferenceUpdate {
