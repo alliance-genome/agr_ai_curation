@@ -51,6 +51,15 @@ class DirectContinueResponse(BaseModel):
     include_saved_values: bool
 
 
+@dataclass(frozen=True)
+class DirectReviewDelivery:
+    """One continuation's rendered response and the evidence used to prepare it."""
+
+    response: str
+    status: dict[str, Any]
+    evidence: dict[str, Any] | None
+
+
 _PENDING_REVIEW_NOTICE_RE = re.compile(
     r"\n\nValidation review is still pending for \d+ saved result\(s\)\. "
     r"These results are inspectable but are not ready for final export or curation preparation\.\Z"
@@ -490,7 +499,7 @@ class ChatReview:
     def _continue_review_context(self):
         status = {**self.status(), "presentation": "continue_review"}
         result_refs = {item["result_ref"] for item in status["results"]}
-        _, projections = self._selected_projections(result_refs=result_refs)
+        matched, projections = self._selected_projections(result_refs=result_refs)
         selected_results = [
             {
                 "result_ref": "extraction-result:" + record.extraction_result_id,
@@ -509,7 +518,7 @@ class ChatReview:
             }
             for record, selected in projections
         ]
-        evidence_delivery = self.selected_evidence_delivery(result_refs=result_refs)
+        evidence_delivery = self.selected_evidence_delivery(matched=matched, projections=projections)
         verified_quotes = [
             _serialize_verified_quote(entry)
             for entry in (evidence_delivery or {}).get("evidence_records") or ()
@@ -523,13 +532,14 @@ class ChatReview:
         )
         return {
             "status": status,
+            "evidence_delivery": evidence_delivery,
             "selected_results": selected_results,
             "verified_quotes": verified_quotes,
             "earlier_review_notes": earlier_review_notes,
             "current_turn_review_notes": current_turn_review_notes,
         }
 
-    async def direct_continue_response(self, extractor, input_items):
+    async def direct_continue_response(self, extractor, input_items) -> DirectReviewDelivery:
         """Answer a direct-chat continue_review turn from saved values and verified quotes."""
         from src.lib.observability.cost_context import get_agent_cost_identity
         from src.lib.openai_agents.runner import run_agent_with_owned_openai_resources
@@ -542,7 +552,7 @@ class ChatReview:
                 or review_data["earlier_review_notes"]
             )
             response = self.unfinished_direct_intent_notice + notes
-            return response, review_data["status"]
+            return DirectReviewDelivery(response, review_data["status"], review_data["evidence_delivery"])
 
         extractor_id = get_agent_cost_identity(extractor)["agent_id"]
         policy = self._direct_policy_prefix()
@@ -669,7 +679,7 @@ class ChatReview:
                 if response
                 else current_turn_notes.lstrip()
             )
-        return response, review_data["status"]
+        return DirectReviewDelivery(response, review_data["status"], review_data["evidence_delivery"])
 
     def operation_scope(self, scope):
         return admission.create_scope(
@@ -1271,7 +1281,16 @@ class ChatReview:
             projections.append((record, selected))
         return matched, projections
 
-    def selected_evidence_delivery(self, *, result_refs=None, current_turn_only=False):
+    def load_selected_evidence(self, *, result_refs=None, current_turn_only=False):
+        """Load fresh projections for a delivery that only needs the evidence."""
+        matched, projections = self._selected_projections(
+            result_refs=result_refs,
+            current_turn_only=current_turn_only,
+        )
+        return self.selected_evidence_delivery(matched=matched, projections=projections)
+
+    @staticmethod
+    def selected_evidence_delivery(*, matched, projections):
         """Derive visible chat evidence and curation metadata from published projections.
 
         Returns ``None`` when no matching record has a current published
@@ -1293,10 +1312,6 @@ class ChatReview:
             _payload_evidence_record_ids,
         )
 
-        matched, projections = self._selected_projections(
-            result_refs=result_refs,
-            current_turn_only=current_turn_only,
-        )
         if not projections:
             return None
 
@@ -1619,7 +1634,7 @@ def refresh_saved_evidence(*, owner_id, session_id, status):
     context = ChatReview(
         owner_id, status["document_id"], session_id, "read-only", None, (), ""
     )
-    delivery = context.selected_evidence_delivery(
+    delivery = context.load_selected_evidence(
         result_refs={item["result_ref"] for item in status["results"]}
     )
     if delivery is None and presentation == "continue_review":

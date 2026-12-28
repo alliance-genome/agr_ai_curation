@@ -971,7 +971,11 @@ processing.
 
 When a surviving object references evidence that its published snapshot cannot
 resolve, chat review reports `published_evidence_unresolved` under
-`validation_review` once per affected delivery, including saved replays.
+`validation_review` once per affected delivery. A direct review continuation
+loads the authorized published projections once and uses the same evidence
+for the responder's verified quotes and the streamed evidence summary.
+Each later turn or saved replay resolves evidence afresh and reports once
+if it still encounters unresolved references.
 The only failure details are `missing_count` and `ambiguous_count`. Each
 projection checks each surviving ID once, even if another snapshot supplied
 that ID for display. Chat displays each resolved ID at most once per delivery.
