@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 
+DIRECT_INTENT_PHASE = "Direct Chat Supervisor Intent"
+
+
 class SupervisorRoutingAnalyzer:
     """Analyzes supervisor routing decisions in traces"""
 
@@ -37,6 +40,17 @@ class SupervisorRoutingAnalyzer:
             return json.loads(json_str)
         except json.JSONDecodeError:
             return None
+
+    @staticmethod
+    def is_direct_chat_action(decision: Dict) -> bool:
+        """Identify an intent decision, distinct from conventional actor/destination routing."""
+        return (
+            isinstance(decision, dict)
+            and "actor" not in decision
+            and "destination" not in decision
+            and decision.get("action") in ("continue_review", "new_extraction")
+            and isinstance(decision.get("explanation"), str)
+        )
 
     @staticmethod
     def is_direct_continue_response(decision: Dict) -> bool:
@@ -81,7 +95,7 @@ class SupervisorRoutingAnalyzer:
         visited = set()
         while isinstance(current, dict):
             name = str(current.get("name") or "")
-            if "Direct Chat Supervisor Review Response" in name:
+            if DIRECT_INTENT_PHASE in name or "Direct Chat Supervisor Review Response" in name:
                 return name
             parent_id = current.get("parentObservationId")
             if not parent_id or parent_id in visited:
@@ -110,7 +124,7 @@ class SupervisorRoutingAnalyzer:
         return "\n".join(text_parts)
 
     @classmethod
-    def extract_raw_from_output(cls, output: any) -> Optional[str]:
+    def extract_raw_from_output(cls, output: Any) -> Optional[str]:
         """Extract raw or structured text payload from observation output."""
         if not output:
             return None
@@ -133,7 +147,7 @@ class SupervisorRoutingAnalyzer:
             if isinstance(raw, str) and raw:
                 return raw
 
-            if cls.is_direct_continue_response(output_data):
+            if cls.is_direct_chat_action(output_data) or cls.is_direct_continue_response(output_data):
                 return json.dumps(output_data)
 
             # OpenAI Responses API output payload (list of assistant message items)
@@ -183,14 +197,19 @@ class SupervisorRoutingAnalyzer:
 
             # Parse JSON from raw output
             decision = cls.parse_supervisor_json(raw)
-            if not decision:
+            if not isinstance(decision, dict):
                 continue
 
+            is_intent = cls.is_direct_chat_action(decision)
             is_direct_continue = cls.is_direct_continue_response(decision)
-
-            # Check if this looks like a routing decision (string actor/destination)
-            # or a DirectContinueResponse structured output.
-            if not (cls.is_routing_decision(decision) or is_direct_continue):
+            phase_name = None
+            if is_intent or is_direct_continue:
+                phase_name = cls._find_phase_name(obs, obs_by_id)
+                if is_intent and (
+                    decision.keys() != {"action", "explanation"} or DIRECT_INTENT_PHASE not in phase_name
+                ):
+                    continue
+            elif not cls.is_routing_decision(decision):
                 continue
 
             # Extract model
@@ -226,12 +245,13 @@ class SupervisorRoutingAnalyzer:
                 "model": model,
                 **decision,  # Merge decision data
             }
+            if phase_name is not None:
+                decision_with_meta["phase_name"] = phase_name
             if is_direct_continue:
                 decision_with_meta.setdefault(
                     "actor", "direct_chat_supervisor_review_response"
                 )
                 decision_with_meta.setdefault("destination", "continue_review")
-                decision_with_meta["phase_name"] = cls._find_phase_name(obs, obs_by_id)
                 decision_with_meta["selected_evidence_record_ids"] = list(
                     decision["selected_evidence_record_ids"]
                 )
@@ -246,14 +266,13 @@ class SupervisorRoutingAnalyzer:
     @classmethod
     def deduplicate_decisions(cls, decisions: List[Dict]) -> List[Dict]:
         """
-        Remove duplicate decisions (same content from different observations)
+        Deduplicate direct-chat events by observation ID and conventional routing by content.
 
         CrewAI creates multiple observations for the same decision:
         - Crew_<uuid>.kickoff (CHAIN)
         - TaskName._execute_core (GENERATION/AGENT)
 
-        We deduplicate by keeping only unique (actor, destination, reasoning) tuples.
-        Prefer decisions with valid models and _execute_core observations.
+        For CrewAI, prefer decisions with valid models and _execute_core observations.
 
         Args:
             decisions: List of all decisions
@@ -263,24 +282,19 @@ class SupervisorRoutingAnalyzer:
         """
         seen = {}
 
-        for decision in decisions:
-            # Create a unique key based on decision content (NOT timestamp, NOT model)
+        for index, decision in enumerate(decisions):
+            if cls.is_direct_chat_action(decision) or cls.is_direct_continue_response(decision):
+                # Separate turns can repeat the same output. Without an ID, keep each occurrence.
+                observation_id = decision.get("observation_id")
+                event_key = ("direct_chat", observation_id) if observation_id else ("unidentified", index)
+                seen.setdefault(event_key, decision)
+                continue
+
             actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
             destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
-            reasoning = decision.get("reasoning") if isinstance(decision.get("reasoning"), str) else ""
-            final_response = decision.get("final_response") if isinstance(decision.get("final_response"), str) else ""
-            
-            # Key uses content only
-            if cls.is_direct_continue_response(decision):
-                key = (
-                    actor,
-                    destination,
-                    decision.get("answer", "")[:200],
-                    tuple(decision.get("selected_evidence_record_ids") or ()),
-                    bool(decision.get("include_saved_values", False)),
-                )
-            else:
-                key = (actor, destination, reasoning[:200], final_response[:200])
+            reasoning = decision["reasoning"] if isinstance(decision.get("reasoning"), str) else ""
+            final_response = decision["final_response"] if isinstance(decision.get("final_response"), str) else ""
+            key = (actor, destination, reasoning[:200], final_response[:200])
 
             if key not in seen:
                 seen[key] = decision
@@ -349,14 +363,14 @@ class SupervisorRoutingAnalyzer:
         initial_routing = None
         final_synthesis = None
         sub_supervisor_routing = []
-        direct_continue_responses = []
+        direct_chat = []
 
         for decision in decisions:
-            if cls.is_direct_continue_response(decision):
-                direct_continue_responses.append(decision)
+            if cls.is_direct_chat_action(decision) or cls.is_direct_continue_response(decision):
+                direct_chat.append(decision)
                 continue
 
-            actor = decision.get("actor") if isinstance(decision.get("actor"), str) else ""
+            actor = decision["actor"] if isinstance(decision.get("actor"), str) else ""
             destination = decision.get("destination") if isinstance(decision.get("destination"), str) else ""
             cand_ts = cls._parse_timestamp(decision.get("timestamp"))
 
@@ -382,11 +396,18 @@ class SupervisorRoutingAnalyzer:
             else:
                 sub_supervisor_routing.append(decision)
 
+        # Keep undated observations in input order before dated ones so they
+        # cannot displace the latest timestamped decision in the summary.
+        def direct_chat_order(item: Dict) -> tuple:
+            timestamp = cls._parse_timestamp(item["timestamp"])
+            return (timestamp is not None, timestamp)
+
+        direct_chat.sort(key=direct_chat_order)
         return {
             "initial_routing": initial_routing,
             "final_synthesis": final_synthesis,
             "sub_supervisor_routing": sub_supervisor_routing,
-            "direct_continue_responses": direct_continue_responses,
+            "direct_chat": direct_chat,
         }
 
     @classmethod
@@ -403,35 +424,32 @@ class SupervisorRoutingAnalyzer:
         # Find all supervisor decisions
         all_decisions = cls.find_all_supervisor_decisions(observations)
 
-        if not all_decisions:
-            return {
-                "found": False,
-                "reasoning": None,
-                "routing_plan": None,
-                "metadata": None,
-                "immediate_response": None
-            }
-
         # Categorize decisions
         categorized = cls.categorize_decisions(all_decisions)
         initial = categorized["initial_routing"]
         final = categorized["final_synthesis"]
         sub_supervisors = categorized["sub_supervisor_routing"]
-        formatted_direct_continue = [
-            {
-                "observation_id": item.get("observation_id"),
-                "observation_name": item.get("observation_name"),
-                "phase_name": item.get("phase_name"),
-                "timestamp": item.get("timestamp"),
-                "model": item.get("model", "N/A"),
-                "answer": item.get("answer", ""),
-                "selected_evidence_record_ids": list(
-                    item.get("selected_evidence_record_ids") or []
-                ),
-                "include_saved_values": bool(item.get("include_saved_values", False)),
+        direct_chat = categorized["direct_chat"]
+        actions = []
+        responses = []
+        for item in direct_chat:
+            observation = {
+                key: item[key]
+                for key in ("observation_id", "observation_name", "phase_name", "timestamp", "model")
             }
-            for item in categorized["direct_continue_responses"]
-        ]
+            if cls.is_direct_chat_action(item):
+                actions.append({
+                    **observation,
+                    "action": item["action"],
+                    "explanation": item["explanation"],
+                })
+            else:
+                responses.append({
+                    **observation,
+                    "answer": item["answer"],
+                    "selected_evidence_record_ids": item["selected_evidence_record_ids"],
+                    "include_saved_values": item["include_saved_values"],
+                })
 
         # If we have initial routing, extract its fields
         if initial:
@@ -455,7 +473,8 @@ class SupervisorRoutingAnalyzer:
                 },
                 "immediate_response": initial.get("immediate_response"),
                 "sub_supervisor_routing": sub_supervisors,  # NEW: Add sub-supervisor routing
-                "direct_continue_responses": formatted_direct_continue,
+                "direct_chat_actions": actions,
+                "direct_continue_responses": responses,
             }
 
             # Add final synthesis if available
@@ -469,23 +488,24 @@ class SupervisorRoutingAnalyzer:
 
             return result
 
-        if formatted_direct_continue:
-            latest = formatted_direct_continue[-1]
+        if direct_chat:
+            latest = direct_chat[-1]
             return {
                 "found": True,
                 "reasoning": None,
                 "model": latest["model"],
                 "routing_plan": None,
                 "metadata": {
-                    "destination": "continue_review",
+                    "destination": latest["action"] if cls.is_direct_chat_action(latest) else "continue_review",
                     "phase_name": latest["phase_name"],
                 },
-                "immediate_response": latest["answer"],
+                "immediate_response": latest.get("answer"),
                 "sub_supervisor_routing": sub_supervisors,
-                "direct_continue_responses": formatted_direct_continue,
+                "direct_chat_actions": actions,
+                "direct_continue_responses": responses,
             }
 
-        # Fallback if no proper initial routing found
+        # No initial routing or direct-chat observation.
         return {
             "found": False,
             "reasoning": None,
@@ -493,5 +513,6 @@ class SupervisorRoutingAnalyzer:
             "metadata": None,
             "immediate_response": None,
             "sub_supervisor_routing": [],
+            "direct_chat_actions": [],
             "direct_continue_responses": [],
         }

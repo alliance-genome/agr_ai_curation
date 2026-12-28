@@ -1,6 +1,7 @@
-"""Tests for DirectContinueResponse extraction in SupervisorRoutingAnalyzer and TraceReview pipeline."""
+"""Tests for direct-chat extraction in SupervisorRoutingAnalyzer and TraceReview pipeline."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -9,7 +10,7 @@ from src.api.traces import ALL_VIEWS, _compact_trace_bundle
 from src.services.trace_analysis import build_trace_cache_entry
 
 
-def _direct_continue_message_items(structured_payload: dict) -> list[dict]:
+def _message_items(structured_payload: dict) -> list[dict]:
     return [
         {
             "type": "message",
@@ -22,6 +23,54 @@ def _direct_continue_message_items(structured_payload: dict) -> list[dict]:
             ],
         }
     ]
+
+
+@pytest.mark.parametrize("action", ["continue_review", "new_extraction"])
+def test_direct_chat_action_from_nested_sdk_generation(action):
+    payload = {"action": action, "explanation": "The supervisor's original explanation."}
+    observations = [
+        {"id": "agent", "name": "Direct Chat Supervisor Intent", "type": "AGENT"},
+        {"id": "turn", "parentObservationId": "agent", "name": "turn", "type": "SPAN"},
+        {
+            "id": "decision",
+            "parentObservationId": "turn",
+            "type": "GENERATION",
+            "name": "response",
+            "startTime": "2026-12-21T10:00:00Z",
+            "model": "intent-model",
+            "output": json.dumps({"output": _message_items(payload)}),
+        },
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert result["found"] is True
+    assert result["metadata"]["destination"] == action
+    assert result["immediate_response"] is None
+    assert result["direct_continue_responses"] == []
+    assert result["direct_chat_actions"] == [{
+        "observation_id": "decision",
+        "observation_name": "response",
+        "phase_name": "Direct Chat Supervisor Intent",
+        "timestamp": "2026-12-21T10:00:00Z",
+        "model": "intent-model",
+        **payload,
+    }]
+
+
+@pytest.mark.parametrize(
+    "phase, payload",
+    [
+        ("Other Agent", {"action": "continue_review", "explanation": "Unrelated output"}),
+        ("Direct Chat Supervisor Intent", {"action": "unknown", "explanation": "Unknown action"}),
+        ("Direct Chat Supervisor Intent", {"action": [], "explanation": "Malformed action"}),
+        ("Direct Chat Supervisor Intent", {"action": "new_extraction", "explanation": None}),
+        ("Direct Chat Supervisor Intent", {"action": "continue_review", "explanation": "", "extra": 1}),
+    ],
+)
+def test_direct_chat_action_requires_intent_phase_and_typed_fields(phase, payload):
+    observation = {"type": "GENERATION", "name": phase, "output": _message_items(payload)}
+    assert SupervisorRoutingAnalyzer.analyze([observation])["found"] is False
 
 
 @pytest.mark.parametrize(
@@ -39,7 +88,7 @@ def test_supervisor_routing_extracts_direct_continue_response_from_sdk_represent
         "selected_evidence_record_ids": ["ev-results-p3", "ev-methods-p2"],
         "include_saved_values": False,
     }
-    items = _direct_continue_message_items(structured_payload)
+    items = _message_items(structured_payload)
     if output_format == "wrapped_json":
         obs_output = json.dumps({"id": "resp_1", "output": items})
     elif output_format == "wrapped_dict":
@@ -90,13 +139,13 @@ def test_supervisor_routing_extracts_direct_continue_response_from_sdk_represent
     assert entry["include_saved_values"] is False
 
 
-def test_supervisor_routing_preserves_distinct_direct_continue_responses_with_saved_values_flag():
+def test_direct_chat_orders_actions_and_responses_by_time():
     observations = [
         {
             "id": "obs-1",
             "type": "GENERATION",
             "name": "Direct Chat Supervisor Review Response",
-            "startTime": "2026-12-21T10:00:00Z",
+            "startTime": "2026-12-21T10:00:30Z",
             "model": "gpt-test",
             "output": {
                 "answer": "Here is the requested quote.",
@@ -108,7 +157,7 @@ def test_supervisor_routing_preserves_distinct_direct_continue_responses_with_sa
             "id": "obs-2",
             "type": "GENERATION",
             "name": "Direct Chat Supervisor Review Response",
-            "startTime": "2026-12-21T10:01:00Z",
+            "startTime": "2026-12-21T10:01:30Z",
             "model": "gpt-test",
             "output": {
                 "answer": "Here are the full saved records as requested.",
@@ -118,14 +167,106 @@ def test_supervisor_routing_preserves_distinct_direct_continue_responses_with_sa
         },
     ]
 
-    result = SupervisorRoutingAnalyzer.analyze(observations)
+    for index in range(2):
+        observations.append({
+            "id": f"intent-{index}",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Intent",
+            "startTime": datetime(2026, 12, 21, 10, index, tzinfo=timezone.utc),
+            "output": {"action": "continue_review", "explanation": f"Reason {index}"},
+        })
+
+    result = SupervisorRoutingAnalyzer.analyze(list(reversed(observations)))
 
     assert result["found"] is True
+    assert [item["explanation"] for item in result["direct_chat_actions"]] == ["Reason 0", "Reason 1"]
+    assert result["immediate_response"] == observations[1]["output"]["answer"]
     assert len(result["direct_continue_responses"]) == 2
     assert result["direct_continue_responses"][0]["selected_evidence_record_ids"] == ["ev-1"]
     assert result["direct_continue_responses"][0]["include_saved_values"] is False
     assert result["direct_continue_responses"][1]["selected_evidence_record_ids"] == []
     assert result["direct_continue_responses"][1]["include_saved_values"] is True
+
+
+def test_new_extraction_after_a_response_keeps_the_earlier_answer_out_of_the_summary():
+    observations = [
+        {
+            "id": "intent",
+            "type": "AGENT",
+            "name": "Direct Chat Supervisor Intent",
+            "startTime": datetime(2026, 12, 21, 10, 1, tzinfo=timezone.utc),
+            "output": {"action": "new_extraction", "explanation": "Start over."},
+        },
+        {
+            "id": "response",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Review Response",
+            "startTime": "2026-12-21T11:00:00+01:00",
+            "output": {"answer": "Prior answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+        },
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert result["metadata"]["destination"] == "new_extraction"
+    assert result["immediate_response"] is None
+    assert result["direct_continue_responses"][0]["answer"] == "Prior answer"
+
+
+def test_repeated_intent_preserves_chronology_and_latest_summary_in_either_input_order():
+    intent = {
+        "id": "intent-0",
+        "type": "GENERATION",
+        "name": "Direct Chat Supervisor Intent",
+        "startTime": "2026-12-21T10:00:00Z",
+        "model": "gpt-test",
+        "output": {"action": "new_extraction", "explanation": "Start over."},
+    }
+    observations = [
+        intent,
+        {
+            **intent,
+            "id": "intent-1",
+            "startTime": "2026-12-21T10:01:00Z",
+            "output": {"action": "continue_review", "explanation": "Discuss saved results."},
+        },
+        {
+            "id": "response",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Review Response",
+            "startTime": "2026-12-21T10:01:30Z",
+            "model": "gpt-test",
+            "output": {"answer": "Prior answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+        },
+        {**intent, "id": "intent-2", "startTime": "2026-12-21T10:02:00Z"},
+    ]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert result == SupervisorRoutingAnalyzer.analyze(list(reversed(observations)))
+    assert [item["observation_id"] for item in result["direct_chat_actions"]] == [
+        "intent-0", "intent-1", "intent-2",
+    ]
+    (response,) = result["direct_continue_responses"]
+    assert response["observation_id"] == "response"
+    assert response["answer"] == "Prior answer"
+    assert result["metadata"]["destination"] == "new_extraction"
+    assert result["immediate_response"] is None
+
+
+def test_direct_chat_deduplicates_only_repeated_observation_ids():
+    response = {
+        "type": "GENERATION",
+        "name": "Direct Chat Supervisor Review Response",
+        "output": {"answer": "Same answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+    }
+    observations = [{**response, "id": obs_id} for obs_id in ("first", "first", "second", None, None)]
+
+    result = SupervisorRoutingAnalyzer.analyze(observations)
+
+    assert [item["observation_id"] for item in result["direct_continue_responses"]] == [
+        "first", "second", None, None,
+    ]
 
 
 def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
@@ -152,7 +293,16 @@ def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
             "startTime": "2026-12-21T10:00:00Z",
             "endTime": "2026-12-21T10:00:01Z",
             "model": "gpt-test",
-            "output": _direct_continue_message_items(structured_payload),
+            "output": _message_items(structured_payload),
+        },
+        {
+            "id": "obs-intent",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Intent",
+            "startTime": "2026-12-21T09:59:59Z",
+            "endTime": "2026-12-21T10:00:00Z",
+            "model": "intent-model",
+            "output": _message_items({"action": "continue_review", "explanation": "Discuss saved results."}),
         },
     ]
     trace_data = {
@@ -188,12 +338,15 @@ def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
     assert "supervisor_routing" in ALL_VIEWS
     routing = cache_entry["analysis"]["supervisor_routing"]
     assert routing["found"] is True
-    assert len(routing["direct_continue_responses"]) == 1
-    assert routing["direct_continue_responses"][0]["selected_evidence_record_ids"] == [
-        "ev-p3",
-        "ev-p2",
-    ]
-    assert routing["direct_continue_responses"][0]["include_saved_values"] is False
+    (action,) = routing["direct_chat_actions"]
+    (response,) = routing["direct_continue_responses"]
+    assert action["action"] == "continue_review"
+    assert action["explanation"] == "Discuss saved results."
+    assert action["timestamp"] < response["timestamp"]
+    assert response["answer"] == routing["immediate_response"] == structured_payload["answer"]
+    assert "answer" not in action and "explanation" not in response
+    assert response["selected_evidence_record_ids"] == ["ev-p3", "ev-p2"]
+    assert response["include_saved_values"] is False
 
     bundle = _compact_trace_bundle(
         "trace1234567890",
@@ -217,7 +370,7 @@ def test_supervisor_routing_ignores_non_routing_json_with_dict_actor():
             "startTime": "2026-12-21T10:00:00Z",
             "endTime": "2026-12-21T10:00:01Z",
             "model": "gpt-test",
-            "output": _direct_continue_message_items(non_routing_payload),
+            "output": _message_items(non_routing_payload),
         }
     ]
 
@@ -274,7 +427,7 @@ def test_supervisor_routing_rejects_null_actor_and_null_routing_plan_without_cra
             "startTime": "2026-12-21T10:00:00Z",
             "endTime": "2026-12-21T10:00:01Z",
             "model": "gpt-test",
-            "output": _direct_continue_message_items(payload),
+            "output": _message_items(payload),
         }
     ]
 
@@ -316,14 +469,19 @@ def test_supervisor_routing_rejects_null_actor_and_null_routing_plan_without_cra
 def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_selection(
     reverse_order,
 ):
-    from datetime import datetime, timezone
-
     t1 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 12, 21, 10, 1, 0, tzinfo=timezone.utc)
     t3 = datetime(2026, 12, 21, 10, 2, 0, tzinfo=timezone.utc)
     t4 = datetime(2026, 12, 21, 10, 3, 0, tzinfo=timezone.utc)
 
     observations = [
+        {
+            "id": "obs-direct-intent",
+            "type": "GENERATION",
+            "name": "Direct Chat Supervisor Intent",
+            "startTime": t1,
+            "output": {"action": "new_extraction", "explanation": "Fresh extraction requested."},
+        },
         {
             "id": "obs-init-none",
             "type": "GENERATION",
@@ -412,4 +570,5 @@ def test_supervisor_routing_preserves_datetime_chronology_for_initial_and_final_
 
     assert result["found"] is True
     assert result["reasoning"] == "Earliest initial routing"
+    assert result["direct_chat_actions"][0]["action"] == "new_extraction"
     assert result["final_synthesis"]["final_response"] == "Latest synthesis"

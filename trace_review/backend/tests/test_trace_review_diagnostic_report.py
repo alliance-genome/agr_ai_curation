@@ -447,7 +447,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         request.app.state.cache_manager.set(
             "trace-extraction-123",
             {
-                "analyzer_schema_version": "old",
+                "analyzer_schema_version": "extraction_timeline_analyzer.v8",
                 "analysis": {"summary": {"trace_id": "trace-extraction-123"}},
             },
             source="local",
@@ -470,7 +470,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
         extractor_cls.assert_called_with(source="local")
         self.assertEqual(analyze_response["status"], "success")
         self.assertEqual(view_response["view"], "extraction_timeline")
-        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v8")
+        self.assertEqual(view_response["data"]["schema_version"], "extraction_timeline_analyzer.v9")
         self.assertEqual(view_response["data"]["reasoning_summary"]["status"], "unavailable")
 
     @patch("src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events")
