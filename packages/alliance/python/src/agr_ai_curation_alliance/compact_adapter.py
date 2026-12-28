@@ -228,9 +228,9 @@ def _bulk_gene_owned_inputs(request: DomainValidationRequest) -> set[str]:
         input_selectors=request.input_selectors,
         target_input_values=request.target.input_values,
     )
-    owned = selection.symbol or selection.gene_id
+    owned = {value for value in (selection.symbol or selection.gene_id, selection.proposed_symbol) if value}
     if owned:
-        return {owned}
+        return owned
     if request.validator_binding_id == "standalone":
         non_context = non_context_request_inputs(
             request.selected_inputs,

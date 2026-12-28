@@ -680,15 +680,14 @@ async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_conte
     async def agr_curation_query(method: str, gene_symbols: list[str]) -> dict:
         return bulk_payload
 
-    # Non-query fields (gene_name, species, proposed_symbol when mention is set) and
-    # whitespace-padded gene_symbol still select only the structural primary query.
+    # Non-query fields (gene_name, species) and whitespace-padded gene_symbol still
+    # select only the structural query fields.
     r_extra = _req(
         "r_extra",
         "gene_validation",
         selected_inputs={
             "mention": "Missing",
             "gene_name": "GeneB",
-            "proposed_symbol": "GeneB",
             "species": "GeneB",
         },
     )
@@ -717,6 +716,33 @@ async def test_live_bulk_gene_ownership_uses_structural_query_and_excludes_conte
         [attempt] = live.workspace.lookup_attempts_for(rid, ["call_extra"])
         assert (attempt.outcome, attempt.result_count) == ("not_found", 0)
         assert live.workspace.records(rid) == []
+
+    # A request's own non-context proposed_symbol remains an owned structural query in live bulk calls.
+    r_proposed = _req(
+        "r_proposed",
+        "gene_validation",
+        selected_inputs={"mention": "Missing", "proposed_symbol": "GeneB"},
+    )
+    proposed_rt = build_compact_validator_runtime([r_proposed], result_schema=schema)
+    proposed_lookup = proposed_rt.wrap_lookup_tool(agr_curation_query)
+    proposed_args = json.dumps({"method": "search_genes_bulk", "gene_symbols": ["Missing", "GeneB"]})
+    proposed_view = json.loads(
+        await proposed_lookup.on_invoke_tool(
+            ToolContext(
+                context=None,
+                tool_name=proposed_lookup.name,
+                tool_call_id="call_proposed",
+                tool_arguments=proposed_args,
+            ),
+            proposed_args,
+        )
+    )
+    assert [(ref["request_id"], ref["source_path"]) for ref in proposed_view["validator_record_refs"]] == [
+        ("r_proposed", "/data/items/1/results/0")
+    ]
+    [proposed_attempt] = proposed_rt.workspace.lookup_attempts_for("r_proposed", ["call_proposed"])
+    assert (proposed_attempt.outcome, proposed_attempt.result_count) == ("success", 1)
+    assert [row.source_path for row in proposed_rt.workspace.records("r_proposed")] == ["/data/items/1/results/0"]
 
     # If a request marks its only gene field context_only, both prefetch and live reject ownership.
     r_ctx_only = DomainValidationRequest(
