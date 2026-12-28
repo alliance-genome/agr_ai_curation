@@ -984,6 +984,27 @@ async def test_conversion_outage_with_failing_reporter_preserves_reason(provider
     assert not provider_upload.marked_ready
 
 
+@pytest.fixture
+def poll_clock(monkeypatch):
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3")
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "5")
+    now = 0
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    return SimpleNamespace(clock=lambda: now, sleep=advance)
+
+
+def _fail_poll_reporting(monkeypatch, provider_upload):
+    def report(exc, **event):
+        provider_upload.reports.append((exc, event))
+        raise RuntimeError("private reporter failure")
+
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("listing_error", "listing_seconds", "reporter_fails", "expected_phase"), [
     pytest.param(None, 0, False, None, id="recovered"),
@@ -994,10 +1015,8 @@ async def test_conversion_outage_with_failing_reporter_preserves_reason(provider
     pytest.param(DocumentSourceUnavailable, 0, False, "artifact_listing", id="newer-listing-outage"),
 ])
 async def test_poll_retry_expiry_preserves_timeout(
-    provider_upload, monkeypatch, caplog, listing_error, listing_seconds, reporter_fails, expected_phase,
+    provider_upload, monkeypatch, caplog, poll_clock, listing_error, listing_seconds, reporter_fails, expected_phase,
 ):
-    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3")
-    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "5")
     provider = provider_upload.provider
     provider.publish_on_read = None
     reference = await provider.resolve_reference("REF:101")
@@ -1007,29 +1026,20 @@ async def test_poll_retry_expiry_preserves_timeout(
     if expected_phase is not None:
         provider.status = DocumentSourceUnavailable(private)
 
-    def report(exc, **event):
-        provider_upload.reports.append((exc, event))
-        if reporter_fails:
-            raise RuntimeError("private reporter failure")
-
-    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
-    now = 0
-
-    async def advance(seconds):
-        nonlocal now
-        now += seconds
+    if reporter_fails:
+        _fail_poll_reporting(monkeypatch, provider_upload)
 
     if listing_error is not None:
         async def fail_listing(*args, **kwargs):
             provider.list_calls += 1
-            await advance(listing_seconds)
+            await poll_clock.sleep(listing_seconds)
             raise listing_error("private listing error")
 
         monkeypatch.setattr(provider, "list_artifacts", fail_listing)
 
-    await provider_upload.run(clock=lambda: now, sleep=advance, lifetime_ends_at=7)
+    await provider_upload.run(clock=poll_clock.clock, sleep=poll_clock.sleep, lifetime_ends_at=7)
 
-    assert now == 7
+    assert poll_clock.clock() == 7
     assert (lookup.await_count, provider.status_calls, provider.list_calls) == (2, 1, 1)
     (failure,) = provider_upload.failures
     assert failure["message"] == (
@@ -1043,7 +1053,78 @@ async def test_poll_retry_expiry_preserves_timeout(
         assert not provider_upload.reports
         return
 
+    _assert_poll_outage(provider_upload, expected_phase, caplog, private)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("resuming", "published", "reporter_fails"), [
+    pytest.param(False, False, False, id="wait-timeout"),
+    pytest.param(True, False, False, id="resumed-import-timeout"),
+    pytest.param(False, True, False, id="published-at-deadline"),
+    pytest.param(False, False, True, id="reporter-fails"),
+])
+async def test_poll_status_outage_at_shorter_deadline(
+    provider_upload, monkeypatch, caplog, poll_clock, resuming, published, reporter_fails,
+):
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "60" if resuming else "7")
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS", "7" if resuming else "60")
+    provider = provider_upload.provider
+    private = "private-provider-response"
+    provider.status = DocumentSourceUnavailable(private)
+    provider.publish_on_read = 3
+    listing = AsyncMock(wraps=provider.list_artifacts) if published else AsyncMock(return_value=[])
+    monkeypatch.setattr(provider, "list_artifacts", listing)
+    if reporter_fails:
+        _fail_poll_reporting(monkeypatch, provider_upload)
+
+    await provider_upload.run(
+        resuming=resuming, clock=poll_clock.clock, sleep=poll_clock.sleep, lifetime_ends_at=86400,
+    )
+
+    assert poll_clock.clock() == 7
+    assert provider.status_calls == (2 if resuming else 1)
+    assert listing.await_count == 3
+    if published:
+        assert provider_upload.marked_ready and not provider_upload.failures
+        assert not provider_upload.reports
+        return
+
+    (failure,) = provider_upload.failures
+    assert failure["message"] == (
+        "The supplement wait expired." if resuming
+        else "The uploaded supplement was not converted before the wait limit elapsed."
+    )
+    assert failure["metadata"]["error_code"] == "not_converted_in_time"
+    assert failure["metadata"]["supplements"][0]["reason_code"] == "not_converted_in_time"
+    assert not provider_upload.marked_ready
+    _assert_poll_outage(provider_upload, "conversion_status", caplog, private)
+
+
+@pytest.mark.asyncio
+async def test_recovered_status_before_shorter_deadline_is_quiet(provider_upload, monkeypatch, poll_clock):
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "7")
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS", "60")
+    provider = provider_upload.provider
+    status = AsyncMock(side_effect=[
+        DocumentSourceUnavailable(),
+        SourceConversionResult(provider=provider.provider_id, status=SourceConversionStatus.RUNNING),
+    ])
+    # The second status read recovers even though the accompanying listing fails.
+    listing = AsyncMock(side_effect=[[], DocumentSourceError(), []])
+    monkeypatch.setattr(provider, "check_conversion_status", status)
+    monkeypatch.setattr(provider, "list_artifacts", listing)
+
+    await provider_upload.run(clock=poll_clock.clock, sleep=poll_clock.sleep, lifetime_ends_at=86400)
+
+    assert (poll_clock.clock(), status.await_count, listing.await_count) == (7, 2, 3)
+    (failure,) = provider_upload.failures
+    assert failure["metadata"]["error_code"] == "not_converted_in_time"
+    assert not provider_upload.reports
+
+
+def _assert_poll_outage(provider_upload, expected_phase, caplog, private):
     ((error, event),) = provider_upload.reports
+    assert str(error) == "Provider unavailable while checking uploaded supplement conversion"
     assert event["operation"] == "manual_supplement_conversion_poll_unavailable"
     assert event["level"] == "warning"
     assert event["tags"] == {"phase": expected_phase}
@@ -1051,7 +1132,7 @@ async def test_poll_retry_expiry_preserves_timeout(
     assert event["include_request"] is False
     assert error.__context__ is None and error.__cause__ is None
     for sensitive in (private, "private listing error", "private reporter failure",
-                      provider.expected_token, provider_upload.request.display_name):
+                      provider_upload.provider.expected_token, provider_upload.request.display_name):
         assert sensitive not in repr(provider_upload.reports) + caplog.text
 
 

@@ -2526,6 +2526,8 @@ async def run_provider_uploaded_supplement_job(
                         pending_outage_phase = read_phase
                     else:
                         conversion_answer = poll_answer
+                        if pending_outage_phase == "conversion_status":
+                            pending_outage_phase = None
                 poll_status = True
                 # The fresh listing confirms availability for this upload, including a just-published file.
                 read_phase = "artifact_listing"
@@ -2541,6 +2543,9 @@ async def run_provider_uploaded_supplement_job(
                 if isinstance(poll_answer, DocumentSourceUnavailable):
                     read_phase = "conversion_status"
                     raise poll_answer
+                # A listing alone cannot resolve a status outage when the deadline skipped the poll.
+                if poll_answer is None and pending_outage_phase == "conversion_status":
+                    _report_manual_poll_outage(DocumentSourceUnavailable(), phase=pending_outage_phase)
                 failed_reads = 0
                 pending_outage_phase = None
             except DocumentSourceLoginExpired:
