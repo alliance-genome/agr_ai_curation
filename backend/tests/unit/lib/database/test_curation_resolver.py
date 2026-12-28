@@ -1,5 +1,6 @@
 """Focused unit tests for curation resolver edge branches."""
 
+import logging
 import os
 import sys
 from types import ModuleType, SimpleNamespace
@@ -17,6 +18,7 @@ from src.lib.database.postgres_connection_resolver import (
     PostgresConnectionResolver,
     reset_postgres_connection_resolvers,
 )
+from src.lib.observability import runtime
 
 
 def _db_url(user: str, password: str, host: str, port: str, dbname: str) -> str:
@@ -49,7 +51,14 @@ def test_connection_url_delegates_to_canonical_postgres_resolver():
     delegate.reset.assert_called_once_with()
 
 
-def test_unconfigured_curation_client_and_health_status():
+@pytest.fixture
+def report(monkeypatch):
+    report = MagicMock()
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+    return report
+
+
+def test_unconfigured_curation_client_and_health_status(report):
     delegate = MagicMock(spec=PostgresConnectionResolver)
     delegate.get_connection_url.return_value = None
     resolver = CurationConnectionResolver(connection_resolver=delegate)
@@ -60,6 +69,7 @@ def test_unconfigured_curation_client_and_health_status():
         "status": "not_configured",
         "message": "Curation database is not configured",
     }
+    report.assert_not_called()
 
 
 def test_get_db_client_returns_cached_instance():
@@ -142,12 +152,13 @@ def test_curation_db_client_proxies_public_delegate_only():
         getattr(client, "_delegate")
 
 
-def test_get_db_client_returns_none_on_constructor_error(monkeypatch, caplog):
+@pytest.fixture
+def broken_resolver(monkeypatch):
     resolver = CurationConnectionResolver()
     monkeypatch.setattr(
         resolver,
         "get_connection_url",
-        lambda: _db_url("user", "pw", "host", "5432", "dbname"),
+        lambda: _db_url("user", "pw", "private-host", "5432", "dbname"),
     )
 
     fake_module = ModuleType("agr_curation_api.db_methods")
@@ -162,10 +173,48 @@ def test_get_db_client_returns_none_on_constructor_error(monkeypatch, caplog):
     fake_module.DatabaseConfig = _DatabaseConfig
     fake_module.DatabaseMethods = _DatabaseMethods
     monkeypatch.setitem(sys.modules, "agr_curation_api.db_methods", fake_module)
+    return resolver
 
-    assert resolver.get_db_client() is None
+
+def test_get_db_client_returns_none_on_constructor_error(broken_resolver, report, caplog):
+    assert broken_resolver.get_db_client() is None
+    report.assert_not_called()
     assert "private" not in caplog.text
     assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("reporter_fails", [False, True])
+def test_health_reports_configured_client_failure_once(
+    broken_resolver, report, caplog, refresh, reporter_fails,
+):
+    if reporter_fails:
+        report.side_effect = RuntimeError("private reporter details")
+    if refresh:
+        stale = MagicMock()
+        stale.get_data_providers.side_effect = RuntimeError("private probe details")
+        broken_resolver._db_client = stale
+
+    status = broken_resolver.get_health_status()
+
+    assert status == (
+        {"status": "disconnected", "message": "Connection failed: Failed to recreate curation DB client"}
+        if refresh else {"status": "error", "message": "Failed to create database client"}
+    )
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert str(error) == "Failed to initialize curation DB client"
+    assert error.__context__ is error.__cause__ is None
+    assert report.call_args.kwargs == {
+        "component": "curation_db_health",
+        "operation": "lookup_client_initialization_failed",
+        "include_request": False,
+    }
+    assert "private" not in caplog.text
+    assert all(
+        getattr(record, "sentry_skip_event", False)
+        for record in caplog.records if record.levelno >= logging.WARNING
+    )
 
 
 def test_probe_connectivity_raises_when_no_provider_data():

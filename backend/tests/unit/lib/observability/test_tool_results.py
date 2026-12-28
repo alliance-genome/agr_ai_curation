@@ -437,6 +437,19 @@ def test_real_agr_error_log_and_returned_result_have_one_owner():
         ]
         assert all("request" not in event for event in events[4:])
         assert "private" not in repr(events[4:])
+
+        assert resolver.get_health_status()["status"] == "not_configured"
+        resolver.get_connection_url = lambda: "postgresql://private-host.invalid/db"
+        assert resolver.get_health_status()["status"] == "error"
+        resolver._db_client = SimpleNamespace(get_data_providers=unavailable, close=lambda: None)
+        assert resolver.get_health_status()["status"] == "disconnected"
+        sentry_sdk.flush(timeout=1)
+        assert [event["tags"]["runtime_component"] for event in events[8:]] == [
+            "curation_db_health", "curation_db_health",
+        ]
+        assert all(event["tags"]["operation"] == "lookup_client_initialization_failed" for event in events[8:])
+        assert all("request" not in event for event in events[8:])
+        assert "private" not in repr(events[8:])
     """)
     result = subprocess.run(
         [sys.executable, "-c", script], text=True, capture_output=True

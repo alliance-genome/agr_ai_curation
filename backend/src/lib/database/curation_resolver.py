@@ -9,8 +9,11 @@ from src.lib.database.postgres_connection_resolver import (
     PostgresConnectionResolver,
     get_postgres_connection_resolver,
 )
+from src.lib.lookup_status import LOOKUP_CLIENT_INITIALIZATION_FAILED
+from src.lib.observability import runtime
 
 logger = logging.getLogger(__name__)
+_CLIENT_INIT_ERROR = "Failed to initialize curation DB client"
 
 
 class CurationDbClient:
@@ -96,17 +99,32 @@ class CurationConnectionResolver:
                 return self._db_client
 
             except Exception:
-                # The lookup host owns reporting, including missing dependencies.
-                logger.warning("Failed to initialize curation DB client", extra={"sentry_skip_event": True})
+                # The lookup host or health probe owns the report for its invocation.
+                logger.warning(_CLIENT_INIT_ERROR, extra={"sentry_skip_event": True})
                 return None
 
     def is_configured(self) -> bool:
         """Whether curation DB connection is configured (not necessarily available)."""
         return self.get_connection_url() is not None
 
+    def _get_probe_client(self) -> Optional[Any]:
+        """Report configured client failures for both initial and refresh probes."""
+        client = self.get_db_client()
+        if client is None and self.is_configured():
+            try:
+                runtime.report_runtime_exception(
+                    runtime.sanitized_runtime_error(_CLIENT_INIT_ERROR),
+                    component="curation_db_health",
+                    operation=LOOKUP_CLIENT_INITIALIZATION_FAILED,
+                    include_request=False,
+                )
+            except Exception:
+                logger.warning("Failed to report curation DB health failure", extra={"sentry_skip_event": True})
+        return client
+
     def is_available(self) -> bool:
         """Whether curation DB is currently reachable."""
-        client = self.get_db_client()
+        client = self._get_probe_client()
         if client is None:
             return False
 
@@ -131,17 +149,14 @@ class CurationConnectionResolver:
         try:
             self._probe_connectivity(client)
             return
-        except Exception as initial_error:
-            logger.warning(
-                "Curation DB connectivity probe failed; retrying with a fresh client: %s",
-                initial_error,
-            )
+        except Exception:
+            self.close()
 
-        self.close()
-        refreshed_client = self.get_db_client()
+        refreshed_client = self._get_probe_client()
         if refreshed_client is None:
             raise RuntimeError("Failed to recreate curation DB client")
 
+        logger.warning("Curation DB connectivity probe failed; retrying with a fresh client")
         self._probe_connectivity(refreshed_client)
 
     def get_health_status(self) -> Dict[str, Any]:
@@ -153,7 +168,7 @@ class CurationConnectionResolver:
             }
 
         try:
-            client = self.get_db_client()
+            client = self._get_probe_client()
             if client is None:
                 return {
                     "status": "error",

@@ -1,5 +1,6 @@
 """Identity provider metadata tests for groups_loader."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,13 @@ def test_invalid_group_propagates_without_promoting_configuration_details(tmp_pa
         with pytest.raises(ValueError, match="provider_groups"):
             load_groups(groups_yaml, force_reload=True)
         assert "private-group" not in caplog.text
-        assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+        failures = [
+            record for record in caplog.records
+            if record.name == load_groups.__module__ and record.levelno >= logging.WARNING
+        ]
+        assert len(failures) == 1
+        assert failures[0].getMessage() == "Failed to load group definition"
+        assert getattr(failures[0], "sentry_skip_event", False) is True
     finally:
         reset_cache()
 
