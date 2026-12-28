@@ -35,13 +35,15 @@ const agentPreference: ChatRoutePreference = {
   },
 }
 
+const FLOW_TWO_ID = '22222222-2222-4222-8222-222222222222'
+
 const flowPreference: ChatRoutePreference = {
   mode: 'flow',
   agent_id: null,
-  flow_id: 'flow-2',
+  flow_id: FLOW_TWO_ID,
   status: 'available',
   target: {
-    id: 'flow-2',
+    id: FLOW_TWO_ID,
     kind: 'flow',
     display_name: 'Flow Two',
     description: null,
@@ -115,8 +117,24 @@ describe('chatRoutePreferenceService', () => {
     ['unavailable automatic preference', { mode: 'automatic', agent_id: null, flow_id: null, status: 'unavailable', target: null }],
     ['automatic preference with target id', { mode: 'automatic', agent_id: 'agent-1', flow_id: null, status: 'available', target: null }],
     ['agent preference missing agent_id', { mode: 'agent', agent_id: null, flow_id: null, status: 'available', target: null }],
-    ['agent preference with mixed flow_id', { mode: 'agent', agent_id: 'agent-1', flow_id: 'flow-2', status: 'available', target: agentPreference.target }],
+    ['agent preference with null target', { mode: 'agent', agent_id: 'agent-1', flow_id: null, status: 'available', target: null }],
+    ['agent preference with mixed flow_id', { mode: 'agent', agent_id: 'agent-1', flow_id: FLOW_TWO_ID, status: 'available', target: agentPreference.target }],
     ['flow preference missing flow_id', { mode: 'flow', agent_id: null, flow_id: null, status: 'available', target: null }],
+    ['flow preference with null target', { mode: 'flow', agent_id: null, flow_id: FLOW_TWO_ID, status: 'available', target: null }],
+    ['flow preference with invalid UUID', {
+      mode: 'flow',
+      agent_id: null,
+      flow_id: 'flow-2',
+      status: 'available',
+      target: {
+        id: 'flow-2',
+        kind: 'flow',
+        display_name: 'Flow Two',
+        description: null,
+        category: null,
+        available: true,
+      },
+    }],
     ['mismatched target kind', { ...agentPreference, target: { ...flowPreference.target!, id: 'agent-1' } }],
     ['mismatched target id', { ...agentPreference, target: { ...agentPreference.target!, id: 'other-agent' } }],
     ['mismatched target availability', { ...agentPreference, status: 'unavailable' }],
@@ -176,6 +194,7 @@ describe('chatRoutePreferenceService', () => {
       mockFetch
         .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
         .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(agentPreference), { status: 200 }))
         .mockResolvedValueOnce(new Response(JSON.stringify({
           mode: 'agent',
           agent_id: 'agent-1',
@@ -193,6 +212,12 @@ describe('chatRoutePreferenceService', () => {
         message: "We couldn't save your chat default.",
         status: 200,
       })
+      await expect(clearChatRoutePreference('user-1')).rejects.toMatchObject({
+        name: 'ChatRoutePreferenceApiError',
+        message: "We couldn't clear your chat default.",
+        status: 200,
+      })
+      // DELETE must confirm automatic mode rather than publishing a pinned preference.
       await expect(clearChatRoutePreference('user-1')).rejects.toMatchObject({
         name: 'ChatRoutePreferenceApiError',
         message: "We couldn't clear your chat default.",
@@ -220,6 +245,7 @@ describe('chatRoutePreferenceService', () => {
     ['non-array targets', { targets: null }],
     ['malformed target entry', { targets: [{ id: 'agent-1', kind: 'agent', display_name: 'Agent One', available: true }] }],
     ['invalid target kind', { targets: [{ id: 'agent-1', kind: 'automatic', display_name: 'Agent One', description: null, category: null, available: true }] }],
+    ['flow target with invalid UUID', { targets: [{ id: 'flow-2', kind: 'flow', display_name: 'Flow Two', description: null, category: null, available: true }] }],
   ])('rejects malformed 200 picker target responses (%s)', async (_label, payload) => {
     mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200 }))
     await expect(fetchChatRouteTargets()).rejects.toMatchObject({

@@ -45,8 +45,10 @@ const agent: ChatRouteTarget = {
   category: 'Curation',
   available: true,
 }
+const FLOW_ONE_ID = '11111111-1111-4111-8111-111111111111'
+
 const flow: ChatRouteTarget = {
-  id: 'flow-1',
+  id: FLOW_ONE_ID,
   kind: 'flow',
   display_name: 'Paper Review',
   description: 'Reviews a paper',
@@ -77,6 +79,7 @@ async function chooseTarget(name: string) {
 describe('ChatDefault', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(global.fetch).mockReset()
     resetChatRoutePreferenceState()
     mockAuthState.user = { uid: 'user-1', email: 'curator@example.org' }
     service.fetchChatRoutePreference.mockResolvedValue(automatic)
@@ -124,7 +127,7 @@ describe('ChatDefault', () => {
     expect(screen.queryByRole('option', { name: /Ontology Curator/i })).not.toBeInTheDocument()
     await userEvent.click(await screen.findByRole('option', { name: /Paper Review/i }))
     await waitFor(() => expect(service.saveChatRoutePreference).toHaveBeenCalledWith('user-1', {
-      mode: 'flow', agent_id: null, flow_id: 'flow-1',
+      mode: 'flow', agent_id: null, flow_id: FLOW_ONE_ID,
     }))
   })
 
