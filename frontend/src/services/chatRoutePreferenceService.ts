@@ -9,13 +9,28 @@ export interface ChatRouteTarget {
   available: boolean
 }
 
-export interface ChatRoutePreference {
-  mode: ChatRouteMode
-  agent_id: string | null
-  flow_id: string | null
-  status: 'available' | 'unavailable'
-  target: ChatRouteTarget | null
-}
+export type ChatRoutePreference =
+  | {
+      mode: 'automatic'
+      agent_id: null
+      flow_id: null
+      status: 'available'
+      target: null
+    }
+  | {
+      mode: 'agent'
+      agent_id: string
+      flow_id: null
+      status: 'available' | 'unavailable'
+      target: ChatRouteTarget
+    }
+  | {
+      mode: 'flow'
+      agent_id: null
+      flow_id: string
+      status: 'available' | 'unavailable'
+      target: ChatRouteTarget
+    }
 
 export interface ChatRouteTargetsResponse {
   targets: ChatRouteTarget[]
@@ -181,48 +196,60 @@ function parseChatRoutePreference(value: unknown): ChatRoutePreference | null {
     return null
   }
 
-  let parsedTarget: ChatRouteTarget | null = null
-  if (target !== null) {
-    parsedTarget = parseChatRouteTarget(target)
-    if (parsedTarget === null) {
-      return null
-    }
-  }
-
   if (mode === 'automatic') {
     if (
       agent_id !== null
       || flow_id !== null
       || status !== 'available'
-      || parsedTarget !== null
+      || target !== null
     ) {
       return null
     }
-  } else if (mode === 'agent') {
+    return {
+      mode: 'automatic',
+      agent_id: null,
+      flow_id: null,
+      status: 'available',
+      target: null,
+    }
+  }
+
+  const parsedTarget = parseChatRouteTarget(target)
+  if (parsedTarget === null) {
+    return null
+  }
+
+  if (mode === 'agent') {
     if (
       !isNonEmptyString(agent_id)
       || flow_id !== null
-      || parsedTarget === null
       || parsedTarget.kind !== 'agent'
       || parsedTarget.id !== agent_id
       || parsedTarget.available !== (status === 'available')
     ) {
       return null
     }
-  } else if (
+    return {
+      mode: 'agent',
+      agent_id,
+      flow_id: null,
+      status,
+      target: parsedTarget,
+    }
+  }
+
+  if (
     agent_id !== null
     || !isUuid(flow_id)
-    || parsedTarget === null
     || parsedTarget.kind !== 'flow'
     || parsedTarget.id !== flow_id
     || parsedTarget.available !== (status === 'available')
   ) {
     return null
   }
-
   return {
-    mode,
-    agent_id,
+    mode: 'flow',
+    agent_id: null,
     flow_id,
     status,
     target: parsedTarget,
