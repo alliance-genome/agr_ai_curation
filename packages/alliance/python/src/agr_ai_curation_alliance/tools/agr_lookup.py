@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -250,6 +251,70 @@ def lookup_response_payload(
     )
 
 
+@dataclass(frozen=True)
+class GeneQuerySelection:
+    """Structural gene-query fields selected from non-context request inputs."""
+
+    gene_id: str = ""
+    symbol: str = ""
+    mention: str = ""
+    proposed_symbol: str = ""
+
+
+def non_context_request_inputs(
+    selected_inputs: Mapping[str, Any] | None,
+    *,
+    input_selectors: Mapping[str, Any] | None = None,
+    target_input_values: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge request inputs while excluding fields declared ``context_only``."""
+    merged: dict[str, Any] = {}
+    if isinstance(target_input_values, Mapping):
+        merged.update(target_input_values)
+    if isinstance(selected_inputs, Mapping):
+        merged.update(selected_inputs)
+    if not isinstance(input_selectors, Mapping):
+        return merged
+    return {
+        key: value
+        for key, value in merged.items()
+        if not (
+            isinstance(input_selectors.get(key), Mapping)
+            and input_selectors[key].get("context_only") is True
+        )
+    }
+
+
+def _first_nonempty_str(values: Mapping[str, Any], keys: Sequence[str]) -> str:
+    for key in keys:
+        raw = values.get(key)
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def select_gene_query(
+    selected_inputs: Mapping[str, Any] | None,
+    *,
+    input_selectors: Mapping[str, Any] | None = None,
+    target_input_values: Mapping[str, Any] | None = None,
+) -> GeneQuerySelection:
+    """Extract structural gene query inputs shared by prefetch and live capture."""
+    inputs = non_context_request_inputs(
+        selected_inputs,
+        input_selectors=input_selectors,
+        target_input_values=target_input_values,
+    )
+    return GeneQuerySelection(
+        gene_id=_first_nonempty_str(inputs, ("proposed_gene_id", "gene_id")),
+        symbol=_first_nonempty_str(inputs, ("mention", "gene_symbol", "proposed_symbol")),
+        mention=_first_nonempty_str(inputs, ("mention",)),
+        proposed_symbol=_first_nonempty_str(inputs, ("proposed_symbol",)),
+    )
+
+
 def gene_bulk_lookup_status(items: Sequence[Mapping[str, Any]], *, total_results: int) -> str:
     """Keep a single input's declared status. Multi-input views summarize the retained rows."""
     if len(items) == 1:
@@ -492,9 +557,10 @@ def fetch_allele_details_bulk(
 
 __all__ = [
     "ALLIANCE_CURATION_DB_PROVIDER", "ALLIANCE_CURATION_TOOL_NAME", "ALLIANCE_DETAIL_LOOKUP_STAGES",
-    "DEFAULT_BULK_TOTAL_MATCH_CAP", "alliance_object_type", "alliance_projection_metadata",
+    "DEFAULT_BULK_TOTAL_MATCH_CAP", "GeneQuerySelection", "alliance_object_type", "alliance_projection_metadata",
     "alliance_projection_type", "bulk_item_status_from_lookup_status", "candidate_from_result",
     "cap_bulk_total_matches", "entity_detail_lookup_attempts", "fetch_allele_details_bulk",
     "fetch_gene_details_bulk", "lookup_attempt", "lookup_response_payload",
-    "projection_from_entity_match", "projection_from_result",
+    "non_context_request_inputs", "projection_from_entity_match", "projection_from_result",
+    "select_gene_query",
 ]

@@ -20,6 +20,7 @@ from agr_ai_curation_alliance.provider_mappings import (
     provider_taxon_mapping,
     taxon_provider_mapping,
 )
+from agr_ai_curation_alliance.tools.agr_lookup import select_gene_query
 from src.lib.domain_packs.validation_prefetch import (
     PrefetchCall,
     PrefetchPlanItem,
@@ -256,10 +257,13 @@ class AllianceValidationPrefetchPlanner:
         items: list[PrefetchPlanItem] = []
 
         if agent_id == "gene_validation":
-            gene_id = str(inputs.get("proposed_gene_id") or inputs.get("gene_id") or "").strip()
-            symbol = str(
-                inputs.get("mention") or inputs.get("gene_symbol") or inputs.get("proposed_symbol") or ""
-            ).strip()
+            selection = select_gene_query(
+                request.selected_inputs,
+                input_selectors=request.input_selectors,
+                target_input_values=request.target.input_values,
+            )
+            gene_id = selection.gene_id
+            symbol = selection.symbol
             provider = _infer_provider(inputs)
             if _is_curie(gene_id):
                 items.append(PrefetchPlanItem("agr_curation_query", {"method": "get_gene_by_id", "gene_id": gene_id}, rid, pkg))
@@ -590,12 +594,17 @@ class AllianceValidationPrefetchPlanner:
                 return []
 
         inputs = {**(request.target.input_values or {}), **(request.selected_inputs or {})}
-        gene_id = str(inputs.get("proposed_gene_id") or inputs.get("gene_id") or "").strip()
-        mention = str(inputs.get("mention") or "").strip()
+        selection = select_gene_query(
+            request.selected_inputs,
+            input_selectors=request.input_selectors,
+            target_input_values=request.target.input_values,
+        )
+        gene_id = selection.gene_id
+        mention = selection.mention
         if _is_curie(gene_id) or not mention or _is_curie(mention):
             return []
 
-        proposed_symbol = str(inputs.get("proposed_symbol") or "").strip()
+        proposed_symbol = selection.proposed_symbol
         if (
             not proposed_symbol
             or _is_curie(proposed_symbol)

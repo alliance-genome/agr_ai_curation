@@ -12,7 +12,12 @@ from src.schemas.domain_validator import DomainValidationRequest, ValidatorCandi
 from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord
 
 from .compact_validation import canonical_record, source_record_entries
-from .tools.agr_lookup import allele_bulk_lookup_status, gene_bulk_lookup_status
+from .tools.agr_lookup import (
+    allele_bulk_lookup_status,
+    gene_bulk_lookup_status,
+    non_context_request_inputs,
+    select_gene_query,
+)
 
 
 LOOKUP_TOOLS = frozenset({"agr_curation_query", "agr_literature_reference_lookup", "go_api_call",
@@ -138,8 +143,19 @@ def capture_lookup(contract, tool_name, arguments, payload):
             "source_complete", "source_limit_capped", "source_response_truncated") if key in payload}
     message = payload.get("message")
     if isinstance(items, list):
-        inputs = set(_strings(contract.request.selected_inputs))
         skipped = []
+        if method == "search_genes_bulk":
+            inputs = _bulk_gene_owned_inputs(contract.request)
+        else:
+            inputs = set(
+                _strings(
+                    non_context_request_inputs(
+                        contract.request.selected_inputs,
+                        input_selectors=contract.request.input_selectors,
+                        target_input_values=contract.request.target.input_values,
+                    )
+                )
+            )
         if allele_groups:
             # The provider trims symbols before partitioning the bulk inputs.
             inputs = {value.strip() for value in inputs}
@@ -204,6 +220,25 @@ def capture_lookup(contract, tool_name, arguments, payload):
             canonical = replace(canonical, result_rows={})
         records.append(canonical)
     return CapturedValidatorLookup(attempt=attempt, records=records)
+
+
+def _bulk_gene_owned_inputs(request: DomainValidationRequest) -> set[str]:
+    selection = select_gene_query(
+        request.selected_inputs,
+        input_selectors=request.input_selectors,
+        target_input_values=request.target.input_values,
+    )
+    owned = selection.symbol or selection.gene_id
+    if owned:
+        return {owned}
+    if request.validator_binding_id == "standalone":
+        non_context = non_context_request_inputs(
+            request.selected_inputs,
+            input_selectors=request.input_selectors,
+            target_input_values=request.target.input_values,
+        )
+        return {stripped for value in _strings(non_context) if (stripped := value.strip())}
+    return set()
 
 
 def _strings(value):
