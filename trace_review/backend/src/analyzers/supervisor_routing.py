@@ -57,11 +57,11 @@ class SupervisorRoutingAnalyzer:
         """Return True when parsed JSON matches DirectContinueResponse schema."""
         if not isinstance(decision, dict):
             return False
-        selected_ids = decision.get("selected_evidence_record_ids")
+        selected_handles = decision.get("selected_quote_handles")
         return (
             isinstance(decision.get("answer"), str)
-            and isinstance(selected_ids, list)
-            and all(isinstance(item, str) for item in selected_ids)
+            and isinstance(selected_handles, list)
+            and all(isinstance(item, str) for item in selected_handles)
             and isinstance(decision.get("include_saved_values"), bool)
         )
 
@@ -252,8 +252,8 @@ class SupervisorRoutingAnalyzer:
                     "actor", "direct_chat_supervisor_review_response"
                 )
                 decision_with_meta.setdefault("destination", "continue_review")
-                decision_with_meta["selected_evidence_record_ids"] = list(
-                    decision["selected_evidence_record_ids"]
+                decision_with_meta["selected_quote_handles"] = list(
+                    decision["selected_quote_handles"]
                 )
                 decision_with_meta["include_saved_values"] = bool(
                     decision["include_saved_values"]
@@ -447,7 +447,7 @@ class SupervisorRoutingAnalyzer:
                 responses.append({
                     **observation,
                     "answer": item["answer"],
-                    "selected_evidence_record_ids": item["selected_evidence_record_ids"],
+                    "selected_quote_handles": item["selected_quote_handles"],
                     "include_saved_values": item["include_saved_values"],
                 })
 

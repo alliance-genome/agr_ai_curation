@@ -85,7 +85,7 @@ def test_supervisor_routing_extracts_direct_continue_response_from_sdk_represent
             "The larval arrest phenotype appears in Results, while rearing conditions "
             "appear separately in Materials and methods."
         ),
-        "selected_evidence_record_ids": ["ev-results-p3", "ev-methods-p2"],
+        "selected_quote_handles": ["Q2-23aca0de93ac", "Q1-929a001bc51e"],
         "include_saved_values": False,
     }
     items = _message_items(structured_payload)
@@ -135,7 +135,7 @@ def test_supervisor_routing_extracts_direct_continue_response_from_sdk_represent
     assert entry["phase_name"] == "Direct Chat Supervisor Review Response"
     assert entry["model"] == "gpt-test"
     assert entry["answer"] == structured_payload["answer"]
-    assert entry["selected_evidence_record_ids"] == ["ev-results-p3", "ev-methods-p2"]
+    assert entry["selected_quote_handles"] == ["Q2-23aca0de93ac", "Q1-929a001bc51e"]
     assert entry["include_saved_values"] is False
 
 
@@ -149,7 +149,7 @@ def test_direct_chat_orders_actions_and_responses_by_time():
             "model": "gpt-test",
             "output": {
                 "answer": "Here is the requested quote.",
-                "selected_evidence_record_ids": ["ev-1"],
+                "selected_quote_handles": ["Q1-929a001bc51e"],
                 "include_saved_values": False,
             },
         },
@@ -161,7 +161,7 @@ def test_direct_chat_orders_actions_and_responses_by_time():
             "model": "gpt-test",
             "output": {
                 "answer": "Here are the full saved records as requested.",
-                "selected_evidence_record_ids": [],
+                "selected_quote_handles": [],
                 "include_saved_values": True,
             },
         },
@@ -182,9 +182,9 @@ def test_direct_chat_orders_actions_and_responses_by_time():
     assert [item["explanation"] for item in result["direct_chat_actions"]] == ["Reason 0", "Reason 1"]
     assert result["immediate_response"] == observations[1]["output"]["answer"]
     assert len(result["direct_continue_responses"]) == 2
-    assert result["direct_continue_responses"][0]["selected_evidence_record_ids"] == ["ev-1"]
+    assert result["direct_continue_responses"][0]["selected_quote_handles"] == ["Q1-929a001bc51e"]
     assert result["direct_continue_responses"][0]["include_saved_values"] is False
-    assert result["direct_continue_responses"][1]["selected_evidence_record_ids"] == []
+    assert result["direct_continue_responses"][1]["selected_quote_handles"] == []
     assert result["direct_continue_responses"][1]["include_saved_values"] is True
 
 
@@ -202,7 +202,7 @@ def test_new_extraction_after_a_response_keeps_the_earlier_answer_out_of_the_sum
             "type": "GENERATION",
             "name": "Direct Chat Supervisor Review Response",
             "startTime": "2026-12-21T11:00:00+01:00",
-            "output": {"answer": "Prior answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+            "output": {"answer": "Prior answer", "selected_quote_handles": [], "include_saved_values": False},
         },
     ]
 
@@ -236,7 +236,7 @@ def test_repeated_intent_preserves_chronology_and_latest_summary_in_either_input
             "name": "Direct Chat Supervisor Review Response",
             "startTime": "2026-12-21T10:01:30Z",
             "model": "gpt-test",
-            "output": {"answer": "Prior answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+            "output": {"answer": "Prior answer", "selected_quote_handles": [], "include_saved_values": False},
         },
         {**intent, "id": "intent-2", "startTime": "2026-12-21T10:02:00Z"},
     ]
@@ -258,7 +258,7 @@ def test_direct_chat_deduplicates_only_repeated_observation_ids():
     response = {
         "type": "GENERATION",
         "name": "Direct Chat Supervisor Review Response",
-        "output": {"answer": "Same answer", "selected_evidence_record_ids": [], "include_saved_values": False},
+        "output": {"answer": "Same answer", "selected_quote_handles": [], "include_saved_values": False},
     }
     observations = [{**response, "id": obs_id} for obs_id in ("first", "first", "second", None, None)]
 
@@ -272,7 +272,7 @@ def test_direct_chat_deduplicates_only_repeated_observation_ids():
 def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
     structured_payload = {
         "answer": "Page 3 reports larval arrest; Page 2 describes the rearing conditions.",
-        "selected_evidence_record_ids": ["ev-p3", "ev-p2"],
+        "selected_quote_handles": ["Q2-23aca0de93ac", "Q1-929a001bc51e"],
         "include_saved_values": False,
     }
     observations = [
@@ -345,7 +345,7 @@ def test_build_trace_cache_entry_and_api_expose_supervisor_routing():
     assert action["timestamp"] < response["timestamp"]
     assert response["answer"] == routing["immediate_response"] == structured_payload["answer"]
     assert "answer" not in action and "explanation" not in response
-    assert response["selected_evidence_record_ids"] == ["ev-p3", "ev-p2"]
+    assert response["selected_quote_handles"] == ["Q2-23aca0de93ac", "Q1-929a001bc51e"]
     assert response["include_saved_values"] is False
 
     bundle = _compact_trace_bundle(

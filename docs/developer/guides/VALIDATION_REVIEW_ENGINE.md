@@ -685,6 +685,15 @@ direct response refreshes owned references and current selected values without
 model calls or rewriting the historical transcript. Named-supervisor replay
 preserves historical prose and refreshes the separate review status.
 
+For direct chat follow-ups, each verified quotation has a turn-local handle
+bound to its published `result_ref` and `evidence_record_id`. Two saved results
+can carry different passages under one evidence ID. The responder selects
+handles and the runtime renders the corresponding text and provenance in
+selection order. Unknown handles produce an unresolved count alongside any
+valid selections. A wholly unresolved selection fails. The same resolution
+pass supplies the evidence summary, which displays the first valid revision
+of each evidence ID once.
+
 The D provider boundary still applies: hard review admission currently supports
 OpenAI Responses with SDK HTTP retries disabled. Unsupported providers are not
 silently switched and cannot receive unmetered review calls; their results remain

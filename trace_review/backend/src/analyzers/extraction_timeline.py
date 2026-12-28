@@ -24,7 +24,8 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 # v8: fast-path usage requires complete counts for every eligible item (ALL-1990).
 # v9: supervisor routing preserves direct-chat intent decisions (ALL-2005).
 # v10: supervisor routing preserves entities_to_lookup from the initial plan (ALL-2019).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v10"
+# v11: direct chat continuations select snapshot-bound quote handles (ALL-2009).
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v11"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500
