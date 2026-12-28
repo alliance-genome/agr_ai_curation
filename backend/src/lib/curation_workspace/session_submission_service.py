@@ -1852,10 +1852,10 @@ def _resolve_submission_transport_adapter(target_key: str) -> SubmissionTranspor
         )
 
 
-def _optional_submission_transport_adapter(target_key: str) -> Any | None:
+def _optional_submission_transport_adapter(target_key: str) -> SubmissionTransportAdapter | None:
     try:
         return _resolve_submission_transport_adapter(target_key)
-    except (AttributeError, HTTPException):
+    except HTTPException:
         return None
 
 
@@ -2826,18 +2826,17 @@ def _execute_direct_submission_attempt(
     effective_confirmed_warnings = preview_transport_warnings
 
     if submission_row is None:
-        initial_readiness_result: SubmissionReadinessResult | None = None
-        initial_unconfirmed_warnings: tuple[str, ...] = ()
-        if hasattr(transport_adapter, "check_readiness"):
-            initial_readiness_result = transport_adapter.check_readiness(
-                payload=payload,
-                auth_context=auth_context,
-            )
-            _raise_for_unready_transport(initial_readiness_result)
-            initial_unconfirmed_warnings = find_unconfirmed_submission_warnings(
-                initial_readiness_result.warnings,
-                effective_confirmed_warnings,
-            )
+        # SubmissionTransportAdapter supplies default readiness, so transports
+        # without check_readiness are no longer supported.
+        initial_readiness_result = transport_adapter.check_readiness(
+            payload=payload,
+            auth_context=auth_context,
+        )
+        _raise_for_unready_transport(initial_readiness_result)
+        initial_unconfirmed_warnings = find_unconfirmed_submission_warnings(
+            initial_readiness_result.warnings,
+            effective_confirmed_warnings,
+        )
         if requires_preview_confirmation:
             if preview_digest != _reviewed_payload_digest(payload):
                 raise _preview_conflict()
@@ -2995,10 +2994,7 @@ def _execute_direct_submission_attempt(
                 occurred_at=datetime.now(timezone.utc),
             ):
                 raise _preview_conflict()
-        elif hasattr(transport_adapter, "check_readiness") and (
-            effective_confirmed_warnings is not None
-            or observed_pre_claim_state == CurationSubmissionAttemptState.PENDING
-        ):
+        else:
             pre_claim_readiness = transport_adapter.check_readiness(
                 payload=existing_payload,
                 auth_context=auth_context,
@@ -3446,9 +3442,7 @@ def submission_preview(
     if request.mode == SubmissionMode.DIRECT_SUBMIT:
         export_adapter = _direct_submit_export_adapter(session_row.adapter_key, target_key)
         transport_adapter = _optional_submission_transport_adapter(target_key)
-        should_build_direct_payload = request.include_payload or (
-            transport_adapter is not None and hasattr(transport_adapter, "check_readiness")
-        )
+        should_build_direct_payload = request.include_payload or transport_adapter is not None
         direct_payload = (
             (
                 _build_submission_execute_payload(
@@ -3478,11 +3472,7 @@ def submission_preview(
             if should_build_direct_payload
             else None
         )
-        if (
-            direct_payload is not None
-            and transport_adapter is not None
-            and hasattr(transport_adapter, "check_readiness")
-        ):
+        if direct_payload is not None and transport_adapter is not None:
             effective_auth_context = _effective_submission_auth_context(
                 auth_context, actor_claims
             )

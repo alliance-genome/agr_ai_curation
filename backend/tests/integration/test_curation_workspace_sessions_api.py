@@ -1684,18 +1684,21 @@ def test_reused_submission_key_rejects_changed_draft_intent(
 ):
     from src.lib.curation_workspace.export_adapters import JsonBundleExportAdapter
     from src.lib.curation_workspace.models import CurationDraft, CurationSubmissionRecord
+    from src.lib.curation_workspace.submission_adapters import SubmissionTransportAdapter
 
-    class CountingAdapter:
-        transport_key = "counting_submission"
-
+    class CountingAdapter(SubmissionTransportAdapter):
         def __init__(self) -> None:
+            super().__init__(
+                transport_key="counting_submission",
+                supported_target_keys=("review_export_bundle",),
+            )
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             self.submit_calls += 1
             return {"status": "accepted", "external_reference": "target:one"}
 
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
+        def _reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("A terminal accepted submission is not reconciled")
 
     adapter = CountingAdapter()
@@ -1755,24 +1758,27 @@ def test_concurrent_duplicate_submission_requests_invoke_mutation_once(
     monkeypatch,
 ):
     from src.lib.curation_workspace.export_adapters import JsonBundleExportAdapter
+    from src.lib.curation_workspace.submission_adapters import SubmissionTransportAdapter
     from src.models.sql.database import SessionLocal, get_db
 
-    class CoordinatedAdapter:
-        transport_key = "coordinated_submission"
-
+    class CoordinatedAdapter(SubmissionTransportAdapter):
         def __init__(self) -> None:
+            super().__init__(
+                transport_key="coordinated_submission",
+                supported_target_keys=("review_export_bundle",),
+            )
             self.submit_calls = 0
             self.reconcile_calls = 0
             self._lock = Lock()
             self._reconcile_started = Event()
 
-        def submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
+        def _submit(self, *, payload, idempotency_key, auth_context=None, confirmed_warnings=None):
             with self._lock:
                 self.submit_calls += 1
             self._reconcile_started.wait(timeout=5)
             return {"status": "accepted", "external_reference": "target:one"}
 
-        def reconcile(self, *, payload, idempotency_key, auth_context=None):
+        def _reconcile(self, *, payload, idempotency_key, auth_context=None):
             with self._lock:
                 self.reconcile_calls += 1
             self._reconcile_started.set()
