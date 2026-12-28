@@ -22,7 +22,8 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 # v6: review_quick_check strict_skip note is provider-neutral across Decisions models (ALL-1964).
 # v7: document_search.rerank metadata is visible in the timeline and diagnostics (ALL-1987).
 # v8: fast-path usage requires complete counts for every eligible item (ALL-1990).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v8"
+# v9: supervisor routing preserves direct-chat intent decisions (ALL-2005).
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v9"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500

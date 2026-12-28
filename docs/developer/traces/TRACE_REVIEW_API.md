@@ -171,6 +171,7 @@ curl -X POST http://localhost:8001/api/traces/analyze \
     "trace_summary",
     "document_hierarchy",
     "agent_configs",
+    "supervisor_routing",
     "group_context"
   ]
 }
@@ -414,6 +415,7 @@ curl "http://localhost:8001/api/traces/sessions/ef55be6a-a67a-4258-9430-bf31f42b
         "trace_summary": { /* Existing trace summary analyzer output */ },
         "document_hierarchy": { /* Existing document hierarchy analyzer output */ },
         "agent_configs": { /* Existing agent config analyzer output */ },
+        "supervisor_routing": { /* Routing decisions and direct-chat responses */ },
         "group_context": { /* Active group metadata */ }
       }
     },
@@ -466,7 +468,15 @@ Retrieve a single analysis view for a previously analyzed trace.
 | `trace_summary` | Comprehensive overview: query, response preview, errors, timing, cost |
 | `document_hierarchy` | Document section structure extracted from PDF specialist |
 | `agent_configs` | Detailed agent configuration events (models, tools, system prompts) |
+| `supervisor_routing` | Supervisor routing plans, direct-chat intent decisions and continuation answers |
 | `group_context` | Organization group context (active groups for rule injection) |
+
+In `supervisor_routing`, `direct_chat_actions` records the Intent phase's `action`
+(`continue_review` or `new_extraction`) and original `explanation`.
+`direct_continue_responses` records each answer, selected evidence IDs and saved-values flag
+separately. Both lists retain observation IDs, phase names, models and timestamps in
+chronological order. An intent alone sets `found` to true and leaves
+`immediate_response` null.
 
 #### Request Examples
 

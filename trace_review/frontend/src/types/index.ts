@@ -136,19 +136,41 @@ export interface SubSupervisorRouting {
   model?: string;
 }
 
+interface DirectChatObservation {
+  observation_id: string | null;
+  observation_name: string | null;
+  phase_name: string;
+  timestamp: string | null;
+  model: string;
+}
+
+type DirectChatAction = 'continue_review' | 'new_extraction';
+
 export interface SupervisorRoutingData {
   found: boolean;
-  reasoning: string;
+  reasoning: string | null;
   model?: string;
-  routing_plan: RoutingPlan;
+  routing_plan: RoutingPlan | null;
   metadata: {
     destination: string;
     confidence: string;
     query_type: string;
-  };
-  immediate_response?: string;
+  } | {
+    destination: DirectChatAction;
+    phase_name: string;
+  } | null;
+  immediate_response: string | null;
   final_synthesis?: FinalSynthesis;
   sub_supervisor_routing: SubSupervisorRouting[];
+  direct_chat_actions: (DirectChatObservation & {
+    action: DirectChatAction;
+    explanation: string;
+  })[];
+  direct_continue_responses: (DirectChatObservation & {
+    answer: string;
+    selected_evidence_record_ids: string[];
+    include_saved_values: boolean;
+  })[];
 }
 
 export interface Citation {
