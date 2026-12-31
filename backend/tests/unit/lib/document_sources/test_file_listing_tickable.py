@@ -358,7 +358,7 @@ def test_every_not_tickable_reason_is_a_code_of_the_shared_enum():
 
 
 # The job metadata P7b writes (interface I1, plan section 4.4).
-def _entry(file_id: str, state: str, reason_code: str | None = None, observed_at: str | None = None) -> dict:
+def _entry(file_id: str | None, state: str, reason_code: str | None = None, observed_at: str | None = None) -> dict:
     return {
         "provider_file_id": file_id, "display_name": f"Made_up_S{file_id}", "state": state,
         "reason_code": reason_code, "observed_at": observed_at, "file_id": None,
@@ -417,6 +417,83 @@ def test_supplement_metadata_in_another_shape_is_a_named_error(supplements):
 
     with pytest.raises(SupplementProgressMetadataError):
         provider_observations_from_jobs([{"supplements": supplements}])
+
+
+def test_local_pdfx_supplement_uploads_without_provider_file_id_are_skipped():
+    from src.lib.document_sources.file_listing_service import provider_observations_from_jobs
+
+    completed_local_pdfx = {
+        "job_kind": "supplement_add",
+        "upload_mode": "local_pdfx",
+        "uploaded_file_id": "90c14bc0-a910-4fdb-9434-2f8051c2708d",
+        "supplements": [{
+            "provider_file_id": None,
+            "display_name": "10522_2026_10494_MOESM1_ESM.pdf",
+            "state": "added",
+            "reason_code": None,
+            "observed_at": None,
+            "file_id": "90c14bc0-a910-4fdb-9434-2f8051c2708d",
+            "measured_value": None,
+            "limit_value": None,
+        }],
+    }
+    in_progress_local_pdfx = {
+        "job_kind": "supplement_add",
+        "upload_mode": "local_pdfx",
+        "supplements": [_entry(None, "adding")],
+    }
+    cancelled_local_pdfx = {
+        "job_kind": "supplement_add",
+        "upload_mode": "local_pdfx",
+        "supplements": [_entry(None, "left_out", "import_cancelled", "2026-12-30T17:47:00+00:00")],
+    }
+    older_provider_import = {
+        "supplements": [
+            _entry("40", "left_out", "provider_not_converted", "2026-11-21T09:00:00+00:00"),
+        ],
+    }
+
+    observations = provider_observations_from_jobs([
+        completed_local_pdfx,
+        in_progress_local_pdfx,
+        cancelled_local_pdfx,
+        older_provider_import,
+    ])
+
+    assert set(observations) == {"40"}
+    assert observations["40"].code is FileReason.PROVIDER_NOT_CONVERTED
+    assert observations["40"].observed_at == datetime(2026, 11, 21, 9, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"supplements": [_entry(None, "added")]},
+        {"job_kind": "supplement_add", "upload_mode": "provider_conversion", "supplements": [_entry(None, "added")]},
+        {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry("", "added")]},
+        {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry(None, "made_up_state")]},
+        {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry(None, "left_out", "made_up_code")]},
+        {
+            "job_kind": "supplement_add",
+            "upload_mode": "local_pdfx",
+            "supplements": [{**_entry(None, "left_out"), "reason_code": 123}],
+        },
+        {
+            "job_kind": "supplement_add",
+            "upload_mode": "local_pdfx",
+            "supplements": [_entry(None, "left_out", "provider_not_converted", "2026-12-30T17:47:00+00:00")],
+        },
+        {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": "not-a-list"},
+    ],
+)
+def test_missing_provider_file_id_still_fails_outside_valid_local_pdfx_entries(metadata):
+    from src.lib.document_sources.file_listing_service import (
+        SupplementProgressMetadataError,
+        provider_observations_from_jobs,
+    )
+
+    with pytest.raises(SupplementProgressMetadataError):
+        provider_observations_from_jobs([metadata])
 
 
 @pytest.mark.asyncio
