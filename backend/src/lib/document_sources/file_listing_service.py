@@ -63,8 +63,11 @@ def provider_observations_from_jobs(
     entry for a file decides. A ``left_out`` entry whose ``reason_code`` is a provider
     observation gives the file's observation; any other first entry (added, still
     waiting, left out by a check) gives none, so a file added later shows nothing.
-    Jobs without ``supplements`` (every job before P7b) are skipped. An entry in
-    another shape is a named error: our own imports write it.
+    Jobs without ``supplements`` (every job before P7b) are skipped. Local manual
+    PDF uploads (``upload_mode == "local_pdfx"``) record ``provider_file_id: None``
+    for job progress and carry no provider observations, so their null-provider
+    entries are validated for shape and skipped. An entry in another shape is a
+    named error: our own imports write it.
     """
 
     decided: set[str] = set()
@@ -75,9 +78,13 @@ def provider_observations_from_jobs(
         entries = metadata["supplements"]
         if not isinstance(entries, list):
             raise SupplementProgressMetadataError("metadata.supplements is not a list")
+        allow_local_entries = metadata.get("upload_mode") == "local_pdfx"
         for entry in entries:
-            file_id, observation = _observation_from_entry(entry)
-            if file_id in decided:
+            file_id, observation = _observation_from_entry(
+                entry,
+                allow_missing_provider_file_id=allow_local_entries,
+            )
+            if file_id is None or file_id in decided:
                 continue
             decided.add(file_id)
             if observation is not None:
@@ -85,16 +92,21 @@ def provider_observations_from_jobs(
     return observations
 
 
-def _observation_from_entry(entry: object) -> tuple[str, ProviderObservation | None]:
+def _observation_from_entry(
+    entry: object,
+    *,
+    allow_missing_provider_file_id: bool = False,
+) -> tuple[str | None, ProviderObservation | None]:
     if not isinstance(entry, Mapping):
         raise SupplementProgressMetadataError("a supplements entry is not an object")
     file_id = entry.get("provider_file_id")
     state = entry.get("state")
     code = entry.get("reason_code")
     observed_at = entry.get("observed_at")
-    if not isinstance(file_id, str) or not file_id:
+    is_local_entry = allow_missing_provider_file_id and "provider_file_id" in entry and file_id is None
+    if not is_local_entry and (not isinstance(file_id, str) or not file_id):
         raise SupplementProgressMetadataError("a supplements entry has no provider_file_id")
-    if state not in {member.value for member in SupplementState}:
+    if not isinstance(state, str) or state not in {member.value for member in SupplementState}:
         raise SupplementProgressMetadataError(f"a supplements entry has an unknown state {state!r}")
     if code is None:
         return file_id, None
@@ -104,6 +116,12 @@ def _observation_from_entry(entry: object) -> tuple[str, ProviderObservation | N
         reason = FileReason(code)
     except ValueError:
         raise SupplementProgressMetadataError(f"a supplements entry has an unknown reason_code {code!r}") from None
+    if is_local_entry:
+        if state == SupplementState.LEFT_OUT.value and reason in PROVIDER_OBSERVATION_REASONS:
+            raise SupplementProgressMetadataError(
+                "a local supplement entry cannot record a provider observation"
+            )
+        return None, None
     if state != SupplementState.LEFT_OUT.value or reason not in PROVIDER_OBSERVATION_REASONS:
         return file_id, None
     if not isinstance(observed_at, str):
