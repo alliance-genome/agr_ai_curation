@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded'
 import {
   Alert,
@@ -61,8 +62,12 @@ interface CurationInventoryTableProps {
   isLoading: boolean
   isRefreshing: boolean
   errorMessage?: string
+  hasPendingRestore?: boolean
+  initialExpandedFlowRunId?: string | null
+  initialFlowRunPage?: number | null
+  onFlowRunRestoreReady?: () => void
   onSortChange: (field: CurationSessionSortField) => void
-  onRowClick: (sessionId: string, options?: { flowRunId?: string }) => void
+  onRowClick: (sessionId: string, options?: { flowRunId?: string; flowRunPage?: number }) => void
   onPageChange: (page: number) => void
   onPageSizeChange: (pageSize: number) => void
   onRetry: () => void
@@ -171,6 +176,7 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
 
   return (
     <TableRow
+      data-session-id={session.session_id}
       hover
       key={session.session_id}
       onClick={() => onRowClick(session.session_id)}
@@ -446,6 +452,10 @@ export default function CurationInventoryTable({
   isLoading,
   isRefreshing,
   errorMessage,
+  hasPendingRestore = false,
+  initialExpandedFlowRunId = null,
+  initialFlowRunPage = null,
+  onFlowRunRestoreReady,
   onSortChange,
   onRowClick,
   onPageChange,
@@ -473,16 +483,43 @@ export default function CurationInventoryTable({
   const tableIsLoading = viewMode === 'flow_runs' ? flowRunListQuery.isLoading : isLoading
   const tableIsRefreshing = viewMode === 'flow_runs' ? flowRunListQuery.isFetching : isRefreshing
 
+  useEffect(() => {
+    if (
+      !hasPendingRestore
+      || viewMode !== 'flow_runs'
+      || flowRunListQuery.isLoading
+      || !onFlowRunRestoreReady
+    ) {
+      return
+    }
+    if (
+      !initialExpandedFlowRunId
+      || !flowRuns.some((flowRun) => flowRun.flow_run_id === initialExpandedFlowRunId)
+    ) {
+      onFlowRunRestoreReady()
+    }
+  }, [
+    flowRunListQuery.isLoading,
+    flowRuns,
+    hasPendingRestore,
+    initialExpandedFlowRunId,
+    onFlowRunRestoreReady,
+    viewMode,
+  ])
+
   const renderSessionRow = (
     session: CurationSessionSummary,
-    options?: { nested?: boolean; flowRunId?: string }
+    options?: { nested?: boolean; flowRunId?: string; flowRunPage?: number }
   ) => (
     <SessionTableRow
       key={`${options?.nested ? `nested-${session.session_id}` : session.session_id}`}
       nested={options?.nested}
       onRowClick={(sessionId) => (
         options?.flowRunId
-          ? onRowClick(sessionId, { flowRunId: options.flowRunId })
+          ? onRowClick(sessionId, {
+              flowRunId: options.flowRunId,
+              flowRunPage: options.flowRunPage,
+            })
           : onRowClick(sessionId)
       )}
       session={session}
@@ -654,19 +691,25 @@ export default function CurationInventoryTable({
                   </TableCell>
                 </TableRow>
               ) : (
-                flowRuns.map((flowRun) => (
-                  <BatchGroupRow
-                    colSpan={COLUMN_COUNT}
-                    filters={filters}
-                    flowRun={flowRun}
-                    key={flowRun.flow_run_id}
-                    pageSize={pageInfo?.page_size ?? 25}
-                    renderSessionRow={(session, options) => renderSessionRow(session, {
-                      ...options,
-                      flowRunId: flowRun.flow_run_id,
-                    })}
-                  />
-                ))
+                flowRuns.map((flowRun) => {
+                  const isRestoredGroup = flowRun.flow_run_id === initialExpandedFlowRunId
+                  return (
+                    <BatchGroupRow
+                      colSpan={COLUMN_COUNT}
+                      filters={filters}
+                      flowRun={flowRun}
+                      initialExpanded={isRestoredGroup}
+                      initialPage={isRestoredGroup ? (initialFlowRunPage ?? 1) : 1}
+                      key={flowRun.flow_run_id}
+                      onRestoreReady={isRestoredGroup ? () => onFlowRunRestoreReady?.() : undefined}
+                      pageSize={pageInfo?.page_size ?? 25}
+                      renderSessionRow={(session, options) => renderSessionRow(session, {
+                        ...options,
+                        flowRunId: flowRun.flow_run_id,
+                      })}
+                    />
+                  )
+                })
               )
             ) : sessions.length === 0 ? (
               <TableRow>

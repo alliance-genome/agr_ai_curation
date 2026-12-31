@@ -30,8 +30,14 @@ interface BatchGroupRowProps {
   colSpan: number
   filters: CurationSessionFilters
   flowRun: CurationFlowRunSummary
+  initialExpanded?: boolean
+  initialPage?: number
+  onRestoreReady?: (flowRunId: string) => void
   pageSize?: number
-  renderSessionRow: (session: CurationSessionSummary, options?: { nested?: boolean }) => ReactNode
+  renderSessionRow: (
+    session: CurationSessionSummary,
+    options?: { nested?: boolean; flowRunPage?: number }
+  ) => ReactNode
 }
 
 function renderRangeLabel(pageInfo?: CurationPageInfo): string {
@@ -63,17 +69,31 @@ export default function BatchGroupRow({
   colSpan,
   filters,
   flowRun,
+  initialExpanded = false,
+  initialPage = 1,
+  onRestoreReady,
   pageSize = 25,
   renderSessionRow,
 }: BatchGroupRowProps) {
   const theme = useTheme()
-  const [expanded, setExpanded] = useState(false)
-  const [page, setPage] = useState(1)
+  const [expanded, setExpanded] = useState(initialExpanded)
+  const [page, setPage] = useState(() => (initialPage >= 1 ? initialPage : 1))
   const pagingContextKey = buildFlowRunPagingContextKey(flowRun.flow_run_id, filters, pageSize)
   const previousPagingContextKey = useRef(pagingContextKey)
+  const restoreNotifiedRef = useRef(false)
   const hasPagingContextChanged = previousPagingContextKey.current !== pagingContextKey
   // Clamp back to page 1 as soon as the grouped request scope changes to avoid false empty states.
   const currentPage = hasPagingContextChanged ? 1 : page
+
+  useEffect(() => {
+    if (!initialExpanded) {
+      return
+    }
+    setExpanded(true)
+    if (initialPage >= 1) {
+      setPage(initialPage)
+    }
+  }, [initialExpanded, initialPage])
 
   useEffect(() => {
     if (!hasPagingContextChanged) {
@@ -99,6 +119,36 @@ export default function BatchGroupRow({
   const errorMessage = sessionsQuery.error instanceof Error ? sessionsQuery.error.message : undefined
   const pageInfo = sessionsQuery.data?.page_info
   const sessions = sessionsQuery.data?.sessions ?? []
+  const needsPageClamp = Boolean(
+    pageInfo && pageInfo.total_pages > 0 && currentPage > pageInfo.total_pages
+  )
+
+  useEffect(() => {
+    if (needsPageClamp && pageInfo) {
+      setPage(pageInfo.total_pages)
+    }
+  }, [needsPageClamp, pageInfo])
+
+  useEffect(() => {
+    if (
+      !initialExpanded
+      || restoreNotifiedRef.current
+      || !expanded
+      || sessionsQuery.isLoading
+      || needsPageClamp
+    ) {
+      return
+    }
+    restoreNotifiedRef.current = true
+    onRestoreReady?.(flowRun.flow_run_id)
+  }, [
+    expanded,
+    flowRun.flow_run_id,
+    initialExpanded,
+    needsPageClamp,
+    onRestoreReady,
+    sessionsQuery.isLoading,
+  ])
 
   const toggleExpanded = () => {
     setExpanded((currentValue) => !currentValue)
@@ -228,7 +278,7 @@ export default function BatchGroupRow({
       {expanded &&
         !errorMessage &&
         !sessionsQuery.isLoading &&
-        sessions.map((session) => renderSessionRow(session, { nested: true }))}
+        sessions.map((session) => renderSessionRow(session, { nested: true, flowRunPage: currentPage }))}
 
       {expanded && !errorMessage && !sessionsQuery.isLoading && sessions.length === 0 && (
         <TableRow>

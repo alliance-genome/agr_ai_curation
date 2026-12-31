@@ -12,8 +12,8 @@ import {
   Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
-import { useCallback, useMemo, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom'
 
 import { tactileButtonSx } from '@/components/common/buttonStyles'
 import {
@@ -26,16 +26,136 @@ import {
 } from '../features/curation/inventory'
 import { formatNumber } from '../features/curation/inventory/inventoryPresentation'
 import type { QueueNavigationNotice } from '../features/curation/inventory/QueueNavigationButton'
-import { buildCurationQueueNavigationState } from '../features/curation/services/curationQueueNavigationService'
+import {
+  buildCurationQueueNavigationState,
+  clearCurationInventoryReturnSnapshot,
+  type CurationInventoryReturnState,
+  readCurationInventoryBackState,
+  readCurationInventoryReturnSnapshot,
+  saveCurationInventoryReturnSnapshot,
+} from '../features/curation/services/curationQueueNavigationService'
+
+function resolveInventoryRestoreCandidate(
+  locationState: unknown,
+  navigationType: ReturnType<typeof useNavigationType>,
+  currentInventoryHref: string,
+): CurationInventoryReturnState | null {
+  const fromLocationState = readCurationInventoryBackState(locationState)
+  if (fromLocationState) {
+    return fromLocationState
+  }
+  if (navigationType === 'POP') {
+    return readCurationInventoryReturnSnapshot(currentInventoryHref)
+  }
+  return null
+}
 
 export default function CurationInventoryPage() {
   const theme = useTheme()
   const isDark = theme.palette.mode === 'dark'
+  const location = useLocation()
+  const navigationType = useNavigationType()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const inventory = useCurationInventory()
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const viewMode: InventoryViewMode = searchParams.get('view') === 'flow_runs' ? 'flow_runs' : 'sessions'
+  const currentInventoryHref = `/curation${location.search}`
+
+  const [pendingRestore, setPendingRestore] = useState<CurationInventoryReturnState | null>(() => (
+    resolveInventoryRestoreCandidate(location.state, navigationType, currentInventoryHref)
+  ))
+  const initializedLocationKeyRef = useRef<string>(location.key)
+  const [flowRunRestoreReady, setFlowRunRestoreReady] = useState(false)
+
+  const cancelPendingRestore = useCallback(() => {
+    clearCurationInventoryReturnSnapshot()
+    setPendingRestore(null)
+    setFlowRunRestoreReady(false)
+  }, [])
+
+  useEffect(() => {
+    if (initializedLocationKeyRef.current === location.key) {
+      return
+    }
+    initializedLocationKeyRef.current = location.key
+    setPendingRestore(
+      resolveInventoryRestoreCandidate(location.state, navigationType, currentInventoryHref),
+    )
+    setFlowRunRestoreReady(false)
+  }, [currentInventoryHref, location.key, location.state, navigationType])
+
+  useEffect(() => {
+    clearCurationInventoryReturnSnapshot()
+  }, [location.key])
+
+  const restoredFlowRun = useMemo(() => {
+    if (viewMode !== 'flow_runs' || !pendingRestore?.expandedFlowRunId) {
+      return null
+    }
+    return {
+      flowRunId: pendingRestore.expandedFlowRunId,
+      page: pendingRestore.flowRunPage ?? 1,
+    }
+  }, [pendingRestore, viewMode])
+
+  const handleFlowRunRestoreReady = useCallback(() => {
+    setFlowRunRestoreReady(true)
+  }, [])
+
+  useEffect(() => {
+    if (!pendingRestore) {
+      return
+    }
+
+    const isReady = viewMode === 'flow_runs'
+      ? flowRunRestoreReady
+      : !inventory.listQuery.isLoading && !inventory.isPageClamping
+
+    if (!isReady) {
+      return
+    }
+
+    const targetScrollTop = pendingRestore.scrollTop
+    const frameId = window.requestAnimationFrame(() => {
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = targetScrollTop
+      }
+      setPendingRestore(null)
+      setFlowRunRestoreReady(false)
+    })
+
+    return () => {
+      window.cancelAnimationFrame(frameId)
+    }
+  }, [
+    flowRunRestoreReady,
+    inventory.isPageClamping,
+    inventory.listQuery.data,
+    inventory.listQuery.isLoading,
+    pendingRestore,
+    viewMode,
+  ])
+
+  const buildCurrentInventoryReturn = useCallback(
+    (options?: {
+      sessionId?: string
+      flowRunId?: string
+      flowRunPage?: number
+    }): CurationInventoryReturnState => ({
+      href: currentInventoryHref,
+      scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+      sessionId: options?.sessionId ?? null,
+      expandedFlowRunId: viewMode === 'flow_runs' ? (options?.flowRunId ?? null) : null,
+      flowRunPage: viewMode === 'flow_runs' && options?.flowRunId
+        ? (options.flowRunPage ?? 1)
+        : null,
+    }),
+    [currentInventoryHref, viewMode],
+  )
+
   const setViewMode = useCallback((nextMode: InventoryViewMode) => {
+    cancelPendingRestore()
     setSearchParams(
       (previousParams) => {
         const nextParams = new URLSearchParams(previousParams)
@@ -48,7 +168,7 @@ export default function CurationInventoryPage() {
       },
       { replace: true },
     )
-  }, [setSearchParams])
+  }, [cancelPendingRestore, setSearchParams])
   const [queueNotice, setQueueNotice] = useState<QueueNavigationNotice | null>(null)
   const [savedViewError, setSavedViewError] = useState<string | null>(null)
 
@@ -85,6 +205,8 @@ export default function CurationInventoryPage() {
 
   return (
     <Box
+      data-testid="curation-inventory-scroll-container"
+      ref={scrollContainerRef}
       sx={{
         flex: 1,
         minHeight: 0,
@@ -211,7 +333,10 @@ export default function CurationInventoryPage() {
           >
             <SavedViewSelector
               filters={inventory.filters}
-              onApplyView={inventory.applySavedView}
+              onApplyView={(savedView) => {
+                cancelPendingRestore()
+                inventory.applySavedView(savedView)
+              }}
               onClearSelection={inventory.clearSavedViewSelection}
               onErrorChange={setSavedViewError}
               selectedViewId={inventory.savedViewId}
@@ -266,6 +391,7 @@ export default function CurationInventoryPage() {
             </ToggleButtonGroup>
 
             <QueueNavigationButton
+              getInventoryReturn={() => buildCurrentInventoryReturn()}
               onStatusNotice={setQueueNotice}
               request={queueRequest}
             />
@@ -280,12 +406,30 @@ export default function CurationInventoryPage() {
           flowRunLabel={inventory.flowRunLabel}
           hasActiveFilters={inventory.hasActiveFilters}
           isRefreshing={inventory.listQuery.isFetching || inventory.statsQuery.isFetching}
-          onClearAllFilters={inventory.clearAllFilters}
-          onClearFlowRun={inventory.clearFlowRunId}
-          onClearStatuses={inventory.clearStatuses}
-          onSearchChange={inventory.handleSearchChange}
-          onSelectAdapterKey={handleSelectAdapterKey}
-          onToggleStatus={inventory.toggleStatus}
+          onClearAllFilters={() => {
+            cancelPendingRestore()
+            inventory.clearAllFilters()
+          }}
+          onClearFlowRun={() => {
+            cancelPendingRestore()
+            inventory.clearFlowRunId()
+          }}
+          onClearStatuses={() => {
+            cancelPendingRestore()
+            inventory.clearStatuses()
+          }}
+          onSearchChange={(nextValue) => {
+            cancelPendingRestore()
+            inventory.handleSearchChange(nextValue)
+          }}
+          onSelectAdapterKey={(adapterKey) => {
+            cancelPendingRestore()
+            handleSelectAdapterKey(adapterKey)
+          }}
+          onToggleStatus={(status) => {
+            cancelPendingRestore()
+            inventory.toggleStatus(status)
+          }}
           searchInput={inventory.searchInput}
           stats={stats}
           statuses={inventory.statuses}
@@ -331,11 +475,24 @@ export default function CurationInventoryPage() {
             errorMessage={sessionErrorMessage}
             filters={inventory.filters}
             hasActiveFilters={inventory.hasActiveFilters}
+            hasPendingRestore={Boolean(pendingRestore)}
+            initialExpandedFlowRunId={restoredFlowRun?.flowRunId ?? null}
+            initialFlowRunPage={restoredFlowRun?.page ?? null}
             isLoading={inventory.listQuery.isLoading}
             isRefreshing={inventory.listQuery.isFetching}
-            onClearFilters={inventory.clearAllFilters}
-            onPageChange={inventory.handlePageChange}
-            onPageSizeChange={inventory.handlePageSizeChange}
+            onClearFilters={() => {
+              cancelPendingRestore()
+              inventory.clearAllFilters()
+            }}
+            onFlowRunRestoreReady={handleFlowRunRestoreReady}
+            onPageChange={(nextPage) => {
+              cancelPendingRestore()
+              inventory.handlePageChange(nextPage)
+            }}
+            onPageSizeChange={(nextPageSize) => {
+              cancelPendingRestore()
+              inventory.handlePageSizeChange(nextPageSize)
+            }}
             onRetry={() => {
               void inventory.listQuery.refetch()
               void inventory.statsQuery.refetch()
@@ -351,14 +508,27 @@ export default function CurationInventoryPage() {
                     },
                   }
                 : queueRequest
+              const inventoryReturn = buildCurrentInventoryReturn({
+                sessionId,
+                flowRunId: options?.flowRunId,
+                flowRunPage: options?.flowRunPage,
+              })
+              saveCurationInventoryReturnSnapshot(inventoryReturn)
               const targetPath = scopedFlowRunId
                 ? `/curation/${sessionId}?flow_run_id=${encodeURIComponent(scopedFlowRunId)}`
                 : `/curation/${sessionId}`
               navigate(targetPath, {
-                state: buildCurationQueueNavigationState(effectiveQueueRequest),
+                state: buildCurationQueueNavigationState(
+                  effectiveQueueRequest,
+                  null,
+                  inventoryReturn,
+                ),
               })
             }}
-            onSortChange={inventory.handleSortChange}
+            onSortChange={(field) => {
+              cancelPendingRestore()
+              inventory.handleSortChange(field)
+            }}
             pageInfo={inventory.pageInfo}
             sessions={inventory.listQuery.data?.sessions ?? []}
             sortBy={inventory.sortBy}

@@ -2,11 +2,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ThemeProvider } from '@mui/material/styles'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom'
+import { Link as RouterLink, MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { createAppTheme, type ThemeMode } from '@/theme'
 import CurationInventoryPage from './CurationInventoryPage'
+import {
+  buildCurationInventoryBackState,
+  clearCurationInventoryReturnSnapshot,
+  readCurationQueueNavigationState,
+  saveCurationInventoryReturnSnapshot,
+} from '../features/curation/services/curationQueueNavigationService'
 import type {
   CurationFlowRunListResponse,
   CurationFlowRunSessionsResponse,
@@ -41,12 +47,20 @@ function deferredResponse(payload: unknown) {
 function SessionDestination() {
   const params = useParams()
   const location = useLocation()
+  const queueState = readCurationQueueNavigationState(location.state)
+  const backHref = queueState?.inventoryReturn?.href ?? '/curation'
+  const backState = queueState?.inventoryReturn
+    ? buildCurationInventoryBackState(queueState.inventoryReturn)
+    : undefined
 
   return (
     <>
       <div>Workspace route for {params.sessionId}</div>
       <div data-testid="location-search">{location.search}</div>
       <div data-testid="location-state">{JSON.stringify(location.state)}</div>
+      <RouterLink state={backState} to={backHref}>
+        Back to inventory
+      </RouterLink>
     </>
   )
 }
@@ -291,6 +305,7 @@ describe('CurationInventoryPage', () => {
   })
 
   afterEach(() => {
+    clearCurationInventoryReturnSnapshot()
     vi.restoreAllMocks()
   })
 
@@ -632,4 +647,272 @@ describe('CurationInventoryPage', () => {
     expect(screen.getByTestId('location-search')).toHaveTextContent(`?flow_run_id=${batchId}`)
     expect(screen.getByTestId('location-state')).toHaveTextContent(`"flow_run_id":"${batchId}"`)
   })
+
+  it('restores page, filters, sort, and scroll position when clicking Back to inventory', async () => {
+    const user = userEvent.setup()
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      })
+
+    const page1Session = listResponse.sessions[0]
+    const page2Session = {
+      ...page1Session,
+      session_id: 'session-26',
+      document: {
+        ...page1Session.document,
+        document_id: 'doc-26',
+        title: 'Page Two Paper',
+        pmid: '999926',
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          const parsed = new URL(url, 'http://localhost')
+          const requestedPage = Number(parsed.searchParams.get('page') ?? '1')
+          return jsonResponse({
+            ...listResponse,
+            sessions: requestedPage === 2 ? [page2Session] : [page1Session],
+            page_info: {
+              page: requestedPage,
+              page_size: 25,
+              total_items: 40,
+              total_pages: 2,
+              has_next_page: requestedPage < 2,
+              has_previous_page: requestedPage > 1,
+            },
+          })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage()
+
+    expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
+
+    // Apply a status filter, switch to page 2, and scroll down the inventory container.
+    await user.click(screen.getByRole('button', { name: /New\s*4/i }))
+    await user.click(screen.getByRole('button', { name: /go to page 2/i }))
+    expect(await screen.findByText('Page Two Paper')).toBeInTheDocument()
+
+    const scrollContainer = screen.getByTestId('curation-inventory-scroll-container')
+    scrollContainer.scrollTop = 420
+
+    await user.click(screen.getByText('Page Two Paper'))
+    expect(await screen.findByText('Workspace route for session-26')).toBeInTheDocument()
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"href":"/curation?status=new&page=2"')
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"scrollTop":420')
+
+    // Click Back to inventory -> should return directly to page 2 with status=new and scrollTop=420.
+    await user.click(screen.getByRole('link', { name: 'Back to inventory' }))
+    expect(await screen.findByText('Page Two Paper')).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(420)
+    })
+    expect(screen.getByRole('button', { name: 'page 2' })).toHaveAttribute('aria-current', 'page')
+    rafSpy.mockRestore()
+  }, 20000)
+
+  it('clamps to the last available page when returning to a page that shrank after filtering', async () => {
+    const page2Session = {
+      ...listResponse.sessions[0],
+      session_id: 'session-20',
+      document: {
+        ...listResponse.sessions[0].document,
+        title: 'Clamped Last Page Paper',
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          const parsed = new URL(url, 'http://localhost')
+          const requestedPage = Number(parsed.searchParams.get('page') ?? '1')
+          return jsonResponse({
+            ...listResponse,
+            sessions: requestedPage === 2 ? [page2Session] : [],
+            page_info: {
+              page: requestedPage,
+              page_size: 25,
+              total_items: 30,
+              total_pages: 2,
+              has_next_page: false,
+              has_previous_page: requestedPage > 1,
+            },
+          })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', '/curation?status=in_progress&page=3')
+
+    expect(await screen.findByText('Clamped Last Page Paper')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'page 2' })).toHaveAttribute('aria-current', 'page')
+  }, 15000)
+
+  it('restores expanded flow-run group, inner page, and scroll position in Flow runs view', async () => {
+    const user = userEvent.setup()
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      })
+
+    const batchId = 'batch-grouped-9'
+    const flowRunList: CurationFlowRunListResponse = {
+      flow_runs: [{
+        flow_run_id: batchId,
+        display_label: 'Disease Batch · Dec 31, 2026',
+        session_count: 35,
+        reviewed_count: 10,
+        pending_count: 25,
+        submitted_count: 0,
+        last_activity_at: '2026-12-31T12:00:00Z',
+      }],
+      applied_filters: {},
+    }
+    const page1Session = listResponse.sessions[0]
+    const page2Session = {
+      ...page1Session,
+      session_id: 'session-grouped-2',
+      document: {
+        ...page1Session.document,
+        title: 'Grouped Page 2 Paper',
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse(listResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/flow-runs?') || url === '/api/curation-workspace/flow-runs') {
+          return jsonResponse(flowRunList)
+        }
+        if (url.startsWith(`/api/curation-workspace/flow-runs/${batchId}/sessions`)) {
+          const parsed = new URL(url, 'http://localhost')
+          const requestedPage = Number(parsed.searchParams.get('page') ?? '1')
+          return jsonResponse({
+            flow_run: flowRunList.flow_runs[0],
+            sessions: requestedPage === 2 ? [page2Session] : [page1Session],
+            page_info: {
+              page: requestedPage,
+              page_size: 25,
+              total_items: 35,
+              total_pages: 2,
+              has_next_page: requestedPage < 2,
+              has_previous_page: requestedPage > 1,
+            },
+          })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', '/curation?view=flow_runs')
+
+    await user.click(await screen.findByText('Flow run Disease Batch · Dec 31, 2026'))
+    expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /go to page 2/i }))
+    expect(await screen.findByText('Grouped Page 2 Paper')).toBeInTheDocument()
+
+    screen.getByTestId('curation-inventory-scroll-container').scrollTop = 315
+
+    await user.click(screen.getByText('Grouped Page 2 Paper'))
+    expect(await screen.findByText('Workspace route for session-grouped-2')).toBeInTheDocument()
+    expect(screen.getByTestId('location-state')).toHaveTextContent(`"expandedFlowRunId":"${batchId}"`)
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"flowRunPage":2')
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"scrollTop":315')
+
+    await user.click(screen.getByRole('link', { name: 'Back to inventory' }))
+    expect(await screen.findByText('Grouped Page 2 Paper')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(315)
+    })
+    rafSpy.mockRestore()
+  }, 20000)
+
+  it('restores scroll position from sessionStorage on POP navigation (browser Back)', async () => {
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      })
+
+    saveCurationInventoryReturnSnapshot({
+      href: '/curation?page=2',
+      scrollTop: 280,
+      sessionId: 'session-1',
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse({
+            ...listResponse,
+            page_info: {
+              page: 2,
+              page_size: 25,
+              total_items: 40,
+              total_pages: 2,
+              has_next_page: false,
+              has_previous_page: true,
+            },
+          })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    // Initial MemoryRouter entry has navigationType === 'POP'.
+    renderPage('dark', '/curation?page=2')
+
+    expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(280)
+    })
+    rafSpy.mockRestore()
+  }, 15000)
 })

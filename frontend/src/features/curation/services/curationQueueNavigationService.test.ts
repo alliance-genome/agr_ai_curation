@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  buildCurationInventoryBackState,
   buildCurationNextSessionQueryParams,
+  buildCurationQueueNavigationState,
+  clearCurationInventoryReturnSnapshot,
   fetchCurationNextSession,
+  isSafeCurationInventoryHref,
+  readCurationInventoryBackState,
+  readCurationInventoryReturnSnapshot,
+  readCurationQueueNavigationState,
+  saveCurationInventoryReturnSnapshot,
 } from './curationQueueNavigationService'
 
 describe('curationQueueNavigationService', () => {
@@ -69,5 +77,42 @@ describe('curationQueueNavigationService', () => {
     await expect(fetchCurationNextSession({ sort_by: 'prepared_at' })).rejects.toThrow(
       'Queue unavailable',
     )
+  })
+
+  it('validates internal curation inventory return hrefs and preserves return state across queue navigation', () => {
+    expect(isSafeCurationInventoryHref('/curation')).toBe(true)
+    expect(isSafeCurationInventoryHref('/curation?page=2&status=in_progress')).toBe(true)
+    expect(isSafeCurationInventoryHref('/curation/session-1')).toBe(false)
+    expect(isSafeCurationInventoryHref('//evil.example/curation')).toBe(false)
+    expect(isSafeCurationInventoryHref('https://evil.example/curation')).toBe(false)
+
+    const validReturn = {
+      href: '/curation?view=flow_runs&status=in_progress',
+      scrollTop: 340,
+      sessionId: 'session-9',
+      expandedFlowRunId: 'flow-7',
+      flowRunPage: 2,
+    }
+    const queueState = buildCurationQueueNavigationState(
+      { sort_by: 'prepared_at', sort_direction: 'desc' },
+      null,
+      validReturn,
+    )
+    expect(readCurationQueueNavigationState(queueState)?.inventoryReturn).toEqual(validReturn)
+
+    const unsafeState = readCurationQueueNavigationState({
+      queueRequest: { sort_by: 'prepared_at', sort_direction: 'desc' },
+      inventoryReturn: { href: 'https://evil.example/phish', scrollTop: 100 },
+    })
+    expect(unsafeState?.inventoryReturn).toBeUndefined()
+
+    const backState = buildCurationInventoryBackState(validReturn)
+    expect(readCurationInventoryBackState(backState)).toEqual(validReturn)
+
+    saveCurationInventoryReturnSnapshot(validReturn)
+    expect(readCurationInventoryReturnSnapshot(validReturn.href)).toEqual(validReturn)
+    expect(readCurationInventoryReturnSnapshot('/curation?page=3')).toBeNull()
+    clearCurationInventoryReturnSnapshot()
+    expect(readCurationInventoryReturnSnapshot(validReturn.href)).toBeNull()
   })
 })
