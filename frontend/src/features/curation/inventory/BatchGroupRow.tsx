@@ -32,6 +32,8 @@ interface BatchGroupRowProps {
   flowRun: CurationFlowRunSummary
   initialExpanded?: boolean
   initialPage?: number
+  onFlowRunExpansionChange?: (flowRunId: string, expanded: boolean, page: number) => void
+  onFlowRunInteraction?: () => void
   onRestoreReady?: (flowRunId: string) => void
   pageSize?: number
   renderSessionRow: (
@@ -71,6 +73,8 @@ export default function BatchGroupRow({
   flowRun,
   initialExpanded = false,
   initialPage = 1,
+  onFlowRunExpansionChange,
+  onFlowRunInteraction,
   onRestoreReady,
   pageSize = 25,
   renderSessionRow,
@@ -87,8 +91,10 @@ export default function BatchGroupRow({
 
   useEffect(() => {
     if (!initialExpanded) {
+      restoreNotifiedRef.current = false
       return
     }
+    restoreNotifiedRef.current = false
     setExpanded(true)
     if (initialPage >= 1) {
       setPage(initialPage)
@@ -119,9 +125,23 @@ export default function BatchGroupRow({
   const errorMessage = sessionsQuery.error instanceof Error ? sessionsQuery.error.message : undefined
   const pageInfo = sessionsQuery.data?.page_info
   const sessions = sessionsQuery.data?.sessions ?? []
+  const displayedPage = sessionsQuery.isPlaceholderData
+    ? (pageInfo?.page ?? currentPage)
+    : currentPage
   const needsPageClamp = Boolean(
-    pageInfo && pageInfo.total_pages > 0 && currentPage > pageInfo.total_pages
+    !sessionsQuery.isPlaceholderData
+    && pageInfo
+    && pageInfo.total_pages > 0
+    && currentPage > pageInfo.total_pages
   )
+
+  useEffect(() => {
+    onFlowRunExpansionChange?.(flowRun.flow_run_id, expanded, displayedPage)
+  }, [displayedPage, expanded, flowRun.flow_run_id, onFlowRunExpansionChange])
+
+  useEffect(() => () => {
+    onFlowRunExpansionChange?.(flowRun.flow_run_id, false, 1)
+  }, [flowRun.flow_run_id, onFlowRunExpansionChange])
 
   useEffect(() => {
     if (needsPageClamp && pageInfo) {
@@ -135,6 +155,7 @@ export default function BatchGroupRow({
       || restoreNotifiedRef.current
       || !expanded
       || sessionsQuery.isLoading
+      || sessionsQuery.isPlaceholderData
       || needsPageClamp
     ) {
       return
@@ -148,9 +169,11 @@ export default function BatchGroupRow({
     needsPageClamp,
     onRestoreReady,
     sessionsQuery.isLoading,
+    sessionsQuery.isPlaceholderData,
   ])
 
   const toggleExpanded = () => {
+    onFlowRunInteraction?.()
     setExpanded((currentValue) => !currentValue)
   }
 
@@ -278,7 +301,7 @@ export default function BatchGroupRow({
       {expanded &&
         !errorMessage &&
         !sessionsQuery.isLoading &&
-        sessions.map((session) => renderSessionRow(session, { nested: true, flowRunPage: currentPage }))}
+        sessions.map((session) => renderSessionRow(session, { nested: true, flowRunPage: displayedPage }))}
 
       {expanded && !errorMessage && !sessionsQuery.isLoading && sessions.length === 0 && (
         <TableRow>
@@ -307,7 +330,10 @@ export default function BatchGroupRow({
               <Pagination
                 color="primary"
                 count={pageInfo.total_pages || 1}
-                onChange={(_event, nextPage) => setPage(nextPage)}
+                onChange={(_event, nextPage) => {
+                  onFlowRunInteraction?.()
+                  setPage(nextPage)
+                }}
                 page={pageInfo.page || 1}
                 size="small"
               />

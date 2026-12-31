@@ -265,7 +265,6 @@ describe('WorkspaceSessionNavigation', () => {
     const inventoryReturn = {
       href: '/curation?page=2&status=in_progress',
       scrollTop: 420,
-      sessionId: 'session-2',
       expandedFlowRunId: null,
       flowRunPage: null,
     }

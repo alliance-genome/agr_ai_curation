@@ -21,6 +21,15 @@ import {
 const DEFAULT_SORT_BY: CurationSessionSortField = 'prepared_at'
 const DEFAULT_SORT_DIRECTION: CurationSortDirection = 'desc'
 const DEFAULT_PAGE_SIZE = 25
+const INVENTORY_PAGE_CLAMP_STATE_KEY = 'inventoryPageClamp' as const
+
+export function isInventoryPageClampState(value: unknown): boolean {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && (value as Record<string, unknown>)[INVENTORY_PAGE_CLAMP_STATE_KEY] === true
+  )
+}
 const VALID_PAGE_SIZES = new Set([10, 25, 50, 100])
 const VALID_STATUS_SET = new Set<string>(CURATION_SESSION_STATUSES)
 const VALID_SORT_FIELD_SET = new Set<string>(CURATION_SESSION_SORT_FIELDS)
@@ -332,13 +341,19 @@ export function useCurationInventory() {
   }, [urlState.search])
 
   const updateInventoryUrlState = useCallback(
-    (updater: (currentState: ParsedInventoryUrlState) => ParsedInventoryUrlState) => {
+    (
+      updater: (currentState: ParsedInventoryUrlState) => ParsedInventoryUrlState,
+      options?: { state?: unknown },
+    ) => {
       setSearchParams(
         (previousParams) => {
           const currentState = parseInventoryUrlState(previousParams)
           return writeInventoryUrlState(previousParams, updater(currentState))
         },
-        { replace: true },
+        {
+          replace: true,
+          ...(options?.state !== undefined ? { state: options.state } : {}),
+        },
       )
     },
     [setSearchParams],
@@ -417,17 +432,24 @@ export function useCurationInventory() {
   const adapterOptions = ensureSelectedOptions(knownAdapterOptions, adapterKeys)
   const pageInfo = listQuery.data?.page_info
   const isPageClamping = Boolean(
-    pageInfo && page > 1 && pageInfo.total_pages > 0 && page > pageInfo.total_pages
+    !listQuery.isPlaceholderData
+    && pageInfo
+    && page > 1
+    && pageInfo.total_pages > 0
+    && page > pageInfo.total_pages
   )
 
   useEffect(() => {
     if (!isPageClamping || !pageInfo) {
       return
     }
-    updateInventoryUrlState((currentState) => ({
-      ...currentState,
-      page: pageInfo.total_pages,
-    }))
+    updateInventoryUrlState(
+      (currentState) => ({
+        ...currentState,
+        page: pageInfo.total_pages,
+      }),
+      { state: { [INVENTORY_PAGE_CLAMP_STATE_KEY]: true } },
+    )
   }, [isPageClamping, pageInfo, updateInventoryUrlState])
 
   function applyManualFilterChange(

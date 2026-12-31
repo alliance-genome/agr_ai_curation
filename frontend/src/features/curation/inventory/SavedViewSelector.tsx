@@ -144,14 +144,14 @@ export default function SavedViewSelector({
   }
 
   async function handleDeleteSelectedView() {
-    if (!selectedViewId) {
+    if (!selectedView) {
       return
     }
 
     setLocalError(null)
 
     try {
-      await deleteViewMutation.mutateAsync(selectedViewId)
+      await deleteViewMutation.mutateAsync(selectedView.view_id)
       setIsDeleteDialogOpen(false)
       onClearSelection()
     } catch {
@@ -224,7 +224,7 @@ export default function SavedViewSelector({
                   },
                 },
               }}
-              value={selectedViewId ?? ''}
+              value={selectedView?.view_id ?? ''}
             >
               <option value="">All views</option>
               {views.map((view) => (
@@ -249,7 +249,7 @@ export default function SavedViewSelector({
           Save view
         </Button>
 
-        {selectedViewId && (
+        {selectedView && (
           <Tooltip title="Delete saved view">
             <span>
               <IconButton
@@ -362,7 +362,7 @@ export default function SavedViewSelector({
           <Button onClick={handleDeleteDialogClose}>Cancel</Button>
           <Button
             color="error"
-            disabled={deleteViewMutation.isPending || !selectedViewId}
+            disabled={deleteViewMutation.isPending || !selectedView}
             onClick={() => {
               void handleDeleteSelectedView()
             }}

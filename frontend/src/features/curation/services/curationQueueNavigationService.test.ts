@@ -89,7 +89,6 @@ describe('curationQueueNavigationService', () => {
     const validReturn = {
       href: '/curation?view=flow_runs&status=in_progress',
       scrollTop: 340,
-      sessionId: 'session-9',
       expandedFlowRunId: 'flow-7',
       flowRunPage: 2,
     }

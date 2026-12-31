@@ -16,7 +16,6 @@ export type CurationQueueNavigationRequest = Pick<
 export interface CurationInventoryReturnState {
   href: string
   scrollTop: number
-  sessionId?: string | null
   expandedFlowRunId?: string | null
   flowRunPage?: number | null
 }
@@ -65,10 +64,6 @@ export function normalizeCurationInventoryReturnState(
       ? rawScrollTop
       : 0
 
-  const sessionId =
-    typeof candidate.sessionId === 'string' && candidate.sessionId.trim()
-      ? candidate.sessionId.trim()
-      : null
   const expandedFlowRunId =
     typeof candidate.expandedFlowRunId === 'string' && candidate.expandedFlowRunId.trim()
       ? candidate.expandedFlowRunId.trim()
@@ -80,7 +75,6 @@ export function normalizeCurationInventoryReturnState(
   return {
     href: candidate.href,
     scrollTop,
-    sessionId,
     expandedFlowRunId,
     flowRunPage,
   }

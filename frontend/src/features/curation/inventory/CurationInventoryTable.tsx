@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded'
 import {
   Alert,
@@ -55,6 +55,7 @@ interface CurationInventoryTableProps {
   filters: CurationSessionFilters
   sessions: CurationSessionSummary[]
   pageInfo?: CurationPageInfo
+  pageSize?: number
   sortBy: CurationSessionSortField
   sortDirection: CurationSortDirection
   viewMode?: InventoryViewMode
@@ -65,6 +66,8 @@ interface CurationInventoryTableProps {
   hasPendingRestore?: boolean
   initialExpandedFlowRunId?: string | null
   initialFlowRunPage?: number | null
+  onFlowRunExpansionChange?: (flowRunId: string, expanded: boolean, page: number) => void
+  onFlowRunInteraction?: () => void
   onFlowRunRestoreReady?: () => void
   onSortChange: (field: CurationSessionSortField) => void
   onRowClick: (sessionId: string, options?: { flowRunId?: string; flowRunPage?: number }) => void
@@ -176,7 +179,6 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
 
   return (
     <TableRow
-      data-session-id={session.session_id}
       hover
       key={session.session_id}
       onClick={() => onRowClick(session.session_id)}
@@ -445,6 +447,7 @@ export default function CurationInventoryTable({
   filters,
   sessions,
   pageInfo,
+  pageSize,
   sortBy,
   sortDirection,
   viewMode = 'sessions',
@@ -455,6 +458,8 @@ export default function CurationInventoryTable({
   hasPendingRestore = false,
   initialExpandedFlowRunId = null,
   initialFlowRunPage = null,
+  onFlowRunExpansionChange,
+  onFlowRunInteraction,
   onFlowRunRestoreReady,
   onSortChange,
   onRowClick,
@@ -465,6 +470,7 @@ export default function CurationInventoryTable({
 }: CurationInventoryTableProps) {
   const theme = useTheme()
   const isDark = theme.palette.mode === 'dark'
+  const effectivePageSize = pageSize ?? pageInfo?.page_size ?? 25
 
   const flowRunListQuery = useCurationFlowRunList(
     {
@@ -478,7 +484,10 @@ export default function CurationInventoryTable({
   const flowRunErrorMessage = flowRunListQuery.error instanceof Error
     ? flowRunListQuery.error.message
     : undefined
-  const flowRuns = flowRunListQuery.data?.flow_runs ?? []
+  const flowRuns = useMemo(
+    () => flowRunListQuery.data?.flow_runs ?? [],
+    [flowRunListQuery.data?.flow_runs],
+  )
   const tableErrorMessage = viewMode === 'flow_runs' ? flowRunErrorMessage : errorMessage
   const tableIsLoading = viewMode === 'flow_runs' ? flowRunListQuery.isLoading : isLoading
   const tableIsRefreshing = viewMode === 'flow_runs' ? flowRunListQuery.isFetching : isRefreshing
@@ -488,6 +497,7 @@ export default function CurationInventoryTable({
       !hasPendingRestore
       || viewMode !== 'flow_runs'
       || flowRunListQuery.isLoading
+      || flowRunListQuery.isPlaceholderData
       || !onFlowRunRestoreReady
     ) {
       return
@@ -500,6 +510,7 @@ export default function CurationInventoryTable({
     }
   }, [
     flowRunListQuery.isLoading,
+    flowRunListQuery.isPlaceholderData,
     flowRuns,
     hasPendingRestore,
     initialExpandedFlowRunId,
@@ -701,8 +712,10 @@ export default function CurationInventoryTable({
                       initialExpanded={isRestoredGroup}
                       initialPage={isRestoredGroup ? (initialFlowRunPage ?? 1) : 1}
                       key={flowRun.flow_run_id}
+                      onFlowRunExpansionChange={onFlowRunExpansionChange}
+                      onFlowRunInteraction={onFlowRunInteraction}
                       onRestoreReady={isRestoredGroup ? () => onFlowRunRestoreReady?.() : undefined}
-                      pageSize={pageInfo?.page_size ?? 25}
+                      pageSize={effectivePageSize}
                       renderSessionRow={(session, options) => renderSessionRow(session, {
                         ...options,
                         flowRunId: flowRun.flow_run_id,
@@ -794,7 +807,7 @@ export default function CurationInventoryTable({
                     fontSize: '0.75rem',
                     borderRadius: '6px',
                   }}
-                  value={String(pageInfo?.page_size ?? 25)}
+                  value={String(effectivePageSize)}
                 >
                   {[10, 25, 50, 100].map((pageSizeOption) => (
                     <MenuItem key={pageSizeOption} value={String(pageSizeOption)}>

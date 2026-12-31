@@ -69,20 +69,12 @@ export default function QueueNavigationButton({
       const search = activeFlowRunId ? `?flow_run_id=${encodeURIComponent(activeFlowRunId)}` : ''
       const inventoryReturn = getInventoryReturn?.() ?? null
       if (inventoryReturn) {
-        saveCurationInventoryReturnSnapshot({
-          ...inventoryReturn,
-          sessionId: response.session.session_id,
-        })
+        saveCurationInventoryReturnSnapshot(inventoryReturn)
       }
       navigate(`/curation/${response.session.session_id}${search}`, {
         state: buildCurationQueueNavigationStateFromContext(
           response.queue_context,
-          inventoryReturn
-            ? {
-                ...inventoryReturn,
-                sessionId: response.session.session_id,
-              }
-            : null,
+          inventoryReturn,
         ),
       })
     } catch (error) {
