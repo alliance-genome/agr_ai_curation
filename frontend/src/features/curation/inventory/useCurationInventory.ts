@@ -432,7 +432,8 @@ export function useCurationInventory() {
   const adapterOptions = ensureSelectedOptions(knownAdapterOptions, adapterKeys)
   const pageInfo = listQuery.data?.page_info
   const isPageClamping = Boolean(
-    !listQuery.isPlaceholderData
+    !listQuery.isFetching
+    && !listQuery.isPlaceholderData
     && pageInfo
     && page > 1
     && pageInfo.total_pages > 0

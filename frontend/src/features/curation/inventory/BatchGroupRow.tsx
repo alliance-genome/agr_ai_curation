@@ -38,7 +38,7 @@ interface BatchGroupRowProps {
   pageSize?: number
   renderSessionRow: (
     session: CurationSessionSummary,
-    options?: { nested?: boolean; flowRunPage?: number }
+    options?: { nested?: boolean; flowRunPage?: number; disabled?: boolean }
   ) => ReactNode
 }
 
@@ -129,7 +129,8 @@ export default function BatchGroupRow({
     ? (pageInfo?.page ?? currentPage)
     : currentPage
   const needsPageClamp = Boolean(
-    !sessionsQuery.isPlaceholderData
+    !sessionsQuery.isFetching
+    && !sessionsQuery.isPlaceholderData
     && pageInfo
     && pageInfo.total_pages > 0
     && currentPage > pageInfo.total_pages
@@ -155,6 +156,7 @@ export default function BatchGroupRow({
       || restoreNotifiedRef.current
       || !expanded
       || sessionsQuery.isLoading
+      || sessionsQuery.isFetching
       || sessionsQuery.isPlaceholderData
       || needsPageClamp
     ) {
@@ -168,6 +170,7 @@ export default function BatchGroupRow({
     initialExpanded,
     needsPageClamp,
     onRestoreReady,
+    sessionsQuery.isFetching,
     sessionsQuery.isLoading,
     sessionsQuery.isPlaceholderData,
   ])
@@ -301,7 +304,11 @@ export default function BatchGroupRow({
       {expanded &&
         !errorMessage &&
         !sessionsQuery.isLoading &&
-        sessions.map((session) => renderSessionRow(session, { nested: true, flowRunPage: displayedPage }))}
+        sessions.map((session) => renderSessionRow(session, {
+          nested: true,
+          flowRunPage: displayedPage,
+          disabled: sessionsQuery.isPlaceholderData,
+        }))}
 
       {expanded && !errorMessage && !sessionsQuery.isLoading && sessions.length === 0 && (
         <TableRow>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded'
 import {
   Alert,
@@ -89,6 +89,7 @@ interface SortableHeaderProps {
 }
 
 interface SessionTableRowProps {
+  disabled?: boolean
   nested?: boolean
   onRowClick: (sessionId: string) => void
   session: CurationSessionSummary
@@ -151,7 +152,12 @@ function buildChecksEvidenceTooltip(session: CurationSessionSummary): string {
   return `Checks: ${checksSummary} · Evidence: ${evidenceSummary}`
 }
 
-function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRowProps) {
+function SessionTableRow({
+  disabled = false,
+  nested = false,
+  onRowClick,
+  session,
+}: SessionTableRowProps) {
   const theme = useTheme()
   const isDark = theme.palette.mode === 'dark'
   const statusTokens = getStatusVisualTokens(theme, session.status)
@@ -179,11 +185,16 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
 
   return (
     <TableRow
-      hover
+      aria-disabled={disabled || undefined}
+      hover={!disabled}
       key={session.session_id}
-      onClick={() => onRowClick(session.session_id)}
+      onClick={() => {
+        if (!disabled) {
+          onRowClick(session.session_id)
+        }
+      }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (!disabled && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault()
           onRowClick(session.session_id)
         }
@@ -191,7 +202,7 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
       role="button"
       sx={{
         backgroundColor: nested ? alpha(theme.palette.info.main, isDark ? 0.06 : 0.04) : undefined,
-        cursor: 'pointer',
+        cursor: disabled ? 'default' : 'pointer',
         '& td': {
           borderBottomColor: 'divider',
           py: 1.125,
@@ -492,11 +503,20 @@ export default function CurationInventoryTable({
   const tableIsLoading = viewMode === 'flow_runs' ? flowRunListQuery.isLoading : isLoading
   const tableIsRefreshing = viewMode === 'flow_runs' ? flowRunListQuery.isFetching : isRefreshing
 
+  const [expandedGroupRestoredId, setExpandedGroupRestoredId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!hasPendingRestore || viewMode !== 'flow_runs') {
+      setExpandedGroupRestoredId(null)
+    }
+  }, [hasPendingRestore, viewMode])
+
   useEffect(() => {
     if (
       !hasPendingRestore
       || viewMode !== 'flow_runs'
       || flowRunListQuery.isLoading
+      || flowRunListQuery.isFetching
       || flowRunListQuery.isPlaceholderData
       || !onFlowRunRestoreReady
     ) {
@@ -505,10 +525,13 @@ export default function CurationInventoryTable({
     if (
       !initialExpandedFlowRunId
       || !flowRuns.some((flowRun) => flowRun.flow_run_id === initialExpandedFlowRunId)
+      || expandedGroupRestoredId === initialExpandedFlowRunId
     ) {
       onFlowRunRestoreReady()
     }
   }, [
+    expandedGroupRestoredId,
+    flowRunListQuery.isFetching,
     flowRunListQuery.isLoading,
     flowRunListQuery.isPlaceholderData,
     flowRuns,
@@ -520,19 +543,25 @@ export default function CurationInventoryTable({
 
   const renderSessionRow = (
     session: CurationSessionSummary,
-    options?: { nested?: boolean; flowRunId?: string; flowRunPage?: number }
+    options?: { nested?: boolean; flowRunId?: string; flowRunPage?: number; disabled?: boolean }
   ) => (
     <SessionTableRow
+      disabled={options?.disabled}
       key={`${options?.nested ? `nested-${session.session_id}` : session.session_id}`}
       nested={options?.nested}
-      onRowClick={(sessionId) => (
-        options?.flowRunId
-          ? onRowClick(sessionId, {
-              flowRunId: options.flowRunId,
-              flowRunPage: options.flowRunPage,
-            })
-          : onRowClick(sessionId)
-      )}
+      onRowClick={(sessionId) => {
+        if (options?.disabled) {
+          return
+        }
+        if (options?.flowRunId) {
+          onRowClick(sessionId, {
+            flowRunId: options.flowRunId,
+            flowRunPage: options.flowRunPage,
+          })
+          return
+        }
+        onRowClick(sessionId)
+      }}
       session={session}
     />
   )
@@ -714,7 +743,7 @@ export default function CurationInventoryTable({
                       key={flowRun.flow_run_id}
                       onFlowRunExpansionChange={onFlowRunExpansionChange}
                       onFlowRunInteraction={onFlowRunInteraction}
-                      onRestoreReady={isRestoredGroup ? () => onFlowRunRestoreReady?.() : undefined}
+                      onRestoreReady={isRestoredGroup ? (flowRunId) => setExpandedGroupRestoredId(flowRunId) : undefined}
                       pageSize={effectivePageSize}
                       renderSessionRow={(session, options) => renderSessionRow(session, {
                         ...options,

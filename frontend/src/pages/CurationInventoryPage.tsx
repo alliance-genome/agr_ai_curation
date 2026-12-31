@@ -51,23 +51,6 @@ function resolveInventoryRestoreCandidate(
   return null
 }
 
-function buildHrefWithDisplayedPage(
-  currentSearch: string,
-  displayedPage: number | undefined,
-): string {
-  if (!displayedPage || !Number.isInteger(displayedPage) || displayedPage < 1) {
-    return `/curation${currentSearch}`
-  }
-  const params = new URLSearchParams(currentSearch)
-  if (displayedPage <= 1) {
-    params.delete('page')
-  } else {
-    params.set('page', String(displayedPage))
-  }
-  const nextSearch = params.toString()
-  return nextSearch ? `/curation?${nextSearch}` : '/curation'
-}
-
 export default function CurationInventoryPage() {
   const theme = useTheme()
   const isDark = theme.palette.mode === 'dark'
@@ -84,7 +67,7 @@ export default function CurationInventoryPage() {
     resolveInventoryRestoreCandidate(location.state, navigationType, currentInventoryHref)
   ))
   const initializedLocationKeyRef = useRef<string>(location.key)
-  const activeFlowRunRef = useRef<{ flowRunId: string; page: number } | null>(null)
+  const expandedFlowRunsRef = useRef<Map<string, number>>(new Map())
   const [flowRunRestoreReady, setFlowRunRestoreReady] = useState(false)
 
   const cancelPendingRestore = useCallback(() => {
@@ -95,7 +78,7 @@ export default function CurationInventoryPage() {
 
   useEffect(() => {
     if (viewMode !== 'flow_runs') {
-      activeFlowRunRef.current = null
+      expandedFlowRunsRef.current.clear()
     }
   }, [viewMode])
 
@@ -133,10 +116,12 @@ export default function CurationInventoryPage() {
 
   const handleFlowRunExpansionChange = useCallback(
     (flowRunId: string, expanded: boolean, page: number) => {
+      const expandedFlowRuns = expandedFlowRunsRef.current
       if (expanded) {
-        activeFlowRunRef.current = { flowRunId, page }
-      } else if (activeFlowRunRef.current?.flowRunId === flowRunId) {
-        activeFlowRunRef.current = null
+        expandedFlowRuns.delete(flowRunId)
+        expandedFlowRuns.set(flowRunId, page)
+      } else {
+        expandedFlowRuns.delete(flowRunId)
       }
     },
     [],
@@ -150,6 +135,7 @@ export default function CurationInventoryPage() {
     const isReady = viewMode === 'flow_runs'
       ? flowRunRestoreReady
       : !inventory.listQuery.isLoading
+        && !inventory.listQuery.isFetching
         && !inventory.listQuery.isPlaceholderData
         && !inventory.isPageClamping
 
@@ -173,6 +159,7 @@ export default function CurationInventoryPage() {
     flowRunRestoreReady,
     inventory.isPageClamping,
     inventory.listQuery.data,
+    inventory.listQuery.isFetching,
     inventory.listQuery.isLoading,
     inventory.listQuery.isPlaceholderData,
     pendingRestore,
@@ -184,36 +171,30 @@ export default function CurationInventoryPage() {
       flowRunId?: string
       flowRunPage?: number
     }): CurationInventoryReturnState => {
-      const returnHref = viewMode === 'sessions'
-        && inventory.listQuery.isPlaceholderData
-        && inventory.pageInfo?.page
-        ? buildHrefWithDisplayedPage(location.search, inventory.pageInfo.page)
-        : currentInventoryHref
+      let lastExpandedFlowRun: { flowRunId: string; page: number } | null = null
+      for (const [flowRunId, page] of expandedFlowRunsRef.current) {
+        lastExpandedFlowRun = { flowRunId, page }
+      }
+
       const effectiveFlowRunId = viewMode === 'flow_runs'
-        ? (options?.flowRunId ?? activeFlowRunRef.current?.flowRunId ?? null)
+        ? (options?.flowRunId ?? lastExpandedFlowRun?.flowRunId ?? null)
         : null
       const effectiveFlowRunPage = viewMode === 'flow_runs' && effectiveFlowRunId
         ? (
             options?.flowRunId
               ? (options.flowRunPage ?? 1)
-              : (activeFlowRunRef.current?.page ?? 1)
+              : (lastExpandedFlowRun?.page ?? 1)
           )
         : null
 
       return {
-        href: returnHref,
+        href: currentInventoryHref,
         scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
         expandedFlowRunId: effectiveFlowRunId,
         flowRunPage: effectiveFlowRunPage,
       }
     },
-    [
-      currentInventoryHref,
-      inventory.listQuery.isPlaceholderData,
-      inventory.pageInfo?.page,
-      location.search,
-      viewMode,
-    ],
+    [currentInventoryHref, viewMode],
   )
 
   const setViewMode = useCallback((nextMode: InventoryViewMode) => {
@@ -562,6 +543,9 @@ export default function CurationInventoryPage() {
               void inventory.statsQuery.refetch()
             }}
             onRowClick={(sessionId, options) => {
+              if (viewMode === 'sessions' && inventory.listQuery.isPlaceholderData) {
+                return
+              }
               const scopedFlowRunId = options?.flowRunId ?? inventory.filters.flow_run_id ?? null
               const effectiveQueueRequest = options?.flowRunId
                 ? {

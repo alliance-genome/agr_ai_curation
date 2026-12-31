@@ -72,8 +72,9 @@ function SessionDestination() {
 function renderPage(
   mode: ThemeMode = 'dark',
   initialEntry: string | { pathname: string; search?: string; state?: unknown } = '/curation',
+  customQueryClient?: QueryClient,
 ) {
-  const queryClient = new QueryClient({
+  const queryClient = customQueryClient ?? new QueryClient({
     defaultOptions: {
       queries: {
         retry: false,
@@ -1458,7 +1459,7 @@ describe('CurationInventoryPage', () => {
     rafSpy.mockRestore()
   }, 15000)
 
-  it('records the displayed page when clicking a visible previous-page row while next page is still loading', async () => {
+  it('ignores row clicks while placeholder rows are shown during pagination and navigates cleanly once page 2 resolves', async () => {
     const user = userEvent.setup()
     const deferredPage2 = deferredResponse({
       ...listResponse,
@@ -1520,12 +1521,19 @@ describe('CurationInventoryPage', () => {
     await user.click(screen.getByRole('button', { name: /go to page 2/i }))
     await user.click(screen.getByText('Alpha paper'))
 
-    expect(await screen.findByText('Workspace route for session-1')).toBeInTheDocument()
-    expect(screen.getByTestId('location-state')).toHaveTextContent('"href":"/curation"')
-    expect(screen.getByTestId('location-state')).not.toHaveTextContent('page=2')
+    // Must not navigate with mismatched page-2 URL / page-1 row context while placeholder data is active.
+    expect(screen.queryByText('Workspace route for session-1')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Curation Queue' })).toBeInTheDocument()
+
+    // Once page 2 settles, clicking its row opens cleanly with exact matching href.
+    deferredPage2.resolve()
+    await user.click(await screen.findByText('Page 2 Paper'))
+
+    expect(await screen.findByText('Workspace route for session-p2')).toBeInTheDocument()
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"href":"/curation?page=2"')
   }, 15000)
 
-  it('records the displayed inner flow-run page when clicking a row while inner page 2 is loading', async () => {
+  it('ignores nested flow-run row clicks while inner page 2 placeholder data is loading and opens cleanly once resolved', async () => {
     const user = userEvent.setup()
     const batchId = 'batch-placeholder-click'
     const flowRunList: CurationFlowRunListResponse = {
@@ -1604,14 +1612,305 @@ describe('CurationInventoryPage', () => {
     await user.click(await screen.findByText('Flow run Placeholder Batch'))
     expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
 
-    // Click inner page 2 (in-flight; page 1 row still displayed) and click Alpha paper.
+    // Click inner page 2 (in-flight; page 1 placeholder row still displayed) -> clicking must not navigate.
     await user.click(screen.getByRole('button', { name: /go to page 2/i }))
     await user.click(screen.getByText('Alpha paper'))
 
-    expect(await screen.findByText('Workspace route for session-1')).toBeInTheDocument()
+    expect(screen.queryByText('Workspace route for session-1')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Curation Queue' })).toBeInTheDocument()
+
+    // Resolve inner page 2 -> clicking navigates cleanly with exact flowRunPage=2.
+    deferredInnerPage2.resolve()
+    await user.click(await screen.findByText('Inner Page 2 Paper'))
+
+    expect(await screen.findByText('Workspace route for session-inner-p2')).toBeInTheDocument()
     expect(screen.getByTestId('location-state')).toHaveTextContent(`"expandedFlowRunId":"${batchId}"`)
-    expect(screen.getByTestId('location-state')).toHaveTextContent('"flowRunPage":1')
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"flowRunPage":2')
   }, 15000)
+
+  it('retains remaining expanded flow-run group when another group is expanded and collapsed before Next in queue', async () => {
+    const user = userEvent.setup()
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      })
+
+    const batchA = 'batch-multi-a'
+    const batchB = 'batch-multi-b'
+    const flowRunList: CurationFlowRunListResponse = {
+      flow_runs: [
+        {
+          flow_run_id: batchA,
+          display_label: 'Group A Batch',
+          session_count: 35,
+          reviewed_count: 10,
+          pending_count: 25,
+          submitted_count: 0,
+          last_activity_at: '2026-12-31T12:00:00Z',
+        },
+        {
+          flow_run_id: batchB,
+          display_label: 'Group B Batch',
+          session_count: 5,
+          reviewed_count: 1,
+          pending_count: 4,
+          submitted_count: 0,
+          last_activity_at: '2026-12-31T11:00:00Z',
+        },
+      ],
+      applied_filters: {},
+    }
+    const groupAPage1Session = {
+      ...listResponse.sessions[0],
+      session_id: 'session-a-1',
+      document: { ...listResponse.sessions[0].document, title: 'Group A Page 1 Paper' },
+    }
+    const groupAPage2Session = {
+      ...listResponse.sessions[0],
+      session_id: 'session-a-2',
+      document: { ...listResponse.sessions[0].document, title: 'Group A Page 2 Paper' },
+    }
+    const groupBSession = {
+      ...listResponse.sessions[0],
+      session_id: 'session-b-1',
+      document: { ...listResponse.sessions[0].document, title: 'Group B Paper' },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/next')) {
+          return jsonResponse({
+            session: groupAPage2Session,
+            queue_context: {
+              filters: listResponse.applied_filters,
+              sort_by: 'prepared_at',
+              sort_direction: 'desc',
+              position: 1,
+              total_sessions: 40,
+              previous_session_id: null,
+              next_session_id: null,
+            },
+          })
+        }
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse(listResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/flow-runs?') || url === '/api/curation-workspace/flow-runs') {
+          return jsonResponse(flowRunList)
+        }
+        if (url.startsWith(`/api/curation-workspace/flow-runs/${batchA}/sessions`)) {
+          const parsed = new URL(url, 'http://localhost')
+          const requestedPage = Number(parsed.searchParams.get('page') ?? '1')
+          return jsonResponse({
+            flow_run: flowRunList.flow_runs[0],
+            sessions: requestedPage === 2 ? [groupAPage2Session] : [groupAPage1Session],
+            page_info: {
+              page: requestedPage,
+              page_size: 25,
+              total_items: 35,
+              total_pages: 2,
+              has_next_page: requestedPage < 2,
+              has_previous_page: requestedPage > 1,
+            },
+          })
+        }
+        if (url.startsWith(`/api/curation-workspace/flow-runs/${batchB}/sessions`)) {
+          return jsonResponse({
+            flow_run: flowRunList.flow_runs[1],
+            sessions: [groupBSession],
+            page_info: {
+              page: 1,
+              page_size: 25,
+              total_items: 5,
+              total_pages: 1,
+              has_next_page: false,
+              has_previous_page: false,
+            },
+          })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', '/curation?view=flow_runs')
+
+    // Expand group A and move to inner page 2.
+    await user.click(await screen.findByText('Flow run Group A Batch'))
+    expect(await screen.findByText('Group A Page 1 Paper')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /go to page 2/i }))
+    expect(await screen.findByText('Group A Page 2 Paper')).toBeInTheDocument()
+
+    // Expand group B, then collapse group B; group A (page 2) remains expanded.
+    const groupBHeader = screen.getByText('Flow run Group B Batch')
+    await user.click(groupBHeader)
+    expect(await screen.findByText('Group B Paper')).toBeInTheDocument()
+    await user.click(groupBHeader)
+    await waitFor(() => {
+      expect(screen.queryByText('Group B Paper')).not.toBeInTheDocument()
+    })
+
+    screen.getByTestId('curation-inventory-scroll-container').scrollTop = 295
+
+    await user.click(screen.getByRole('button', { name: /next in queue/i }))
+    expect(await screen.findByText('Workspace route for session-a-2')).toBeInTheDocument()
+    expect(screen.getByTestId('location-state')).toHaveTextContent(`"expandedFlowRunId":"${batchA}"`)
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"flowRunPage":2')
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"scrollTop":295')
+
+    await user.click(screen.getByRole('link', { name: 'Back to inventory' }))
+    expect(await screen.findByText('Group A Page 2 Paper')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(295)
+    })
+    rafSpy.mockRestore()
+  }, 20000)
+
+  it('waits for an invalidated cached page-3 refetch and clamp to page 2 before restoring scrollTop', async () => {
+    const user = userEvent.setup()
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback: FrameRequestCallback) => {
+        callback(0)
+        return 1
+      })
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          gcTime: Infinity,
+          staleTime: 0,
+        },
+      },
+    })
+
+    const page3Session = {
+      ...listResponse.sessions[0],
+      session_id: 'session-p3',
+      document: {
+        ...listResponse.sessions[0].document,
+        title: 'Cached Page 3 Paper',
+      },
+    }
+    const page2Session = {
+      ...listResponse.sessions[0],
+      session_id: 'session-p2-clamped',
+      document: {
+        ...listResponse.sessions[0].document,
+        title: 'Settled Clamped Page 2 Paper',
+      },
+    }
+    const deferredRefetchedPage3 = deferredResponse({
+      ...listResponse,
+      sessions: [],
+      page_info: {
+        page: 3,
+        page_size: 25,
+        total_items: 30,
+        total_pages: 2,
+        has_next_page: false,
+        has_previous_page: true,
+      },
+    })
+    const deferredClampedPage2 = deferredResponse({
+      ...listResponse,
+      sessions: [page2Session],
+      page_info: {
+        page: 2,
+        page_size: 25,
+        total_items: 30,
+        total_pages: 2,
+        has_next_page: false,
+        has_previous_page: true,
+      },
+    })
+
+    let page3FetchCount = 0
+    let requestedClampedPage2 = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          return jsonResponse(statsResponse)
+        }
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          const parsed = new URL(url, 'http://localhost')
+          const requestedPage = Number(parsed.searchParams.get('page') ?? '1')
+          if (requestedPage === 3) {
+            page3FetchCount += 1
+            if (page3FetchCount === 1) {
+              return jsonResponse({
+                ...listResponse,
+                sessions: [page3Session],
+                page_info: {
+                  page: 3,
+                  page_size: 25,
+                  total_items: 55,
+                  total_pages: 3,
+                  has_next_page: false,
+                  has_previous_page: true,
+                },
+              })
+            }
+            return deferredRefetchedPage3.promise
+          }
+          if (requestedPage === 2) {
+            requestedClampedPage2 = true
+            return deferredClampedPage2.promise
+          }
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage('dark', '/curation?status=in_progress&page=3', queryClient)
+
+    // Initial load populates and caches page 3 (3 pages total).
+    expect(await screen.findByText('Cached Page 3 Paper')).toBeInTheDocument()
+    screen.getByTestId('curation-inventory-scroll-container').scrollTop = 420
+
+    // Open session on page 3, then return via Back to inventory while page-3 cache is stale/invalidated.
+    await user.click(screen.getByText('Cached Page 3 Paper'))
+    expect(await screen.findByText('Workspace route for session-p3')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('link', { name: 'Back to inventory' }))
+    await waitFor(() => {
+      expect(page3FetchCount).toBe(2)
+    })
+
+    // Cached page-3 rows are visible immediately, but refetch is in-flight -> scroll restore must wait!
+    expect(screen.getByText('Cached Page 3 Paper')).toBeInTheDocument()
+    expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(0)
+
+    // Resolve page-3 refetch (now shrunk to 2 pages) -> triggers clamp to page 2.
+    deferredRefetchedPage3.resolve()
+    await waitFor(() => {
+      expect(requestedClampedPage2).toBe(true)
+    })
+    expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(0)
+
+    // Resolve page 2 -> real page-2 rows render and scrollTop restores to 420.
+    deferredClampedPage2.resolve()
+    expect(await screen.findByText('Settled Clamped Page 2 Paper')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByTestId('curation-inventory-scroll-container').scrollTop).toBe(420)
+    })
+    rafSpy.mockRestore()
+  }, 20000)
 
   it('cancels pending scroll restore when collapsing a restoring BatchGroupRow', async () => {
     const user = userEvent.setup()
