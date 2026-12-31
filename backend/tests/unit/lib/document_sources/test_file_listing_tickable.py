@@ -447,6 +447,11 @@ def test_local_pdfx_supplement_uploads_without_provider_file_id_are_skipped():
         "upload_mode": "local_pdfx",
         "supplements": [_entry(None, "left_out", "import_cancelled", "2026-12-30T17:47:00+00:00")],
     }
+    failed_local_pdfx = {
+        "job_kind": "supplement_add",
+        "upload_mode": "local_pdfx",
+        "supplements": [_entry(None, "left_out", "supplement_stage_failed", "2026-12-30T17:47:05+00:00")],
+    }
     older_provider_import = {
         "supplements": [
             _entry("40", "left_out", "provider_not_converted", "2026-11-21T09:00:00+00:00"),
@@ -457,6 +462,7 @@ def test_local_pdfx_supplement_uploads_without_provider_file_id_are_skipped():
         completed_local_pdfx,
         in_progress_local_pdfx,
         cancelled_local_pdfx,
+        failed_local_pdfx,
         older_provider_import,
     ])
 
@@ -470,8 +476,17 @@ def test_local_pdfx_supplement_uploads_without_provider_file_id_are_skipped():
     [
         {"supplements": [_entry(None, "added")]},
         {"job_kind": "supplement_add", "upload_mode": "provider_conversion", "supplements": [_entry(None, "added")]},
+        {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [{"state": "added"}]},
         {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry("", "added")]},
         {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry(None, "made_up_state")]},
+        {
+            "job_kind": "supplement_add",
+            "upload_mode": "local_pdfx",
+            "supplements": [{**_entry(None, "added"), "state": []}],
+        },
+        {
+            "supplements": [{**_entry("40", "added"), "state": {}}],
+        },
         {"job_kind": "supplement_add", "upload_mode": "local_pdfx", "supplements": [_entry(None, "left_out", "made_up_code")]},
         {
             "job_kind": "supplement_add",

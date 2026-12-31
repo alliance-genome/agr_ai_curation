@@ -103,10 +103,10 @@ def _observation_from_entry(
     state = entry.get("state")
     code = entry.get("reason_code")
     observed_at = entry.get("observed_at")
-    is_local_entry = file_id is None and allow_missing_provider_file_id
+    is_local_entry = allow_missing_provider_file_id and "provider_file_id" in entry and file_id is None
     if not is_local_entry and (not isinstance(file_id, str) or not file_id):
         raise SupplementProgressMetadataError("a supplements entry has no provider_file_id")
-    if state not in {member.value for member in SupplementState}:
+    if not isinstance(state, str) or state not in {member.value for member in SupplementState}:
         raise SupplementProgressMetadataError(f"a supplements entry has an unknown state {state!r}")
     if code is None:
         return file_id, None
