@@ -135,12 +135,31 @@ Signal from **B cells** depends on Ca<sup>2+</sup> and *kinase* activity.
 
     assert [element["text"] for element in elements] == [
         "Results 2+",
-        "Signal from B cells depends on Ca2+ and kinase activity.",
+        "Signal from B cells depends on Ca<2+> and kinase activity.",
     ]
     assert elements[0]["metadata"]["section_title"] == "Results 2+"
     assert elements[0]["metadata"]["section_path"] == ["Results 2+"]
     assert elements[1]["metadata"]["section_title"] == "Results 2+"
     assert elements[1]["metadata"]["section_path"] == ["Results 2+"]
+
+
+def test_markdown_to_pipeline_elements_preserves_attached_allele_superscripts():
+    markdown = """# Materials and methods
+
+*Ptprc<sup>a</sup> (B6 CD45.1)* and *Esr1<sup>tm1Ksk+/-</sup>* mice were purchased from JAX.
+
+| Strain | Genotype |
+| --- | --- |
+| B6 CD45.1 | *Ptprc<sup>a</sup>* |
+"""
+
+    elements = markdown_to_pipeline_elements(markdown)
+
+    assert [element["text"] for element in elements] == [
+        "Materials and methods",
+        "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.",
+        "| Strain | Genotype |\n| --- | --- |\n| B6 CD45.1 | Ptprc<a> |",
+    ]
 
 
 def test_markdown_to_pipeline_elements_cleans_each_text_exactly_once():

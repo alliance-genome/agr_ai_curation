@@ -8,9 +8,16 @@ that only look like markup stay, for example the asterisk in a stop codon
 
 What is removed or rewritten:
 
-- ``<u>``, ``<sup>`` and ``<sub>`` tag pairs (the tags only, before the
-  emphasis parse, so ``Ca**<sup>2+</sup>**`` reads as ``Ca2+``). Characters
-  that were inside such a pair are never read as markup, so
+- ``<u>`` and ``<sub>`` tag pairs (the tags only, before the emphasis parse).
+  Paired ``<sup>`` tags attached to a preceding identifier/token (for example
+  ``Ptprc<sup>a</sup>``, ``Esr1<sup>tm1Ksk+/-</sup>``, ``Ca**<sup>2+</sup>**``,
+  ``10<sup>-5</sup>``) are rewritten to angle-bracket superscripts
+  (``Ptprc<a>``, ``Esr1<tm1Ksk+/->``, ``Ca<2+>``, ``10<-5>``) so genetic and
+  scientific superscript boundaries survive plain-text conversion. Standalone
+  superscripts (after whitespace or clause/sentence punctuation), footnote
+  markers (``*``, ``†``, ``‡``, ``§``, ``¶``, ``#``), and multi-number citation
+  lists/ranges (``1,2``, ``1-3``) have only their tags removed. Characters that
+  were inside any stripped/rewritten pair are never read as markup, so
   ``val<sup>*</sup>sig<sup>*</sup>`` keeps both asterisks;
 - emphasis and strong emphasis with ``*`` or ``_``, and ``~~`` strikethrough
   (single-tilde strikethrough is off). Underscores inside a name are never
@@ -51,6 +58,10 @@ from markdown_it.token import Token
 _INLINE_TAG = re.compile(r"<(/?)(u|sup|sub)>", re.IGNORECASE)
 # An existing backslash escape, or a markup character that must be escaped.
 _ESCAPE_OR_MARKER = re.compile(r"(\\.)|([*_~`])", re.DOTALL)
+_SUPERSCRIPT_FOOTNOTE_RE = re.compile(r"^[\s*†‡§¶#]+$")
+_SUPERSCRIPT_CITATION_LIST_RE = re.compile(r"^\s*\d+(?:\s*[,;\-\u2010-\u2014]\s*\d+)+\s*$")
+_SUPERSCRIPT_ATTACHED_PREV_CHARS = frozenset(")]}_")
+_SUPERSCRIPT_EMPHASIS_CHARS = frozenset("*_")
 
 _MARKUP_ONLY_TOKENS = frozenset(
     {
@@ -101,27 +112,88 @@ def _escape_markers(segment: str) -> str:
     )
 
 
-def _strip_inline_tags(text: str) -> str:
-    """Remove ``<u>``/``<sup>``/``<sub>`` pairs in one left-to-right pass.
+def _pick_sentinels(text: str) -> tuple[str, str]:
+    open_sentinel = "\ue000"
+    close_sentinel = "\ue001"
+    if open_sentinel not in text and close_sentinel not in text:
+        return open_sentinel, close_sentinel
+    found: list[str] = []
+    for codepoint in range(0xE000, 0xF900):
+        candidate = chr(codepoint)
+        if candidate not in text:
+            found.append(candidate)
+            if len(found) == 2:
+                return found[0], found[1]
+    return "<", ">"
+
+
+def _plain_inner_text(
+    text: str,
+    tags: list[re.Match[str]],
+    paired: list[bool],
+    opener: int,
+    closer: int,
+) -> str:
+    parts: list[str] = []
+    cursor = tags[opener].end()
+    for position in range(opener + 1, closer):
+        if not paired[position]:
+            continue
+        parts.append(text[cursor : tags[position].start()])
+        cursor = tags[position].end()
+    parts.append(text[cursor : tags[closer].start()])
+    return "".join(parts)
+
+
+def _should_wrap_superscript(inner_plain: str) -> bool:
+    if not inner_plain or "<" in inner_plain or ">" in inner_plain:
+        return False
+    if _SUPERSCRIPT_FOOTNOTE_RE.fullmatch(inner_plain):
+        return False
+    if _SUPERSCRIPT_CITATION_LIST_RE.fullmatch(inner_plain):
+        return False
+    return True
+
+
+def _strip_inline_tags(text: str) -> tuple[str, tuple[str, str] | None]:
+    """Strip ``<u>``/``<sub>`` pairs and rewrite attached ``<sup>`` pairs.
 
     A closing tag pairs with the nearest open tag of the same name on the same
     line; a pair must hold at least one character. Unpaired tags stay as
     literal text. Markup characters inside a pair are escaped, so they stay
     literal after the emphasis parse instead of pairing with text outside.
+
+    Outermost ``<sup>`` pairs attached to a preceding identifier/token (excluding
+    footnote markers and multi-number citation lists) are wrapped in temporary
+    non-punctuation sentinels so CommonMark emphasis parsing succeeds even when
+    emphasis wraps the superscript (``Ca**<sup>2+</sup>**``), then converted to
+    ``<...>`` after inline parsing.
     """
 
     tags = list(_INLINE_TAG.finditer(text))
     if not tags:
-        return text
+        return text, None
     open_tags: dict[str, list[int]] = {}
     paired = [False] * len(tags)
+    paired_closer: dict[int, int] = {}
+    attached_at_tag = [False] * len(tags)
+    attached = False
     previous_end = 0
     for position, tag in enumerate(tags):
-        if "\n" in text[previous_end : tag.start()]:
-            open_tags = {}
+        for character in text[previous_end : tag.start()]:
+            if character == "\n":
+                open_tags = {}
+                attached = False
+            elif character in _SUPERSCRIPT_EMPHASIS_CHARS:
+                continue
+            elif character.isalnum() or character in _SUPERSCRIPT_ATTACHED_PREV_CHARS:
+                attached = True
+            else:
+                attached = False
         previous_end = tag.end()
         name = tag.group(2).lower()
         if not tag.group(1):
+            attached_at_tag[position] = attached
             open_tags.setdefault(name, []).append(position)
             continue
         openers = open_tags.get(name)
@@ -130,6 +202,28 @@ def _strip_inline_tags(text: str) -> str:
         opener = openers.pop()
         if tags[opener].end() < tag.start():
             paired[opener] = paired[position] = True
+            paired_closer[opener] = position
+
+    wrap_sup = [False] * len(tags)
+    sup_depth = 0
+    has_wrapped_sup = False
+    for position, tag in enumerate(tags):
+        if not paired[position]:
+            continue
+        if tag.group(2).lower() != "sup":
+            continue
+        if tag.group(1):
+            sup_depth -= 1
+            continue
+        if sup_depth == 0 and attached_at_tag[position]:
+            closer = paired_closer[position]
+            inner_plain = _plain_inner_text(text, tags, paired, position, closer)
+            if _should_wrap_superscript(inner_plain):
+                wrap_sup[position] = wrap_sup[closer] = True
+                has_wrapped_sup = True
+        sup_depth += 1
+
+    sentinels = _pick_sentinels(text) if has_wrapped_sup else None
 
     parts: list[str] = []
     depth = 0
@@ -139,10 +233,12 @@ def _strip_inline_tags(text: str) -> str:
             continue
         segment = text[cursor : tag.start()]
         parts.append(_escape_markers(segment) if depth else segment)
+        if wrap_sup[position] and sentinels is not None:
+            parts.append(sentinels[1] if tag.group(1) else sentinels[0])
         depth += -1 if tag.group(1) else 1
         cursor = tag.end()
     parts.append(text[cursor:])
-    return "".join(parts)
+    return "".join(parts), sentinels
 
 
 def _split_on_kept_escapes(text: str, kept: frozenset[str]) -> list[str]:
@@ -225,7 +321,8 @@ def _clean_inline(
     in_cell: bool = False,
     pipe_follows_text: bool = False,
 ) -> str:
-    pieces = _split_on_kept_escapes(_strip_inline_tags(text), kept_escapes)
+    stripped, sentinels = _strip_inline_tags(text)
+    pieces = _split_on_kept_escapes(stripped, kept_escapes)
     cleaned: list[str] = []
     for index, piece in enumerate(pieces):
         if piece in kept_escapes:
@@ -237,7 +334,10 @@ def _clean_inline(
             cleaned.append(_keep_cell_boundaries(_parse_inline(piece), pipe_follows=pipe_follows))
         else:
             cleaned.append(_parse_inline(piece))
-    return "".join(cleaned)
+    result = "".join(cleaned)
+    if sentinels is not None:
+        result = result.replace(sentinels[0], "<").replace(sentinels[1], ">")
+    return result
 
 
 def markdown_inline_to_plain_text(text: str) -> str:

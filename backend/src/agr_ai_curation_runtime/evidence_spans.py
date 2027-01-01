@@ -46,9 +46,15 @@ _COMMON_ABBREVIATIONS = frozenset(
         "no.",
         "prof.",
         "sr.",
+        "supp.",
+        "suppl.",
         "vs.",
     }
 )
+_TRAILING_BRACKET_CITATION_PATTERN = re.compile(
+    r"(?:\[\s*\d+[A-Za-z]?(?:\s*[,;\-\u2010-\u2014]\s*\d+[A-Za-z]?)*\s*\])+"
+)
+_BIBLIOGRAPHY_NUMBER_PATTERN = re.compile(r"(?:\d+(?:\.\d+)*|\d+[A-Za-z])")
 
 
 class EvidenceSpanResolutionError(ValueError):
@@ -312,11 +318,24 @@ def _iter_sentence_offsets(text: str) -> list[tuple[int, int]]:
         while end < len(text) and text[end] in _CLOSING_PUNCTUATION:
             end += 1
 
+        # Keep trailing bracketed citations attached immediately after terminal
+        # punctuation (for example "previously.[23]" or "before.[9b]") on the
+        # sentence they cite instead of detaching them onto the next sentence.
+        citation_match = _TRAILING_BRACKET_CITATION_PATTERN.match(text, end)
+        if citation_match is not None:
+            end = citation_match.end()
+
         next_start = _next_non_whitespace(text, end)
         if next_start >= len(text):
             break
 
-        if _is_sentence_boundary(text, punctuation_index=index, next_start=next_start):
+        if _is_sentence_boundary(
+            text,
+            cursor=cursor,
+            punctuation_index=index,
+            end=end,
+            next_start=next_start,
+        ):
             if end > cursor:
                 spans.append((cursor, end))
             cursor = next_start
@@ -345,11 +364,24 @@ def _previous_non_whitespace_end(text: str, end: int) -> int:
     return index
 
 
-def _is_sentence_boundary(text: str, *, punctuation_index: int, next_start: int) -> bool:
+def _is_sentence_boundary(
+    text: str,
+    *,
+    cursor: int,
+    punctuation_index: int,
+    end: int,
+    next_start: int,
+) -> bool:
+    if next_start <= end:
+        return False
+
     if not _looks_like_sentence_start(text[next_start]):
         return False
 
     if _is_decimal_point(text, punctuation_index):
+        return False
+
+    if _is_bibliography_or_list_number(text, cursor=cursor, punctuation_index=punctuation_index):
         return False
 
     if _is_abbreviation_period(text, punctuation_index):
@@ -359,7 +391,22 @@ def _is_sentence_boundary(text: str, *, punctuation_index: int, next_start: int)
 
 
 def _looks_like_sentence_start(char: str) -> bool:
-    return char.isupper() or char.isdigit() or char in "\"'([{“‘"
+    return char.isupper() or char.isdigit() or char in "\"'({“‘"
+
+
+def _is_bibliography_or_list_number(
+    text: str,
+    *,
+    cursor: int,
+    punctuation_index: int,
+) -> bool:
+    if text[punctuation_index] != ".":
+        return False
+
+    newline_index = text.rfind("\n", cursor, punctuation_index)
+    line_start = newline_index + 1 if newline_index >= 0 else cursor
+    prefix = text[line_start:punctuation_index].strip()
+    return bool(prefix and _BIBLIOGRAPHY_NUMBER_PATTERN.fullmatch(prefix))
 
 
 def _is_decimal_point(text: str, punctuation_index: int) -> bool:

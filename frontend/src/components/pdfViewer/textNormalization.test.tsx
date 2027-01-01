@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   buildNormalizedTextSourceMap,
   extractSentenceCandidate,
+  flattenSuperscriptBrackets,
   normalizeTextForEvidenceMatch,
   sanitizeEvidenceSearchText,
   splitNormalizedWords,
 } from './textNormalization'
+import { buildEvidenceSpikeQuoteCandidates } from './pdfEvidenceNavigation'
 
 describe('textNormalization', () => {
   it('applies the canonical frontend normalization contract', () => {
@@ -46,5 +48,21 @@ describe('textNormalization', () => {
     ).toBe(
       'all proteins changed in the allele lacking the crb_C isoform   in the connection of the Crumbs function',
     )
+  })
+
+  it('flattens attached angle-bracket superscripts for raw PDF text-layer matching', () => {
+    const quote = 'Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.'
+
+    expect(flattenSuperscriptBrackets(quote, '')).toBe(
+      'Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX.',
+    )
+    expect(flattenSuperscriptBrackets(quote, ' ')).toBe(
+      'Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX.',
+    )
+
+    const candidates = buildEvidenceSpikeQuoteCandidates(quote).map((item) => item.query)
+    expect(candidates).toContain(quote)
+    expect(candidates).toContain('Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX.')
+    expect(candidates).toContain('Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX.')
   })
 })

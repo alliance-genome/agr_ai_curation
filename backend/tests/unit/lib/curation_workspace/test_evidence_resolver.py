@@ -450,3 +450,131 @@ def test_a_resolved_anchor_takes_a_stored_page_only_from_a_file_with_real_pages(
     anchor, _warnings, _keys = _resolve_anchor(candidate, chunks=chunks, pages_trusted=pages_trusted)
 
     assert anchor.page_number == page
+
+
+@pytest.mark.parametrize(
+    ("chunk_text", "expected_quality"),
+    [
+        (
+            "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.",
+            EvidenceLocatorQuality.EXACT_QUOTE,
+        ),
+        (
+            "Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX.",
+            EvidenceLocatorQuality.NORMALIZED_QUOTE,
+        ),
+        (
+            "Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX.",
+            EvidenceLocatorQuality.NORMALIZED_QUOTE,
+        ),
+    ],
+    ids=["preserved-chunk", "flattened-pdf-text", "spaced-pdf-text"],
+)
+def test_resolver_matches_preserved_superscript_quotes_against_raw_pdf_variants(
+    chunk_text: str,
+    expected_quality: EvidenceLocatorQuality,
+):
+    quote = "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX."
+    candidate = _make_candidate(
+        _make_anchor_payload(
+            snippet_text=quote,
+            sentence_text=quote,
+            viewer_search_text=quote,
+            page_number=None,
+            section_title=None,
+            subsection_title=None,
+            figure_reference=None,
+            chunk_ids=[],
+        )
+    )
+
+    anchor, warnings, _keys = _resolve_anchor(
+        candidate,
+        chunks=[
+            {
+                "id": "chunk-mice",
+                "chunk_index": 0,
+                "content": f"Mice. {chunk_text} Additional details.",
+                "page_number": 7,
+                "section_title": "Materials and methods",
+                "subsection": "Mice",
+                "metadata": {},
+            }
+        ],
+    )
+
+    assert anchor.locator_quality is expected_quality
+    assert anchor.chunk_ids == ["chunk-mice"]
+    assert anchor.page_number == 7
+    assert anchor.section_title == "Materials and methods"
+    assert anchor.subsection_title == "Mice"
+    assert warnings == []
+
+
+def test_resolver_matches_flattened_quote_against_preserved_superscript_chunk():
+    quote = "Ptprca (B6 CD45.1) mice were purchased from JAX."
+    candidate = _make_candidate(
+        _make_anchor_payload(
+            snippet_text=quote,
+            sentence_text=quote,
+            viewer_search_text=quote,
+            page_number=None,
+            section_title=None,
+            subsection_title=None,
+            figure_reference=None,
+            chunk_ids=[],
+        )
+    )
+
+    anchor, warnings, _keys = _resolve_anchor(
+        candidate,
+        chunks=[
+            {
+                "id": "chunk-sup",
+                "chunk_index": 0,
+                "content": "Mice. Ptprc<a> (B6 CD45.1) mice were purchased from JAX.",
+                "page_number": 7,
+                "section_title": "Materials and methods",
+                "subsection": "Mice",
+                "metadata": {},
+            }
+        ],
+    )
+
+    assert anchor.locator_quality is EvidenceLocatorQuality.NORMALIZED_QUOTE
+    assert anchor.chunk_ids == ["chunk-sup"]
+    assert anchor.page_number == 7
+    assert warnings == []
+
+
+def test_resolver_preserves_supplementary_figure_reference_when_coalescing():
+    quote = "Mice lacking the IL-22 receptor (Il22ra1−/−) were tested (Supp Fig. 1C)."
+    candidate = _make_candidate(
+        _make_anchor_payload(
+            snippet_text=quote,
+            sentence_text=quote,
+            viewer_search_text=quote,
+            figure_reference=None,
+            page_number=None,
+            section_title=None,
+            subsection_title=None,
+            chunk_ids=[],
+        )
+    )
+
+    anchor, warnings, _keys = _resolve_anchor(
+        candidate,
+        chunks=[
+            {
+                "id": "chunk-supp",
+                "chunk_index": 0,
+                "content": quote,
+                "page_number": 4,
+                "section_title": "Results",
+                "metadata": {},
+            }
+        ],
+    )
+
+    assert anchor.figure_reference == "Supp Fig. 1C"
+    assert warnings == []

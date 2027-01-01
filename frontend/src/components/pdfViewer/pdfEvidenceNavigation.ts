@@ -3,6 +3,7 @@ import type { PdfJsApplication, PdfJsEvent } from './pdfJsTypes'
 import { alpha, type Theme } from '@mui/material/styles'
 import {
   buildNormalizedTextSourceMap,
+  flattenSuperscriptBrackets,
   normalizeTextForEvidenceMatch,
   sanitizeEvidenceSearchText,
   splitNormalizedWords,
@@ -242,6 +243,19 @@ export const buildEvidenceSpikeQuoteCandidates = (
 
   if (normalizedCandidate) {
     candidates.push({ query: normalizedCandidate, reason: 'normalized-quote' })
+  }
+
+  const flattenedSuperscript = normalizeEvidenceSpikeText(
+    flattenSuperscriptBrackets(sanitizedQuote, ''),
+  )
+  if (flattenedSuperscript && flattenedSuperscript !== normalizedCandidate) {
+    candidates.push({ query: flattenedSuperscript, reason: 'normalized-quote' })
+    const spacedSuperscript = normalizeEvidenceSpikeText(
+      flattenSuperscriptBrackets(sanitizedQuote, ' '),
+    )
+    if (spacedSuperscript && spacedSuperscript !== flattenedSuperscript) {
+      candidates.push({ query: spacedSuperscript, reason: 'normalized-quote' })
+    }
   }
 
   buildEvidenceSpikeWindowFragments(words).forEach((fragment) => {

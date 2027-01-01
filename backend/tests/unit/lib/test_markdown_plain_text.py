@@ -33,17 +33,33 @@ from src.lib.markdown_plain_text import (
         ("*drag-1* mutants", "drag-1 mutants", "drag-1 mutants"),
         ("**bold** text and ~~struck~~", "bold text and struck", "bold text and struck"),
         ("[text](https://example.org/a)", "text", "text"),
-        # Tags are removed before the emphasis parse, as before.
-        ("10<sup>-5</sup>", "10-5", "10-5"),
-        ("Ca**<sup>2+</sup>**", "Ca2+", "Ca2+"),
+        # Tags are removed before the emphasis parse; attached <sup> boundaries
+        # become <...> so allele and scientific superscripts survive plain text.
+        ("10<sup>-5</sup>", "10-5", "10<-5>"),
+        ("2×10<sup>6</sup>", "2×106", "2×10<6>"),
+        ("Ca**<sup>2+</sup>**", "Ca2+", "Ca<2+>"),
+        ("Ptprc<sup>a</sup>", "Ptprca", "Ptprc<a>"),
+        ("*Ptprc<sup>a</sup> (B6 CD45.1)*", "Ptprca (B6 CD45.1)", "Ptprc<a> (B6 CD45.1)"),
+        ("*Ptprc*<sup>a</sup>", "Ptprca", "Ptprc<a>"),
+        ("*Esr1<sup>tm1Ksk+/-</sup>*", "Esr1tm1Ksk+/-", "Esr1<tm1Ksk+/->"),
+        ("*Mettl14<sup>f/f</sup>* and *Il17ra<sup>−/−</sup>*", "Mettl14f/f and Il17ra−/−", "Mettl14<f/f> and Il17ra<−/−>"),
+        ("w<sup>1118</sup>", "w1118", "w<1118>"),
+        ("Ptprc<sup><u>a</u></sup>", "Ptprca", "Ptprc<a>"),
         ("H<sub>2</sub>O and <u>underlined</u>", "H2O and underlined", "H2O and underlined"),
+        # Numeric citation lists/ranges and post-punctuation superscripts stay stripped.
+        ("described previously.<sup>1,2</sup>", "described previously.1,2", "described previously.1,2"),
+        ("mice<sup>1,2</sup> and cells<sup>12–15</sup>", "mice1,2 and cells12–15", "mice1,2 and cells12–15"),
+        # Standalone superscripts (after whitespace or at line start) stay stripped.
+        ("**Results** <sup>2+</sup>", "Results 2+", "Results 2+"),
         # A single tilde is literal.
         ("~5 kb and ~10 kb", "~5 kb and ~10 kb", "~5 kb and ~10 kb"),
-        # Characters inside a stripped tag are never read as markup.
+        # Characters inside a stripped tag are never read as markup; footnote stars stay stripped.
         ("val<sup>*</sup>sig<sup>*</sup>", "val</sup>sig<sup>", "val*sig*"),
         ("Smith<sup>*</sup>, Jones<sup>*</sup>", "Smith</sup>, Jones<sup>", "Smith*, Jones*"),
+        ("author<sup>†</sup>", "author†", "author†"),
         ("<sup>*a*</sup> note", "a note", "*a* note"),
         ("<sup><u>x</u></sup>", "x", "x"),
+        ("a<sup>b<c></sup>", "ab<c>", "ab<c>"),
         # An empty pair, or a pair split across lines, stays as written.
         ("<sup></sup>", "<sup></sup>", "<sup></sup>"),
         ("<sup>a\nb</sup>", "<sup>a\nb</sup>", "<sup>a\nb</sup>"),
@@ -120,6 +136,7 @@ def test_known_limit_a_pair_of_unmarked_literal_asterisks_reads_as_emphasis():
         ("| x \\\\| y |", "| x \\\\| y |", "| x \\\\| y |"),
         ("| a\\\\b | c |", "| a\\\\b | c |", "| a\\\\b | c |"),
         ("| val<sup>*</sup>x<sup>*</sup> | <UAS:GFP> |", "| val</sup>x<sup> | <UAS:GFP> |", "| val*x* | <UAS:GFP> |"),
+        ("| *Ptprc<sup>a</sup>* | Esr1<sup>tm1Ksk+/-</sup> |", "| Ptprca | Esr1tm1Ksk+/- |", "| Ptprc<a> | Esr1<tm1Ksk+/-> |"),
         ("|  padded  |   |", "|  padded  |   |", "|  padded  |   |"),
     ],
 )
@@ -202,6 +219,11 @@ def test_split_table_row_cells_round_trips_the_row():
 def test_empty_text_stays_empty():
     assert markdown_inline_to_plain_text("") == ""
     assert markdown_table_to_plain_text("") == ""
+
+
+def test_superscript_sentinels_do_not_collide_with_existing_private_use_chars():
+    raw = "prefix \ue000\ue001 *Ptprc<sup>a</sup>* suffix"
+    assert markdown_inline_to_plain_text(raw) == "prefix \ue000\ue001 Ptprc<a> suffix"
 
 
 _HOSTILE_UNITS = ["<sup>", "<u>", "<sub>", "<sup>*", "&", "<", "*", "_", "~", "`", "![", "[", "\\\\"]

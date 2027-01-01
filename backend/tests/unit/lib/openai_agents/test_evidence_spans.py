@@ -116,3 +116,73 @@ def test_source_blocks_without_punctuation_are_independent_but_line_wraps_are_no
     for span in spans:
         assert span.text == text[span.char_start:span.char_end]
         assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=text).text == span.text
+
+
+def test_trailing_bracket_citations_stay_attached_to_the_preceding_sentence():
+    text = (
+        "Mettl14<f/f> and Ythdf2<f/f> mice were described previously.[23] "
+        "Albumin-Cre mice (JAX, 0 03574) were also described before.[9b] "
+        "Mice were crossed as reported.[40–42] Final observation."
+    )
+    spans = build_evidence_spans(chunk_id="pmid-40278833", chunk_text=text)
+
+    assert [span.text for span in spans] == [
+        "Mettl14<f/f> and Ythdf2<f/f> mice were described previously.[23]",
+        "Albumin-Cre mice (JAX, 0 03574) were also described before.[9b]",
+        "Mice were crossed as reported.[40–42]",
+        "Final observation.",
+    ]
+    for span in spans:
+        assert span.text == text[span.char_start:span.char_end]
+        assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=text).text == span.text
+
+
+def test_spaced_bracket_citation_does_not_start_a_new_sentence():
+    text = "Mice were described previously. [23] Next observation."
+    spans = build_evidence_spans(chunk_id="spaced-bracket", chunk_text=text)
+
+    assert [span.text for span in spans] == [
+        "Mice were described previously. [23] Next observation.",
+    ]
+
+
+def test_bibliography_numbers_and_dois_do_not_split_citations():
+    text = (
+        "40. Ghilardi N, Kljavin N, Chen Q. 2004. Compromised responses in IL-23-deficient mice. "
+        "J Immunol 172:2827–2833. doi:10.4049/jimmunol.172.5.2827\n\n"
+        "41. Ye P, Rodriguez FH. 2001. Requirement of IL-17 receptor signaling. "
+        "doi:10.1016/j.cell.2024.01.001\n\n"
+        "42. Zheng M et al. 2016. Study details. https://doi.org/10.1038/s41586-024-07123-4\n\n"
+        "23a. Liu J et al. 2019. Biochim Biophys Acta Mol Basis Dis. doi:10.1016/j.bbadis.2019.04.011"
+    )
+    spans = build_evidence_spans(chunk_id="pmid-40862610", chunk_text=text)
+
+    assert not any(span.text in {"40.", "41.", "42.", "23a."} for span in spans)
+    assert spans[0].text.startswith("40. Ghilardi N")
+    assert any("doi:10.4049/jimmunol.172.5.2827" in span.text for span in spans)
+    assert any("doi:10.1016/j.cell.2024.01.001" in span.text for span in spans)
+    assert any("https://doi.org/10.1038/s41586-024-07123-4" in span.text for span in spans)
+    assert any("doi:10.1016/j.bbadis.2019.04.011" in span.text for span in spans)
+    for span in spans:
+        assert span.text == text[span.char_start:span.char_end]
+        assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=text).text == span.text
+
+
+def test_single_newline_bibliography_numbers_stay_attached_and_prose_years_still_split():
+    refs = (
+        "40. Ghilardi N et al. doi:10.4049/jimmunol.172.5.2827.\n"
+        "41. Ye P et al. doi:10.1165/ajrcmb.25.3.4422."
+    )
+    ref_spans = build_evidence_spans(chunk_id="refs-inline", chunk_text=refs)
+    assert [span.text for span in ref_spans] == [
+        "40. Ghilardi N et al. doi:10.4049/jimmunol.172.5.2827.",
+        "41. Ye P et al. doi:10.1165/ajrcmb.25.3.4422.",
+    ]
+
+    prose = "The cohort was generated in 2024. See Supp. Fig. 1C for survival curves. Next sentence."
+    prose_spans = build_evidence_spans(chunk_id="prose-years", chunk_text=prose)
+    assert [span.text for span in prose_spans] == [
+        "The cohort was generated in 2024.",
+        "See Supp. Fig. 1C for survival curves.",
+        "Next sentence.",
+    ]
