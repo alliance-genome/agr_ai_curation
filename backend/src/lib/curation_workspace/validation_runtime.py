@@ -269,7 +269,7 @@ def _field_status_for_finding(
         return FieldValidationStatus.NOT_FOUND
     if failure_classification == "ambiguous":
         return FieldValidationStatus.AMBIGUOUS
-    if failure_classification == "rejected_candidates":
+    if failure_classification in {"rejected_candidates", "unresolved"}:
         return FieldValidationStatus.UNRESOLVED
     if failure_classification in {
         "transient",

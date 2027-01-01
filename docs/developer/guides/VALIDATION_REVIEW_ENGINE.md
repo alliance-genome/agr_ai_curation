@@ -621,9 +621,30 @@ any other cause, including acknowledge-failure, keeps flow status `review_pendin
 acknowledge-failure in this episode stops reviewer runs for that unit with
 `curator_authority_required`, since the reviewer cannot override it. The check uses decision history, actors, sequences and
 counts only, never the decision's reason. A targeted follow-up counts as left only
-when `extraction_scheduling.followup_available` says so: the same three conditions
+when `extraction_scheduling.followup_available` says so: the same four conditions
 the request enforces (saved extractor support, a baseline record, this round's
-count under the ceiling). The stall guard
+per-entry count under the ceiling, and this round's total follow-up invocation
+count under `VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS`). Each targeted follow-up
+invocation is also capped at `min(pinned_max_turns, VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS)`,
+returning a graceful `followup_turns_exhausted` (`not_applied`) outcome instead
+of aborting the review. Repeated no-progress reviewer tool calls (including
+identical read retries and repeated refused saves across packet refreshes) stop
+the review with `repeated_tool_call_limit` once they exceed
+`VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS`; all three limits are captured in
+`ReviewLimits` as part of the frozen episode policy. When targeted follow-up ran
+for a record or its supporting child in the current review round without
+returning a selectable `propose_retirement` contribution (including when the
+follow-up exhausted its turn cap), `record_validation_review` refuses direct
+retirement so valid staged records are preserved for acceptance or curator
+review. When `select_extraction_contribution` attaches verified follow-up
+evidence, it reconciles `payload.evidence_record_ids` in exact order with
+`object.evidence_record_ids`, propagates evidence from an exclusively owned
+supporting child (`has_no_review_row` with a single referrer) to its owning
+parent via declared `object_refs`, materializes derived quote objects where the
+owner declares quote-object references (without creating orphan review
+obligations on subsequent revalidation), and syncs both
+`metadata.evidence_records` and `metadata.extraction_metadata.evidence_records`.
+The stall guard
 (`VALIDATION_REVIEW_INITIAL_CORRECTIVE_CONTINUATIONS`) still bounds runs that make
 no progress, and every stall is reported. When the ledger records an episode stop
 such as `superseded`, that state supplies the stop reason. For a pending episode,

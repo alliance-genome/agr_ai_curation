@@ -305,3 +305,48 @@ assert specific phrases against the BASE prompt content. Re-baseline decisions
 Every asserted phrase is preserved verbatim in the base prompt or lives in an
 untouched group-rule file. If any assertion had needed to move, it would be listed
 here with a same-commit replacement; none did.
+
+
+## January 1, 2027: somatic excision exclusion and compound genotype splitting (KANBAN-2380 / ALL-2034)
+
+Updated the shared base prompt (`packages/alliance/agents/allele_extractor/prompt.yaml`,
+refining AE-34 and AE-36) and the MGI overlay
+(`packages/alliance/agents/allele_extractor/group_rules/mgi.yaml`):
+
+- **Somatic recombinase-excision exclusion:** tissue-specific somatic excision
+  genotypes/shorthands and transient viral deletion phrases (e.g., `Adar1PKO`,
+  `Mettl14 Δhep`, `deleting hepatic Ythdf2`) are excluded as extra rows when the
+  underlying inherited floxed allele (and any stable driver) is named in the paper;
+  if the paper supplies no separate notation for the underlying inherited allele, it
+  is still staged once using the paper's wording rather than silently dropped, and
+  independently maintained germline-recombined derivatives (e.g., `tm1.1`) remain
+  curatable.
+- **Compound allele splitting:** reinforces splitting semicolon-, slash-, or
+  comma-delimited genotype strings combining a driver with a reporter or second
+  distinct allele (e.g., `geneA-Cre; reporter`, `Cx3cr1-CreERT;YFP`, `allele1/allele2`)
+  into separate observations while keeping single-allele zygosity (`f/f`, `fl/fl`,
+  `+/-`), internal symbol slashes (`cre/ERT2`, `cre/Esr1*`), and repository suffixes
+  (`/J`) intact.
+- The shared base changes apply across all MOD groups while keeping MGI-specific
+  examples scoped to `group_rules/mgi.yaml`.
+
+## January 1, 2027: Methods+Results multi-evidence pairing and genotyping-protocol exclusion (KANBAN-2383 / ALL-2037)
+
+Updated the shared base prompt (`packages/alliance/agents/allele_extractor/prompt.yaml`,
+refining AE-09, AE-38, AE-39, and AE-46) and its Phase C inventory/dropped list
+(`allele_extractor.txt`, `allele_extractor.dropped.json`):
+
+- **Methods + Results pairing on one staged allele observation (AE-09, AE-46):**
+  Replaced the earlier "two quotes = two stage calls" directive, which forced a
+  binary choice between Methods provenance and Results experimental quotes (e.g.,
+  `PMID:41243839`). When a paper both uses an allele experimentally in
+  Results/figures and describes its provenance in Methods, the extractor now
+  records each disjoint passage with its own `record_evidence` call and attaches
+  all resulting `evidence_record_ids` on a single `stage_allele_observation`
+  call (matching `AlleleStageInput.evidence_record_ids: List[StrictStr]`),
+  while keeping multi-allele sentences as one stage call per allele.
+- **Exclude unrelated genotyping-protocol references (AE-39):** Clarifies that
+  routine PCR or genotyping-protocol citations (e.g., `"genotypes were
+  identified by PCR, as previously described [N]"`) document an assay protocol
+  rather than allele origin or provenance and must not be attached to allele
+  evidence records.

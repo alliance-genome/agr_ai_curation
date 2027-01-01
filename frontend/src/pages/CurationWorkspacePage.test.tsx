@@ -3220,6 +3220,61 @@ describe('CurationWorkspacePage', () => {
     expect(within(hiddenDialog).queryByText(/Curation Handoff step/i)).not.toBeInTheDocument()
   })
 
+  it('surfaces flow-session supporting reference records cleanly without flow handoff layout copy', async () => {
+    const workspace = buildWorkspace()
+    workspace.session.flow_run_id = 'flow-run-allele-batch-1'
+    workspace.session.workspace_layout = null
+    workspace.session.progress = {
+      total_candidates: 1,
+      reviewed_candidates: 0,
+      pending_candidates: 1,
+      accepted_candidates: 0,
+      rejected_candidates: 0,
+      manual_candidates: 0,
+      hidden_candidates: 2,
+    }
+    workspace.candidates = [workspace.candidates[1]!]
+    workspace.active_candidate_id = workspace.candidates[0]!.candidate_id
+    workspace.session.current_candidate_id = workspace.candidates[0]!.candidate_id
+    workspace.hidden_records = [
+      {
+        candidate_id: 'cand-ref-1',
+        display_label: 'paper-reference-1',
+        layout_hidden_by: { field_label: 'Supporting reference', value: 'Reference' },
+        envelope_id: 'env-allele-1',
+        envelope_revision: 4,
+        validation_state: 'clear',
+        validation_summary: null,
+      },
+      {
+        candidate_id: 'cand-allele-1',
+        display_label: 'Ptprc[a]',
+        layout_hidden_by: { field_label: 'Supporting reference', value: 'Allele' },
+        envelope_id: 'env-allele-1',
+        envelope_revision: 4,
+        validation_state: 'clear',
+        validation_summary: null,
+      },
+    ]
+
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    renderPage('/curation/session-flow-allele')
+
+    const header = await screen.findByTestId('workspace-header')
+    expect(within(header).getByTestId('workspace-review-progress')).toHaveTextContent('0 / 1 reviewed')
+
+    const workPane = screen.getByTestId('curation-grid-work-pane')
+    fireEvent.click(within(workPane).getByRole('button', { name: /2 hidden/i }))
+
+    const hiddenDialog = screen.getByRole('dialog', { name: 'Hidden records (2)' })
+    expect(
+      within(hiddenDialog).getByRole('button', { name: 'Supporting reference records (2)' }),
+    ).toBeInTheDocument()
+    expect(within(hiddenDialog).getByText('paper-reference-1')).toBeInTheDocument()
+    expect(within(hiddenDialog).getByText('Ptprc[a]')).toBeInTheDocument()
+    expect(within(hiddenDialog).queryByText(/Curation Handoff step/i)).not.toBeInTheDocument()
+  })
+
   it('excludes hidden records from Accept all validated bulk-accept calls', async () => {
     const workspace = buildWorkspace()
     workspace.candidates = [

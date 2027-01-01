@@ -80,6 +80,7 @@ def _recoverable_tool(function, *, lines):
                 "required_inputs_unavailable",
                 "source_input_changed",
                 "extraction_attempts_exhausted",
+                "followup_rounds_exhausted",
                 "saved_extractor_contract_unavailable",
                 "fresh_extraction_required",
                 "configured_extractor_changed",
@@ -434,7 +435,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         curator-requested round grants a fresh one, and changing operation IDs or
         turns cannot reset it. Records with none
         left are not investigated and are listed under exhausted: decide them now
-        (accept, retire or leave pending). A proposal is not an accepted
+        (accept, leave pending, or retire only if no follow-up ran without a
+        retirement recommendation). A proposal is not an accepted
         source or validation. Read it and separately select supported fields and
         item relationships, or retain a truthful no-new-information assessment.
         """

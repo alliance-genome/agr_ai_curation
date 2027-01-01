@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
+  Box,
   Button,
   FormControlLabel,
   MenuItem,
@@ -9,14 +10,18 @@ import {
   TextField,
   ToggleButton,
   ToggleButtonGroup,
+  Typography,
 } from '@mui/material'
 
+import { stripScientificMarkup } from '@/features/curation/scientificMarkup'
 import { searchCurationTypeahead } from '@/features/curation/services/curationWorkspaceService'
 import type {
   CurationTypeaheadOption,
   CurationTypeaheadRouteOption,
   DomainEnvelopeReviewResolvedValue,
+  ValidationCandidateMatch,
 } from '@/features/curation/types'
+import CandidateMatchList from './CandidateMatchList'
 import {
   horizontalGridOverrideTargetName,
   horizontalGridOverrideTargetSummary,
@@ -56,6 +61,7 @@ export interface TypeaheadOptionPickerDialogProps {
   pickerPaths: readonly string[]
   initialPickerPath?: string | null
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
+  candidateMatches?: readonly ValidationCandidateMatch[]
   recordLabel?: string | null
   debounceMs?: number
   isSaving: boolean
@@ -82,6 +88,7 @@ export default function TypeaheadOptionPickerDialog({
   pickerPaths,
   initialPickerPath = null,
   resolutionValues,
+  candidateMatches = [],
   recordLabel = null,
   debounceMs,
   isSaving,
@@ -143,7 +150,6 @@ export default function TypeaheadOptionPickerDialog({
   const loading = initLoading || searchLoading
   const listLoading = query.trim().length >= minQueryChars ? searchLoading : initLoading
   const loadError = initError ?? searchError
-  const rawOptions = searchResult?.options ?? []
   const loadedRevision = initRevision !== null && searchResult !== null
     ? Math.max(initRevision, searchResult.revision)
     : (searchResult?.revision ?? initRevision)
@@ -440,8 +446,8 @@ export default function TypeaheadOptionPickerDialog({
   }, [loadedRevision, needsWorkspaceRefresh])
 
   const pickerItems = useMemo(
-    () => rawOptions.map(mapTypeaheadOptionToPickerItem),
-    [rawOptions],
+    () => (searchResult?.options ?? []).map(mapTypeaheadOptionToPickerItem),
+    [searchResult],
   )
 
   const activeResolvedValue = useMemo(
@@ -569,9 +575,66 @@ export default function TypeaheadOptionPickerDialog({
     </Stack>
   ) : null
 
-  const topSlot = (targetSelector || scopeAndRouteControls) ? (
+  const validatorContext = activeResolvedValue
+    && (activeResolvedValue.validator_explanation || activeResolvedValue.validator_curator_message) ? (
+      <Stack data-testid="typeahead-validator-context" spacing={0.25}>
+        {activeResolvedValue.validator_explanation ? (
+          <Typography color="text.secondary" sx={{ fontSize: '0.75rem', lineHeight: 1.35 }}>
+            <Box component="span" sx={{ fontWeight: 700 }}>Validator explanation: </Box>
+            {activeResolvedValue.validator_explanation}
+          </Typography>
+        ) : null}
+        {activeResolvedValue.validator_curator_message ? (
+          <Typography color="text.secondary" sx={{ fontSize: '0.75rem', lineHeight: 1.35 }}>
+            <Box component="span" sx={{ fontWeight: 700 }}>Validator message: </Box>
+            {activeResolvedValue.validator_curator_message}
+          </Typography>
+        ) : null}
+      </Stack>
+    ) : null
+
+  const candidateSuggestions = candidateMatches.length > 0 ? (
+    <CandidateMatchList
+      actionHint="Click a candidate to search"
+      candidates={candidateMatches}
+      disabled={isSaving}
+      key={`${objectId}:${selectedPickerPath}`}
+      maxVisible={3}
+      onSelectCandidate={(candidate) => {
+        const searchValue = candidate.identifier
+          ?? (candidate.label ? stripScientificMarkup(candidate.label) : '')
+        if (!searchValue) {
+          return
+        }
+        setQuery(searchValue)
+        onClearSaveError?.()
+      }}
+      selectedBadgeLabel="Searching"
+      selectedIdentifier={trimmedQuery || null}
+      variant={pickerPaths.length === 1 ? 'selectable' : 'readonly'}
+    />
+  ) : null
+
+  const validatorPanel = (validatorContext || candidateSuggestions) ? (
+    <Box
+      data-testid="typeahead-validator-panel"
+      sx={{
+        maxHeight: 'min(152px, 28vh)',
+        overflowY: 'auto',
+        pr: 0.25,
+      }}
+    >
+      <Stack spacing={0.75}>
+        {validatorContext}
+        {candidateSuggestions}
+      </Stack>
+    </Box>
+  ) : null
+
+  const topSlot = (targetSelector || validatorPanel || scopeAndRouteControls) ? (
     <Stack spacing={1}>
       {targetSelector}
+      {validatorPanel}
       {scopeAndRouteControls}
     </Stack>
   ) : null

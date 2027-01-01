@@ -67,7 +67,7 @@ describe('HiddenRecordsPanel', () => {
     expect(within(region).queryAllByRole('textbox')).toHaveLength(0)
   })
 
-  it('explains that clean hidden supporting reference rows preserve submit reference links', () => {
+  it('uses supporting-reference title and copy when all hidden records are clean supporting references', () => {
     render(
       <HiddenRecordsPanel
         defaultExpanded
@@ -87,16 +87,19 @@ describe('HiddenRecordsPanel', () => {
     )
     const region = screen.getByRole('region', { name: 'Hidden records' })
     expect(
+      screen.getByRole('button', { name: 'Supporting reference records (1)' }),
+    ).toBeInTheDocument()
+    expect(
       within(region).getByText(/Clean supporting reference rows still supply their reference links/i),
     ).toBeInTheDocument()
+    expect(within(region).queryByText(/Curation Handoff step/i)).not.toBeInTheDocument()
     expect(within(region).getByText('Supporting reference: Disease Term')).toBeInTheDocument()
   })
 
-  it('uses chat-appropriate supporting-reference copy and surfaces unresolved status when not a flow session', () => {
+  it('uses supporting-reference copy and surfaces unresolved status for supporting-only records', () => {
     render(
       <HiddenRecordsPanel
         defaultExpanded
-        isFlowSession={false}
         records={[
           {
             candidate_id: 'cand-ref-1',
@@ -144,5 +147,44 @@ describe('HiddenRecordsPanel', () => {
     expect(within(region).getByText('Supporting reference: Allele')).toBeInTheDocument()
     // Read-only: still only the accordion summary button
     expect(within(region).getAllByRole('button')).toHaveLength(1)
+  })
+
+  it('uses flow-layout copy with supporting-link note when hide-rule and supporting records are mixed', () => {
+    render(
+      <HiddenRecordsPanel
+        defaultExpanded
+        records={[
+          {
+            candidate_id: 'cand-rule-1',
+            display_label: 'Widget Archive',
+            layout_hidden_by: {
+              field_label: 'Widget type',
+              value: 'Archived prototype',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+          },
+          {
+            candidate_id: 'cand-supp-1',
+            display_label: 'paper-reference-1',
+            layout_hidden_by: {
+              field_label: 'Supporting reference',
+              value: 'Reference',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+          },
+        ]}
+      />,
+    )
+
+    const region = screen.getByRole('region', { name: 'Hidden records' })
+    expect(
+      screen.getByRole('button', { name: "Hidden by this flow's layout (2)" }),
+    ).toBeInTheDocument()
+    expect(
+      within(region).getByText(/Clean supporting reference rows still supply their reference links/i),
+    ).toBeInTheDocument()
+    expect(within(region).getByText(/Curation Handoff step/i)).toBeInTheDocument()
   })
 })

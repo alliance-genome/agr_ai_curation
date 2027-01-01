@@ -52,6 +52,84 @@ ValidatorFailureClassification = Literal[
 VALIDATOR_FAILURE_CLASSIFICATIONS: tuple[str, ...] = get_args(ValidatorFailureClassification)
 
 
+def _lookup_attempts_complete_for_rejection(
+    result: DomainValidatorResultBase,
+    *,
+    assessed_count: int,
+) -> bool:
+    """Return True only when no candidate-producing lookup attempt is
+    capped/incomplete and assessed candidates cover all returned rows."""
+
+    returned_total = 0
+    for attempt in result.lookup_attempts:
+        if attempt.outcome not in {"ambiguous", "success"}:
+            continue
+        returned_total += attempt.result_count
+        coverage = attempt.coverage if isinstance(attempt.coverage, dict) else {}
+        if (
+            coverage.get("complete") is False
+            or coverage.get("result_capped")
+            or coverage.get("discovery_capped")
+            or coverage.get("display_capped")
+            or coverage.get("source_failed")
+            or coverage.get("detail_missing_count")
+            or coverage.get("input_cap_skipped")
+        ):
+            return False
+    return assessed_count >= returned_total
+
+
+def _classify_ambiguous_outcomes(
+    result: DomainValidatorResultBase,
+) -> Literal["ambiguous", "unresolved", "rejected_candidates", "not_found"]:
+    """Classify an unresolved result whose lookup attempts include ``ambiguous``.
+
+    Uses only structural candidate accounting (``CandidateSearchSummary`` or
+    explicit ``scientific_assessment.disposition`` values) so a single
+    unconfirmed candidate or all-excluded search does not read as "Several
+    matches". Unassessed results without a search summary stay ``ambiguous``.
+    """
+
+    summary = getattr(result, "search_summary", None)
+    if isinstance(summary, CandidateSearchSummary):
+        if summary.retained_count >= 2:
+            return "ambiguous"
+        if summary.retained_count == 1:
+            return "unresolved"
+        if (
+            summary.discovered_count == 0
+            and summary.assessed_count == 0
+            and not summary.search_incomplete
+        ):
+            return "not_found"
+        if summary.assessed_count > 0 and not summary.search_incomplete:
+            return "rejected_candidates"
+        return "unresolved"
+
+    assessed_count = 0
+    retained_values: set[str] = set()
+    for candidate in result.candidates:
+        details = candidate.details if isinstance(candidate.details, dict) else {}
+        assessment = details.get("scientific_assessment")
+        if isinstance(assessment, dict):
+            assessed_count += 1
+            disposition = str(assessment.get("disposition") or "").strip().lower()
+            if disposition == "excluded":
+                continue
+        value = str(candidate.value or "").strip()
+        if value:
+            retained_values.add(value)
+    if assessed_count == 0:
+        return "ambiguous"
+    if len(retained_values) >= 2:
+        return "ambiguous"
+    if len(retained_values) == 1:
+        return "unresolved"
+    if _lookup_attempts_complete_for_rejection(result, assessed_count=assessed_count):
+        return "rejected_candidates"
+    return "unresolved"
+
+
 def validator_failure_classification(
     result: DomainValidatorResultBase,
     *,
@@ -73,10 +151,10 @@ def validator_failure_classification(
        incomplete (missing_expected_result_field). An unresolved result that
        filled none lists every expected field as missing whatever the
        reason, so that list alone does not decide.
-    4. Otherwise what the lookups found decides: several matches
-       (ambiguous), a conflict, nothing anywhere (not_found), or lookups that
-       found something the validator judged does not fit
-       (rejected_candidates).
+    4. Otherwise what the lookups found decides: multiple retained/unassessed
+       matches (ambiguous), a single retained or incomplete unconfirmed search
+       (unresolved), a conflict, nothing anywhere (not_found), or lookups that
+       found candidates the validator judged do not fit (rejected_candidates).
     """
 
     if getattr(result, "output_issues", []):
@@ -100,16 +178,20 @@ def validator_failure_classification(
         # Some expected fields filled and others not: incomplete.
         return "missing_expected_result_field"
     if "ambiguous" in outcomes:
-        return "ambiguous"
+        return _classify_ambiguous_outcomes(result)
     if "conflict" in outcomes:
         return "conflict"
     if outcomes == {"not_found"}:
         return "not_found"
     if "success" in outcomes:
         summary = getattr(result, "search_summary", None)
-        if isinstance(summary, CandidateSearchSummary) and (summary.retained_count or summary.search_incomplete):
-            # A successful ID lookup can leave plausible or unassessed records.
-            return "unresolved"
+        if isinstance(summary, CandidateSearchSummary):
+            if summary.retained_count or summary.search_incomplete:
+                # A successful ID lookup can leave plausible or unassessed records.
+                return "unresolved"
+            if summary.discovered_count == 0 and summary.assessed_count == 0:
+                # Auxiliary lookups succeeded, but the complete target search found nothing to reject.
+                return "not_found"
         # A lookup found something, and the validator judged no candidate fits.
         return "rejected_candidates"
     raise error_type(

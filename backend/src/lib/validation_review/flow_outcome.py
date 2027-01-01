@@ -6,6 +6,7 @@ def status_for_reason(reason):
         return "interrupted"
     if reason in {"budget_exhausted", "expired", "reviewer_turns_exhausted",
                   "validator_turns_exhausted", "scientific_attempts_exhausted",
-                  "extraction_attempts_exhausted"}:
+                  "extraction_attempts_exhausted", "followup_rounds_exhausted",
+                  "followup_turns_exhausted", "repeated_tool_call_limit"}:
         return "review_exhausted"
     return "review_pending"

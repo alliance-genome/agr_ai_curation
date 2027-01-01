@@ -157,10 +157,18 @@ _RUNTIME_IDENTIFIER_CONTEXT_KEYS = {
 }
 _RUNTIME_TEXT_CONTEXT_KEYS = {
     "component",
+    "db_error_type",
+    "error_code",
+    "exception_module",
+    "exception_type",
     "extraction_strategy",
     "level_name",
     "logger_name",
     "operation",
+    "origin_file",
+    "origin_function",
+    "provider_operation",
+    "sqlstate",
     "step",
     "type",
 }
@@ -200,7 +208,11 @@ _OPENAI_AGENTS_PROPAGATION_FILTER = _OpenAIAgentsPropagationFilter()
 logging.getLogger("openai.agents").addFilter(_OPENAI_AGENTS_PROPAGATION_FILTER)
 
 
-_RUNTIME_TEXT_LIST_CONTEXT_KEYS = {"stages_completed"}
+_RUNTIME_TEXT_LIST_CONTEXT_KEYS = {
+    "cause_types",
+    "stages_completed",
+    "traceback_frames",
+}
 
 @dataclass(frozen=True)
 class SentrySettings:

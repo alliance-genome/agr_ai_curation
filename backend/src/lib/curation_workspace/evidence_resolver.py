@@ -40,13 +40,14 @@ DASH_CHARACTERS = {"\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"}
 APOSTROPHE_CHARACTERS = {"\u2018", "\u2019", "\u201A", "\u201B"}
 DOUBLE_QUOTE_CHARACTERS = {"\u201C", "\u201D", "\u201E", "\u201F"}
 FIGURE_REFERENCE_PATTERN = re.compile(
-    r"\b(?:Fig(?:ure)?\.?\s*\d+[A-Za-z0-9-]*)\b",
+    r"\b(?:(?:Supp(?:l(?:ement(?:ary|al)?)?)?\.?\s+)?Fig(?:ure)?\.?\s*[A-Za-z]?\d+[A-Za-z0-9-]*)\b",
     re.IGNORECASE,
 )
 TABLE_REFERENCE_PATTERN = re.compile(
-    r"\b(?:Table\.?\s*\d+[A-Za-z0-9-]*)\b",
+    r"\b(?:(?:Supp(?:l(?:ement(?:ary|al)?)?)?\.?\s+)?Table\.?\s*[A-Za-z]?\d+[A-Za-z0-9-]*)\b",
     re.IGNORECASE,
 )
+ATTACHED_SUPERSCRIPT_PATTERN = re.compile(r"(?<=[^\s<])<([^\s<>]+)>")
 
 ChunkLoader = Callable[[str, str], Sequence[Mapping[str, Any]]]
 SessionFactory = Callable[[], Session]
@@ -79,6 +80,7 @@ class _PreparedDocument:
     raw_text: str
     normalized_text: str
     normalized_index_map: tuple[int, ...]
+    superscript_normalized_variants: tuple[tuple[str, str, tuple[int, ...], frozenset[int]], ...] = ()
 
     @classmethod
     def from_chunks(cls, chunks: Sequence[_ResolutionChunk]) -> "_PreparedDocument":
@@ -92,6 +94,7 @@ class _PreparedDocument:
                 raw_text="",
                 normalized_text="",
                 normalized_index_map=(),
+                superscript_normalized_variants=(),
             )
 
         parts: list[str] = []
@@ -107,13 +110,24 @@ class _PreparedDocument:
             spans.append(_ChunkSpan(chunk=chunk, raw_start=start, raw_end=cursor))
 
         raw_text = "".join(parts)
-        normalized_text, normalized_index_map = _normalize_text_with_mapping(raw_text)
+        normalized_text, normalized_index_map, _ = _normalize_text_with_mapping(raw_text)
+        superscript_variants: list[tuple[str, str, tuple[int, ...], frozenset[int]]] = []
+        if ATTACHED_SUPERSCRIPT_PATTERN.search(raw_text):
+            for separator in ("", " "):
+                alt_text, alt_index_map, sup_close_indexes = _normalize_text_with_mapping(
+                    raw_text,
+                    flatten_superscript_separator=separator,
+                )
+                superscript_variants.append(
+                    (separator, alt_text, tuple(alt_index_map), frozenset(sup_close_indexes))
+                )
         return cls(
             chunks=normalized_chunks,
             chunk_spans=tuple(spans),
             raw_text=raw_text,
             normalized_text=normalized_text,
             normalized_index_map=tuple(normalized_index_map),
+            superscript_normalized_variants=tuple(superscript_variants),
         )
 
 
@@ -598,6 +612,24 @@ def _build_quote_candidates(anchor: EvidenceAnchor) -> list[_QuoteCandidate]:
         ),
     ]
 
+    if ascii_normalized:
+        flattened_superscript = _flatten_superscript_brackets(base_quote, separator="")
+        if flattened_superscript != base_quote:
+            candidates.append(
+                _QuoteCandidate(
+                    query=_normalize_text(flattened_superscript),
+                    locator_quality=EvidenceLocatorQuality.NORMALIZED_QUOTE,
+                    fragment=False,
+                )
+            )
+            candidates.append(
+                _QuoteCandidate(
+                    query=_normalize_text(_flatten_superscript_brackets(base_quote, separator=" ")),
+                    locator_quality=EvidenceLocatorQuality.NORMALIZED_QUOTE,
+                    fragment=False,
+                )
+            )
+
     for extra_query in (
         _first_non_empty(anchor.viewer_search_text),
         _first_non_empty(anchor.sentence_text),
@@ -637,12 +669,13 @@ def _build_quote_candidates(anchor: EvidenceAnchor) -> list[_QuoteCandidate]:
         )
 
     deduped: list[_QuoteCandidate] = []
-    seen_queries: set[str] = set()
+    seen_queries: set[tuple[EvidenceLocatorQuality, str]] = set()
     for candidate in candidates:
         normalized_query = candidate.query.strip().lower()
-        if not normalized_query or normalized_query in seen_queries:
+        dedupe_key = (candidate.locator_quality, normalized_query)
+        if not normalized_query or dedupe_key in seen_queries:
             continue
-        seen_queries.add(normalized_query)
+        seen_queries.add(dedupe_key)
         deduped.append(candidate)
     return deduped
 
@@ -685,15 +718,58 @@ def _resolve_normalized_quote_spans(
     if not query or not document.normalized_text or not document.normalized_index_map:
         return []
 
-    match_indexes = _find_all_indexes(document.normalized_text, query)
+    spans = _find_normalized_spans(
+        document,
+        haystack=document.normalized_text,
+        index_map=document.normalized_index_map,
+        query=query,
+    )
+    if spans or not document.superscript_normalized_variants:
+        return spans
+
+    # Match flattened or spaced PDF/legacy queries against chunks that preserve
+    # attached angle-bracket superscripts (e.g. "Ptprca" or "Ptprc a" vs "Ptprc<a>").
+    for separator, alt_text, alt_index_map, sup_close_indexes in document.superscript_normalized_variants:
+        alt_query = _normalize_text(
+            _flatten_superscript_brackets(query, separator=separator)
+        )
+        if not alt_text or not alt_query:
+            continue
+        spans = _find_normalized_spans(
+            document,
+            haystack=alt_text,
+            index_map=alt_index_map,
+            query=alt_query,
+            sup_close_indexes=sup_close_indexes,
+        )
+        if spans:
+            return spans
+
+    return []
+
+
+def _find_normalized_spans(
+    document: _PreparedDocument,
+    *,
+    haystack: str,
+    index_map: Sequence[int],
+    query: str,
+    sup_close_indexes: frozenset[int] = frozenset(),
+) -> list[_ResolvedSpan]:
+    if not query or not haystack or not index_map:
+        return []
+
+    match_indexes = _find_all_indexes(haystack, query)
     if not match_indexes:
-        match_indexes = _find_all_indexes(document.normalized_text.lower(), query.lower())
+        match_indexes = _find_all_indexes(haystack.lower(), query.lower())
 
     resolved_spans: list[_ResolvedSpan] = []
     seen_spans: set[tuple[int, int]] = set()
     for match_index in match_indexes:
-        raw_start = document.normalized_index_map[match_index]
-        raw_end = document.normalized_index_map[match_index + len(query) - 1] + 1
+        raw_start = index_map[match_index]
+        raw_end = index_map[match_index + len(query) - 1] + 1
+        while raw_end in sup_close_indexes:
+            raw_end += 1
         span_key = (raw_start, raw_end)
         if span_key in seen_spans:
             continue
@@ -912,15 +988,41 @@ def _split_words(value: str) -> list[str]:
     return normalized_value.split() if normalized_value else []
 
 
+def _flatten_superscript_brackets(value: str, *, separator: str = "") -> str:
+    return ATTACHED_SUPERSCRIPT_PATTERN.sub(
+        lambda match: f"{separator}{match.group(1)}",
+        value,
+    )
+
+
 def _normalize_text(value: str) -> str:
     return _normalize_text_with_mapping(value)[0]
 
 
-def _normalize_text_with_mapping(value: str) -> tuple[str, list[int]]:
+def _normalize_text_with_mapping(
+    value: str,
+    *,
+    flatten_superscript_separator: str | None = None,
+) -> tuple[str, list[int], set[int]]:
+    sup_open_indexes: set[int] = set()
+    sup_close_indexes: set[int] = set()
+    if flatten_superscript_separator is not None:
+        for match in ATTACHED_SUPERSCRIPT_PATTERN.finditer(value):
+            sup_open_indexes.add(match.start())
+            sup_close_indexes.add(match.end() - 1)
+
     output: list[str] = []
     index_map: list[int] = []
 
     for raw_index, raw_char in enumerate(value):
+        if raw_index in sup_open_indexes:
+            if flatten_superscript_separator == " " and output and output[-1] != " " and output[-1] not in OPENING_BRACKETS:
+                output.append(" ")
+                index_map.append(raw_index)
+            continue
+        if raw_index in sup_close_indexes:
+            continue
+
         for normalized_char in unicodedata.normalize("NFKC", raw_char):
             canonical_char = _canonicalize_character(normalized_char)
             if canonical_char is None:
@@ -945,7 +1047,7 @@ def _normalize_text_with_mapping(value: str) -> tuple[str, list[int]]:
         output.pop()
         index_map.pop()
 
-    return "".join(output), index_map
+    return "".join(output), index_map, sup_close_indexes
 
 
 def _canonicalize_character(value: str) -> str | None:

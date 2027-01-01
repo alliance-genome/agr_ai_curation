@@ -293,3 +293,46 @@ async def test_record_evidence_aggregates_only_one_safe_reference(
         assert "figure_reference" not in result
     else:
         assert result["figure_reference"] == expected_reference
+
+
+def test_supplementary_annotation_does_not_match_main_provider_figure() -> None:
+    text = "Legend:\nSupp Fig. 1C shows the mutant phenotype."
+    chunk = {
+        "text": text,
+        "section_path": [
+            PROVIDER_FIGURE_METADATA_SECTION,
+            "Provider Figure: Figure 1",
+        ],
+        "metadata": {
+            "figure_locator_resolution": _resolution(
+                {
+                    **_annotation(
+                        "Supp Fig. 1C",
+                        text,
+                        canonical="Supplementary Figure 1C",
+                    ),
+                    "panels": ["C"],
+                    "supplemental": True,
+                }
+            ),
+            "provider_figure_reference": {
+                "schema_version": 1,
+                "raw_label": "Figure 1",
+                "raw_number": "1",
+                "status": "single",
+                "kind": "figure",
+                "number": "1",
+                "panels": [],
+                "supplemental": False,
+                "canonical_reference": "Figure 1",
+                "semantic_ranges": [
+                    {"char_start": text.index("Supp Fig. 1C"), "char_end": len(text)}
+                ],
+            },
+        },
+    }
+
+    result = _resolve_stored_figure_reference(chunk, _span("chunk-supp-conflict", text))
+
+    assert result.reference is None
+    assert result.blocked is True

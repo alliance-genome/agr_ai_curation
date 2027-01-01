@@ -32,7 +32,11 @@ CORE_GENERATED_BUDGET = 2500
 # or a failure what remains open; field_path itself stays exact): 11446 measured.
 # Asking for what the paper does not show, not which review step could not, adds
 # 122 characters (11568 measured); the ceiling rises by the same amount.
-AGENT_CORE_GENERATED_BUDGETS = {"validation_reviewer": 11662}
+# KANBAN-2382 / ALL-2036 adds reviewed over-retirement guardrails (do not defer
+# unresolved records en masse; do not retire records via record_validation_review
+# when a current-round targeted follow-up did not recommend retirement), bringing
+# the measured contract to 12643 chars; keep a tight ceiling above it.
+AGENT_CORE_GENERATED_BUDGETS = {"validation_reviewer": 12720}
 
 
 def test_core_generated_within_budget_for_all_agents():

@@ -2485,3 +2485,111 @@ def test_clearing_override_on_resolved_allele_drops_stale_validator_resolved_fin
         after_results[field].status is not FieldValidationStatus.VALIDATED
         for field in write_back_fields
     )
+
+
+def test_allele_builder_cited_references_handoff_reaches_validator_binding(monkeypatch):
+    """Structured cited_references staged by allele_extractor reach allele_validation selected_inputs."""
+    from datetime import datetime, timezone
+    from agr_ai_curation_alliance.tools import allele_builder_tools
+    from src.lib.curation_workspace.domain_envelope_normalization import (
+        domain_envelope_from_extraction_result,
+    )
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+    from src.schemas.curation_workspace import (
+        CurationExtractionResultRecord,
+        CurationExtractionSourceKind,
+    )
+
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    assert pack is not None
+    registry = DomainPackValidationRegistry.from_domain_pack(pack)
+
+    stage_fn = allele_builder_tools._stage_allele_observation_impl
+    workspace = ExtractionBuilderWorkspace(run_id="contract-cited-refs")
+    monkeypatch.setattr(
+        allele_builder_tools,
+        "get_active_extraction_builder_workspace",
+        lambda: workspace,
+    )
+    with_refs = stage_fn(
+        pending_ref_id="allele-elf5-1",
+        mention="Elf5-Cre",
+        evidence_record_ids=["ev-elf5-1"],
+        source_mentions=["Elf5-Cre"],
+        rationale="Trophoblast-specific Cre driver crossed to Adar1 fl/fl.",
+        associated_gene="Elf5",
+        taxon="NCBITaxon:10090",
+        cited_references=[
+            {
+                "citation_label": "28",
+                "author_year": "Kong et al., 2018",
+                "pmid": "29532590",
+            }
+        ],
+    )
+    assert with_refs.status == "ok"
+    without_refs = stage_fn(
+        pending_ref_id="allele-adar-1",
+        mention="Adar1f/f",
+        evidence_record_ids=["ev-adar-1"],
+        source_mentions=["Adar1f/f"],
+        rationale="Floxed Adar allele crossed to Elf5-Cre.",
+        associated_gene="Adar",
+        taxon="NCBITaxon:10090",
+    )
+    assert without_refs.status == "ok"
+    mat = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=[with_refs.data["candidate_id"], without_refs.data["candidate_id"]],
+        evidence_records=[
+            {
+                "evidence_record_id": "ev-elf5-1",
+                "entity": "Elf5-Cre",
+                "verified_quote": "Elf5-Cre mice were provided by Dr. Haibin Wang [28].",
+                "page": 8,
+                "section": "Methods",
+                "chunk_id": "chunk-44",
+            },
+            {
+                "evidence_record_id": "ev-adar-1",
+                "entity": "Adar1f/f",
+                "verified_quote": "Adar1f/f mice were purchased from GemPharmatech.",
+                "page": 8,
+                "section": "Methods",
+                "chunk_id": "chunk-44",
+            },
+        ],
+    )
+    assert mat.ok, mat.issues
+
+    record = CurationExtractionResultRecord.model_validate(
+        {
+            "extraction_result_id": "allele-cited-refs-contract",
+            "document_id": "doc-cited-refs-contract",
+            "adapter_key": "allele",
+            "agent_key": "allele_extractor",
+            "source_kind": CurationExtractionSourceKind.CHAT,
+            "candidate_count": len(mat.payload["curatable_objects"]),
+            "payload_json": dict(mat.payload),
+            "created_at": datetime.now(timezone.utc),
+            "metadata": {},
+        }
+    )
+    envelope = domain_envelope_from_extraction_result(record, stored=False)
+    requests_by_mention = {}
+    for match in registry.match_bindings(envelope):
+        if match.binding.binding_id != "allele_mention_reference_validation":
+            continue
+        built = build_domain_validation_request(match)
+        assert built.request is not None
+        requests_by_mention[built.request.selected_inputs["mention"]] = built.request
+
+    assert requests_by_mention["Elf5-Cre"].selected_inputs["cited_references"] == [
+        {
+            "citation_label": "28",
+            "author_year": "Kong et al., 2018",
+            "pmid": "PMID:29532590",
+        }
+    ]
+    assert "cited_references" not in requests_by_mention["Adar1f/f"].selected_inputs

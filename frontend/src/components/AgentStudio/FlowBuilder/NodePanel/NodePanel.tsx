@@ -446,7 +446,11 @@ function NodePanel({
           <Section
             heading="Instructions for this step"
             action={<OptionalMark />}
-            help="Added to the agent's prompt for this flow only."
+            help={
+              kind === 'extraction'
+                ? 'Guides extraction and quoting for this step only. These instructions cannot grant external database lookups or override locked validator rules.'
+                : "Added to the agent's prompt for this flow only."
+            }
           >
             <TextField
               disabled={readOnly}

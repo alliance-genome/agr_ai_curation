@@ -525,7 +525,7 @@ def _output_contract_records(
                 "contract_kind": "curation_handoff_layout",
                 "json_schema": FlowCurationLayout.model_json_schema(),
                 "usage": (
-                    "Set the Curation Handoff step's curation_layout with update_step (or null for all records and fields). "
+                    "Set the Curation Handoff step's curation_layout with update_step (or null for the default view: all fields, with clean supporting reference rows separated into Hidden records on built-in packs that emit them and blocking supporting rows kept visible). "
                     "Supported on custom-profile and built-in domain extraction steps (including custom clones with built-in schemas); unprofiled free-form steps keep their full view. "
                     "Inspect eligible fields, choices, and locks via get_current_flow_projection_plan(node_id, view='source_fields') and use each field's ref verbatim. "
                     "Hide rules match exact values only (case- and outer-whitespace-insensitive, no contains or regex)."

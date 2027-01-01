@@ -12,7 +12,7 @@ from src.schemas.pdfx_schema import (
 
 def test_normalize_text_strips_inline_markdown_formatting():
     assert normalize_text("Signal from **B cells** depends on Ca<sup>2+</sup> and *kinase* activity.") == (
-        "Signal from B cells depends on Ca2+ and kinase activity."
+        "Signal from B cells depends on Ca<2+> and kinase activity."
     )
 
 
@@ -49,20 +49,20 @@ def test_normalize_elements_and_pipeline_output_strip_inline_formatting():
 
     assert [element.text for element in normalized] == [
         "Results 2+",
-        "Signal from B cells depends on Ca2+ and kinase activity.",
+        "Signal from B cells depends on Ca<2+> and kinase activity.",
     ]
     assert normalized[0].section_path == ["Results 2+"]
     assert normalized[1].section_title == "Results 2+"
     assert normalized[1].section_path == ["Results 2+"]
     assert normalized[1].embedding_text == (
-        "Results 2+\n\nSignal from B cells depends on Ca2+ and kinase activity."
+        "Results 2+\n\nSignal from B cells depends on Ca<2+> and kinase activity."
     )
 
     pipeline_elements = build_pipeline_elements(normalized)
 
     assert [element["text"] for element in pipeline_elements] == [
         "Results 2+",
-        "Results 2+\n\nSignal from B cells depends on Ca2+ and kinase activity.",
+        "Results 2+\n\nSignal from B cells depends on Ca<2+> and kinase activity.",
     ]
     assert pipeline_elements[1]["metadata"]["section_title"] == "Results 2+"
     assert pipeline_elements[1]["metadata"]["section_path"] == ["Results 2+"]

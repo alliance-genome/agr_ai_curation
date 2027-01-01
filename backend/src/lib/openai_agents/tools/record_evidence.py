@@ -395,6 +395,11 @@ def _references_compatible(
     ):
         return False
 
+    semantic_supplemental = bool(semantic.get("supplemental")) or semantic_number.upper().startswith("S")
+    provider_supplemental = bool(provider.get("supplemental")) or provider_number.upper().startswith("S")
+    if semantic_supplemental != provider_supplemental:
+        return False
+
     semantic_panels = _normalized_panels(semantic.get("panels"))
     provider_panels = _normalized_panels(provider.get("panels"))
     return not provider_panels or semantic_panels == provider_panels

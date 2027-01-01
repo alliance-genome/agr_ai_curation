@@ -43,7 +43,7 @@ from src.models.chunk import (
 if TYPE_CHECKING:
     from src.lib.openai_agents.config import ReasoningEffort
 
-FIGURE_LOCATOR_PROMPT_VERSION = "figure-locator-v2"
+FIGURE_LOCATOR_PROMPT_VERSION = "figure-locator-v3"
 
 # Candidate selection only. This pattern must never be used to derive semantics.
 _LOCATOR_CANDIDATE_PATTERN = re.compile(
@@ -51,7 +51,7 @@ _LOCATOR_CANDIDATE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _STRUCTURED_REFERENCE_PATTERN = re.compile(
-    r"^\s*(?:(?:(?P<modifier>supplementary|supplemental)\s+)?"
+    r"^\s*(?:(?:(?P<modifier>supplementary|supplemental|suppl\.?|supp\.?)\s+)?"
     r"(?P<kind>fig(?:ure)?|table)\.?\s*)?"
     r"(?P<number>[A-Za-z]?\d+(?:\.\d+)*)"
     r"(?P<panels>[A-Za-z](?:\s*[,/&-]\s*[A-Za-z])*)?"
@@ -125,6 +125,7 @@ class FigureLocatorMentionOutput(BaseModel):
     kind: Literal["figure", "table", "unknown"]
     number: str | None = None
     panels: list[str] = Field(default_factory=list)
+    supplemental: bool = False
 
 
 class FigureLocatorCandidateOutput(BaseModel):
@@ -473,6 +474,7 @@ def _map_mentions_to_chunk(
                 kind=mention.kind,
                 number=mention.number,
                 panels=mention.panels,
+                supplemental=mention.supplemental,
                 canonical_reference=(
                     canonical_reference if cardinality == "single" else None
                 ),
@@ -503,6 +505,7 @@ def _canonical_from_semantic_mention(
         kind,
         mention.number.strip().upper(),
         normalized_panels,
+        supplemental=mention.supplemental,
     )
 
 
@@ -733,7 +736,8 @@ def _provider_reference(entry: Mapping[str, object]) -> ProviderFigureReference:
             status="conflict",
         )
 
-    kind, number, panels = max(parsed_values, key=lambda value: len(value[2]))
+    kind, number, panels, _ = max(parsed_values, key=lambda value: len(value[2]))
+    supplemental = any(value[3] for value in parsed_values)
     if len(panels) > 1:
         return ProviderFigureReference(
             raw_label=raw_label,
@@ -742,8 +746,9 @@ def _provider_reference(entry: Mapping[str, object]) -> ProviderFigureReference:
             kind=kind,
             number=number,
             panels=panels,
+            supplemental=supplemental,
         )
-    canonical = _canonical_reference(kind, number, panels)
+    canonical = _canonical_reference(kind, number, panels, supplemental=supplemental)
     return ProviderFigureReference(
         raw_label=raw_label,
         raw_number=raw_number,
@@ -751,6 +756,7 @@ def _provider_reference(entry: Mapping[str, object]) -> ProviderFigureReference:
         kind=kind,
         number=number,
         panels=panels,
+        supplemental=supplemental,
         canonical_reference=canonical,
     )
 
@@ -759,7 +765,7 @@ def _parse_structured_reference(
     value: str | None,
     *,
     default_kind: Literal["figure", "table"],
-) -> tuple[Literal["figure", "table"], str, list[str]] | None:
+) -> tuple[Literal["figure", "table"], str, list[str], bool] | None:
     if not value:
         return None
     match = _STRUCTURED_REFERENCE_PATTERN.fullmatch(value)
@@ -770,19 +776,18 @@ def _parse_structured_reference(
         "table" if raw_kind == "table" else default_kind
     )
     number = match.group("number").upper()
-    if match.group("modifier") and not number.startswith("S"):
-        return None
+    supplemental = bool(match.group("modifier"))
     panels_text = match.group("panels") or ""
     panels = [
         token.upper()
         for token in re.findall(r"[A-Za-z]", panels_text)
     ]
-    return kind, number, panels
+    return kind, number, panels, supplemental
 
 
 def _provider_values_compatible(
-    left: tuple[Literal["figure", "table"], str, list[str]],
-    right: tuple[Literal["figure", "table"], str, list[str]],
+    left: tuple[Literal["figure", "table"], str, list[str], bool],
+    right: tuple[Literal["figure", "table"], str, list[str], bool],
 ) -> bool:
     if left[0] != right[0] or left[1].casefold() != right[1].casefold():
         return False
@@ -793,8 +798,11 @@ def _canonical_reference(
     kind: Literal["figure", "table"],
     number: str,
     panels: Sequence[str],
+    *,
+    supplemental: bool = False,
 ) -> str:
-    prefix = "Figure" if kind == "figure" else "Table"
+    base = "Figure" if kind == "figure" else "Table"
+    prefix = f"Supplementary {base}" if supplemental else base
     panel_suffix = panels[0] if panels else ""
     return f"{prefix} {number}{panel_suffix}"
 
@@ -821,8 +829,11 @@ For every locator expression:
   safely. Deictic expressions such as "the upper panel" or "the left panel"
   are uncertain locators, not absent locators.
 - Set kind to figure, table, or unknown; include number and panels only when
-  explicit in the source. The application builds the normalized reference from
-  these fields.
+  explicit in the source. Set supplemental to true whenever the expression
+  carries a supplementary/supplemental qualifier (for example "Supp Fig. 1C",
+  "Supplementary Figure 1C", "Supplemental Fig. S1C", or "Supp. Table 2"), and
+  false for main figures/tables. The application builds the normalized
+  reference from these fields.
 - Group a semantically linked multi-part expression into one mention. Keep
   unrelated locator expressions as separate mentions so their exact source
   spans remain distinguishable.

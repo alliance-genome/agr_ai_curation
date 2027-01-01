@@ -13,7 +13,7 @@ separate decision. Unknown shapes and free-form text retain prior behavior.
 | Canonical authoring engine | `code=authoring_validation_engine_failure` plus backend failure ID/capture outcome | unsuccessful | existing engine reporter; Studio adopts its receipt for explicit-report reuse |
 | Code inspection | `status=error`, `invalid_regex`/`invalid_match_mode` | unsuccessful, repairable | no operational alert |
 | AGR query and extraction builder results | `status=error`, `failure_classification=validation_failed`/`blocked` | unsuccessful, repairable | no operational alert |
-| AGR query lookup | `lookup_status=transient` | unsuccessful | returned-result capture |
+| AGR query lookup | `lookup_status=transient` | unsuccessful | returned-result capture (stream consumer on streamed runs; compact validator dispatch and prefetch execution on non-streamed runs) |
 | AGR query empty lookup | successful result or `lookup_status=not_found` | preserve producer's explicit status | no operational alert |
 | Identifier import item | `status=error`, `document_source_access_denied` | unsuccessful | no operational alert |
 | Identifier import caught dependency/config/download exception | `document_source_unavailable` | unsuccessful | import service captures original exception once, preserves per-item/batch results |

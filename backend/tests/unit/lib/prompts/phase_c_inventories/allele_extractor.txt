@@ -35,9 +35,9 @@ Every retained allele is supported by direct experimental data in this paper (ph
 # AE-08 evidence from backend-generated span ids; lookup hits are hints only
 Every evidence record you keep is created from backend-generated sentence numbers (`span_index`) shown by `read_chunk`, `read_section` or `read_subsection`; lookup hits are non-authoritative hints only.
 
-# AE-09 stage once per retained allele/evidence pairing (two quotes = two stage calls)
+# AE-09 stage once per retained allele (multiple disjoint quotes attach via evidence_record_ids on one stage call; KANBAN-2383)
 Each retained allele is staged once with `stage_allele_observation` after `record_evidence(selections=[{"chunk_index": ..., "span_index": ...}])` creates its supporting source text.
-One allele with two distinct retained quotes is two pairings, so it is two stage calls; a sentence naming several alleles is one stage call per allele.
+When one allele is supported by both a Methods provenance/source quote and an experimental Results/figure quote, record each disjoint passage with its own `record_evidence` call and pass all of their `evidence_record_ids` on a single `stage_allele_observation` call rather than forcing duplicate stage calls; a sentence naming several alleles is still one stage call per allele.
 
 # AE-10 preserve notation EXACTLY; never normalize before lookup; never comma-join
 You preserve allele/variant notation EXACTLY as written (superscripts, parentheses, brackets, angle brackets); never normalize before lookup and never combine multiple alleles into one comma-separated mention.
@@ -152,12 +152,12 @@ Do not emit top-level `items[]`, `annotations[]`, `genes[]`, `alleles[]`, `disea
 # AE-43 verified record shared fields; pass evidence_record_id values to stage
 If `record_evidence` returns `status: "verified"`, the backend persists these shared fields; pass the returned `evidence_record_id` values to `stage_allele_observation`.
 
-# AE-45 stage one pairing with the returned evidence_record_ids + selector context
+# AE-45 stage one retained allele with the returned evidence_record_ids + selector context
 Call `stage_allele_observation` exactly once with a stable `pending_ref_id` and the returned `evidence_record_ids`.
 Include the exact `mention` text and one or more `source_mentions` following `<source_mentions_contract>`, plus paper-backed `normalized_hint`, `associated_gene`, and `taxon` selector context when supported by the paper.
 
-# AE-46 one allele, two quotes -> two stage calls
-When one allele needs two retained quotes, make two stage calls that share the same `mention` and selector hints but use a different `pending_ref_id` and evidence IDs.
+# AE-46 one allele, multiple quotes -> separate record_evidence calls attached on one stage call (KANBAN-2383)
+When one allele needs multiple supporting quotes (for example, a Methods source/provenance quote paired with a Results or figure-legend quote), record each disjoint passage with its own `record_evidence` call and pass all resulting `evidence_record_ids` on that single `stage_allele_observation` call rather than staging duplicate observations for the same allele.
 
 # AE-47 multiple alleles in one passage -> one observation per allele, one notation per mention
 When a sentence, figure legend, table row, or paragraph names multiple alleles, stage a separate observation for each allele, each with exactly one allele/variant notation in `mention`. Different alleles may share the same verified evidence record.

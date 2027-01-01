@@ -36,7 +36,10 @@ async def test_stop_reports_simultaneous_work_failure(monkeypatch, reporter_fail
     (safe,), details = capture.call_args
     assert str(safe) == "Validation review operational failure (RuntimeError)"
     assert safe.__context__ is safe.__cause__ is None
-    assert details == {"component": "validation_review", "operation": "execute_review_work"}
+    assert details["component"] == "validation_review"
+    assert details["operation"] == "execute_review_work"
+    assert details["context"]["exception_type"] == "RuntimeError"
+    assert "FAKE sensitive" not in repr(details)
     assert "FAKE sensitive" not in caplog.text
 
 

@@ -58,7 +58,15 @@ class AlleleCandidateDetail(DomainValidatorBaseModel):
         description="Heuristic creator or institution attribution from the lookup",
     )
     match_type: Optional[StrictStr] = Field(
-        default=None, description="Lookup match type, such as exact, prefix, or synonym"
+        default=None, description="Lookup match type, such as exact, prefix, synonym, or cited_reference"
+    )
+    reference_count: Optional[int] = Field(
+        default=None,
+        description="Number of active curated references linked to this allele in the Alliance Curation Database",
+    )
+    mutation_description: Optional[StrictStr] = Field(
+        default=None,
+        description="Public curated mutation_description note from the Alliance Curation Database when present",
     )
 
 

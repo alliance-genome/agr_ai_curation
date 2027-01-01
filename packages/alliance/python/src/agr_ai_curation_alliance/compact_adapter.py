@@ -132,8 +132,13 @@ def capture_lookup(contract, tool_name, arguments, payload, *, request_scoped: b
     gene_groups = isinstance(items, list) and method == "search_genes_bulk"
     # A scoped request can own both a returned group and a blocked, input-capped symbol.
     capped_genes = gene_groups and bool((payload.get("coverage") or {}).get("input_cap_skipped"))
-    # Partial allele retrieval can return authoritative rows along with a transient failure.
-    partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
+    # Partial allele retrieval can return authoritative rows along with a transient failure
+    # (for example, fuzzy detail timeout or reference-count hydration failure).
+    partial_alleles = (
+        method in {"search_alleles", "get_alleles_by_reference", "get_allele_by_id", "get_allele_by_exact_symbol"}
+        and bool(data)
+        and (payload.get("coverage") or {}).get("source_failed")
+    )
     has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles or capped_genes
     entries = source_record_entries(tool_name, payload) if has_records else []
     count = payload.get("returned_count", len(entries))
@@ -211,6 +216,11 @@ def capture_lookup(contract, tool_name, arguments, payload, *, request_scoped: b
         path = urlsplit(str(arguments.get("url", ""))).path.rstrip("/")
         if path.startswith("/api/gene/") and not path.endswith("/orthologs"):
             role = "query_gene"
+    elif schema.__name__ == "AlleleResultEnvelope":
+        from .compact_contracts import _is_allele_summary_attempt
+
+        if not _is_allele_summary_attempt(attempt):
+            role = "auxiliary_context"
     records = []
     for path, record in entries:
         canonical = canonical_record(record, schema, record_role=role)

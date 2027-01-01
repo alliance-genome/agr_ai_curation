@@ -45,13 +45,31 @@ async def execute(scope, work_id, *, resolve_agent):
     evidence_token = set_active_evidence_records(evidence)
 
     async def invoke():
+        from agents import MaxTurnsExceeded
+        from .policy import ReviewLimits
+
         await work.submit_owned(scope, work_id, claim["lease_token"], execution=budget.execution)
         agent = await asyncio.to_thread(resolve_agent, payload["receipt"])
         pinned = payload["receipt"]["contract"]
         extractor_phase.require_matching_contract(agent, pinned)
-        result = await extractor_phase.invoke(agent, scope=scope, artifact_id=artifact_id,
-            packet=payload["specialist_input"], packet_bytes=policy["packet_bytes"],
-            max_turns=pinned["max_turns"], evidence_records=evidence)
+        followup_turn_cap = ReviewLimits.from_policy(policy).followup_max_turns
+        effective_max_turns = min(pinned["max_turns"], followup_turn_cap)
+        try:
+            result = await extractor_phase.invoke(agent, scope=scope, artifact_id=artifact_id,
+                packet=payload["specialist_input"], packet_bytes=policy["packet_bytes"],
+                max_turns=effective_max_turns, evidence_records=evidence)
+        except MaxTurnsExceeded:
+            return {
+                "state": "not_applied",
+                "code": "followup_turns_exhausted",
+                "contributions": [],
+                "note": (
+                    "Targeted follow-up reached its turn limit without finishing; "
+                    "decide the affected records now using existing evidence "
+                    "(accept with uncertainty or leave pending for the curator) "
+                    "without retiring them."
+                ),
+            }
         return await asyncio.to_thread(extraction_results.retain, scope, work_id,
             claim["lease_token"], result, evidence_records=evidence)
 
@@ -60,6 +78,8 @@ async def execute(scope, work_id, *, resolve_agent):
             outcome = await _while_owned(guarded_await(invoke()), scope, work_id,
                                          claim["lease_token"], policy["lease_seconds"])
         await asyncio.to_thread(work.finish, scope, work_id, claim["lease_token"], outcome=outcome)
+        if outcome.get("state") == "not_applied":
+            return {"work_id": work_id, **outcome}
         return {"state": "completed", "work_id": work_id, **outcome}
     except BaseException as error:
         if not budget.execution.submitted:

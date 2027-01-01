@@ -247,13 +247,23 @@ def test_candidate_regex_only_selects_broad_locator_anchors() -> None:
     assert not locator.is_figure_locator_candidate("Ordinary result text.")
 
 
-def test_supplementary_provider_label_requires_explicit_s_number() -> None:
+@pytest.mark.parametrize(
+    ("raw_label", "expected"),
+    [
+        ("Supplementary Figure 1", ("figure", "1", [], True)),
+        ("Supp Fig. 1C", ("figure", "1", ["C"], True)),
+        ("Supplemental Fig. S1C", ("figure", "S1", ["C"], True)),
+        ("Supp. Table 2", ("table", "2", [], True)),
+        ("Fig. 1C", ("figure", "1", ["C"], False)),
+    ],
+)
+def test_structured_reference_preserves_supplementary_qualifier(raw_label, expected) -> None:
     assert (
         locator._parse_structured_reference(
-            "Supplementary Figure 1",
+            raw_label,
             default_kind="figure",
         )
-        is None
+        == expected
     )
 
 
@@ -1121,7 +1131,86 @@ async def test_common_supplementary_continuation_label_is_structured(
 
     provider = _provider_reference_for(chunk)
     assert provider.status == "single"
-    assert provider.canonical_reference == "Figure S1"
+    assert provider.supplemental is True
+    assert provider.canonical_reference == "Supplementary Figure S1"
+
+
+@pytest.mark.parametrize(
+    ("source_text", "mention_kwargs", "expected_canonical"),
+    [
+        (
+            "Mice lacking Il22ra1 were tested (Supp Fig. 1C).",
+            {"text": "Supp Fig. 1C", "kind": "figure", "number": "1", "panels": ["C"], "supplemental": True},
+            "Supplementary Figure 1C",
+        ),
+        (
+            "Mice lacking Il22ra1 were tested (Supp Fig. 1C).",
+            {"text": "Supp Fig. 1C", "kind": "figure", "number": "1", "panels": ["C"], "supplemental": False},
+            "Figure 1C",
+        ),
+        (
+            "See Supplementary Figure 1C for the full curve.",
+            {"text": "Supplementary Figure 1C", "kind": "figure", "number": "1", "panels": ["C"], "supplemental": True},
+            "Supplementary Figure 1C",
+        ),
+        (
+            "See Supplemental Fig. S1C for controls.",
+            {"text": "Supplemental Fig. S1C", "kind": "figure", "number": "S1", "panels": ["C"], "supplemental": True},
+            "Supplementary Figure S1C",
+        ),
+        (
+            "See Supp. Table 2 for primer sequences.",
+            {"text": "Supp. Table 2", "kind": "table", "number": "2", "panels": [], "supplemental": True},
+            "Supplementary Table 2",
+        ),
+        (
+            "See Fig. 1C for the main result.",
+            {"text": "Fig. 1C", "kind": "figure", "number": "1", "panels": ["C"], "supplemental": False},
+            "Figure 1C",
+        ),
+    ],
+    ids=[
+        "supp-fig-classifier-flagged",
+        "explicit-false-not-overridden-by-regex",
+        "supplementary-figure",
+        "supplemental-fig-s1c",
+        "supp-table",
+        "main-fig-1c",
+    ],
+)
+@pytest.mark.asyncio
+async def test_supplementary_figure_and_table_locators_preserve_qualifier(
+    monkeypatch,
+    source_text: str,
+    mention_kwargs: dict,
+    expected_canonical: str,
+) -> None:
+    chunk = _chunk("chunk-0", source_text)
+    monkeypatch.setattr(
+        locator,
+        "_call_figure_locator_classifier",
+        AsyncMock(
+            return_value=locator.FigureLocatorBatchOutput(
+                candidates=[
+                    locator.FigureLocatorCandidateOutput(
+                        candidate_id="c0",
+                        mentions=[
+                            locator.FigureLocatorMentionOutput(
+                                cardinality="single",
+                                **mention_kwargs,
+                            )
+                        ],
+                    )
+                ]
+            )
+        ),
+    )
+
+    await locator.resolve_figure_locators([chunk])
+
+    annotation = _resolution_for(chunk).annotations[0]
+    assert annotation.canonical_reference == expected_canonical
+    assert annotation.supplemental is expected_canonical.startswith("Supplementary ")
 
 
 @pytest.mark.asyncio
@@ -1439,7 +1528,7 @@ def test_output_schema_has_no_canonical_reference_or_chunk_uuid() -> None:
     assert "canonical_reference" not in schema
     assert "canonical_reference" not in locator._CLASSIFIER_INSTRUCTIONS
     mention_fields = set(locator.FigureLocatorMentionOutput.model_fields)
-    assert mention_fields == {"text", "cardinality", "kind", "number", "panels"}
+    assert mention_fields == {"text", "cardinality", "kind", "number", "panels", "supplemental"}
 
 
 @pytest.mark.asyncio

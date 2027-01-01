@@ -431,3 +431,27 @@ The shared base and other MOD overlays are unchanged. Static assembled-prompt
 guards establish instruction consistency, not model decision quality. Release
 evaluation should cover unique/generic-only hits, discovered-ID fetches, source IDs,
 corroborated repository/design clues, and unexplained supplier differences.
+
+
+## January 1, 2027: explicit official-symbol resolution with distributor or `/J` suffix (KANBAN-2380 / ALL-2034)
+
+Updated the shared base prompt (`packages/alliance/agents/allele/prompt.yaml`),
+the MGI overlay (`packages/alliance/agents/allele/group_rules/mgi.yaml`), and the
+compact validation contract (`compact_contracts.py` `AlleleResultEnvelope.identity`)
+so an explicit paper-supplied official allele symbol (matching the record's official
+symbol rather than a synonym, ignoring superscript markup, zygosity notation, or an
+appended repository substrain suffix such as `/J`) resolves directly in full
+validation when gene, species, and official symbol uniquely match one active record
+with no contradicting details—even when a named commercial distributor (e.g., The
+Jackson Laboratory without a stock number) differs from the creator.
+
+- The shared base change applies across all MOD groups (needed immediately in
+  `v0.15.6` while `ALL-1974` `active_groups` wiring to full `allele_validation`
+  remains held until `v0.16.0` / `KANBAN-2381`).
+- Because `compact_contracts.py` already injects `allele/group_rules/mgi.yaml` into
+  MGI-authenticated fast-path screening, the MGI rule explicitly preserves fast-path
+  escalation for unconfirmed distributors so full validation writes the
+  distributor-vs-creator explanation.
+- All four `KANBAN-2381` MGI policy gray zones (unique synonyms, unique
+  vendor+design without stock number, author-list matching, and recipient/haplotype
+  skips) remain strictly unchanged.

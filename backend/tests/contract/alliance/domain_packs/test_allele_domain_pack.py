@@ -248,6 +248,13 @@ def test_allele_pack_declares_object_roles_and_validator_bindings(monkeypatch):
             "allow_multiple": True,
             "context_only": True,
         },
+        "cited_references": {
+            "source": "payload",
+            "path": "cited_references",
+            "required": False,
+            "allow_multiple": True,
+            "context_only": True,
+        },
         "evidence_quotes": {
             "source": "evidence_record",
             "output": "quote_bundle",
