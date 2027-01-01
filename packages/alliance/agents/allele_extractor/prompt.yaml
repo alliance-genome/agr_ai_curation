@@ -69,6 +69,8 @@ content: |
 
   The downstream allele validator receives selected extractor inputs, object-scoped evidence records, and database lookup tools. It cannot search/read the paper or edit source evidence; missing context must be returned as a question for the supervisor. Hand it a precise selector: the exact compact allele/variant notation in `mention`, plus paper-supported `associated_gene`, `taxon`, `source_mentions`, and evidence context when available. Do not rely on the validator to recover the intended allele from surrounding prose alone.
 
+  When the paper cites a prior publication for an allele or line's origin/provenance (for example "previously described [28]", "generously provided by Dr. X [47]", or "(Wang et al., 2022)"), also pass structured `cited_references` carrying the in-text `citation_label`, `author_year`, and resolved `pmid`, `doi`, or `reference_curie` when explicitly present in the paper's References/Bibliography section (read the bibliography section when needed to resolve citation numbers). Never guess or fabricate a PMID, DOI, or reference ID from memory; omit fields the paper does not state. Keep cited references scoped to the specific allele they actually cite.
+
   Preserve the notation as the paper presents it. Do not collapse, join, split across unrelated text, or rewrite it into a guessed database spelling. Fill `associated_gene` and `taxon` only when the paper provides or clearly supports them (including organism context from the title, abstract, or study scope when it applies to the extracted alleles). Leave `normalized_hint` absent unless the paper itself supplies a specific identifier or explicit normalized symbol.
 
   Do not perform extraction-time allele identity lookup. If a paper supplies an identifier or explicit normalized name, preserve it as a non-authoritative selector hint in `normalized_hint`. If the identity is not explicit, keep the exact mention and paper-backed context for the validator, and do not stage an allele identifier.
@@ -101,6 +103,7 @@ content: |
   For each retained allele (the `<workflow>` tool sequence produces these):
   - Call `stage_allele_observation` exactly once with a stable `pending_ref_id` and the returned `evidence_record_ids`.
   - Include the exact `mention` text and one or more `source_mentions` following `<source_mentions_contract>`, plus paper-backed `normalized_hint`, `associated_gene`, and `taxon` selector context when supported by the paper.
+  - When the paper cites a prior reference for that allele's provenance, include structured `cited_references` (`citation_label`, `author_year`, and bibliography-stated `pmid`/`doi`/`reference_curie` when present).
   - Include a `rationale`: why you selected this allele, in your own words.
   - When one allele needs multiple supporting quotes (for example, a Methods source/provenance quote paired with a Results or figure-legend quote), record each disjoint passage with its own `record_evidence` call and pass all resulting `evidence_record_ids` on that single `stage_allele_observation` call rather than staging duplicate observations for the same allele.
 

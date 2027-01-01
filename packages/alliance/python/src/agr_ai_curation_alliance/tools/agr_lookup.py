@@ -480,11 +480,134 @@ def fetch_allele_details_bulk(
     return details, failures
 
 
+ALLELE_REFERENCE_COUNT_SQL_TEXT = """
+WITH target_alleles AS (
+    SELECT be.id,
+           be.primaryexternalid AS curie
+    FROM public.biologicalentity be
+    WHERE be.primaryexternalid IN :allele_curies
+      AND NOT be.obsolete
+      AND NOT be.internal
+    UNION
+    SELECT be.id,
+           be.curie AS curie
+    FROM public.biologicalentity be
+    WHERE be.curie IN :allele_curies
+      AND NOT be.obsolete
+      AND NOT be.internal
+)
+SELECT ta.curie,
+       COUNT(DISTINCT ar.references_id) AS reference_count
+FROM target_alleles ta
+JOIN public.allele a ON a.id = ta.id
+JOIN public.allele_reference ar ON ar.allele_id = a.id
+JOIN public.reference r ON r.id = ar.references_id
+WHERE NOT r.obsolete
+  AND NOT r.internal
+GROUP BY ta.curie
+"""
+
+
+def hydrate_allele_reference_counts(
+    db: Any,
+    rows: Iterable[dict[str, Any]],
+    *,
+    timeout_ms: int = 15000,
+) -> dict[str, Any]:
+    """Attach curated active reference counts from public.allele_reference in batched SQL.
+
+    Preserves any integer ``reference_count`` already supplied on a row. When the DB client
+    does not expose a SQL session (for example, lightweight unit-test stubs), returns
+    ``{"status": "skipped_no_session"}`` and leaves ``reference_count`` unset. When session
+    setup or SQL execution fails, returns ``{"status": "error", "error": <sanitized_info>}``
+    and leaves ``reference_count`` unset rather than fabricating 0, so callers can surface
+    the operational failure cleanly.
+    """
+    row_list = [row for row in rows if isinstance(row, dict)]
+    if not row_list:
+        return {"status": "ok"}
+
+    missing_curies = list(
+        dict.fromkeys(
+            str(row.get("curie")).strip()
+            for row in row_list
+            if isinstance(row.get("curie"), str)
+            and row["curie"].strip()
+            and (
+                not isinstance(row.get("reference_count"), int)
+                or isinstance(row.get("reference_count"), bool)
+            )
+        )
+    )
+    if not missing_curies:
+        return {"status": "ok"}
+
+    try:
+        from sqlalchemy import bindparam, text
+
+        session = create_db_session(db)
+    except Exception as exc:
+        error_info = structured_error_payload(exc)
+        logger.warning(
+            "Allele reference-count session setup failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            len(missing_curies),
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+            extra={"sentry_skip_event": True},
+        )
+        return {"status": "error", "error": error_info}
+    if session is None:
+        return {"status": "skipped_no_session"}
+
+    counts_by_curie: dict[str, int] = {}
+    sql_query = text(ALLELE_REFERENCE_COUNT_SQL_TEXT).bindparams(
+        bindparam("allele_curies", expanding=True)
+    )
+
+    try:
+        session.execute(
+            text("SELECT set_config('statement_timeout', :timeout, true)"),
+            {"timeout": str(max(1, int(timeout_ms)))},
+        )
+        for chunk in chunk_values(missing_curies):
+            result_rows = session.execute(
+                sql_query,
+                {"allele_curies": list(chunk)},
+            ).fetchall()
+            for curie, ref_count in result_rows:
+                if curie is not None and ref_count is not None:
+                    counts_by_curie[str(curie)] = int(ref_count)
+    except Exception as exc:
+        error_info = structured_error_payload(exc)
+        logger.warning(
+            "Batch allele reference-count query failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            len(missing_curies),
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+            extra={"sentry_skip_event": True},
+        )
+        return {"status": "error", "error": error_info}
+    finally:
+        session.close()
+
+    queried_set = set(missing_curies)
+    for row in row_list:
+        curie = row.get("curie")
+        if isinstance(curie, str) and curie.strip() in queried_set:
+            row["reference_count"] = counts_by_curie.get(curie.strip(), 0)
+    return {"status": "ok"}
+
+
 __all__ = [
     "ALLIANCE_CURATION_DB_PROVIDER", "ALLIANCE_CURATION_TOOL_NAME", "ALLIANCE_DETAIL_LOOKUP_STAGES",
+    "ALLELE_REFERENCE_COUNT_SQL_TEXT",
     "DEFAULT_BULK_TOTAL_MATCH_CAP", "alliance_object_type", "alliance_projection_metadata",
     "alliance_projection_type", "bulk_item_status_from_lookup_status", "candidate_from_result",
     "cap_bulk_total_matches", "entity_detail_lookup_attempts", "fetch_allele_details_bulk",
-    "fetch_gene_details_bulk", "lookup_attempt", "lookup_response_payload",
-    "projection_from_entity_match", "projection_from_result",
+    "fetch_gene_details_bulk", "hydrate_allele_reference_counts", "lookup_attempt",
+    "lookup_response_payload", "projection_from_entity_match", "projection_from_result",
 ]

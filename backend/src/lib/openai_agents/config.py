@@ -115,6 +115,21 @@ def get_allele_fuzzy_min_token_length() -> int:
     return max(1, _get_env_int_with_fallback("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", 3))
 
 
+def get_allele_reference_default_limit() -> int:
+    """Default maximum alleles returned per cited-reference lookup (AGR_ALLELE_REFERENCE_DEFAULT_LIMIT, default 50)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", 50))
+
+
+def get_allele_reference_max_limit() -> int:
+    """Hard maximum alleles returned per cited-reference lookup (AGR_ALLELE_REFERENCE_MAX_LIMIT, default 200)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_REFERENCE_MAX_LIMIT", 200))
+
+
+def get_allele_max_cited_references() -> int:
+    """Maximum structured cited_references allowed per staged allele mention (ALLELE_MAX_CITED_REFERENCES, default 10)."""
+    return max(1, _get_env_int_with_fallback("ALLELE_MAX_CITED_REFERENCES", 10))
+
+
 def _get_env_bool(key: str, default: bool) -> bool:
     """Parse boolean environment variable with resilient fallback."""
     raw = os.getenv(key)

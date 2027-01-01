@@ -35,15 +35,23 @@ _DOMAIN_CONTRACTS = {
     },
     "AlleleResultEnvelope": {
         "identity": "An exact synonym, a direct ID lookup, or a capped search alone cannot establish uniqueness "
-                    "or paper-to-record identity. Resolve a paper mention only with independent discriminating "
-                    "source evidence—such as a paper-printed allele ID or full official allele symbol (ignoring "
-                    "superscript markup, zygosity, or a repository suffix like /J) matching gene and species "
-                    "without contradictions; an uncorroborated distributor differing from the creator does not "
-                    "block an explicit official symbol, whereas creator attribution alone does not establish "
-                    "supplier distribution for synonyms or generic mentions.",
-        "candidate_search": "When a synonym leaves source clues unexplained or discovery/display is capped, "
-                            "continue with a paper-supported gene_id or gene_symbol, alone or with literal design "
-                            "text and separate ranking hints. Do not invent synonyms. If further assessment is "
+                    "or paper-to-record identity, nor can a cited-reference allele link or a high reference_count "
+                    "alone. Resolve a paper mention only with independent discriminating source evidence—such as "
+                    "a paper-printed allele ID or full official allele symbol (ignoring superscript markup, "
+                    "zygosity, or a repository suffix like /J) matching gene and species without contradictions; "
+                    "an uncorroborated distributor differing from the creator does not block an explicit official "
+                    "symbol, whereas creator attribution alone does not establish supplier distribution for "
+                    "synonyms or generic mentions. Treat get_alleles_by_reference hits as corroborating evidence "
+                    "and candidate discovery only — never blind auto-resolution, since cited papers may index "
+                    "multiple lines, derivative alleles, or unrelated background alleles.",
+        "candidate_search": "When selected_inputs.cited_references includes a PMID, AGRKB, MGI, or DOI reference "
+                            "identifier, query get_alleles_by_reference (with data_provider when known, and "
+                            "gene_id/gene_symbol only for gene-linked alleles; omit gene filters for transgenes "
+                            "without is_allele_of links) to discover or corroborate candidates, and check "
+                            "coverage.reference_found. When a synonym leaves source clues unexplained or "
+                            "discovery/display is capped, continue with a paper-supported gene_id or gene_symbol, "
+                            "alone or with literal design text and separate ranking hints. Compare reference_count "
+                            "as corroborating context only. Do not invent synonyms. If further assessment is "
                             "bounded, explain why. Give the evidence for retaining or excluding assessed records. "
                             "Retain plausible alternatives and return unresolved when identity remains uncertain.",
     },
@@ -67,8 +75,9 @@ def _allele_search_summary(attempts, candidates, status):
             discovered += facts.get("discovered_count", returned)
             displayed += returned
             if (group["outcome"] in {"error", "blocked", "conflict"}
-                    or (attempt.method in {"search_alleles", "search_alleles_bulk"} and "discovered_count" not in facts)
+                    or (attempt.method in {"search_alleles", "search_alleles_bulk", "get_alleles_by_reference"} and "discovered_count" not in facts)
                     or facts.get("allele_search_performed") is False
+                    or facts.get("complete") is False
                     or facts.get("discovery_capped") or facts.get("display_capped")
                     or facts.get("detail_missing_count") or facts.get("source_failed")):
                 incomplete = True
@@ -439,11 +448,27 @@ def _check_gene_eligibility(
 
 
 def _sanitize_allele_candidate_record(facts: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip routine ``identity_status: unconfirmed`` stamped by Alliance DB ``search_alleles_literal`` on exact literal rows."""
+    """Strip routine ``identity_status: unconfirmed`` and unframed ``reference_count`` before fast-path judging."""
     cleaned = dict(facts)
     if cleaned.get("identity_status") == "unconfirmed":
         cleaned.pop("identity_status", None)
+    cleaned.pop("reference_count", None)
     return cleaned
+
+
+def _has_lookupable_cited_reference(request: DomainValidationRequest) -> bool:
+    inputs = _merged_request_inputs(request)
+    cited = inputs.get("cited_references")
+    if not isinstance(cited, list):
+        return False
+    for entry in cited:
+        if not isinstance(entry, Mapping):
+            continue
+        for key in ("pmid", "doi", "reference_curie"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
 
 
 def _check_allele_eligibility(
@@ -452,7 +477,9 @@ def _check_allele_eligibility(
     records: Sequence[tuple[str, CanonicalValidatorRecord]],
     source_payloads: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
-    del request, source_payloads
+    del source_payloads
+    if _has_lookupable_cited_reference(request):
+        return "cited_references_require_full_validator"
     if not attempts:
         return "no_lookup_attempts"
     total_discovered = 0

@@ -31,9 +31,14 @@ from .constants import (
     ALLELE_REFERENCE_OBJECT_TYPE,
 )
 from .conversion import (
+    ALLELE_MAX_CITED_REFERENCES_DEFAULT,
+    ALLELE_MAX_CITED_REFERENCES_ENV,
     AlleleBuilderExtractionOutput,
     AlleleMaterializationResult,
+    get_allele_max_cited_references,
     materialize_allele_builder_state,
+    normalize_cited_reference,
+    normalize_cited_references,
     validate_allele_builder_objects,
 )
 from .export import (
@@ -216,6 +221,8 @@ __all__ = [
     "ALLELE_DOMAIN_PACK_VERSION",
     "ALLELE_EVIDENCE_QUOTE_OBJECT_TYPE",
     "ALLELE_MATERIALIZER_ID",
+    "ALLELE_MAX_CITED_REFERENCES_DEFAULT",
+    "ALLELE_MAX_CITED_REFERENCES_ENV",
     "ALLELE_MENTION_OBJECT_TYPE",
     "ALLELE_MENTION_REFERENCE_VALIDATOR_BINDING_ID",
     "ALLELE_REFERENCE_OBJECT_TYPE",
@@ -226,7 +233,10 @@ __all__ = [
     "VERIFIED_ALLELE_ASSOCIATION_TARGETS",
     "build_allele_association_export",
     "build_allele_association_submission_plan",
+    "get_allele_max_cited_references",
     "materialize_allele_builder_state",
+    "normalize_cited_reference",
+    "normalize_cited_references",
     "validate_allele_builder_objects",
     "validate_pending_allele_envelope",
 ]

@@ -321,3 +321,135 @@ def test_live_db_representative_gene_expression_projection_rows(live_db_engine):
     assert rows_by_id[205864243]["cellular_component_curie"] == "GO:0005615"
     assert rows_by_id[205864243]["reference_id"] == 419039
     assert {row["curie"] for row in uberon_rows} == {"UBERON:0001008"}
+
+
+def test_live_db_cited_reference_allele_lookup_and_reference_counts(live_db_engine):
+    """Verify the exact shipped cited-reference lookup and reference-count SQL against live Postgres."""
+    from pathlib import Path
+    import sys
+
+    from sqlalchemy import bindparam
+
+    repo_root = Path(__file__).resolve().parents[5]
+    alliance_src = str(repo_root / "packages" / "alliance" / "python" / "src")
+    if alliance_src not in sys.path:
+        sys.path.insert(0, alliance_src)
+
+    from agr_ai_curation_alliance.tools.agr_curation import (
+        _ALLELE_BY_REFERENCE_SQL_TEXT,
+        _ALLELE_REFERENCE_LOOKUP_SQL_TEXT,
+    )
+    from agr_ai_curation_alliance.tools.agr_lookup import (
+        ALLELE_REFERENCE_COUNT_SQL_TEXT,
+    )
+
+    ref_sql = text(_ALLELE_REFERENCE_LOOKUP_SQL_TEXT)
+    allele_sql = text(_ALLELE_BY_REFERENCE_SQL_TEXT).bindparams(
+        bindparam("ref_ids", expanding=True)
+    )
+    count_sql = text(ALLELE_REFERENCE_COUNT_SQL_TEXT).bindparams(
+        bindparam("allele_curies", expanding=True)
+    )
+
+    with live_db_engine.connect() as conn:
+        # 1) Unscoped PMID lookup: PMID:29532590 -> Elf5<em1(cre)Jilu> (MGI:7439765)
+        refs = conn.execute(ref_sql, {"ref_curie": "PMID:29532590"}).fetchall()
+        assert refs
+        ref_ids = [int(row[0]) for row in refs]
+        alleles = conn.execute(
+            allele_sql,
+            {
+                "ref_ids": ref_ids,
+                "taxon_curie": "NCBITaxon:10090",
+                "gene_curie": None,
+                "probe": 51,
+            },
+        ).fetchall()
+        allele_curies = {row[0] for row in alleles}
+        assert "MGI:7439765" in allele_curies
+        assert all(row[1] for row in alleles)
+
+        # 2) Gene-scoped PMID lookup: PMID:35894043 + Ets1 (MGI:95455) -> Ets1<tm2.1Rga> (MGI:7460359)
+        ets1_refs = conn.execute(ref_sql, {"ref_curie": "PMID:35894043"}).fetchall()
+        assert ets1_refs
+        ets1_ref_ids = [int(row[0]) for row in ets1_refs]
+        ets1_alleles = conn.execute(
+            allele_sql,
+            {
+                "ref_ids": ets1_ref_ids,
+                "taxon_curie": "NCBITaxon:10090",
+                "gene_curie": "MGI:95455",
+                "probe": 51,
+            },
+        ).fetchall()
+        assert "MGI:7460359" in {row[0] for row in ets1_alleles}
+
+        # 3) Crossreference DOI resolution via the shipped reference lookup SQL
+        doi_row = conn.execute(
+            text(
+                """
+                SELECT rc.reference_id, cr.referencedcurie
+                FROM public.crossreference cr
+                JOIN public.reference_crossreference rc ON rc.crossreferences_id = cr.id
+                JOIN public.reference r ON r.id = rc.reference_id
+                WHERE cr.referencedcurie LIKE 'DOI:%'
+                  AND NULLIF(r.curie, '') IS NOT NULL
+                  AND NOT cr.obsolete
+                  AND NOT cr.internal
+                  AND NOT r.obsolete
+                  AND NOT r.internal
+                ORDER BY (rc.reference_id = :rid) DESC, cr.referencedcurie ASC
+                LIMIT 1
+                """
+            ),
+            {"rid": ref_ids[0]},
+        ).fetchone()
+        assert doi_row and doi_row[0] and doi_row[1]
+        doi_refs = conn.execute(ref_sql, {"ref_curie": str(doi_row[1])}).fetchall()
+        assert int(doi_row[0]) in {int(row[0]) for row in doi_refs}
+
+        # 4) Reference counts separate 5XFAD 6799Vas (MGI:3693208) from 7031Vas (MGI:8350160)
+        counts = dict(
+            conn.execute(
+                count_sql, {"allele_curies": ["MGI:3693208", "MGI:8350160"]}
+            ).fetchall()
+        )
+        assert counts["MGI:3693208"] > counts["MGI:8350160"] >= 1
+
+        # 5) Verify indexed execution plans on the real shipped reference-lookup and count queries
+        explain_allele_sql = text(f"EXPLAIN {_ALLELE_BY_REFERENCE_SQL_TEXT}").bindparams(
+            bindparam("ref_ids", expanding=True)
+        )
+        allele_plan = [
+            row[0]
+            for row in conn.execute(
+                explain_allele_sql,
+                {
+                    "ref_ids": ref_ids,
+                    "taxon_curie": "NCBITaxon:10090",
+                    "gene_curie": None,
+                    "probe": 51,
+                },
+            ).fetchall()
+        ]
+        assert any("Index" in line for line in allele_plan), allele_plan
+        assert not any(
+            "Seq Scan on allele_reference" in line or "Seq Scan on biologicalentity" in line
+            for line in allele_plan
+        ), allele_plan
+
+        explain_count_sql = text(f"EXPLAIN {ALLELE_REFERENCE_COUNT_SQL_TEXT}").bindparams(
+            bindparam("allele_curies", expanding=True)
+        )
+        count_plan = [
+            row[0]
+            for row in conn.execute(
+                explain_count_sql,
+                {"allele_curies": ["MGI:3693208", "MGI:8350160"]},
+            ).fetchall()
+        ]
+        assert any("Index" in line for line in count_plan), count_plan
+        assert not any(
+            "Seq Scan on allele_reference" in line or "Seq Scan on biologicalentity" in line
+            for line in count_plan
+        ), count_plan

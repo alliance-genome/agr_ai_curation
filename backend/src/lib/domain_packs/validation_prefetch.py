@@ -154,11 +154,22 @@ class ValidationPrefetchPlanner(Protocol):
 class PrefetchStore:
     """Thread-safe run-scoped cache of completed deterministic lookup payloads."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        from src.lib.context import get_current_session_id, get_current_trace_id
+        from src.lib.observability.tool_results import ToolFailureState
+
         self._lock = threading.Lock()
         self._by_key: dict[str, PrefetchRecord] = {}
         self._bulk_results: list[PrefetchRecord] = []
         self._in_flight_keys: set[str] = set()
+        self._tool_failures = ToolFailureState()
+        self._trace_id = trace_id if trace_id is not None else get_current_trace_id()
+        self._session_id = session_id if session_id is not None else get_current_session_id()
         self.stats: dict[str, Any] = {
             "executed_calls": 0,
             "cache_hits": 0,
@@ -197,6 +208,24 @@ class PrefetchStore:
     def record_transient_skip(self) -> None:
         with self._lock:
             self.stats["skipped_transient"] += 1
+
+    def record_operational_failure(
+        self,
+        *,
+        code: str,
+        tool_name: str,
+        invocation_id: str,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._tool_failures.capture(
+                code=code,
+                tool_name=tool_name,
+                invocation_id=invocation_id,
+                trace_id=trace_id or self._trace_id,
+                session_id=session_id or self._session_id,
+            )
 
     def record_policy_skip(self) -> None:
         with self._lock:
@@ -443,6 +472,8 @@ def _execute_single_prefetch_call(
     tool_policy_checker: Callable[[Collection[str]], None] | None = None,
     prepare_live_calls: Callable[[PrefetchCall], list[PrefetchCall]] | None = None,
     is_call_unchanged_and_live: Callable[[PrefetchCall], bool] | None = None,
+    trace_id: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     queue: list[PrefetchCall] = (
         prepare_live_calls(call) if prepare_live_calls is not None else [call]
@@ -506,6 +537,18 @@ def _execute_single_prefetch_call(
                     except ValueError:
                         payload = None
                 if res.ok and isinstance(payload, dict):
+                    from src.lib.context import get_current_session_id, get_current_trace_id
+                    from src.lib.observability.tool_results import classify_tool_result
+
+                    outcome = classify_tool_result(payload)
+                    if outcome.operational_code is not None:
+                        store.record_operational_failure(
+                            code=outcome.operational_code,
+                            tool_name=active_call.tool_id,
+                            invocation_id=f"prefetch:{uuid4().hex}",
+                            trace_id=trace_id or get_current_trace_id(),
+                            session_id=session_id or get_current_session_id(),
+                        )
                     if _is_cacheable_lookup_payload(payload):
                         store.put(
                             PrefetchRecord(
@@ -596,6 +639,10 @@ def _execute_prefetch_call_batch(
 ) -> None:
     if not calls:
         return
+    from src.lib.context import get_current_session_id, get_current_trace_id
+
+    caller_trace_id = get_current_trace_id()
+    caller_session_id = get_current_session_id()
     with ThreadPoolExecutor(
         max_workers=min(max_workers, len(calls)),
         thread_name_prefix="val-prefetch",
@@ -608,6 +655,8 @@ def _execute_prefetch_call_batch(
                 runner=runner,
                 timeout_seconds=timeout_seconds,
                 tool_policy_checker=tool_policy_checker,
+                trace_id=caller_trace_id,
+                session_id=caller_session_id,
             )
             for call in calls
         ]

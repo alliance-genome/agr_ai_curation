@@ -51,7 +51,7 @@ domain_runtime|DOMAIN_REFERENCE_MAX_VALUES|50|backend
 package_go_agr|GO_ANNOTATIONS_REQUEST_TIMEOUT_SECONDS|30|backend
 package_go_agr|GO_ANNOTATIONS_PAGE_MAX_RESULTS|500|backend
 package_go_agr|AGR_DEFAULT_LIMIT|100|backend
-package_go_agr|AGR_HARD_MAX|500|backend
+package_go_agr|AGR_HARD_MAX|500|backend,benchmark_worker
 package_resolver|RNA_GENE_PRODUCT_REQUEST_TIMEOUT_SECONDS|10|backend
 package_resolver|RNA_GENE_PRODUCT_CACHE_TTL_SECONDS|300|backend
 package_resolver|RNA_GENE_PRODUCT_CACHE_MAX_ENTRIES|256|backend
