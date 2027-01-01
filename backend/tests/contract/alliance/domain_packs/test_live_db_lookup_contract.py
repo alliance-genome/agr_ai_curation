@@ -324,97 +324,88 @@ def test_live_db_representative_gene_expression_projection_rows(live_db_engine):
 
 
 def test_live_db_cited_reference_allele_lookup_and_reference_counts(live_db_engine):
-    """Verify the exact cited-reference lookup and reference-count SQL against live Postgres."""
+    """Verify the exact shipped cited-reference lookup and reference-count SQL against live Postgres."""
+    from pathlib import Path
+    import sys
+
     from sqlalchemy import bindparam
 
-    ref_sql = text(
-        """
-        WITH matched_refs AS (
-            SELECT r.id, r.curie, r.shortcitation
-            FROM public.reference r
-            WHERE r.curie = :ref_curie
-              AND NOT r.obsolete
-              AND NOT r.internal
-            UNION
-            SELECT r.id, r.curie, r.shortcitation
-            FROM public.crossreference cr
-            JOIN public.reference_crossreference rc ON rc.crossreferences_id = cr.id
-            JOIN public.reference r ON r.id = rc.reference_id
-            WHERE cr.referencedcurie = :ref_curie
-              AND NOT cr.obsolete
-              AND NOT cr.internal
-              AND NOT r.obsolete
-              AND NOT r.internal
-        )
-        SELECT id, curie, shortcitation
-        FROM matched_refs
-        ORDER BY curie ASC, id ASC
-        """
+    repo_root = Path(__file__).resolve().parents[5]
+    alliance_src = str(repo_root / "packages" / "alliance" / "python" / "src")
+    if alliance_src not in sys.path:
+        sys.path.insert(0, alliance_src)
+
+    from agr_ai_curation_alliance.tools.agr_curation import (
+        _ALLELE_BY_REFERENCE_SQL_TEXT,
+        _ALLELE_REFERENCE_LOOKUP_SQL_TEXT,
     )
-    allele_sql = text(
-        """
-        SELECT
-            COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, '')) AS curie,
-            ARRAY_AGG(DISTINCT r.curie ORDER BY r.curie) AS matched_references
-        FROM public.allele_reference ar
-        JOIN public.reference r ON r.id = ar.references_id
-        JOIN public.allele a ON a.id = ar.allele_id
-        JOIN public.biologicalentity be ON be.id = a.id
-        LEFT JOIN public.ontologyterm taxon ON taxon.id = be.taxon_id
-        WHERE ar.references_id IN :ref_ids
-          AND NOT r.obsolete
-          AND NOT r.internal
-          AND NOT be.obsolete
-          AND NOT be.internal
-          AND (NULLIF(be.primaryexternalid, '') IS NOT NULL OR NULLIF(be.curie, '') IS NOT NULL)
-          AND (:taxon_curie IS NULL OR taxon.curie = :taxon_curie)
-        GROUP BY COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, ''))
-        ORDER BY curie ASC
-        LIMIT :probe
-        """
-    ).bindparams(bindparam("ref_ids", expanding=True))
-    count_sql = text(
-        """
-        WITH target_alleles AS (
-            SELECT be.id,
-                   be.primaryexternalid AS curie
-            FROM public.biologicalentity be
-            WHERE be.primaryexternalid IN :allele_curies
-              AND NOT be.obsolete
-              AND NOT be.internal
-            UNION
-            SELECT be.id,
-                   be.curie AS curie
-            FROM public.biologicalentity be
-            WHERE be.curie IN :allele_curies
-              AND NOT be.obsolete
-              AND NOT be.internal
-        )
-        SELECT ta.curie,
-               COUNT(DISTINCT ar.references_id) AS reference_count
-        FROM target_alleles ta
-        JOIN public.allele a ON a.id = ta.id
-        JOIN public.allele_reference ar ON ar.allele_id = a.id
-        JOIN public.reference r ON r.id = ar.references_id
-        WHERE NOT r.obsolete
-          AND NOT r.internal
-        GROUP BY ta.curie
-        """
-    ).bindparams(bindparam("allele_curies", expanding=True))
+    from agr_ai_curation_alliance.tools.agr_lookup import (
+        ALLELE_REFERENCE_COUNT_SQL_TEXT,
+    )
+
+    ref_sql = text(_ALLELE_REFERENCE_LOOKUP_SQL_TEXT)
+    allele_sql = text(_ALLELE_BY_REFERENCE_SQL_TEXT).bindparams(
+        bindparam("ref_ids", expanding=True)
+    )
+    count_sql = text(ALLELE_REFERENCE_COUNT_SQL_TEXT).bindparams(
+        bindparam("allele_curies", expanding=True)
+    )
 
     with live_db_engine.connect() as conn:
-        # 1) PMID:29532590 -> Elf5<em1(cre)Jilu> (MGI:7439765)
+        # 1) Unscoped PMID lookup: PMID:29532590 -> Elf5<em1(cre)Jilu> (MGI:7439765)
         refs = conn.execute(ref_sql, {"ref_curie": "PMID:29532590"}).fetchall()
         assert refs
         ref_ids = [int(row[0]) for row in refs]
         alleles = conn.execute(
             allele_sql,
-            {"ref_ids": ref_ids, "taxon_curie": "NCBITaxon:10090", "probe": 51},
+            {
+                "ref_ids": ref_ids,
+                "taxon_curie": "NCBITaxon:10090",
+                "gene_curie": None,
+                "probe": 51,
+            },
         ).fetchall()
         allele_curies = {row[0] for row in alleles}
         assert "MGI:7439765" in allele_curies
+        assert all(row[1] for row in alleles)
 
-        # 2) Reference counts separate 5XFAD 6799Vas (MGI:3693208) from 7031Vas (MGI:8350160)
+        # 2) Gene-scoped PMID lookup: PMID:35894043 + Ets1 (MGI:95455) -> Ets1<tm2.1Rga> (MGI:7460359)
+        ets1_refs = conn.execute(ref_sql, {"ref_curie": "PMID:35894043"}).fetchall()
+        assert ets1_refs
+        ets1_ref_ids = [int(row[0]) for row in ets1_refs]
+        ets1_alleles = conn.execute(
+            allele_sql,
+            {
+                "ref_ids": ets1_ref_ids,
+                "taxon_curie": "NCBITaxon:10090",
+                "gene_curie": "MGI:95455",
+                "probe": 51,
+            },
+        ).fetchall()
+        assert "MGI:7460359" in {row[0] for row in ets1_alleles}
+
+        # 3) Crossreference DOI resolution via the shipped reference lookup SQL
+        doi_row = conn.execute(
+            text(
+                """
+                SELECT cr.referencedcurie
+                FROM public.crossreference cr
+                JOIN public.reference_crossreference rc ON rc.crossreferences_id = cr.id
+                WHERE rc.reference_id = :rid
+                  AND cr.referencedcurie LIKE 'DOI:%'
+                  AND NOT cr.obsolete
+                  AND NOT cr.internal
+                ORDER BY cr.referencedcurie ASC
+                LIMIT 1
+                """
+            ),
+            {"rid": ref_ids[0]},
+        ).fetchone()
+        if doi_row and doi_row[0]:
+            doi_refs = conn.execute(ref_sql, {"ref_curie": str(doi_row[0])}).fetchall()
+            assert ref_ids[0] in {int(row[0]) for row in doi_refs}
+
+        # 4) Reference counts separate 5XFAD 6799Vas (MGI:3693208) from 7031Vas (MGI:8350160)
         counts = dict(
             conn.execute(
                 count_sql, {"allele_curies": ["MGI:3693208", "MGI:8350160"]}
@@ -422,15 +413,40 @@ def test_live_db_cited_reference_allele_lookup_and_reference_counts(live_db_engi
         )
         assert counts["MGI:3693208"] > counts["MGI:8350160"] >= 1
 
-        # 3) Verify indexed execution plans (no sequential scan over allele_reference or biologicalentity)
-        explain_lines = [
+        # 5) Verify indexed execution plans on the real shipped reference-lookup and count queries
+        explain_allele_sql = text(f"EXPLAIN {_ALLELE_BY_REFERENCE_SQL_TEXT}").bindparams(
+            bindparam("ref_ids", expanding=True)
+        )
+        allele_plan = [
             row[0]
             for row in conn.execute(
-                text(
-                    "EXPLAIN SELECT ar.allele_id FROM public.allele_reference ar "
-                    "WHERE ar.references_id = :rid"
-                ),
-                {"rid": ref_ids[0]},
+                explain_allele_sql,
+                {
+                    "ref_ids": ref_ids,
+                    "taxon_curie": "NCBITaxon:10090",
+                    "gene_curie": None,
+                    "probe": 51,
+                },
             ).fetchall()
         ]
-        assert any("Index" in line for line in explain_lines), explain_lines
+        assert any("Index" in line for line in allele_plan), allele_plan
+        assert not any(
+            "Seq Scan on allele_reference" in line or "Seq Scan on biologicalentity" in line
+            for line in allele_plan
+        ), allele_plan
+
+        explain_count_sql = text(f"EXPLAIN {ALLELE_REFERENCE_COUNT_SQL_TEXT}").bindparams(
+            bindparam("allele_curies", expanding=True)
+        )
+        count_plan = [
+            row[0]
+            for row in conn.execute(
+                explain_count_sql,
+                {"allele_curies": ["MGI:3693208", "MGI:8350160"]},
+            ).fetchall()
+        ]
+        assert any("Index" in line for line in count_plan), count_plan
+        assert not any(
+            "Seq Scan on allele_reference" in line or "Seq Scan on biologicalentity" in line
+            for line in count_plan
+        ), count_plan

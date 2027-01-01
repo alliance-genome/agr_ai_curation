@@ -480,6 +480,34 @@ def fetch_allele_details_bulk(
     return details, failures
 
 
+ALLELE_REFERENCE_COUNT_SQL_TEXT = """
+WITH target_alleles AS (
+    SELECT be.id,
+           be.primaryexternalid AS curie
+    FROM public.biologicalentity be
+    WHERE be.primaryexternalid IN :allele_curies
+      AND NOT be.obsolete
+      AND NOT be.internal
+    UNION
+    SELECT be.id,
+           be.curie AS curie
+    FROM public.biologicalentity be
+    WHERE be.curie IN :allele_curies
+      AND NOT be.obsolete
+      AND NOT be.internal
+)
+SELECT ta.curie,
+       COUNT(DISTINCT ar.references_id) AS reference_count
+FROM target_alleles ta
+JOIN public.allele a ON a.id = ta.id
+JOIN public.allele_reference ar ON ar.allele_id = a.id
+JOIN public.reference r ON r.id = ar.references_id
+WHERE NOT r.obsolete
+  AND NOT r.internal
+GROUP BY ta.curie
+"""
+
+
 def hydrate_allele_reference_counts(
     db: Any,
     rows: Iterable[dict[str, Any]],
@@ -534,34 +562,9 @@ def hydrate_allele_reference_counts(
         return {"status": "skipped_no_session"}
 
     counts_by_curie: dict[str, int] = {}
-    sql_query = text(
-        """
-        WITH target_alleles AS (
-            SELECT be.id,
-                   be.primaryexternalid AS curie
-            FROM public.biologicalentity be
-            WHERE be.primaryexternalid IN :allele_curies
-              AND NOT be.obsolete
-              AND NOT be.internal
-            UNION
-            SELECT be.id,
-                   be.curie AS curie
-            FROM public.biologicalentity be
-            WHERE be.curie IN :allele_curies
-              AND NOT be.obsolete
-              AND NOT be.internal
-        )
-        SELECT ta.curie,
-               COUNT(DISTINCT ar.references_id) AS reference_count
-        FROM target_alleles ta
-        JOIN public.allele a ON a.id = ta.id
-        JOIN public.allele_reference ar ON ar.allele_id = a.id
-        JOIN public.reference r ON r.id = ar.references_id
-        WHERE NOT r.obsolete
-          AND NOT r.internal
-        GROUP BY ta.curie
-        """
-    ).bindparams(bindparam("allele_curies", expanding=True))
+    sql_query = text(ALLELE_REFERENCE_COUNT_SQL_TEXT).bindparams(
+        bindparam("allele_curies", expanding=True)
+    )
 
     try:
         session.execute(
@@ -601,6 +604,7 @@ def hydrate_allele_reference_counts(
 
 __all__ = [
     "ALLIANCE_CURATION_DB_PROVIDER", "ALLIANCE_CURATION_TOOL_NAME", "ALLIANCE_DETAIL_LOOKUP_STAGES",
+    "ALLELE_REFERENCE_COUNT_SQL_TEXT",
     "DEFAULT_BULK_TOTAL_MATCH_CAP", "alliance_object_type", "alliance_projection_metadata",
     "alliance_projection_type", "bulk_item_status_from_lookup_status", "candidate_from_result",
     "cap_bulk_total_matches", "entity_detail_lookup_attempts", "fetch_allele_details_bulk",

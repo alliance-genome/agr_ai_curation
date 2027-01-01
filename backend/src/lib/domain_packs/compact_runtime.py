@@ -26,6 +26,7 @@ from src.lib.agent_studio.tool_policy_service import require_registered_tool_pol
 from src.lib.domain_packs.compact_decisions import (
     CanonicalValidatorRecord, DecisionContract, ValidatorDecisionWorkspace,
 )
+from src.lib.observability.tool_results import ToolFailureState, classify_tool_result
 from src.lib.openai_agents.tool_result_bounds import bounded_json_result, full_tool_results_requested, json_pointer_for_row, result_view_schema_properties
 from src.schemas.domain_validator import DomainValidatorResultBase, ValidatorLookupAttempt
 from src.lib.domain_packs.validator_guidance import VALIDATOR_FOLLOW_UP_GUIDANCE
@@ -63,6 +64,7 @@ class CompactValidatorRuntime:
     def __init__(self, contracts: list[DecisionContract], adapter: LookupAdapter):
         self.workspace = ValidatorDecisionWorkspace(contracts)
         self.contracts = {contract.request.request_id: contract for contract in contracts}
+        self._tool_failures = ToolFailureState()
         self.adapter = adapter
         self.lookup_tool_names: frozenset[str] = frozenset()
         self.source_catalog: list[dict[str, Any]] = []
@@ -166,6 +168,18 @@ class CompactValidatorRuntime:
             # Tool-call IDs are runtime-owned. Test/direct invocation contexts
             # may not carry one; still allocate a unique concrete call identity.
             call_id = getattr(context, "tool_call_id", None) or f"lookup:{uuid4().hex}"
+            # Route non-streaming lookup operational failures through the shared
+            # sanitized Sentry capture owner so transient DB/hydration failures
+            # in package-scoped validators are never silent.
+            outcome = classify_tool_result(payload)
+            if outcome.operational_code is not None:
+                self._tool_failures.capture(
+                    code=outcome.operational_code,
+                    tool_name=tool.name,
+                    invocation_id=call_id,
+                    trace_id=None,
+                    session_id=None,
+                )
             captures = {
                 request_id: self.adapter(self.contracts[request_id], tool.name,
                                          deepcopy(supplied), deepcopy(payload))
@@ -303,6 +317,15 @@ class CompactValidatorRuntime:
             ],
         }
         self._lookup_views[concrete_call_id] = stored
+        outcome = classify_tool_result(payload)
+        if outcome.operational_code is not None:
+            self._tool_failures.capture(
+                code=outcome.operational_code,
+                tool_name=tool_name,
+                invocation_id=concrete_call_id,
+                trace_id=None,
+                session_id=None,
+            )
         return {
             "tool_name": tool_name,
             "query": deepcopy(dict(arguments)),

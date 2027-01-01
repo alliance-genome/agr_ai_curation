@@ -493,9 +493,89 @@ def test_get_alleles_by_reference_preserves_per_allele_provenance_across_multipl
     assert by_curie["MGI:11"]["matched_references"] == ["AGRKB:A"]
     assert by_curie["MGI:12"]["matched_reference"] == "AGRKB:B"
     assert by_curie["MGI:12"]["matched_references"] == ["AGRKB:B"]
-    # Verify NULL CURIE guard in allele_sql
+    # Verify NULL CURIE guard and FILTER clause in allele_sql
     allele_sql = [sql for sql, _ in ref_session.executed if "FROM public.allele_reference ar" in sql][0]
     assert "NULLIF(be.primaryexternalid, '') IS NOT NULL OR NULLIF(be.curie, '') IS NOT NULL" in allele_sql
+    assert "FILTER (WHERE NULLIF(r.curie, '') IS NOT NULL)" in allele_sql
+
+
+def test_get_alleles_by_reference_does_not_substitute_missing_provenance(monkeypatch):
+    a1 = _allele_detail("MGI:11", "GeneA<sup>tm1</sup>", "targeted mutation 1, Lab A")
+    a2 = _allele_detail("MGI:12", "GeneB<sup>tm1</sup>", "targeted mutation 1, Lab B")
+
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            rows = {"MGI:11": a1, "MGI:12": a2}
+            return [deepcopy(rows[c]) for c in curies if c in rows]
+
+    ref_session = _FakeSession(
+        ref_rows=[
+            (101, "AGRKB:A", "Paper A, 2020"),
+            (102, "AGRKB:B", "Paper B, 2020"),
+        ],
+        allele_rows=[
+            ("MGI:11", [None]),
+            ("MGI:12", ["AGRKB:B"]),
+        ],
+    )
+    count_session = _FakeSession(count_rows=[("MGI:11", 3), ("MGI:12", 9)])
+    query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+
+    result = query(method="get_alleles_by_reference", reference_id="DOI:10.1000/shared", data_provider="MGI")
+    assert result.status == "ok"
+    by_curie = {row["curie"]: row for row in result.data}
+    # Never borrow AGRKB:A or AGRKB:B when per-allele provenance is absent.
+    assert by_curie["MGI:11"]["matched_references"] == []
+    assert by_curie["MGI:11"]["matched_reference"] is None
+    assert by_curie["MGI:12"]["matched_references"] == ["AGRKB:B"]
+    assert by_curie["MGI:12"]["matched_reference"] == "AGRKB:B"
+    assert result.coverage["provenance_missing_count"] == 1
+    assert result.coverage["complete"] is False
+    assert "cited_reference_provenance_missing:1" in (result.warnings or [])
+
+
+def test_unscoped_exact_symbol_hydration_error_preserves_per_taxon_attempts(monkeypatch):
+    mouse_row = _allele_detail("MGI:7439765", "Elf5<sup>em1(cre)Jilu</sup>", "endonuclease-mediated mutation 1")
+
+    class DB:
+        def map_entity_names_to_curies(self, entity_type, entity_names, taxon_curie=None):
+            if taxon_curie == "NCBITaxon:10090":
+                return [
+                    {
+                        "entity_curie": "MGI:7439765",
+                        "entity": "Elf5<sup>em1(cre)Jilu</sup>",
+                        "match_type": "exact_symbol",
+                    }
+                ]
+            return []
+
+        def get_allele_candidate_details(self, curies):
+            return [deepcopy(mouse_row)] if "MGI:7439765" in curies else []
+
+    failing_count_session = _FakeSession(raise_on_sql="COUNT(DISTINCT ar.references_id)")
+    query = _install_tool_context(monkeypatch, DB(), [failing_count_session])
+
+    result = query(method="get_allele_by_exact_symbol", allele_symbol="Elf5<sup>em1(cre)Jilu</sup>")
+    assert result.status == "error"
+    assert result.lookup_status == "transient"
+    assert len(result.data) == 1
+    assert result.data[0]["curie"] == "MGI:7439765"
+    assert "reference_count" not in result.data[0]
+    # Existing per-taxon attempts stay intact alongside a dedicated hydration-failure attempt.
+    by_taxon = {
+        a["attempted_query"].get("taxon_id"): a
+        for a in result.lookup_attempts
+        if a["attempted_query"].get("lookup_stage") != "hydrate_allele_reference_counts"
+    }
+    assert by_taxon["NCBITaxon:10090"]["lookup_status"] == "success"
+    assert by_taxon["NCBITaxon:7227"]["lookup_status"] == "not_found"
+    hydration_attempts = [
+        a for a in result.lookup_attempts
+        if a["attempted_query"].get("lookup_stage") == "hydrate_allele_reference_counts"
+    ]
+    assert len(hydration_attempts) == 1
+    assert hydration_attempts[0]["lookup_status"] == "transient"
+    assert hydration_attempts[0]["attempted_query"]["allele_curies"] == ["MGI:7439765"]
 
 
 def test_get_alleles_by_reference_respects_global_agr_hard_max(monkeypatch):
@@ -669,6 +749,32 @@ def test_cited_references_builder_handoff_and_catalog_fingerprint_stability(monk
     )
     assert bad_wrong_field.status == "error"
     assert len(workspace.get_candidate(cand_id).staged_fields["cited_references"]) == 1
+
+    # Harmless empty defaults in unused list slots must not cause false rejections
+    harmless_empty_list = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[
+            {
+                "field_path": "cited_references",
+                "cited_references_value": [{"citation_label": "28", "pmid": "29532590"}],
+                "string_list_value": [],
+            }
+        ],
+    )
+    assert harmless_empty_list.status == "ok"
+    harmless_non_cited_empty = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[
+            {
+                "field_path": "associated_gene",
+                "string_value": "Elf5",
+                "cited_references_value": [],
+            }
+        ],
+    )
+    assert harmless_non_cited_empty.status == "ok"
 
     # Explicit empty list clears cited_references cleanly
     cleared = patch_fn(
@@ -880,6 +986,70 @@ async def test_compact_validator_runtime_exposes_cited_ref_and_reference_count(m
         assert len(records) == 1
         assert records[0].result_rows["allele_candidates"]["reference_count"] == 4
         assert records[0].result_rows["allele_candidates"]["match_type"] == "cited_reference"
+
+        # Transient hydration failure in compact lookup AND prefetch reports to Sentry once
+        # while still preserving returned partial allele rows in the workspace.
+        reported: list[tuple[str, dict]] = []
+        import src.lib.observability.tool_results as tool_results_mod
+
+        monkeypatch.setattr(
+            tool_results_mod,
+            "report_runtime_exception",
+            lambda exc, **kwargs: reported.append((str(exc), kwargs)),
+        )
+        transient_payload = {
+            "status": "error",
+            "lookup_status": "transient",
+            "failure_classification": "transient",
+            "count": 1,
+            "warnings": ["reference_count_hydration_failed"],
+            "data": [
+                {
+                    **_allele_detail(
+                        "MGI:7439765",
+                        "Elf5<sup>em1(cre)Jilu</sup>",
+                        "endonuclease-mediated mutation 1, Jinhua Lu",
+                    ),
+                    "match_type": "cited_reference",
+                    "identity_status": "unconfirmed",
+                }
+            ],
+            "coverage": {
+                "retrieval_method": "cited_reference",
+                "reference_count_unavailable": True,
+                "source_failed": True,
+                "complete": False,
+            },
+        }
+
+        async def _invoke_transient(_ctx, _args):
+            return json.dumps(transient_payload)
+
+        wrapped_transient = runtime.wrap_lookup_tool(
+            SimpleNamespace(
+                name="agr_curation_query",
+                on_invoke_tool=_invoke_transient,
+                params_json_schema={"type": "object", "properties": {"method": {"type": "string"}}},
+            )
+        )
+        raw_transient = await wrapped_transient.on_invoke_tool(
+            tool_context(wrapped_transient.name, tool_call_id="call-ref-transient"),
+            json.dumps({"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI"}),
+        )
+        parsed_transient = json.loads(raw_transient)
+        assert parsed_transient["data"][0]["curie"] == "MGI:7439765"
+        assert len(reported) == 1
+        assert reported[0][0] == "lookup_dependency_failure"
+
+        runtime.seed_prefetched_lookup(
+            ["req-elf5"],
+            tool_name="agr_curation_query",
+            arguments={"method": "search_alleles", "allele_symbol": "Elf5-Cre"},
+            payload=transient_payload,
+            call_id="prefetch-transient-1",
+        )
+        assert len(reported) == 2
+        assert reported[1][0] == "lookup_dependency_failure"
     finally:
         schema_discovery.reset_cache()
 
