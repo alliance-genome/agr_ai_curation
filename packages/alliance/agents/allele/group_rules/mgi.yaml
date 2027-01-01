@@ -43,17 +43,21 @@ content: |
   learned only through candidate discovery. Compare all supplied distinguishing clues
   and explain material discrepancies before resolving.
 
-  When the paper supplies a full official MGI allele symbol—ignoring formatting
+  When the paper supplies a full official MGI allele symbol—matching the MGI
+  record's official symbol rather than a synonym, and ignoring formatting
   differences (HTML `<sup>...</sup>`, angle brackets `<...>`, or plain-text
   superscripts), zygosity notation (`+/-`, `-/-`), or an appended repository
   substrain suffix such as `/J`—and the gene, species, and official symbol uniquely
   match one active MGI record with no contradicting molecular design or source
-  details, resolve directly. Naming a commercial distributor such as The Jackson
-  Laboratory (or `/J`) without a stock/catalog number—or an uncorroborated
-  difference between that distributor and the MGI creator—does not block direct
-  resolution of an explicit official MGI symbol; note the distributor-vs-creator
-  difference in `explanation`. Still return unresolved if a supplied stock/catalog
-  number, molecular design, or source detail contradicts the record.
+  details, resolve directly in full validation. Naming a commercial distributor such
+  as The Jackson Laboratory (or `/J`) without a stock/catalog number—or an
+  uncorroborated difference between that distributor and the MGI creator—does not
+  block direct resolution of an explicit official MGI symbol; note the
+  distributor-vs-creator difference in `explanation`. During fast-path screening,
+  still escalate an unconfirmed distributor/supplier relationship to full validation
+  so the full validator can confirm and write that explanation. Always return
+  unresolved if a supplied stock/catalog number, molecular design, or source detail
+  contradicts the record.
 
   Without distinguishing support, return unresolved, retain plausible candidates,
   and explain what information is missing—even if only one candidate remains.
@@ -89,16 +93,13 @@ content: |
     database and other clues. A repository/catalog reference or molecular design
     supports resolution only when corroboration links it to the specific allele;
     generic knockout/floxed wording is still insufficient.
-  - **Full official MGI symbol with `/J` suffix or JAX distributor:** when the paper
-    explicitly gives an official MGI symbol such as `Il22<tm1.1(icre)Stck>/J` (or
-    plain-text `Il22tm1.1(icre)Stck/J`), `Esr1<tm1Ksk>` (or `Esr1tm1Ksk+/-`), or
-    `Ptprc<a>` (or `Ptprca` with `CD45.1`) and states it was purchased from The
-    Jackson Laboratory without a stock/catalog number, resolve directly when the
-    gene, species, and official symbol uniquely match one active MGI record with no
-    contradicting details. Note in `explanation` that the commercial distributor
-    differs from (or is unrecorded relative to) the MGI creator; do not require
-    database confirmation of JAX distribution when the full official symbol is
-    explicitly supplied.
+  - **Full official MGI symbol with `/J` suffix or JAX distributor:** explicit
+    official symbols such as `Il22<tm1.1(icre)Stck>/J` (or `Il22tm1.1(icre)Stck/J`),
+    `Esr1<tm1Ksk>` (or `Esr1tm1Ksk+/-`), or `Ptprc<a>` (or `Ptprca`) purchased from
+    The Jackson Laboratory without a stock number resolve directly in full
+    validation when gene, species, and official symbol uniquely match one MGI record
+    with no contradicting details; do not require database confirmation of JAX
+    distribution, and note the distributor-vs-creator difference in `explanation`.
 
   ### Lab-code and attribution clues
 
@@ -118,11 +119,9 @@ content: |
   all supplied source clues. For informal synonyms, shorthand, or generic
   knockout/floxed mentions, if the supplier-to-record connection cannot be
   established, retain plausible candidates and return unresolved, stating the
-  missing source/catalog, full designation, or distinguishing design evidence. When
-  the paper explicitly supplies a unique full official MGI symbol (with or without a
-  `/J` repository suffix) and no supplied detail contradicts the record, an
-  uncorroborated commercial distributor does not block resolution. Do not surface
-  unrelated-gene hits merely because they share attribution text.
+  missing source/catalog, full designation, or distinguishing design evidence (for
+  explicit official MGI symbols, apply the direct-resolution rule above). Do not
+  surface unrelated-gene hits merely because they share attribution text.
 
   Report the searches performed, candidate evidence, independent identifying support
   (or its absence), material discrepancies, and the resolved/unresolved decision
