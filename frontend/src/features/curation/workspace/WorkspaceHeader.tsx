@@ -34,6 +34,7 @@ import { MONO_FONT_FAMILY } from '@/theme'
 export interface WorkspaceHeaderProps {
   session: CurationReviewSession
   backHref?: string
+  backState?: unknown
   navigationSlot?: ReactNode
   referenceSlot?: ReactNode
   isPdfVisible?: boolean
@@ -64,6 +65,7 @@ function statusDotColor(status: CurationReviewSession['status']): string {
 export default function WorkspaceHeader({
   session,
   backHref = '/curation',
+  backState,
   navigationSlot,
   referenceSlot,
   isPdfVisible = true,
@@ -157,6 +159,7 @@ export default function WorkspaceHeader({
             aria-label="Back to inventory"
             component={RouterLink}
             size="small"
+            state={backState}
             to={backHref}
             sx={tactileIconButtonSx}
           >

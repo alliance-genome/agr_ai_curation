@@ -11,6 +11,7 @@ import type {
 } from '../types'
 import {
   buildCurationQueueNavigationStateFromContext,
+  type CurationInventoryReturnState,
   type CurationQueueNavigationRequest,
   useCurationNextSessionQuery,
 } from '../services/curationQueueNavigationService'
@@ -19,6 +20,7 @@ interface WorkspaceSessionNavigationProps {
   currentSessionId: string
   queueRequest?: CurationQueueNavigationRequest | null
   queueContext?: CurationQueueContext | null
+  inventoryReturn?: CurationInventoryReturnState | null
 }
 
 interface QueuePositionSummary {
@@ -89,6 +91,7 @@ export default function WorkspaceSessionNavigation({
   currentSessionId,
   queueRequest,
   queueContext,
+  inventoryReturn,
 }: WorkspaceSessionNavigationProps) {
   const navigate = useNavigate()
   const previousQuery = useCurationNextSessionQuery(
@@ -144,7 +147,7 @@ export default function WorkspaceSessionNavigation({
       || null
     const search = activeFlowRunId ? `?flow_run_id=${encodeURIComponent(activeFlowRunId)}` : ''
     navigate(`/curation/${response.session.session_id}${search}`, {
-      state: buildCurationQueueNavigationStateFromContext(response.queue_context),
+      state: buildCurationQueueNavigationStateFromContext(response.queue_context, inventoryReturn),
     })
   }
 

@@ -53,6 +53,7 @@ import { stripScientificMarkup } from '@/features/curation/scientificMarkup'
 import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
 import RevalidationControls from '@/features/curation/grid/RevalidationControls'
 import {
+  buildCurationInventoryBackState,
   buildCurationQueueNavigationState,
   readCurationQueueNavigationState,
 } from '@/features/curation/services/curationQueueNavigationService'
@@ -325,10 +326,12 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 function CurationWorkspacePageContent({
   queueNavigationState,
   backHref,
+  backState,
   loadingWorkspace,
 }: {
   loadingWorkspace: boolean
   backHref: string
+  backState?: unknown
   queueNavigationState: ReturnType<typeof readCurationQueueNavigationState>
 }) {
   const theme = useTheme()
@@ -1577,6 +1580,7 @@ function CurationWorkspacePageContent({
         headerSlot={(
           <WorkspaceHeader
             backHref={backHref}
+            backState={backState}
             isPdfVisible={isPdfVisible}
             livePendingSupplements={livePendingSupplements}
             onShowPdf={showPdf}
@@ -1598,6 +1602,7 @@ function CurationWorkspacePageContent({
                 {queueNavigationState?.queueRequest ? (
                   <WorkspaceSessionNavigation
                     currentSessionId={workspace.session.session_id}
+                    inventoryReturn={queueNavigationState.inventoryReturn}
                     queueContext={queueNavigationState.queueContext}
                     queueRequest={queueNavigationState.queueRequest}
                   />
@@ -2192,6 +2197,7 @@ function CurationWorkspacePage() {
             },
           },
           locationQueueState.queueContext,
+          locationQueueState.inventoryReturn,
         )
       }
       return locationQueueState
@@ -2209,9 +2215,14 @@ function CurationWorkspacePage() {
     queueNavigationState?.queueRequest.filters?.flow_run_id?.trim()
     || urlFlowRunId
     || null
-  const backHref = activeQueueFlowRunId
-    ? `/curation?flow_run_id=${encodeURIComponent(activeQueueFlowRunId)}`
-    : '/curation'
+  const inventoryReturn = queueNavigationState?.inventoryReturn ?? null
+  const backHref = inventoryReturn?.href
+    ?? (activeQueueFlowRunId
+      ? `/curation?flow_run_id=${encodeURIComponent(activeQueueFlowRunId)}`
+      : '/curation')
+  const backState = inventoryReturn
+    ? buildCurationInventoryBackState(inventoryReturn)
+    : undefined
 
   const workspaceQuery = useQuery({
     queryKey: ['curation-workspace', workspaceSessionId],
@@ -2315,7 +2326,7 @@ function CurationWorkspacePage() {
         <Alert
           severity="error"
           action={(
-            <Button color="inherit" component={RouterLink} to="/curation">
+            <Button color="inherit" component={RouterLink} state={backState} to={backHref}>
               Back to inventory
             </Button>
           )}
@@ -2384,6 +2395,7 @@ function CurationWorkspacePage() {
         <CurationWorkspacePageContent
           key={workspace.session.session_id}
           backHref={backHref}
+          backState={backState}
           queueNavigationState={queueNavigationState}
           loadingWorkspace={workspaceQuery.isFetching}
         />

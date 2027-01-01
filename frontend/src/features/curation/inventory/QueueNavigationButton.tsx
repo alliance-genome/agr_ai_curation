@@ -5,7 +5,9 @@ import { Alert, Button, CircularProgress, Stack } from '@mui/material'
 
 import {
   buildCurationQueueNavigationStateFromContext,
+  type CurationInventoryReturnState,
   type CurationQueueNavigationRequest,
+  saveCurationInventoryReturnSnapshot,
   useCurationNextSessionMutation,
 } from '../services/curationQueueNavigationService'
 
@@ -17,11 +19,13 @@ export interface QueueNavigationNotice {
 interface QueueNavigationButtonProps {
   request: CurationQueueNavigationRequest
   onStatusNotice?: (notice: QueueNavigationNotice | null) => void
+  getInventoryReturn?: () => CurationInventoryReturnState
 }
 
 export default function QueueNavigationButton({
   request,
   onStatusNotice,
+  getInventoryReturn,
 }: QueueNavigationButtonProps) {
   const navigate = useNavigate()
   const nextSessionMutation = useCurationNextSessionMutation()
@@ -63,8 +67,15 @@ export default function QueueNavigationButton({
         || request.filters?.flow_run_id?.trim()
         || null
       const search = activeFlowRunId ? `?flow_run_id=${encodeURIComponent(activeFlowRunId)}` : ''
+      const inventoryReturn = getInventoryReturn?.() ?? null
+      if (inventoryReturn) {
+        saveCurationInventoryReturnSnapshot(inventoryReturn)
+      }
       navigate(`/curation/${response.session.session_id}${search}`, {
-        state: buildCurationQueueNavigationStateFromContext(response.queue_context),
+        state: buildCurationQueueNavigationStateFromContext(
+          response.queue_context,
+          inventoryReturn,
+        ),
       })
     } catch (error) {
       updateNotice({

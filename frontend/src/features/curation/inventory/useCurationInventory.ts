@@ -1,13 +1,16 @@
-import { useDeferredValue, useEffect, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
-import type {
-  CurationSavedView,
-  CurationSessionFilters,
-  CurationSessionSortField,
-  CurationSessionStatus,
-  CurationSessionSummary,
-  CurationSortDirection,
+import {
+  CURATION_SESSION_SORT_FIELDS,
+  CURATION_SESSION_STATUSES,
+  CURATION_SORT_DIRECTIONS,
+  type CurationSavedView,
+  type CurationSessionFilters,
+  type CurationSessionSortField,
+  type CurationSessionStatus,
+  type CurationSessionSummary,
+  type CurationSortDirection,
 } from '../types'
 import { type InventoryFilterOption } from './inventoryPresentation'
 import {
@@ -18,6 +21,37 @@ import {
 const DEFAULT_SORT_BY: CurationSessionSortField = 'prepared_at'
 const DEFAULT_SORT_DIRECTION: CurationSortDirection = 'desc'
 const DEFAULT_PAGE_SIZE = 25
+const INVENTORY_PAGE_CLAMP_STATE_KEY = 'inventoryPageClamp' as const
+
+export function isInventoryPageClampState(value: unknown): boolean {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && (value as Record<string, unknown>)[INVENTORY_PAGE_CLAMP_STATE_KEY] === true
+  )
+}
+const VALID_PAGE_SIZES = new Set([10, 25, 50, 100])
+const VALID_STATUS_SET = new Set<string>(CURATION_SESSION_STATUSES)
+const VALID_SORT_FIELD_SET = new Set<string>(CURATION_SESSION_SORT_FIELDS)
+const VALID_SORT_DIRECTION_SET = new Set<string>(CURATION_SORT_DIRECTIONS)
+const INVENTORY_MANAGED_QUERY_KEYS = [
+  'page',
+  'page_size',
+  'sort',
+  'dir',
+  'status',
+  'adapter_key',
+  'tag',
+  'flow_run_id',
+  'document_id',
+  'search',
+  'prepared_from',
+  'prepared_to',
+  'last_worked_from',
+  'last_worked_to',
+  'saved_view_id',
+] as const
+
 const EMPTY_FILTERS: CurationSessionFilters = {
   statuses: [],
   adapter_keys: [],
@@ -29,6 +63,162 @@ const EMPTY_FILTERS: CurationSessionFilters = {
   prepared_between: null,
   last_worked_between: null,
   saved_view_id: null,
+}
+
+interface ParsedInventoryUrlState {
+  baseFilters: CurationSessionFilters
+  savedViewId: string | null
+  search: string
+  page: number
+  pageSize: number
+  sortBy: CurationSessionSortField
+  sortDirection: CurationSortDirection
+}
+
+function dedupeStrings(values: string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of values) {
+    const cleaned = raw.trim()
+    if (!cleaned || seen.has(cleaned)) {
+      continue
+    }
+    seen.add(cleaned)
+    result.push(cleaned)
+  }
+  return result
+}
+
+function parsePositiveIntegerParam(value: string | null, fallback: number): number {
+  if (!value || !/^\d+$/.test(value.trim())) {
+    return fallback
+  }
+  const parsed = Number.parseInt(value.trim(), 10)
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : fallback
+}
+
+function parseInventoryUrlState(searchParams: URLSearchParams): ParsedInventoryUrlState {
+  const statuses = dedupeStrings(searchParams.getAll('status')).filter(
+    (value): value is CurationSessionStatus => VALID_STATUS_SET.has(value),
+  )
+  const adapterKeys = dedupeStrings(searchParams.getAll('adapter_key'))
+  const tags = dedupeStrings(searchParams.getAll('tag'))
+  const flowRunId = searchParams.get('flow_run_id')?.trim() || null
+  const documentId = searchParams.get('document_id')?.trim() || null
+  const search = searchParams.get('search')?.trim() || ''
+  const savedViewId = searchParams.get('saved_view_id')?.trim() || null
+
+  const preparedFrom = searchParams.get('prepared_from')?.trim() || null
+  const preparedTo = searchParams.get('prepared_to')?.trim() || null
+  const lastWorkedFrom = searchParams.get('last_worked_from')?.trim() || null
+  const lastWorkedTo = searchParams.get('last_worked_to')?.trim() || null
+
+  const page = parsePositiveIntegerParam(searchParams.get('page'), 1)
+  const parsedPageSize = parsePositiveIntegerParam(searchParams.get('page_size'), DEFAULT_PAGE_SIZE)
+  const pageSize = VALID_PAGE_SIZES.has(parsedPageSize) ? parsedPageSize : DEFAULT_PAGE_SIZE
+
+  const rawSort = searchParams.get('sort')?.trim() || ''
+  const sortBy: CurationSessionSortField = VALID_SORT_FIELD_SET.has(rawSort)
+    ? (rawSort as CurationSessionSortField)
+    : DEFAULT_SORT_BY
+
+  const rawDir = searchParams.get('dir')?.trim() || ''
+  const sortDirection: CurationSortDirection = VALID_SORT_DIRECTION_SET.has(rawDir)
+    ? (rawDir as CurationSortDirection)
+    : DEFAULT_SORT_DIRECTION
+
+  return {
+    baseFilters: {
+      statuses,
+      adapter_keys: adapterKeys,
+      tags,
+      flow_run_id: flowRunId,
+      origin_session_id: null,
+      document_id: documentId,
+      search: search || null,
+      prepared_between: preparedFrom || preparedTo
+        ? { from_at: preparedFrom, to_at: preparedTo }
+        : null,
+      last_worked_between: lastWorkedFrom || lastWorkedTo
+        ? { from_at: lastWorkedFrom, to_at: lastWorkedTo }
+        : null,
+      saved_view_id: null,
+    },
+    savedViewId,
+    search,
+    page,
+    pageSize,
+    sortBy,
+    sortDirection,
+  }
+}
+
+function writeInventoryUrlState(
+  previousParams: URLSearchParams,
+  state: ParsedInventoryUrlState,
+): URLSearchParams {
+  const nextParams = new URLSearchParams(previousParams)
+  for (const key of INVENTORY_MANAGED_QUERY_KEYS) {
+    nextParams.delete(key)
+  }
+
+  for (const status of state.baseFilters.statuses ?? []) {
+    nextParams.append('status', status)
+  }
+  for (const adapterKey of state.baseFilters.adapter_keys ?? []) {
+    nextParams.append('adapter_key', adapterKey)
+  }
+  for (const tag of state.baseFilters.tags ?? []) {
+    nextParams.append('tag', tag)
+  }
+  if (state.baseFilters.flow_run_id) {
+    nextParams.set('flow_run_id', state.baseFilters.flow_run_id)
+  }
+  if (state.baseFilters.document_id) {
+    nextParams.set('document_id', state.baseFilters.document_id)
+  }
+  if (state.search.trim()) {
+    nextParams.set('search', state.search.trim())
+  }
+  if (state.baseFilters.prepared_between?.from_at) {
+    nextParams.set('prepared_from', state.baseFilters.prepared_between.from_at)
+  }
+  if (state.baseFilters.prepared_between?.to_at) {
+    nextParams.set('prepared_to', state.baseFilters.prepared_between.to_at)
+  }
+  if (state.baseFilters.last_worked_between?.from_at) {
+    nextParams.set('last_worked_from', state.baseFilters.last_worked_between.from_at)
+  }
+  if (state.baseFilters.last_worked_between?.to_at) {
+    nextParams.set('last_worked_to', state.baseFilters.last_worked_between.to_at)
+  }
+  if (state.savedViewId) {
+    nextParams.set('saved_view_id', state.savedViewId)
+  }
+  if (state.sortBy !== DEFAULT_SORT_BY) {
+    nextParams.set('sort', state.sortBy)
+  }
+  if (state.sortDirection !== DEFAULT_SORT_DIRECTION) {
+    nextParams.set('dir', state.sortDirection)
+  }
+  if (state.pageSize !== DEFAULT_PAGE_SIZE) {
+    nextParams.set('page_size', String(state.pageSize))
+  }
+  if (state.page > 1) {
+    nextParams.set('page', String(state.page))
+  }
+
+  return nextParams
+}
+
+function buildManagedSearchKey(searchParams: URLSearchParams): string {
+  const managed = new URLSearchParams()
+  for (const key of INVENTORY_MANAGED_QUERY_KEYS) {
+    for (const value of searchParams.getAll(key)) {
+      managed.append(key, value)
+    }
+  }
+  return managed.toString()
 }
 
 function toggleValue<T extends string>(values: T[], value: T): T[] {
@@ -134,53 +324,49 @@ function hasActiveFilters(filters: CurationSessionFilters, searchInput: string):
 
 export function useCurationInventory() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const urlFlowRunId = searchParams.get('flow_run_id')?.trim() || null
-  const [baseFilters, setBaseFilters] = useState<CurationSessionFilters>(() => ({
-    ...EMPTY_FILTERS,
-    flow_run_id: urlFlowRunId,
-  }))
-  const [savedViewId, setSavedViewId] = useState<string | null>(null)
-  const [searchInput, setSearchInput] = useState('')
+  const managedSearchKey = buildManagedSearchKey(searchParams)
+  const urlState = useMemo(
+    () => parseInventoryUrlState(new URLSearchParams(managedSearchKey)),
+    [managedSearchKey],
+  )
+  const [searchInput, setSearchInput] = useState(urlState.search)
   const deferredSearchInput = useDeferredValue(searchInput)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
-  const [sortBy, setSortBy] = useState<CurationSessionSortField>(DEFAULT_SORT_BY)
-  const [sortDirection, setSortDirection] = useState<CurationSortDirection>(DEFAULT_SORT_DIRECTION)
   const [knownAdapterOptions, setKnownAdapterOptions] = useState<InventoryFilterOption[]>([])
   const [knownFlowRunLabels, setKnownFlowRunLabels] = useState<Record<string, string>>({})
 
   useEffect(() => {
-    setBaseFilters((currentFilters) => {
-      if ((currentFilters.flow_run_id ?? null) === urlFlowRunId) {
-        return currentFilters
-      }
-      return {
-        ...currentFilters,
-        flow_run_id: urlFlowRunId,
-      }
-    })
-    setPage(1)
-  }, [urlFlowRunId])
+    setSearchInput((currentValue) => (
+      currentValue.trim() === urlState.search ? currentValue : urlState.search
+    ))
+  }, [urlState.search])
 
-  const syncFlowRunSearchParam = (nextFlowRunId: string | null) => {
-    const normalized = nextFlowRunId?.trim() || null
-    const current = searchParams.get('flow_run_id')?.trim() || null
-    if (current === normalized) {
-      return
-    }
-    setSearchParams(
-      (previousParams) => {
-        const nextParams = new URLSearchParams(previousParams)
-        if (normalized) {
-          nextParams.set('flow_run_id', normalized)
-        } else {
-          nextParams.delete('flow_run_id')
-        }
-        return nextParams
-      },
-      { replace: true },
-    )
-  }
+  const updateInventoryUrlState = useCallback(
+    (
+      updater: (currentState: ParsedInventoryUrlState) => ParsedInventoryUrlState,
+      options?: { state?: unknown },
+    ) => {
+      setSearchParams(
+        (previousParams) => {
+          const currentState = parseInventoryUrlState(previousParams)
+          return writeInventoryUrlState(previousParams, updater(currentState))
+        },
+        {
+          replace: true,
+          ...(options?.state !== undefined ? { state: options.state } : {}),
+        },
+      )
+    },
+    [setSearchParams],
+  )
+
+  const {
+    baseFilters,
+    savedViewId,
+    page,
+    pageSize,
+    sortBy,
+    sortDirection,
+  } = urlState
 
   const search = deferredSearchInput.trim()
   const filters: CurationSessionFilters = {
@@ -245,13 +431,41 @@ export function useCurationInventory() {
     : null
   const adapterOptions = ensureSelectedOptions(knownAdapterOptions, adapterKeys)
   const pageInfo = listQuery.data?.page_info
+  const isPageClamping = Boolean(
+    !listQuery.isFetching
+    && !listQuery.isPlaceholderData
+    && pageInfo
+    && page > 1
+    && pageInfo.total_pages > 0
+    && page > pageInfo.total_pages
+  )
+
+  useEffect(() => {
+    if (!isPageClamping || !pageInfo) {
+      return
+    }
+    updateInventoryUrlState(
+      (currentState) => ({
+        ...currentState,
+        page: pageInfo.total_pages,
+      }),
+      { state: { [INVENTORY_PAGE_CLAMP_STATE_KEY]: true } },
+    )
+  }, [isPageClamping, pageInfo, updateInventoryUrlState])
 
   function applyManualFilterChange(
     updater: (currentFilters: CurationSessionFilters) => CurationSessionFilters
   ) {
-    setPage(1)
-    setSavedViewId(null)
-    setBaseFilters((currentFilters) => updater(currentFilters))
+    updateInventoryUrlState((currentState) => {
+      const nextFilters = updater(currentState.baseFilters)
+      return {
+        ...currentState,
+        page: 1,
+        savedViewId: null,
+        baseFilters: nextFilters,
+        search: nextFilters.search?.trim() || '',
+      }
+    })
   }
 
   function toggleStatus(status: CurationSessionStatus) {
@@ -288,7 +502,6 @@ export function useCurationInventory() {
       ...currentFilters,
       flow_run_id: normalized,
     }))
-    syncFlowRunSearchParam(normalized)
   }
 
   function clearFlowRunId() {
@@ -296,58 +509,83 @@ export function useCurationInventory() {
   }
 
   function clearAllFilters() {
-    setPage(1)
-    setSavedViewId(null)
-    setBaseFilters(EMPTY_FILTERS)
     setSearchInput('')
-    syncFlowRunSearchParam(null)
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: 1,
+      savedViewId: null,
+      baseFilters: EMPTY_FILTERS,
+      search: '',
+    }))
   }
 
   function clearSavedViewSelection() {
-    setSavedViewId(null)
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      savedViewId: null,
+    }))
   }
 
   function handleSearchChange(nextValue: string) {
-    setPage(1)
-    setSavedViewId(null)
     setSearchInput(nextValue)
-    setBaseFilters((currentFilters) => ({
-      ...currentFilters,
-      search: nextValue.trim() || null,
+    const trimmed = nextValue.trim()
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: 1,
+      savedViewId: null,
+      search: trimmed,
+      baseFilters: {
+        ...currentState.baseFilters,
+        search: trimmed || null,
+      },
     }))
   }
 
   function handleSortChange(field: CurationSessionSortField) {
-    setPage(1)
-    setSavedViewId(null)
-
-    if (sortBy === field) {
-      setSortDirection((currentDirection) => currentDirection === 'asc' ? 'desc' : 'asc')
-      return
-    }
-
-    setSortBy(field)
-    setSortDirection(defaultSortDirectionForField(field))
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: 1,
+      savedViewId: null,
+      sortBy: field,
+      sortDirection:
+        currentState.sortBy === field
+          ? currentState.sortDirection === 'asc'
+            ? 'desc'
+            : 'asc'
+          : defaultSortDirectionForField(field),
+    }))
   }
 
   function handlePageChange(nextPage: number) {
-    setPage(nextPage)
+    const normalized = Number.isInteger(nextPage) && nextPage >= 1 ? nextPage : 1
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: normalized,
+    }))
   }
 
   function handlePageSizeChange(nextPageSize: number) {
-    setPage(1)
-    setPageSize(nextPageSize)
+    const normalized = VALID_PAGE_SIZES.has(nextPageSize) ? nextPageSize : DEFAULT_PAGE_SIZE
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: 1,
+      pageSize: normalized,
+    }))
   }
 
   function applySavedView(savedView: CurationSavedView) {
     const nextFilters = normalizeFilters(savedView.filters)
-    setPage(1)
-    setSavedViewId(savedView.view_id)
-    setBaseFilters(nextFilters)
-    setSearchInput(nextFilters.search ?? '')
-    setSortBy(savedView.sort_by)
-    setSortDirection(savedView.sort_direction)
-    syncFlowRunSearchParam(nextFilters.flow_run_id ?? null)
+    const nextSearch = nextFilters.search ?? ''
+    setSearchInput(nextSearch)
+    updateInventoryUrlState((currentState) => ({
+      ...currentState,
+      page: 1,
+      savedViewId: savedView.view_id,
+      baseFilters: nextFilters,
+      search: nextSearch,
+      sortBy: savedView.sort_by,
+      sortDirection: savedView.sort_direction,
+    }))
   }
 
   return {
@@ -361,6 +599,7 @@ export function useCurationInventory() {
     sortBy,
     sortDirection,
     pageInfo,
+    isPageClamping,
     adapterOptions,
     filters,
     savedViewId,

@@ -5,7 +5,11 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { CurationQueueNavigationRequest, CurationQueueNavigationState } from '../services/curationQueueNavigationService'
+import type {
+  CurationInventoryReturnState,
+  CurationQueueNavigationRequest,
+  CurationQueueNavigationState,
+} from '../services/curationQueueNavigationService'
 import type { CurationNextSessionResponse, CurationSessionFilters, CurationSessionSummary } from '../types'
 import WorkspaceSessionNavigation from './WorkspaceSessionNavigation'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
@@ -99,6 +103,7 @@ function LocationProbe() {
 function renderNavigation(props?: {
   currentSessionId?: string
   queueRequest?: CurationQueueNavigationRequest | null
+  inventoryReturn?: CurationInventoryReturnState | null
 }) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -125,6 +130,7 @@ function renderNavigation(props?: {
                 <>
                   <WorkspaceSessionNavigation
                     currentSessionId={currentSessionId}
+                    inventoryReturn={props?.inventoryReturn}
                     queueRequest={queueRequestProp}
                   />
                   <LocationProbe />
@@ -252,5 +258,26 @@ describe('WorkspaceSessionNavigation', () => {
       expect(screen.getByTestId('location-path')).toHaveTextContent('/curation/session-3')
     })
     expect(screen.getByTestId('location-search')).toHaveTextContent('?flow_run_id=batch-step-42')
+  })
+
+  it('preserves inventoryReturn state when stepping to the next session', async () => {
+    const user = userEvent.setup()
+    const inventoryReturn = {
+      href: '/curation?page=2&status=in_progress',
+      scrollTop: 420,
+      expandedFlowRunId: null,
+      flowRunPage: null,
+    }
+
+    renderNavigation({ inventoryReturn })
+
+    expect(await screen.findByText('2 / 3')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /next session/i }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-path')).toHaveTextContent('/curation/session-3')
+    })
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"href":"/curation?page=2&status=in_progress"')
+    expect(screen.getByTestId('location-state')).toHaveTextContent('"scrollTop":420')
   })
 })

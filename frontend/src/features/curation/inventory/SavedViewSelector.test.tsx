@@ -318,4 +318,69 @@ describe('SavedViewSelector', () => {
       )
     ).toBe(false)
   })
+
+  it('does not render or enable delete when selectedViewId does not match a loaded saved view', async () => {
+    const savedView = buildSavedView()
+    const fetchSpy = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ views: [savedView] }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      })
+    )
+    vi.stubGlobal('fetch', fetchSpy)
+
+    renderSelector({
+      selectedViewId: '../sessions/victim-id',
+    })
+
+    await screen.findByRole('option', { name: 'My pending sessions' })
+
+    expect(screen.getByLabelText('Saved view')).toHaveValue('')
+    expect(screen.queryByRole('button', { name: 'Delete saved view' })).not.toBeInTheDocument()
+    expect(fetchSpy.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false)
+  })
+
+  it('URL-encodes the saved view ID when sending a DELETE request', async () => {
+    const savedView = buildSavedView({ view_id: 'view/with spaces?x=1' })
+    const fetchSpy = vi.fn<typeof fetch>(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+
+      if (url === '/api/curation-workspace/views' && method === 'GET') {
+        return new Response(JSON.stringify({ views: [savedView] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      if (
+        url === `/api/curation-workspace/views/${encodeURIComponent(savedView.view_id)}`
+        && method === 'DELETE'
+      ) {
+        return new Response(JSON.stringify({ deleted_view_id: savedView.view_id }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const user = userEvent.setup()
+    const { onClearSelection } = renderSelector({
+      selectedViewId: savedView.view_id,
+    })
+
+    await screen.findByRole('option', { name: 'My pending sessions' })
+    await user.click(screen.getByRole('button', { name: 'Delete saved view' }))
+    await screen.findByRole('dialog')
+    await user.click(screen.getByRole('button', { name: 'Delete saved view' }))
+
+    await waitFor(() => {
+      expect(onClearSelection).toHaveBeenCalled()
+    })
+  })
 })

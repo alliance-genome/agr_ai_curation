@@ -142,7 +142,7 @@ export async function deleteCurationSavedView(
   viewId: string
 ): Promise<CurationSavedViewDeleteResponse> {
   return fetchCurationJson<CurationSavedViewDeleteResponse>(
-    `/api/curation-workspace/views/${viewId}`,
+    `/api/curation-workspace/views/${encodeURIComponent(viewId)}`,
     {
       method: 'DELETE',
     }
