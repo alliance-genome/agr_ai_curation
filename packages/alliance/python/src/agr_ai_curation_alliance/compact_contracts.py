@@ -36,7 +36,12 @@ _DOMAIN_CONTRACTS = {
     "AlleleResultEnvelope": {
         "identity": "An exact synonym, a direct ID lookup, or a capped search alone cannot establish uniqueness "
                     "or paper-to-record identity. Resolve a paper mention only with independent discriminating "
-                    "source evidence. Creator attribution does not establish supplier distribution.",
+                    "source evidence—such as an explicit paper-printed allele ID or full official allele symbol "
+                    "(modulo superscript markup, zygosity notation, or an appended repository/substrain suffix "
+                    "like /J) uniquely matching the gene and species without contradicting details. For an "
+                    "explicit official allele symbol, an uncorroborated distributor name differing from the "
+                    "creator does not block resolution; for synonyms or generic mentions, creator attribution "
+                    "alone does not establish supplier distribution.",
         "candidate_search": "When a synonym leaves source clues unexplained or discovery/display is capped, "
                             "continue with a paper-supported gene_id or gene_symbol, alone or with literal design "
                             "text and separate ranking hints. Do not invent synonyms. If further assessment is "

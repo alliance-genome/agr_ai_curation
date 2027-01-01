@@ -73,3 +73,32 @@ def test_allele_extractor_prompt_uses_validator_dispatch_for_unresolved_values()
     assert "does not repair validator failures" in content
     assert "repair_mode" not in content
     assert "repair_notes" not in content
+
+
+def test_allele_extractor_excludes_somatic_cre_excision_genotypes_and_splits_compound_strings():
+    """KANBAN-2380 / ALL-2034: exclude somatic Cre-excision shorthands and split compound strings."""
+    base_content = _load_allele_extractor_prompt()
+    mgi_content = _load_allele_extractor_mgi_group_rule()
+
+    # Project-agnostic base prompt: somatic excision exclusion + compound splitting.
+    assert "somatic recombinase-excision genotypes" in base_content
+    assert "NOT separate inherited alleles" in base_content
+    assert "independently maintained germline-recombined derivative allele" in base_content
+    assert "geneA-Cre; reporter" in base_content
+    assert "never fuse two alleles into one `mention`" in base_content
+    assert 'repository substrain suffixes like "/J" intact' in base_content
+    # Keep MGI-specific examples in group_rules/mgi.yaml, not the base prompt.
+    for mgi_example in ("Adar1PKO", "Mettl14 Δhep", "deleting hepatic Ythdf2", "Cx3cr1-CreERT;YFP"):
+        assert mgi_example not in base_content
+
+    # MGI group rules: concrete mouse examples for both rules.
+    assert "Adar1PKO" in mgi_content
+    assert "Adar1f/f; Elf5-Cre" in mgi_content
+    assert "Mettl14 Δhep" in mgi_content
+    assert "deleting hepatic Ythdf2" in mgi_content
+    assert "NOT separate inherited alleles" in mgi_content
+    assert "heritable `tm1.1` null line" in mgi_content
+    assert "Cx3cr1-CreERT;YFP" in mgi_content
+    assert "stage `Cx3cr1-CreERT` AND `YFP` as two separate observations" in mgi_content
+    assert "never fuse two alleles into one `mention`" in mgi_content
+    assert "repository substrain suffixes like `/J` intact" in mgi_content
