@@ -553,19 +553,27 @@ async def _run_flow_curation_handoff_impl(
                         )
                     ),
                 )
+            reusable_uuids = [
+                _parse_uuid(sid, field_name="session_id")
+                for sid in reusable_session_ids
+            ]
+            reusable_rows = {
+                str(row.id): row
+                for row in db.scalars(
+                    select(ReviewSessionModel).where(
+                        ReviewSessionModel.id.in_(reusable_uuids)
+                    )
+                ).all()
+            }
             if curation_layout is not None:
                 from src.lib.curation_workspace.workspace_layout import (
-                    apply_default_supporting_row_layout_to_session,
                     apply_flow_curation_layout_to_session,
                 )
 
-                # Apply layout only to matched untouched sessions
+                # Apply layout only to matched untouched configured sessions
                 # (e.g., a configured handoff following an earlier plain handoff),
                 # matching by canonical source extraction IDs rather than position.
-                reusable_uuids = [
-                    _parse_uuid(sid, field_name="session_id")
-                    for sid in reusable_session_ids
-                ]
+                # Leave adapters omitted from curation_layout untouched.
                 source_ids_by_reusable_session: dict[str, set[str]] = {}
                 for session_uuid, source_extraction_result_id in db.execute(
                     select(
@@ -587,56 +595,24 @@ async def _run_flow_curation_handoff_impl(
                     frozenset(str(record.extraction_result_id) for record in group.records): group
                     for group in prep_groups
                 }
-                fetched_reusable_rows = db.scalars(
-                    select(ReviewSessionModel).where(
-                        ReviewSessionModel.id.in_(reusable_uuids)
-                    )
-                ).all()
-                reusable_rows = (
-                    {str(row.id): row for row in fetched_reusable_rows}
-                    if isinstance(fetched_reusable_rows, Sequence)
-                    else {}
-                )
                 for session_id in reusable_session_ids:
                     matched_group = group_by_source_ids.get(
                         frozenset(source_ids_by_reusable_session.get(session_id, ()))
                     )
-                    if matched_group is None:
+                    if matched_group is None or not matched_group.apply_layout:
                         continue
-                    session_row = reusable_rows.get(session_id)
-                    if not _is_untouched_reusable_session(session_row):
-                        continue
-                    if matched_group.apply_layout:
+                    if _is_untouched_reusable_session(reusable_rows.get(session_id)):
                         apply_flow_curation_layout_to_session(
                             db,
                             session_id=session_id,
                             curation_layout=curation_layout,
                             extraction_results=matched_group.records,
                         )
-                    elif getattr(session_row, "adapter_key", None) not in {None, "generic"}:
-                        apply_default_supporting_row_layout_to_session(
-                            db,
-                            session_id=session_id,
-                        )
-            elif hasattr(db, "scalars"):
+            else:
                 from src.lib.curation_workspace.workspace_layout import (
                     apply_default_supporting_row_layout_to_session,
                 )
 
-                reusable_uuids = [
-                    _parse_uuid(sid, field_name="session_id")
-                    for sid in reusable_session_ids
-                ]
-                fetched_reusable_rows = db.scalars(
-                    select(ReviewSessionModel).where(
-                        ReviewSessionModel.id.in_(reusable_uuids)
-                    )
-                ).all()
-                reusable_rows = (
-                    {str(row.id): row for row in fetched_reusable_rows}
-                    if isinstance(fetched_reusable_rows, Sequence)
-                    else {}
-                )
                 for session_id in reusable_session_ids:
                     session_row = reusable_rows.get(session_id)
                     if (
@@ -687,7 +663,8 @@ async def _run_flow_curation_handoff_impl(
             exclude_session_ids: Sequence[str] = (),
             prep_extraction_result_id: str | None = None,
         ) -> str:
-            apply_custom_layout = bool(group.apply_layout and curation_layout is not None)
+            has_custom_flow_layout = curation_layout is not None
+            apply_custom_layout = bool(group.apply_layout and has_custom_flow_layout)
             bootstrap_kwargs: dict[str, Any] = {
                 "current_user_id": runner_user_id,
                 "active_groups": active_groups,
@@ -698,7 +675,7 @@ async def _run_flow_curation_handoff_impl(
                 bootstrap_kwargs["exclude_session_ids"] = tuple(exclude_session_ids)
             if prep_extraction_result_id is not None:
                 bootstrap_kwargs["prep_extraction_result_id"] = prep_extraction_result_id
-            if apply_custom_layout:
+            if has_custom_flow_layout:
                 bootstrap_kwargs["apply_default_supporting_layout"] = False
             bootstrap_response = await bootstrap_document_session(
                 document_id,
@@ -722,13 +699,20 @@ async def _run_flow_curation_handoff_impl(
                 )
             else:
                 from src.lib.curation_workspace.workspace_layout import (
+                    apply_default_supporting_row_layout_to_session,
                     clear_flow_curation_layout_from_session,
                 )
 
-                clear_flow_curation_layout_from_session(
+                cleared = clear_flow_curation_layout_from_session(
                     db,
                     session_id=bootstrap_response.session.session_id,
+                    clear_supporting=has_custom_flow_layout,
                 )
+                if not has_custom_flow_layout and cleared:
+                    apply_default_supporting_row_layout_to_session(
+                        db,
+                        session_id=bootstrap_response.session.session_id,
+                    )
             return bootstrap_response.session.session_id
 
         review_session_ids: list[str] = []
@@ -1009,9 +993,14 @@ async def bootstrap_document_session(
                 apply_default_supporting_row_layout_to_session,
             )
 
+            supporting_layout_kwargs: dict[str, Any] = {
+                "session_id": pipeline_result.session_id,
+            }
+            if not pipeline_result.created:
+                supporting_layout_kwargs["preserve_partial_supporting_layout"] = True
             apply_default_supporting_row_layout_to_session(
                 db,
-                session_id=pipeline_result.session_id,
+                **supporting_layout_kwargs,
             )
 
         response = CurationDocumentBootstrapResponse(

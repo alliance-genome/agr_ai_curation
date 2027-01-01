@@ -3911,6 +3911,283 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         assert result2.review_session_ids == [str(sid_new)]
         assert applied_ids == []
 
+    @pytest.mark.asyncio
+    async def test_configured_flow_leaves_unconfigured_builtin_adapter_untouched_fresh_and_reusable(
+        self, monkeypatch
+    ):
+        doc_id = str(uuid4())
+        ext_pheno = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=doc_id,
+            adapter_key="phenotype",
+            agent_key="phenotype_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_pheno"}},
+            created_at=_now(),
+        )
+        ext_allele = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=doc_id,
+            adapter_key="allele",
+            agent_key="allele_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_allele"}},
+            created_at=_now(),
+        )
+        layout_payload = {
+            "sources": [
+                {
+                    "source_node_id": "step_pheno",
+                    "visible_fields": ["object.pack.PhenotypeAnnotation.negated"],
+                    "hide_rules": [],
+                }
+            ]
+        }
+
+        # 1) Fresh handoff: both groups skip default supporting layout; only phenotype gets custom layout;
+        #    unconfigured allele clears with clear_supporting=True and never runs default supporting layout.
+        bootstrap_flags: list[tuple[str, object]] = []
+        custom_applied: list[str] = []
+        cleared_calls: list[tuple[str, bool]] = []
+        default_applied: list[str] = []
+
+        async def _fake_prep(*_args, **_kwargs):
+            return SimpleNamespace(envelope_refs=[])
+
+        async def _fake_bootstrap(_doc_id, request, **kwargs):
+            bootstrap_flags.append(
+                (request.adapter_key, kwargs.get("apply_default_supporting_layout"))
+            )
+            return SimpleNamespace(session=SimpleNamespace(session_id=f"sess-{request.adapter_key}"))
+
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: None,
+        )
+        monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
+        monkeypatch.setattr(bootstrap_service, "bootstrap_document_session", _fake_bootstrap)
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_flow_curation_layout_to_session",
+            lambda _db, *, session_id, curation_layout, extraction_results: custom_applied.append(
+                str(session_id)
+            ),
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "clear_flow_curation_layout_from_session",
+            lambda _db, *, session_id, clear_supporting=False: (
+                cleared_calls.append((str(session_id), clear_supporting)) or False
+            ),
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_default_supporting_row_layout_to_session",
+            lambda _db, *, session_id, **_kw: default_applied.append(str(session_id)) or True,
+        )
+
+        db_fresh = Mock()
+        db_fresh.in_transaction.return_value = True
+        await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_pheno, ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-cfg-mixed-adapters",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout=layout_payload,
+            db=db_fresh,
+            adapter_keys=["phenotype", "allele"],
+            trace_id=None,
+        )
+        assert bootstrap_flags == [("phenotype", False), ("allele", False)]
+        assert custom_applied == ["sess-phenotype"]
+        assert cleared_calls == [("sess-allele", True)]
+        assert default_applied == []
+
+        # 2) Reusable untouched sessions: only phenotype gets custom layout; unconfigured allele stays untouched.
+        custom_applied.clear()
+        default_applied.clear()
+        sid_pheno = uuid4()
+        sid_allele = uuid4()
+        row_pheno = SimpleNamespace(
+            id=sid_pheno,
+            adapter_key="phenotype",
+            status=bootstrap_service.CurationSessionStatus.NEW,
+            reviewed_candidates=0,
+            submissions=[],
+            action_log_entries=[],
+        )
+        row_allele = SimpleNamespace(
+            id=sid_allele,
+            adapter_key="allele",
+            status=bootstrap_service.CurationSessionStatus.NEW,
+            reviewed_candidates=0,
+            submissions=[],
+            action_log_entries=[],
+        )
+        db_reuse = Mock()
+        db_reuse.in_transaction.return_value = True
+        db_reuse.scalars.return_value = _FakeResult([row_pheno, row_allele])
+        db_reuse.execute.return_value = _FakeResult(
+            [
+                (sid_pheno, ext_pheno.extraction_result_id),
+                (sid_allele, ext_allele.extraction_result_id),
+            ]
+        )
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: [str(sid_pheno), str(sid_allele)],
+        )
+        await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_pheno, ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-cfg-mixed-adapters",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout=layout_payload,
+            db=db_reuse,
+            adapter_keys=["phenotype", "allele"],
+            trace_id=None,
+        )
+        assert custom_applied == [str(sid_pheno)]
+        assert default_applied == []
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "saved_columns",
+            "rules_only_with_hidden_primary",
+            "rules_only_mixed_managed_unmanaged_siblings",
+        ],
+    )
+    def test_direct_replay_preserves_saved_custom_layout_unconfigured_sibling_rows(self, scenario):
+        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+        sid = uuid4()
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-cfg",
+            object_id="primary-1",
+        )
+        c_primary.candidate_metadata = {
+            "object_type": "PhenotypeAnnotation",
+            "object_role": "curatable_unit",
+        }
+        if scenario == "rules_only_with_hidden_primary":
+            c_primary.candidate_metadata.update(
+                {
+                    "layout_hidden": True,
+                    "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_HIDE_RULE,
+                    "layout_hidden_by": {"field_label": "Negated", "value": "Yes"},
+                }
+            )
+        c_cfg_supp = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-cfg",
+            object_id="supp-cfg",
+        )
+        c_cfg_supp.candidate_metadata = {
+            "object_type": "PhenotypeSubject",
+            "object_role": "validated_reference",
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Phenotype Subject",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Phenotype Subject"},
+        }
+        c_uncfg_sibling = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id="env-uncfg",
+            object_id="supp-uncfg",
+        )
+        c_uncfg_sibling.candidate_metadata = {
+            "object_type": "PhenotypeSubject",
+            "object_role": "validated_reference",
+        }
+
+        session = _make_session([c_primary, c_cfg_supp, c_uncfg_sibling], adapter_key="phenotype")
+        session.flow_run_id = "flow-custom-replay"
+        session.workspace_layout = {"columns": ["negated"]} if scenario == "saved_columns" else None
+        session.hidden_candidates = workspace_layout.count_hidden_candidates(session.candidates)
+
+        env_cfg = DomainEnvelope(
+            envelope_id="env-cfg",
+            domain_pack_id="agr.alliance.phenotype",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(object_id="primary-1", object_type="PhenotypeAnnotation", payload={}),
+                CuratableObjectEnvelope(object_id="supp-cfg", object_type="PhenotypeSubject", payload={}),
+            ],
+        )
+        env_uncfg = DomainEnvelope(
+            envelope_id="env-uncfg",
+            domain_pack_id="agr.alliance.phenotype",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(object_id="supp-uncfg", object_type="PhenotypeSubject", payload={}),
+            ],
+        )
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            ("env-cfg", "agr.alliance.phenotype", env_cfg.model_dump(mode="json")),
+            ("env-uncfg", "agr.alliance.phenotype", env_uncfg.model_dump(mode="json")),
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(
+            db,
+            session_id=sid,
+            preserve_partial_supporting_layout=True,
+        )
+        assert changed is False
+        assert workspace_layout.is_visible_candidate(c_uncfg_sibling)
+        assert not workspace_layout.is_supporting_layout_managed(c_uncfg_sibling)
+        assert workspace_layout.is_supporting_layout_hidden(c_cfg_supp)
+
+    def test_clear_flow_curation_layout_with_clear_supporting_restores_unconfigured_adapter(self):
+        sid = uuid4()
+        c_primary = _make_candidate(session_id=sid, order=0, envelope_id="env-a", object_id="assoc-1")
+        c_supp = _make_candidate(session_id=sid, order=1, envelope_id="env-a", object_id="supp-1")
+        c_supp.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Allele"},
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Allele",
+        }
+        session = _make_session([c_primary, c_supp], adapter_key="allele")
+        session.workspace_layout = None
+        session.hidden_candidates = 1
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+
+        cleared = workspace_layout.clear_flow_curation_layout_from_session(
+            db,
+            session_id=sid,
+            clear_supporting=True,
+        )
+        assert cleared is True
+        assert workspace_layout.is_visible_candidate(c_supp)
+        assert not workspace_layout.is_supporting_layout_managed(c_supp)
+        assert session.total_candidates == 2
+        assert session.hidden_candidates == 0
+
     def test_upsert_prepared_session_preserves_supporting_layout_metadata_on_refresh(self, monkeypatch):
         import src.lib.curation_workspace.prepared_session_service as prep_svc
 

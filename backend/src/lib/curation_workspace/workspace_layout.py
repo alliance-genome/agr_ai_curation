@@ -1216,6 +1216,7 @@ def apply_default_supporting_row_layout_to_session(
     db: Session,
     *,
     session_id: str | UUID,
+    preserve_partial_supporting_layout: bool = False,
 ) -> bool:
     """Apply default supporting-reference separation to a built-in pack session.
 
@@ -1230,6 +1231,11 @@ def apply_default_supporting_row_layout_to_session(
     - Flow/batch sessions (``flow_run_id is not None``) hide clean supporting rows and
       keep blocking/unverified supporting rows visible, matching
       ``apply_flow_curation_layout_to_session`` and ``sync_supporting_row_layout_visibility``.
+    - Existing sessions carrying custom flow layout state (or, when
+      ``preserve_partial_supporting_layout`` is True on replay, a mix of managed and
+      unmanaged supporting rows from a mixed configured/unconfigured custom flow) are
+      left untouched so direct document bootstrap never overwrites saved custom layout
+      visibility decisions.
     """
 
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
@@ -1251,6 +1257,8 @@ def apply_default_supporting_row_layout_to_session(
 
     ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
     if not ordered_candidates:
+        return False
+    if has_custom_flow_layout_state(session_row, ordered_candidates):
         return False
 
     envelope_ids = sorted(
@@ -1307,12 +1315,27 @@ def apply_default_supporting_row_layout_to_session(
         return spec_by_pack_id[pack_id]
 
     keep_supporting_separated = getattr(session_row, "flow_run_id", None) is None
-    changed = False
+    classified_candidates: list[tuple[CandidateModel, bool, str | None]] = []
     for candidate in ordered_candidates:
         if is_record_retired(candidate):
             continue
         spec = _spec_for_candidate(candidate)
         is_supporting, supp_display = _is_supporting_candidate_for_spec(candidate, spec)
+        classified_candidates.append((candidate, is_supporting, supp_display))
+
+    if not keep_supporting_separated and preserve_partial_supporting_layout:
+        supporting_rows = [
+            candidate
+            for candidate, is_supporting, _ in classified_candidates
+            if is_supporting
+        ]
+        if any(is_supporting_layout_managed(candidate) for candidate in supporting_rows) and any(
+            not is_supporting_layout_managed(candidate) for candidate in supporting_rows
+        ):
+            return False
+
+    changed = False
+    for candidate, is_supporting, supp_display in classified_candidates:
         meta = dict(candidate.candidate_metadata or {})
         if is_supporting:
             display_label = supp_display or "Supporting reference"
@@ -1378,15 +1401,19 @@ def clear_flow_curation_layout_from_session(
     db: Session,
     *,
     session_id: str | UUID,
-) -> None:
+    clear_supporting: bool = False,
+) -> bool:
     """Clear stale custom flow Curation layout columns and hide-rule flags from a session.
 
-    Preserves default supporting-reference separation on built-in domain-pack sessions.
+    Preserves default supporting-reference separation on built-in domain-pack sessions
+    unless ``clear_supporting`` is explicitly requested (e.g. an unconfigured built-in
+    adapter group inside a flow with a custom ``curation_layout``). Returns ``True``
+    when any layout state was cleared.
     """
 
     normalized_session_id = _safe_uuid(session_id)
     if normalized_session_id is None or not hasattr(db, "scalars"):
-        return
+        return False
     session_row = db.scalars(
         select(ReviewSessionModel)
         .where(ReviewSessionModel.id == normalized_session_id)
@@ -1399,17 +1426,27 @@ def clear_flow_curation_layout_from_session(
         .execution_options(populate_existing=True)
     ).first()
     if session_row is None:
-        return
+        return False
 
     ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
-    if not has_custom_flow_layout_state(session_row, ordered_candidates):
-        return
+    had_layout_state = has_custom_flow_layout_state(session_row, ordered_candidates) or (
+        clear_supporting
+        and any(
+            has_persisted_layout_hidden(candidate) or is_supporting_layout_managed(candidate)
+            for candidate in ordered_candidates
+        )
+    )
+    if not had_layout_state:
+        return False
 
-    is_generic_or_unknown = getattr(session_row, "adapter_key", None) in {None, "generic"}
+    clear_all_layout_keys = clear_supporting or getattr(session_row, "adapter_key", None) in {
+        None,
+        "generic",
+    }
     session_row.workspace_layout = None
     for candidate in ordered_candidates:
         meta = dict(candidate.candidate_metadata or {})
-        if is_generic_or_unknown:
+        if clear_all_layout_keys:
             keys_to_pop: tuple[str, ...] = (
                 "layout_hidden",
                 "layout_hidden_reason",
@@ -1434,6 +1471,7 @@ def clear_flow_curation_layout_from_session(
 
     recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
     db.flush()
+    return True
 
 
 def require_visible_envelope_object_for_curator_write(

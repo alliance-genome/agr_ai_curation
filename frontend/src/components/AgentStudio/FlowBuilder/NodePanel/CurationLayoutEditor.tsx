@@ -114,7 +114,7 @@ function summarizeCurationLayout(
 ): string {
   const sources = Array.isArray(layout.sources) ? layout.sources : []
   if (!sources.length) {
-    return 'All extracted records and fields appear in the Curation window.'
+    return 'All primary records and fields appear in the Curation window. Clean supporting reference rows on built-in packs move to Hidden records automatically (blocking rows stay visible).'
   }
   const nodeNameById = new Map(
     (definition?.nodes ?? []).map((node) => [node.id, node.data.agent_display_name || node.id]),
@@ -592,7 +592,7 @@ export default function CurationLayoutEditor({
       <Typography variant="body2" color="text.secondary">
         {selected && value
           ? summarizeCurationLayout(value, definition)
-          : 'All extracted records and fields appear in the Curation window.'}
+          : 'All primary records and fields appear in the Curation window. Clean supporting reference rows on built-in packs move to Hidden records automatically (blocking rows stay visible).'}
       </Typography>
       {selected && (
         <Button
