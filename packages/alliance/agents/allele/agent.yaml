@@ -69,6 +69,7 @@ structured_finalization:
     request_keys:
       - allele_id
       - allele_ids
+      - reference_id
       - primary_external_id
       - primary_external_ids
       - allele_symbol

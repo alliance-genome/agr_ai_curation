@@ -249,12 +249,21 @@ tools:
             data_provider: WB
         get_allele_by_id:
           name: Get Allele by ID
-          description: Get full details for one allele by its ID.
+          description: Get full details for one allele by its ID, including curated reference_count when available.
           required_params: [allele_id]
           optional_params: []
           example:
             method: get_allele_by_id
             allele_id: WB:WBVar00143949
+        get_alleles_by_reference:
+          name: Get Alleles by Cited Reference
+          description: Read-only lookup of active alleles linked to a cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) via public.allele_reference, optionally filtered by data_provider/taxon_id and gene_id/gene_symbol. Returned rows are unconfirmed candidates for corroboration and discovery, never blind auto-resolution.
+          required_params: [reference_id]
+          optional_params: [data_provider, taxon_id, gene_id, gene_symbol, limit]
+          example:
+            method: get_alleles_by_reference
+            reference_id: PMID:29532590
+            data_provider: MGI
         search_anatomy_terms:
           name: Search Anatomy Terms
           description: Search anatomy terms for a specific species.
@@ -392,7 +401,7 @@ tools:
           description: The Gene specialist confirms gene identities and pulls full gene details against the Alliance database.
         allele_validation:
           agent_name: Allele Validation Agent
-          methods: [search_alleles, search_alleles_bulk, get_allele_by_exact_symbol, get_allele_by_id]
+          methods: [search_alleles, search_alleles_bulk, get_allele_by_exact_symbol, get_allele_by_id, get_alleles_by_reference]
           description: The Allele specialist confirms allele and variant identities against the Alliance database.
         gene_expression:
           agent_name: Gene Expression Extractor
@@ -464,6 +473,7 @@ tools:
                   - search_alleles_bulk
                   - get_allele_by_exact_symbol
                   - get_allele_by_id
+                  - get_alleles_by_reference
                   - get_data_providers
                   - get_data_provider
                   - map_entity_names_to_curies
@@ -508,6 +518,9 @@ tools:
               allele_id:
                 type: string
                 description: Allele CURIE for direct lookup
+              reference_id:
+                type: string
+                description: Cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) for get_alleles_by_reference
               entity_type:
                 type: string
                 description: Entity helper type

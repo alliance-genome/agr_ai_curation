@@ -118,7 +118,11 @@ def capture_lookup(contract, tool_name, arguments, payload):
     allele_groups = (isinstance(items, list) and method == "search_alleles_bulk"
                      and contract.result_schema.__name__ == "AlleleResultEnvelope")
     # Partial allele retrieval can return authoritative rows along with a transient failure.
-    partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
+    partial_alleles = (
+        method in {"search_alleles", "get_alleles_by_reference"}
+        and isinstance(data, list)
+        and (payload.get("coverage") or {}).get("source_failed")
+    )
     has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles
     entries = source_record_entries(tool_name, payload) if has_records else []
     count = payload.get("returned_count", len(entries))

@@ -1,0 +1,739 @@
+"""Unit tests for cited-reference allele lookup, reference-count hydration, and cited_references handoff (KANBAN-2377)."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace as dataclass_replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from agr_ai_curation_alliance.domain_packs import (
+    load_alliance_domain_pack_registry,
+)
+from agr_ai_curation_alliance.domain_packs.allele import (
+    ALLELE_DOMAIN_PACK_ID,
+    get_allele_max_cited_references,
+    materialize_allele_builder_state,
+)
+from agr_ai_curation_alliance.tools import agr_curation as tool
+from agr_ai_curation_alliance.tools import agr_lookup
+from agr_ai_curation_alliance.tools import allele_builder_tools
+from src.lib.openai_agents.extraction_builder_workspace import ExtractionBuilderWorkspace
+from src.lib.config import schema_discovery
+from src.lib.domain_packs.input_selectors import build_domain_validation_request
+from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
+from src.lib.flows import export_fields
+from src.lib.openai_agents.config import (
+    get_allele_max_cited_references as config_get_allele_max_cited_references,
+    get_allele_reference_default_limit,
+    get_allele_reference_max_limit,
+)
+from src.lib.curation_workspace.domain_envelope_normalization import (
+    domain_envelope_from_extraction_result,
+)
+from src.schemas.curation_workspace import (
+    CurationExtractionResultRecord,
+    CurationExtractionSourceKind,
+)
+from src.lib.domain_packs.registry import LoadedDomainPack
+from src.schemas.domain_pack_metadata import DomainPackMetadata
+from src.schemas.domain_validator import DomainValidationRequest
+from tests.sdk_tool_context_support import tool_context
+from tests.unit.lib.packages import find_repo_root
+
+
+def _allele_detail(curie: str, symbol: str, name: str, *, gene_curie: str | None = None, gene_symbol: str | None = None):
+    genes = (
+        [{"curie": gene_curie, "symbol": gene_symbol, "relation": "is_allele_of"}]
+        if gene_curie
+        else []
+    )
+    return {
+        "curie": curie,
+        "symbol": symbol,
+        "name": name,
+        "taxon": "NCBITaxon:10090",
+        "synonyms": [symbol.replace("<sup>", "").replace("</sup>", "")],
+        "genes": genes,
+        "functional_impacts": ["amorphic_(null/knockout)"],
+        "mutation_types": [{"curie": "SO:0000159", "name": "deletion"}],
+        "annotations_capped": [],
+    }
+
+
+class _FakeSession:
+    """Minimal SQLAlchemy-like session recording executed SQL and parameters."""
+
+    def __init__(self, *, ref_rows=None, allele_rows=None, count_rows=None, raise_on_sql=None):
+        self.ref_rows = list(ref_rows or [])
+        self.allele_rows = list(allele_rows or [])
+        self.count_rows = list(count_rows or [])
+        self.raise_on_sql = raise_on_sql
+        self.executed: list[tuple[str, dict]] = []
+        self.closed = False
+
+    def execute(self, statement, params=None):
+        sql_text = str(statement)
+        self.executed.append((sql_text, dict(params or {})))
+        if self.raise_on_sql and self.raise_on_sql in sql_text:
+            raise TimeoutError(f"simulated failure on {self.raise_on_sql}")
+        if "set_config" in sql_text:
+            return SimpleNamespace(fetchall=lambda: [])
+        if "FROM matched_refs" in sql_text:
+            return SimpleNamespace(fetchall=lambda: list(self.ref_rows))
+        if "COUNT(DISTINCT ar.references_id)" in sql_text:
+            queried = set((params or {}).get("allele_curies") or ())
+            return SimpleNamespace(
+                fetchall=lambda: [
+                    row for row in self.count_rows if row[0] in queried
+                ]
+            )
+        if "FROM public.allele_reference ar" in sql_text:
+            probe = int((params or {}).get("probe") or len(self.allele_rows))
+            return SimpleNamespace(fetchall=lambda: list(self.allele_rows)[:probe])
+        return SimpleNamespace(fetchall=lambda: [])
+
+    def close(self):
+        self.closed = True
+
+
+def _install_tool_context(monkeypatch, db, sessions):
+    sessions_iter = iter(sessions)
+    monkeypatch.setattr(
+        tool, "get_curation_resolver", lambda: SimpleNamespace(get_db_client=lambda: db)
+    )
+    monkeypatch.setattr(
+        tool,
+        "PROVIDER_TO_TAXON",
+        {"MGI": "NCBITaxon:10090", "FB": "NCBITaxon:7227", "WB": "NCBITaxon:6239"},
+    )
+    monkeypatch.setattr(
+        tool,
+        "TAXON_TO_PROVIDER",
+        {"NCBITaxon:10090": "MGI", "NCBITaxon:7227": "FB", "NCBITaxon:6239": "WB"},
+    )
+    monkeypatch.setattr(tool, "_GROUP_MAPPING_LOAD_ERROR", None)
+    monkeypatch.setattr(tool, "is_valid_curie", lambda _: True)
+
+    def _next_session(_db):
+        return next(sessions_iter, None)
+
+    monkeypatch.setattr(tool, "create_db_session", _next_session)
+    monkeypatch.setattr(agr_lookup, "create_db_session", _next_session)
+    return tool._unwrap_function_tool_callable(tool.agr_curation_query, "agr_curation_query")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("PMID:29532590", "PMID:29532590"),
+        ("pmid:29532590", "PMID:29532590"),
+        ("PMID 29532590", "PMID:29532590"),
+        ("29532590", "PMID:29532590"),
+        ("AGRKB:101000000314865", "AGRKB:101000000314865"),
+        ("agrkb:101000000314865", "AGRKB:101000000314865"),
+        ("MGI:6391234", "MGI:6391234"),
+        ("mgi:6391234", "MGI:6391234"),
+        ("DOI:10.1002/advs.202505491", "DOI:10.1002/advs.202505491"),
+        ("https://doi.org/10.1002/advs.202505491", "DOI:10.1002/advs.202505491"),
+        ("10.1002/advs.202505491", "DOI:10.1002/advs.202505491"),
+        ("PMC12622419", "PMCID:PMC12622419"),
+        ("pmcid:pmc12622419", "PMCID:PMC12622419"),
+        ("fb:FBrf0123456", "FB:FBrf0123456"),
+        ("wb:WBPaper00012345", "WB:WBPaper00012345"),
+        ("", None),
+        ("   ", None),
+        ("Smith et al., 2018", None),
+        (None, None),
+    ],
+)
+def test_normalize_reference_curie(raw, expected):
+    assert tool._normalize_reference_curie(raw) == expected
+
+
+def test_get_alleles_by_reference_single_allele_and_hydration(monkeypatch):
+    elf5 = _allele_detail(
+        "MGI:7439765",
+        "Elf5<sup>em1(cre)Jilu</sup>",
+        "endonuclease-mediated mutation 1, Jinhua Lu",
+        gene_curie="MGI:1335096",
+        gene_symbol="Elf5",
+    )
+
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            return [deepcopy(elf5)] if "MGI:7439765" in curies else []
+
+    ref_session = _FakeSession(
+        ref_rows=[(9001, "AGRKB:101000000314865", "Kong et al., 2018")],
+        allele_rows=[("MGI:7439765",)],
+    )
+    count_session = _FakeSession(count_rows=[("MGI:7439765", 4)])
+    query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+
+    result = query(
+        method="get_alleles_by_reference",
+        reference_id="29532590",
+        data_provider="MGI",
+    )
+
+    assert result.status == "ok"
+    assert result.count == 1
+    # Never auto-resolve from a cited reference alone.
+    assert result.lookup_status == "ambiguous"
+    assert result.result_projections[0]["projection_status"] == "candidate"
+    assert "resolved_id" not in result.lookup_attempts[0]
+
+    row = result.data[0]
+    assert row["curie"] == "MGI:7439765"
+    assert row["match_type"] == "cited_reference"
+    assert row["matched_reference"] == "AGRKB:101000000314865"
+    assert row["match_reasons"] == ["cited_reference_allele_link"]
+    assert row["identity_status"] == "unconfirmed"
+    assert row["reference_count"] == 4
+    assert row["fullname_attribution"]["value"] == "Jinhua Lu"
+
+    assert result.coverage["reference_found"] is True
+    assert result.coverage["matched_references"] == [
+        {"curie": "AGRKB:101000000314865", "short_citation": "Kong et al., 2018"}
+    ]
+    assert result.coverage["discovered_count"] == 1
+    assert result.coverage["returned_count"] == 1
+    assert result.coverage["display_capped"] is False
+    assert result.coverage["complete"] is True
+    assert ref_session.closed and count_session.closed
+    # Verify normalized PMID and taxon parameter passed to SQL.
+    ref_params = [params for sql, params in ref_session.executed if "FROM matched_refs" in sql][0]
+    assert ref_params["ref_curie"] == "PMID:29532590"
+    allele_params = [params for sql, params in ref_session.executed if "FROM public.allele_reference ar" in sql][0]
+    assert allele_params["taxon_curie"] == "NCBITaxon:10090"
+    assert allele_params["gene_curie"] is None
+
+
+def test_get_alleles_by_reference_multi_allele_and_display_cap(monkeypatch):
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "2")
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", "2")
+
+    alleles = {
+        "MGI:3028853": _allele_detail("MGI:3028853", "Ripk3<sup>tm1Vmd</sup>", "targeted mutation 1, Vishva M Dixit"),
+        "MGI:7258403": _allele_detail("MGI:7258403", "Casp8<sup>em1Jhan</sup>", "endonuclease-mediated mutation 1, Jiahuai Han"),
+        "MGI:7258405": _allele_detail("MGI:7258405", "Casp1<sup>em1Jhan</sup>", "endonuclease-mediated mutation 1, Jiahuai Han"),
+    }
+
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            return [deepcopy(alleles[c]) for c in curies if c in alleles]
+
+    ref_session = _FakeSession(
+        ref_rows=[(9002, "AGRKB:101000000359591", "Wang et al., 2021")],
+        allele_rows=[("MGI:3028853",), ("MGI:7258403",), ("MGI:7258405",)],
+    )
+    count_session = _FakeSession(
+        count_rows=[("MGI:3028853", 120), ("MGI:7258403", 5)]
+    )
+    query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+
+    result = query(
+        method="get_alleles_by_reference",
+        reference_id="PMID:34437534",
+        data_provider="MGI",
+        limit=10,
+    )
+
+    assert result.status == "ok"
+    assert result.lookup_status == "ambiguous"
+    assert result.count == 2
+    assert [row["curie"] for row in result.data] == ["MGI:3028853", "MGI:7258403"]
+    assert [row["reference_count"] for row in result.data] == [120, 5]
+    assert result.coverage["display_capped"] is True
+    assert result.coverage["result_capped"] is True
+    assert result.coverage["complete"] is False
+    assert "limit_capped_at:2" in (result.warnings or [])
+
+
+def test_get_alleles_by_reference_empty_reference_not_found_vs_zero_alleles(monkeypatch):
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            return []
+
+    # Case 1: Reference absent from DB
+    missing_session = _FakeSession(ref_rows=[])
+    query = _install_tool_context(monkeypatch, DB(), [missing_session])
+    missing = query(method="get_alleles_by_reference", reference_id="PMID:31076724")
+    assert missing.status == "ok"
+    assert missing.lookup_status == "not_found"
+    assert missing.count == 0
+    assert missing.data == []
+    assert missing.coverage["reference_found"] is False
+    assert missing.coverage["matched_references"] == []
+    assert "not found in the Alliance Curation Database" in missing.message
+
+    # Case 2: Reference exists in DB but has 0 alleles in searched scope (with gene filter)
+    empty_session = _FakeSession(
+        ref_rows=[(9003, "AGRKB:101000000999999", "Breckenridge et al., 2007")],
+        allele_rows=[],
+    )
+
+    class DBWithGene(DB):
+        def get_gene(self, identifier):
+            return SimpleNamespace(
+                primaryExternalId="MGI:98702",
+                taxon="NCBITaxon:10090",
+                obsolete=False,
+                internal=False,
+            )
+
+    query2 = _install_tool_context(monkeypatch, DBWithGene(), [empty_session])
+    empty = query2(
+        method="get_alleles_by_reference",
+        reference_id="AGRKB:101000000999999",
+        data_provider="MGI",
+        gene_id="MGI:98702",
+    )
+    assert empty.status == "ok"
+    assert empty.lookup_status == "not_found"
+    assert empty.count == 0
+    assert empty.coverage["reference_found"] is True
+    assert empty.coverage["matched_references"] == [
+        {"curie": "AGRKB:101000000999999", "short_citation": "Breckenridge et al., 2007"}
+    ]
+    assert "0 active alleles are linked" in empty.message
+    assert "is_allele_of" in empty.message
+
+
+def test_get_alleles_by_reference_gene_symbol_filter_and_validation_errors(monkeypatch):
+    ets1 = _allele_detail(
+        "MGI:7460359",
+        "Ets1<sup>tm1Most</sup>",
+        "targeted mutation 1, Michael C Ostrowski",
+        gene_curie="MGI:95455",
+        gene_symbol="Ets1",
+    )
+
+    class DB:
+        def search_entities(self, **kwargs):
+            return [{"entity_curie": "MGI:95455", "entity": "Ets1", "match_type": "exact", "is_obsolete": False}]
+
+        def get_gene(self, identifier):
+            return SimpleNamespace(
+                primaryExternalId="MGI:95455",
+                taxon="NCBITaxon:10090",
+                obsolete=False,
+                internal=False,
+            )
+
+        def get_allele_candidate_details(self, curies):
+            return [deepcopy(ets1)] if "MGI:7460359" in curies else []
+
+    ref_session = _FakeSession(
+        ref_rows=[(9004, "AGRKB:101000000888888", "Wang et al., 2022")],
+        allele_rows=[("MGI:7460359",)],
+    )
+    count_session = _FakeSession(count_rows=[])  # 0 active refs -> hydrated as 0!
+    query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+
+    result = query(
+        method="get_alleles_by_reference",
+        reference_id="MGI:8433243",
+        data_provider="MGI",
+        gene_symbol="Ets1",
+        allele_attribution="Ostrowski",
+    )
+    assert result.status == "ok"
+    assert result.count == 1
+    assert result.data[0]["curie"] == "MGI:7460359"
+    assert result.data[0]["reference_count"] == 0
+    assert result.coverage["gene_scope"]["canonical_id"] == "MGI:95455"
+    assert result.coverage["unsupported_hints"] == ["allele_attribution"]
+    allele_params = [params for sql, params in ref_session.executed if "FROM public.allele_reference ar" in sql][0]
+    assert allele_params["gene_curie"] == "MGI:95455"
+
+    # Invalid reference_id, unknown provider, conflicting taxon, and dual gene filters
+    assert query(method="get_alleles_by_reference", reference_id="not a curie").lookup_status == "blocked"
+    assert query(method="get_alleles_by_reference", reference_id="PMID:123", data_provider="UNKNOWN").lookup_status == "blocked"
+    assert query(
+        method="get_alleles_by_reference",
+        reference_id="PMID:123",
+        data_provider="MGI",
+        taxon_id="NCBITaxon:7227",
+    ).lookup_status == "blocked"
+    assert query(
+        method="get_alleles_by_reference",
+        reference_id="PMID:123",
+        gene_id="MGI:1",
+        gene_symbol="Ets1",
+    ).lookup_status == "blocked"
+
+
+def test_reference_count_hydration_on_search_detail_exact_and_stub_fallback(monkeypatch):
+    five_xfad_6799 = _allele_detail(
+        "MGI:3693208",
+        "Tg(APPSwFlLon,PSEN1*M146L*L286V)6799Vas",
+        "transgene insertion 6799, Robert Vassar",
+    )
+    five_xfad_7031 = _allele_detail(
+        "MGI:8350160",
+        "Tg(APPSwFlLon,PSEN1*M146L*L286V)7031Vas",
+        "transgene insertion 7031, Robert Vassar",
+    )
+
+    class DB:
+        def search_allele_candidates(self, symbol, **kwargs):
+            return {
+                "candidates": [deepcopy(five_xfad_6799), deepcopy(five_xfad_7031)],
+                "coverage": {
+                    "discovered_count": 2,
+                    "returned_count": 2,
+                    "discovery_limit": 200,
+                    "display_limit": 20,
+                    "discovery_capped": False,
+                    "display_capped": False,
+                    "database_total": None,
+                    "detail_missing_count": 0,
+                },
+            }
+
+        def get_allele_candidate_details(self, curies):
+            all_rows = {"MGI:3693208": five_xfad_6799, "MGI:8350160": five_xfad_7031}
+            return [deepcopy(all_rows[c]) for c in curies if c in all_rows]
+
+        def map_entity_names_to_curies(self, **_kwargs):
+            return [{"entity_curie": "MGI:3693208", "is_obsolete": False}]
+
+    search_count_session = _FakeSession(
+        count_rows=[("MGI:3693208", 1806), ("MGI:8350160", 7)]
+    )
+    detail_count_session = _FakeSession(count_rows=[("MGI:3693208", 1806)])
+    exact_count_session = _FakeSession(count_rows=[("MGI:3693208", 1806)])
+    failing_count_session = _FakeSession(raise_on_sql="COUNT(DISTINCT ar.references_id)")
+
+    query = _install_tool_context(
+        monkeypatch,
+        DB(),
+        [search_count_session, detail_count_session, exact_count_session, failing_count_session],
+    )
+
+    # 1) search_alleles batches counts in one SQL query
+    search_res = query(method="search_alleles", allele_symbol="5XFAD", data_provider="MGI")
+    assert [row["reference_count"] for row in search_res.data] == [1806, 7]
+    count_queries = [sql for sql, _ in search_count_session.executed if "COUNT(DISTINCT ar.references_id)" in sql]
+    assert len(count_queries) == 1
+
+    # 2) get_allele_by_id hydrates reference_count
+    detail_res = query(method="get_allele_by_id", allele_id="MGI:3693208")
+    assert detail_res.data["reference_count"] == 1806
+
+    # 3) get_allele_by_exact_symbol hydrates reference_count
+    exact_res = query(
+        method="get_allele_by_exact_symbol",
+        allele_symbol="Tg(APPSwFlLon,PSEN1*M146L*L286V)6799Vas",
+        data_provider="MGI",
+    )
+    assert exact_res.data[0]["reference_count"] == 1806
+
+    # 4) Transient SQL failure in count hydration does NOT fail search or fabricate 0
+    fallback_res = query(method="search_alleles", allele_symbol="5XFAD", data_provider="MGI")
+    assert fallback_res.status == "ok"
+    assert "reference_count" not in fallback_res.data[0]
+
+    # 5) Stubbed DB with no SQL session (session=None) preserves backwards compatibility
+    stub_res = query(method="get_allele_by_id", allele_id="MGI:3693208")
+    assert stub_res.status == "ok"
+    assert "reference_count" not in stub_res.data
+
+
+def test_cited_references_builder_handoff_and_catalog_fingerprint_stability(monkeypatch):
+    monkeypatch.setenv("ALLELE_MAX_CITED_REFERENCES", "2")
+    assert get_allele_max_cited_references() == 2
+
+    workspace = ExtractionBuilderWorkspace(run_id="run-cited-refs")
+    monkeypatch.setattr(
+        allele_builder_tools,
+        "get_active_extraction_builder_workspace",
+        lambda: workspace,
+    )
+    stage = tool._unwrap_function_tool_callable(
+        allele_builder_tools.stage_allele_observation, "stage_allele_observation"
+    )
+    patch_fn = tool._unwrap_function_tool_callable(
+        allele_builder_tools.patch_allele_observation, "patch_allele_observation"
+    )
+    if True:
+        # Exceeding ALLELE_MAX_CITED_REFERENCES is rejected cleanly
+        over_cap = stage(
+            pending_ref_id="allele-elf5",
+            mention="Elf5-Cre",
+            evidence_record_ids=["ev-1"],
+            source_mentions=["Elf5-Cre"],
+            rationale="Used in trophoblast deletion cross.",
+            cited_references=[
+                {"citation_label": "1", "pmid": "111"},
+                {"citation_label": "2", "pmid": "222"},
+                {"citation_label": "3", "pmid": "333"},
+            ],
+        )
+        assert over_cap.status == "error"
+
+        # Empty cited_references dict is rejected
+        empty_ref = stage(
+            pending_ref_id="allele-elf5",
+            mention="Elf5-Cre",
+            evidence_record_ids=["ev-1"],
+            source_mentions=["Elf5-Cre"],
+            rationale="Used in trophoblast deletion cross.",
+            cited_references=[{}],
+        )
+        assert empty_ref.status == "error"
+
+        # Valid stage with bare PMID/DOI normalization and deduplication
+        staged = stage(
+            pending_ref_id="allele-elf5",
+            mention="Elf5-Cre",
+            evidence_record_ids=["ev-1"],
+            source_mentions=["Elf5-Cre"],
+            rationale="Used in trophoblast deletion cross.",
+            associated_gene="Elf5",
+            taxon="NCBITaxon:10090",
+            cited_references=[
+                {
+                    "citation_label": "28",
+                    "author_year": "Kong et al., 2018",
+                    "pmid": "29532590",
+                    "doi": "https://doi.org/10.1002/advs.201800001",
+                },
+                {
+                    "citation_label": "28",
+                    "author_year": "Kong et al., 2018",
+                    "pmid": "PMID:29532590",
+                    "doi": "DOI:10.1002/advs.201800001",
+                },
+            ],
+        )
+        assert staged.status == "ok"
+        cand_id = staged.data["candidate_id"]
+
+        # Patch can update cited_references
+        patched = patch_fn(
+            candidate_id=cand_id,
+            pending_ref_id="allele-elf5",
+            updates=[
+                {
+                    "field_path": "cited_references",
+                    "cited_references_value": [
+                        {
+                            "citation_label": "28",
+                            "author_year": "Kong et al., 2018",
+                            "pmid": "29532590",
+                        },
+                        {
+                            "citation_label": "47",
+                            "author_year": "Wang et al., 2021",
+                            "pmid": "PMID:34437534",
+                        },
+                    ],
+                }
+            ],
+        )
+        assert patched.status == "ok"
+
+        evidence_records = [
+            {
+                "evidence_record_id": "ev-1",
+                "entity": "Elf5-Cre",
+                "verified_quote": "Elf5-Cre mice were provided by Dr. Haibin Wang [28].",
+                "page": 8,
+                "section": "Methods",
+                "chunk_id": "chunk-44",
+            }
+        ]
+        mat = materialize_allele_builder_state(
+            workspace=workspace,
+            candidate_ids=[cand_id],
+            evidence_records=evidence_records,
+        )
+        assert mat.ok, mat.issues
+
+    record = CurationExtractionResultRecord.model_validate(
+        {
+            "extraction_result_id": "allele-cited-refs-unit",
+            "document_id": "doc-cited-refs",
+            "adapter_key": "allele",
+            "agent_key": "allele_extractor",
+            "source_kind": CurationExtractionSourceKind.CHAT,
+            "candidate_count": len(mat.payload["curatable_objects"]),
+            "payload_json": dict(mat.payload),
+            "created_at": datetime.now(timezone.utc),
+            "metadata": {},
+        }
+    )
+    envelope = domain_envelope_from_extraction_result(record, stored=False)
+    mention_obj = next(
+        obj for obj in envelope.extracted_objects if obj.object_type == "AlleleMention"
+    )
+    assert mention_obj.payload["cited_references"] == [
+        {"citation_label": "28", "author_year": "Kong et al., 2018", "pmid": "PMID:29532590"},
+        {"citation_label": "47", "author_year": "Wang et al., 2021", "pmid": "PMID:34437534"},
+    ]
+
+    # Match against live allele domain_pack.yaml and confirm validator request receives cited_references
+    pack = load_alliance_domain_pack_registry().get_pack(ALLELE_DOMAIN_PACK_ID)
+    assert pack is not None
+    registry = DomainPackValidationRegistry.from_domain_pack(pack)
+    matches = [
+        m for m in registry.match_bindings(envelope)
+        if m.binding.binding_id == "allele_mention_reference_validation"
+    ]
+    assert len(matches) == 1
+    built = build_domain_validation_request(matches[0])
+    assert built.request is not None
+    assert built.request.selected_inputs["cited_references"] == [
+        {"citation_label": "28", "author_year": "Kong et al., 2018", "pmid": "PMID:29532590"},
+        {"citation_label": "47", "author_year": "Wang et al., 2021", "pmid": "PMID:34437534"},
+    ]
+
+    # catalog_fingerprint invariance: AlleleMention.cited_references has exported=false
+    # so export fields and saved-flow fingerprint are unchanged.
+    pack_fields = export_fields._pack_export_fields(pack)
+    assert not any("cited_references" in field["ref"] for field in pack_fields)
+    raw_without = pack.metadata.model_dump(mode="json")
+    for obj_def in raw_without["object_definitions"]:
+        if obj_def["object_type"] == "AlleleMention":
+            obj_def["fields"] = [
+                f for f in obj_def["fields"] if f["field_path"] != "cited_references"
+            ]
+    pack_without = dataclass_replace(
+        pack,
+        metadata=DomainPackMetadata.model_validate(raw_without),
+    )
+    fp_with = export_fields.source_catalog(export_fields._pack_export_fields(pack), {"r": 1})["schema_fingerprint"]
+    fp_without = export_fields.source_catalog(export_fields._pack_export_fields(pack_without), {"r": 1})["schema_fingerprint"]
+    assert fp_with == fp_without
+
+
+@pytest.mark.asyncio
+async def test_compact_validator_runtime_exposes_cited_ref_and_reference_count(monkeypatch):
+    repo_root = find_repo_root(Path(__file__))
+    packages = repo_root / "packages"
+    monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(packages))
+    monkeypatch.syspath_prepend(str(packages / "alliance" / "python" / "src"))
+    schema_discovery.reset_cache()
+    try:
+        schemas = schema_discovery.discover_agent_schemas(force_reload=True)
+        from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+
+        req = DomainValidationRequest(
+            request_id="req-elf5",
+            validator_binding_id="allele_mention_reference_validation",
+            validator_agent={"package_id": "agr.alliance", "agent_id": "allele_validation"},
+            target={"domain_pack_id": "agr.alliance.allele", "object_id": "mention-1"},
+            selected_inputs={
+                "mention": "Elf5-Cre",
+                "cited_references": [
+                    {"citation_label": "28", "author_year": "Kong et al., 2018", "pmid": "PMID:29532590"}
+                ],
+            },
+            expected_result_fields={"curie": "allele.primary_external_id", "symbol": "allele.allele_symbol"},
+        )
+        runtime = build_compact_validator_runtime([req], result_schema=schemas["AlleleResultEnvelope"])
+        contract = runtime.contracts["req-elf5"]
+
+        # Base domain contract frames get_alleles_by_reference as corroboration, never blind auto-resolution
+        assert "get_alleles_by_reference" in contract.domain_contract["identity"]
+        assert "never blind auto-resolution" in contract.domain_contract["identity"]
+        assert "get_alleles_by_reference" in contract.domain_contract["candidate_search"]
+        assert "reference_count" in contract.domain_contract["candidate_search"]
+        # Fast-path must NOT auto-resolve cited-reference lookups
+        assert "get_alleles_by_reference" not in contract.fast_path_rubric.eligible_lookup_methods
+
+        # Captured get_alleles_by_reference response preserves reference_count into AlleleCandidateDetail
+        lookup_payload = {
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "count": 1,
+            "data": [
+                {
+                    **_allele_detail(
+                        "MGI:7439765",
+                        "Elf5<sup>em1(cre)Jilu</sup>",
+                        "endonuclease-mediated mutation 1, Jinhua Lu",
+                    ),
+                    "match_type": "cited_reference",
+                    "matched_reference": "AGRKB:101000000314865",
+                    "reference_count": 4,
+                    "identity_status": "unconfirmed",
+                }
+            ],
+            "coverage": {
+                "retrieval_method": "cited_reference",
+                "reference_found": True,
+                "discovered_count": 1,
+                "returned_count": 1,
+                "display_capped": False,
+                "complete": True,
+                "detail_missing_count": 0,
+            },
+        }
+
+        async def _invoke(_ctx, _args):
+            return json.dumps(lookup_payload)
+
+        wrapped = runtime.wrap_lookup_tool(
+            SimpleNamespace(
+                name="agr_curation_query",
+                on_invoke_tool=_invoke,
+                params_json_schema={"type": "object", "properties": {"method": {"type": "string"}}},
+            )
+        )
+        raw_resp = await wrapped.on_invoke_tool(
+            tool_context(wrapped.name, tool_call_id="call-ref-1"),
+            json.dumps({"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI"}),
+        )
+        parsed = json.loads(raw_resp)
+        assert parsed["data"][0]["reference_count"] == 4
+        records = runtime.workspace.records("req-elf5")
+        assert len(records) == 1
+        assert records[0].result_rows["allele_candidates"]["reference_count"] == 4
+        assert records[0].result_rows["allele_candidates"]["match_type"] == "cited_reference"
+    finally:
+        schema_discovery.reset_cache()
+
+
+def test_base_allele_prompt_and_bindings_expose_cited_reference_guidance():
+    repo_root = find_repo_root(Path(__file__))
+    allele_prompt = yaml.safe_load(
+        (repo_root / "packages/alliance/agents/allele/prompt.yaml").read_text(encoding="utf-8")
+    )["content"]
+    extractor_prompt = yaml.safe_load(
+        (repo_root / "packages/alliance/agents/allele_extractor/prompt.yaml").read_text(encoding="utf-8")
+    )["content"]
+    bindings_text = (repo_root / "packages/alliance/tools/bindings.yaml").read_text(encoding="utf-8")
+
+    # Because ALL-1974 is held for v0.16.0, base allele/prompt.yaml MUST contain cited-ref guidance.
+    assert "get_alleles_by_reference" in allele_prompt
+    assert "selected_inputs.cited_references" in allele_prompt
+    assert "reference_count" in allele_prompt
+    assert "never blind auto-resolution" in allele_prompt
+    assert "cited_references" in extractor_prompt
+    assert "get_alleles_by_reference" in bindings_text
+
+
+def test_operational_limit_config_getters(monkeypatch):
+    monkeypatch.delenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", raising=False)
+    monkeypatch.delenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", raising=False)
+    monkeypatch.delenv("ALLELE_MAX_CITED_REFERENCES", raising=False)
+    assert get_allele_reference_default_limit() == 50
+    assert get_allele_reference_max_limit() == 200
+    assert config_get_allele_max_cited_references() == 10
+
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "35")
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", "150")
+    monkeypatch.setenv("ALLELE_MAX_CITED_REFERENCES", "12")
+    assert get_allele_reference_default_limit() == 35
+    assert get_allele_reference_max_limit() == 150
+    assert config_get_allele_max_cited_references() == 12

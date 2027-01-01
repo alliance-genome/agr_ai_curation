@@ -3595,6 +3595,7 @@ def _validator_lookup_tool_args(attempt: Any) -> dict[str, Any]:
         "get_allele_by_exact_symbol",
         "search_alleles",
         "get_allele_by_id",
+        "get_alleles_by_reference",
         "get_species",
         "get_data_providers",
         "search_anatomy_terms",
