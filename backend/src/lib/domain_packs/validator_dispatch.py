@@ -684,7 +684,7 @@ def prepare_validator_dispatch(
     not_validatable = not_validatable_object_keys(envelope)
     direct_guidance_intents: dict[str, list[dict[str, Any]]] = {}
     delegated_guidance_intents: dict[
-        tuple[str, tuple[str, str]], list[tuple[dict[str, Any], tuple[str, ...]]]
+        int, list[tuple[dict[str, Any], tuple[str, ...]]]
     ] = {}
     if runtime_context and runtime_context.curator_revalidation:
         from src.lib.validation_history.curator_authority import revalidation_intents
@@ -709,14 +709,10 @@ def prepare_validator_dispatch(
                 parents_by_id=parents_by_id,
                 matches_by_key=matches_by_key,
             ):
-                child = delegated_match.object_envelope
-                if child is None:
-                    continue
                 parent_paths = tuple(field.field_path for field in parent_field_defs)
-                for ref_key in child.ref_keys():
-                    delegated_guidance_intents.setdefault(
-                        (delegated_match.binding.binding_id, ref_key), []
-                    ).append((intent, parent_paths))
+                delegated_guidance_intents.setdefault(id(delegated_match), []).append(
+                    (intent, parent_paths)
+                )
 
     def wave_jobs(
         wave_matches: list[ValidatorBindingMatch],
@@ -766,21 +762,19 @@ def prepare_validator_dispatch(
                 and (direct_guidance_intents or delegated_guidance_intents)
             ):
                 from src.lib.validation_history.curator_authority import _overlap
+                from src.lib.validation_review.record_scope import canonical_object_id
 
                 paths = [
                     *selector_result.request.expected_result_fields.values(),
                     *(selector_result.request.optional_result_fields or {}).values(),
                 ]
                 applied_guidance: set[str] = set()
-                candidate_direct = [
-                    intent
-                    for key in (
-                        match.object_envelope.object_id,
-                        match.object_envelope.pending_ref_id,
-                    )
-                    if key is not None
-                    for intent in direct_guidance_intents.get(key, ())
-                ]
+                canonical_id = canonical_object_id(match.object_envelope)
+                candidate_direct = (
+                    direct_guidance_intents.get(canonical_id, ())
+                    if canonical_id is not None
+                    else ()
+                )
                 for intent in candidate_direct:
                     guidance = intent.get("guidance")
                     if not guidance or guidance in applied_guidance:
@@ -800,28 +794,27 @@ def prepare_validator_dispatch(
                             )
                             if value
                         )
-                for ref_key in match.object_envelope.ref_keys():
-                    for intent, parent_field_paths in delegated_guidance_intents.get(
-                        (match.binding.binding_id, ref_key), ()
+                for intent, parent_field_paths in delegated_guidance_intents.get(
+                    id(match), ()
+                ):
+                    guidance = intent.get("guidance")
+                    if not guidance or guidance in applied_guidance:
+                        continue
+                    if not intent["field_paths"] or any(
+                        _overlap(parent_path, requested)
+                        for parent_path in parent_field_paths
+                        for requested in intent["field_paths"]
                     ):
-                        guidance = intent.get("guidance")
-                        if not guidance or guidance in applied_guidance:
-                            continue
-                        if not intent["field_paths"] or any(
-                            _overlap(parent_path, requested)
-                            for parent_path in parent_field_paths
-                            for requested in intent["field_paths"]
-                        ):
-                            applied_guidance.add(guidance)
-                            previous = selector_result.request.validation_guidance
-                            selector_result.request.validation_guidance = "\n\n".join(
-                                value
-                                for value in (
-                                    previous,
-                                    "Curator revalidation guidance: " + guidance,
-                                )
-                                if value
+                        applied_guidance.add(guidance)
+                        previous = selector_result.request.validation_guidance
+                        selector_result.request.validation_guidance = "\n\n".join(
+                            value
+                            for value in (
+                                previous,
+                                "Curator revalidation guidance: " + guidance,
                             )
+                            if value
+                        )
             if selector_result.request is None:
                 if selector_result.absent_inputs:
                     from src.lib.validation_history.runtime import record_absent_source_input

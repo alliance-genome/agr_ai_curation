@@ -43,13 +43,17 @@ def declared_result_binding_fields(object_definition) -> dict[str, tuple]:
     return {binding_id: tuple(fields) for binding_id, fields in by_binding.items()}
 
 
+def canonical_object_id(obj) -> str | None:
+    """Return the canonical stable identity used by validation_history and workspace rows."""
+    return obj.object_id if obj.object_id is not None else obj.pending_ref_id
+
+
 def _parents_by_id(envelope) -> dict[str, list]:
     by_id: dict[str, list] = {}
     for obj in envelope.extracted_objects:
-        if obj.object_id is not None:
-            by_id.setdefault(obj.object_id, []).append(obj)
-        if obj.pending_ref_id is not None and obj.pending_ref_id != obj.object_id:
-            by_id.setdefault(obj.pending_ref_id, []).append(obj)
+        key = canonical_object_id(obj)
+        if key is not None:
+            by_id.setdefault(key, []).append(obj)
     return by_id
 
 
@@ -78,6 +82,9 @@ def delegated_matches_for_object(
 ):
     """Return ``(match, parent_field_defs)`` pairs owned by ``object_id`` via declared
     ``object_refs`` and ``validation_result_binding_id`` metadata.
+
+    Preserves individual list-element matches by deduplicating on match identity
+    rather than collapsing all elements of a child object.
     """
     if envelope is None or not object_definitions or not matches:
         return []
@@ -89,7 +96,7 @@ def delegated_matches_for_object(
     if not parents:
         return []
     found = []
-    seen = set()
+    seen: set[int] = set()
     for parent in parents:
         declared = declared_result_binding_fields(object_definitions.get(parent.object_type))
         if not declared:
@@ -107,10 +114,10 @@ def delegated_matches_for_object(
                     child_keys = set(child.ref_keys())
                     if parent_keys.intersection(child_keys):
                         continue
-                    dedupe_key = (binding_id, tuple(sorted(child_keys)))
-                    if dedupe_key in seen:
+                    match_identity = id(match)
+                    if match_identity in seen:
                         continue
-                    seen.add(dedupe_key)
+                    seen.add(match_identity)
                     found.append((match, field_defs))
     return found
 
@@ -120,7 +127,7 @@ def compile_matches(binding, matches, object_ids, *, envelope=None, object_defin
     from src.lib.validation_history.runtime import binding_target
 
     all_matches = {binding_target(binding, match): match for match in matches}
-    delegated_keys: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+    delegated_match_ids: set[int] = set()
     if envelope is not None and object_definitions and matches:
         parents_by_id, matches_by_key = delegated_ownership_index(
             envelope, matches, object_definitions=object_definitions
@@ -134,21 +141,14 @@ def compile_matches(binding, matches, object_ids, *, envelope=None, object_defin
                 parents_by_id=parents_by_id,
                 matches_by_key=matches_by_key,
             ):
-                delegated_keys.add(
-                    (match.binding.binding_id, tuple(sorted(match.object_envelope.ref_keys())))
-                )
+                delegated_match_ids.add(id(match))
     requested = {
         tid
         for tid, match in all_matches.items()
         if match.object_envelope is not None
         and (
-            match.object_envelope.object_id in object_ids
-            or match.object_envelope.pending_ref_id in object_ids
-            or (
-                match.binding.binding_id,
-                tuple(sorted(match.object_envelope.ref_keys())),
-            )
-            in delegated_keys
+            canonical_object_id(match.object_envelope) in object_ids
+            or id(match) in delegated_match_ids
         )
     }
     allowed = set(requested)

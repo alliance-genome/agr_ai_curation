@@ -466,6 +466,7 @@ def prepare(operation_id, lease_token):
                 if item["origin"] == "curator":
                     from src.lib.validation_review.audit import append_fact
                     from src.lib.validation_review.record_scope import (
+                        canonical_object_id,
                         delegated_matches_for_object,
                         delegated_ownership_index,
                     )
@@ -474,8 +475,7 @@ def prepare(operation_id, lease_token):
                         objects = {
                             key: obj
                             for obj in plan.envelope.extracted_objects
-                            for key in (obj.object_id, obj.pending_ref_id)
-                            if key is not None
+                            if (key := canonical_object_id(obj)) is not None
                         }
                         object_definitions = plan.registry.object_definitions_by_type
                         parents_by_id, matches_by_key = delegated_ownership_index(

@@ -1107,3 +1107,508 @@ def test_delegated_curator_overlay_scoping_visibility_and_structural_guard(
             ],
             object_definitions=registry.object_definitions_by_type,
         )
+
+
+@pytest.mark.parametrize("parent_a_first", [True, False])
+def test_colliding_parent_and_child_namespaces_isolate_revalidation_history_and_overlays(
+    scope, parent_a_first
+):
+    """Parent A (object_id='alpha', pending_ref_id='shared') and Parent B (object_id='shared')
+    plus colliding Child A/B stay completely isolated in dispatch, history, and curator overlays.
+    """
+    from src.lib.validation_history import curator_authority
+
+    pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
+    assert pack is not None
+
+    child_a = CuratableObjectEnvelope(
+        object_type="AlleleMention",
+        object_role="metadata_only",
+        object_id="alpha-child",
+        pending_ref_id="shared-child",
+        payload={
+            "mention": {"text": "Il22tm1.1(icre)Stck/J"},
+            "allele": {"primary_external_id": None, "allele_symbol": None, "taxon": None},
+        },
+    )
+    child_b = CuratableObjectEnvelope(
+        object_type="AlleleMention",
+        object_role="metadata_only",
+        object_id="shared-child",
+        payload={
+            "mention": {"text": "KrasLSL-G12D"},
+            "allele": {"primary_external_id": None, "allele_symbol": None, "taxon": None},
+        },
+    )
+    parent_a = CuratableObjectEnvelope(
+        object_type="AllelePaperEvidenceAssociation",
+        object_role="curatable_unit",
+        object_id="alpha",
+        pending_ref_id="shared",
+        payload={"association_kind": "allele_paper_evidence", "mention": "Il22tm1.1(icre)Stck/J"},
+        object_refs=[ObjectRef(pending_ref_id="shared-child", object_type="AlleleMention")],
+    )
+    parent_b = CuratableObjectEnvelope(
+        object_type="AllelePaperEvidenceAssociation",
+        object_role="curatable_unit",
+        object_id="shared",
+        payload={"association_kind": "allele_paper_evidence", "mention": "KrasLSL-G12D"},
+        object_refs=[ObjectRef(object_id="shared-child", object_type="AlleleMention")],
+    )
+    parents = [parent_a, parent_b] if parent_a_first else [parent_b, parent_a]
+    raw = DomainEnvelope(
+        envelope_id=f"env-parent-ns-{uuid4().hex[:8]}",
+        domain_pack_id="agr.alliance.allele",
+        domain_pack_version="0.1.2",
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[child_a, child_b, *parents],
+    )
+    captured = runtime.capture_extraction(
+        scope=scope,
+        producer_id="allele_extractor",
+        typed=raw.model_dump(mode="json"),
+        envelope=raw,
+        provenance={"agent_key": "allele_extractor"},
+    )
+    aid = captured.metadata["validation_history"]["artifact_id"]
+
+    # Place a structural edit on child_b (object_id='shared-child') to ensure it neither gets
+    # authorized nor blocks revalidating parent_a (which references child_a via pending_ref_id='shared-child').
+    child_b_live = next(
+        obj for obj in captured.extracted_objects if obj.object_id == "shared-child"
+    )
+    child_b_target = child_b_live.metadata["validation_history"]["target_id"]
+    with h.SessionLocal.begin() as db:
+        child_b_overlay_id = curator_authority.record_patch(
+            db,
+            scope,
+            aid,
+            event_id=f"ev-child-b-struct-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=curator_authority.bind_patch_anchors(
+                captured,
+                {
+                    "target_id": child_b_target,
+                    "object_id": "shared-child",
+                    "value_path": "allele.allele_symbol",
+                    "action": "override",
+                    "atomic": False,
+                    "changes": [
+                        {
+                            "target_id": child_b_target,
+                            "path": "allele.allele_symbol",
+                            "present": True,
+                            "value": {"nested": "blocked-only-on-b"},
+                            "structural": True,
+                        }
+                    ],
+                },
+            ),
+        )
+
+    # Revalidating Parent A ('alpha') must succeed (not blocked by Child B's structural edit),
+    # must NOT authorize Child B's overlay, and must schedule ONLY Child A.
+    ctx_a = ValidatorRuntimeContext(
+        document_id=scope.document_id,
+        user_id=scope.owner_id,
+        authenticated_groups=(),
+        review_episode_key=str(uuid4()),
+        review_object_ids=("alpha",),
+        curator_revalidation=[
+            {
+                "actor_id": scope.owner_id,
+                "object_id": "alpha",
+                "field_paths": [],
+                "guidance": "Only A",
+            }
+        ],
+    )
+    plan_a = prepare_validator_dispatch(captured, pack, runtime_context=ctx_a)
+    assert len(plan_a.initial_jobs) == 1
+    assert plan_a.initial_jobs[0].match.object_envelope.object_id == "alpha-child"
+
+    with h.SessionLocal() as db:
+        intent_a = db.scalar(
+            select(ValidationFact).where(
+                ValidationFact.artifact_id == aid,
+                ValidationFact.kind == "curator_revalidation_intent",
+                ValidationFact.parent_id == plan_a.envelope.metadata["review_episode_id"],
+            )
+        )
+        assert child_b_overlay_id not in h._content(db, intent_a)["overlay_ids"]
+
+    # History for Parent B ('shared') must include ONLY Child B's binding target, never Child A's.
+    with h.SessionLocal() as db:
+        target_facts = list(
+            db.scalars(
+                select(ValidationFact).where(
+                    ValidationFact.artifact_id == aid, ValidationFact.kind == "target"
+                )
+            )
+        )
+        binding_by_obj_ref = {}
+        for fact in target_facts:
+            fbody = h._content(db, fact)
+            if fbody.get("binding_id") == "allele_mention_reference_validation":
+                obj_target = h._fact(db, aid, fbody["object_target"], kind="target")
+                binding_by_obj_ref[h._content(db, obj_target)["object_ref"]] = fact.id
+
+        # Ensure Child B binding target exists too by preparing an unscoped match target lookup.
+        reg = DomainPackValidationRegistry.from_domain_pack(pack)
+        for match in reg.match_bindings(captured):
+            tid = runtime.binding_target(plan_a.history_binding, match, db=db)
+            binding_by_obj_ref[match.object_envelope.object_id] = tid
+
+        targets_b = history.record_targets(db, captured, aid, "shared")
+        assert binding_by_obj_ref["shared-child"] in targets_b
+        assert binding_by_obj_ref["alpha-child"] not in targets_b
+
+
+def test_delegated_release_requires_owned_binding_not_prerequisite_sharing_destination(
+    scope, allele_workspace
+):
+    """Accepting an unowned/prerequisite binding completion that shares a destination field
+    must NOT release an overlay authorized only for the owned delegated binding target.
+    """
+    from src.lib.validation_history import curator_authority
+
+    env = allele_workspace.envelope
+    mention = next(
+        obj for obj in env.extracted_objects if obj.pending_ref_id == "allele-mention-il22"
+    )
+    mention_target = mention.metadata["validation_history"]["target_id"]
+    owned_binding_target = allele_workspace.il22_binding_target
+
+    with h.SessionLocal.begin() as db:
+        # Register a second binding target (simulating a runs_after prerequisite sharing destination).
+        prereq_binding_target = h.register_target_in_transaction(
+            db,
+            allele_workspace.aid,
+            identity="binding:prereq_shared_dest:" + mention_target,
+            original={
+                "binding_id": "prereq_shared_dest",
+                "object_target": mention_target,
+            },
+            parent_target_id=mention_target,
+        )
+        overlay_id = curator_authority.record_patch(
+            db,
+            scope,
+            allele_workspace.aid,
+            event_id=f"ev-shared-dest-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=curator_authority.bind_patch_anchors(
+                env,
+                {
+                    "target_id": mention_target,
+                    "object_id": "allele-mention-il22",
+                    "value_path": "allele.primary_external_id",
+                    "action": "override",
+                    "atomic": False,
+                    "changes": [
+                        {
+                            "target_id": mention_target,
+                            "path": "allele.primary_external_id",
+                            "present": True,
+                            "value": "MGI:5632146",
+                        }
+                    ],
+                },
+            ),
+        )
+        ep_id = selections.start_episode_in_transaction(
+            db,
+            scope,
+            allele_workspace.aid,
+            episode={
+                "episode_id": str(uuid4()),
+                "reason": "Delegated binding-scoped release check",
+                "obligations": [
+                    {
+                        "target_id": owned_binding_target,
+                        "mode": "validation",
+                        "binding_id": "allele_mention_reference_validation",
+                    },
+                    {
+                        "target_id": prereq_binding_target,
+                        "mode": "validation",
+                        "binding_id": "prereq_shared_dest",
+                    },
+                ],
+                "unavailable_bindings": [],
+                "excluded_bindings": [],
+            },
+        )
+        curator_authority.record_revalidation_intent_in_transaction(
+            db,
+            runtime.CapturedArtifact(scope, allele_workspace.aid),
+            envelope=env,
+            episode_id=ep_id,
+            object_id="assoc-il22",
+            field_paths=[],
+            actor_id=scope.owner_id,
+            guidance="Only owned binding may release",
+            delegated_targets=(
+                {
+                    "target_id": mention_target,
+                    "binding_target_id": owned_binding_target,
+                    "field_paths": ("allele.primary_external_id",),
+                },
+            ),
+        )
+
+        # Create fresh completed attempts on BOTH prereq_binding_target and owned_binding_target
+        # targeting the exact same result_anchor (allele.primary_external_id).
+        anchor = curator_authority.anchor_for_path(
+            mention.metadata["validation_history"], "allele.primary_external_id"
+        )
+        prereq_attempt = h._append(
+            db,
+            allele_workspace.aid,
+            operation_id=f"attempt-prereq-{uuid4().hex}",
+            kind="attempt",
+            target_id=prereq_binding_target,
+            body={
+                "coverage": [prereq_binding_target],
+                "input": {
+                    "target_id": prereq_binding_target,
+                    "binding_id": "prereq_shared_dest",
+                    "review_episode_id": ep_id,
+                    "request": {
+                        "expected_result_fields": {"curie": "allele.primary_external_id"},
+                    },
+                    "result_anchors": {"curie": anchor},
+                },
+            },
+        )
+        prereq_completion = h._append(
+            db,
+            allele_workspace.aid,
+            operation_id=f"comp-prereq-{uuid4().hex}",
+            kind="completion",
+            parent_id=prereq_attempt.id,
+            body={"state": "completed", "result": {"status": "resolved"}},
+        )
+        owned_attempt = h._append(
+            db,
+            allele_workspace.aid,
+            operation_id=f"attempt-owned-{uuid4().hex}",
+            kind="attempt",
+            target_id=owned_binding_target,
+            body={
+                "coverage": [owned_binding_target],
+                "input": {
+                    "target_id": owned_binding_target,
+                    "binding_id": "allele_mention_reference_validation",
+                    "review_episode_id": ep_id,
+                    "request": {
+                        "expected_result_fields": {"curie": "allele.primary_external_id"},
+                    },
+                    "result_anchors": {"curie": anchor},
+                },
+            },
+        )
+        owned_completion = h._append(
+            db,
+            allele_workspace.aid,
+            operation_id=f"comp-owned-{uuid4().hex}",
+            kind="completion",
+            parent_id=owned_attempt.id,
+            body={"state": "completed", "result": {"status": "resolved"}},
+        )
+
+        # 1) Accepting ONLY the prerequisite completion must NOT release the overlay!
+        curator_authority.release_accepted_overlays(
+            db,
+            scope,
+            allele_workspace.aid,
+            episode_id=ep_id,
+            operation_id=f"rel-prereq-{uuid4().hex}",
+            accepted_entries=[
+                {
+                    "target_id": prereq_binding_target,
+                    "action": "accept",
+                    "subject": prereq_completion.id,
+                }
+            ],
+        )
+        active_ids_after_prereq = {
+            fact.id for fact, _ in curator_authority.active_overlays(db, allele_workspace.aid)
+        }
+        assert overlay_id in active_ids_after_prereq
+
+        # 2) Accepting the owned delegated binding completion DOES release the overlay!
+        curator_authority.release_accepted_overlays(
+            db,
+            scope,
+            allele_workspace.aid,
+            episode_id=ep_id,
+            operation_id=f"rel-owned-{uuid4().hex}",
+            accepted_entries=[
+                {
+                    "target_id": owned_binding_target,
+                    "action": "accept",
+                    "subject": owned_completion.id,
+                }
+            ],
+        )
+        active_ids_after_owned = {
+            fact.id for fact, _ in curator_authority.active_overlays(db, allele_workspace.aid)
+        }
+        assert overlay_id not in active_ids_after_owned
+
+
+def test_delegated_list_element_destinations_resolve_indexed_paths_for_overlay_authority(
+    scope,
+):
+    """Delegated multivalued element matches resolve indexed destination paths via resolve_input_path."""
+    from src.lib.domain_packs.validation_registry import (
+        ValidationBindingState,
+        ValidatorAgentRef,
+        ValidatorBinding,
+        ValidatorBindingMatch,
+    )
+    from src.lib.validation_history import curator_authority
+    from src.schemas.domain_pack_metadata import (
+        DomainPackFieldDefinition,
+        DomainPackFieldType,
+        DomainPackObjectDefinition,
+    )
+
+    parent_def = DomainPackObjectDefinition(
+        object_type="ParentRecord",
+        display_name="Parent record",
+        fields=[
+            DomainPackFieldDefinition(
+                field_path="resolved_terms",
+                field_type=DomainPackFieldType.ARRAY,
+                display_name="Resolved terms",
+                metadata={"validation_result_binding_id": "term_element_validation"},
+            )
+        ],
+    )
+    terms_field = DomainPackFieldDefinition(
+        field_path="terms",
+        field_type=DomainPackFieldType.ARRAY,
+        display_name="Terms",
+    )
+    child_def = DomainPackObjectDefinition(
+        object_type="ChildTerms",
+        display_name="Child terms",
+        fields=[terms_field],
+    )
+    object_definitions = {"ParentRecord": parent_def, "ChildTerms": child_def}
+
+    raw = DomainEnvelope(
+        envelope_id=f"env-list-elem-{uuid4().hex[:8]}",
+        domain_pack_id="synthetic.list.elem",
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_type="ChildTerms",
+                pending_ref_id="child-terms-1",
+                payload={"terms": [{"curie": "ECO:0000001"}, {"curie": "ECO:0000002"}]},
+            ),
+            CuratableObjectEnvelope(
+                object_type="ParentRecord",
+                pending_ref_id="parent-rec-1",
+                payload={"resolved_terms": []},
+                object_refs=[ObjectRef(pending_ref_id="child-terms-1", object_type="ChildTerms")],
+            ),
+        ],
+    )
+    captured = runtime.capture_extraction(
+        scope=scope,
+        producer_id="extractor",
+        typed=raw.model_dump(mode="json"),
+        envelope=raw,
+        provenance={"agent_key": "extractor"},
+    )
+    aid = captured.metadata["validation_history"]["artifact_id"]
+    child = next(obj for obj in captured.extracted_objects if obj.pending_ref_id == "child-terms-1")
+    child_target = child.metadata["validation_history"]["target_id"]
+
+    binding = ValidatorBinding(
+        binding_id="term_element_validation",
+        state=ValidationBindingState.ACTIVE,
+        source_scope="field",
+        validator_agent=ValidatorAgentRef(package_id="agr.core", agent_id="term_validator"),
+        object_types=("ChildTerms",),
+        field_paths=("terms",),
+        expected_result_fields={"curie": "terms.curie"},
+        required=True,
+    )
+    matches = [
+        ValidatorBindingMatch(
+            binding=binding,
+            envelope=captured,
+            object_envelope=child,
+            object_definition=child_def,
+            field_definition=terms_field,
+            element_index=idx,
+            record_binding_paths=("terms",),
+        )
+        for idx in (0, 1)
+    ]
+
+    with h.SessionLocal.begin() as db:
+        overlay_1 = curator_authority.record_patch(
+            db,
+            scope,
+            aid,
+            event_id=f"ev-term-1-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=curator_authority.bind_patch_anchors(
+                captured,
+                {
+                    "target_id": child_target,
+                    "object_id": "child-terms-1",
+                    "value_path": "terms[1].curie",
+                    "action": "override",
+                    "atomic": False,
+                    "changes": [
+                        {
+                            "target_id": child_target,
+                            "path": "terms[1].curie",
+                            "present": True,
+                            "value": "ECO:9999999",
+                        }
+                    ],
+                },
+            ),
+        )
+
+    updated = selections.declare_envelope_episode(
+        runtime.CapturedArtifact(scope, aid),
+        captured,
+        matches,
+        episode_key=str(uuid4()),
+        review_object_ids=("parent-rec-1",),
+        curator_revalidation=[
+            {
+                "actor_id": scope.owner_id,
+                "object_id": "parent-rec-1",
+                "field_paths": [],
+                "guidance": "Revalidate list elements",
+            }
+        ],
+        object_definitions=object_definitions,
+    )
+    ep_id = updated.metadata["review_episode_id"]
+    with h.SessionLocal() as db:
+        ep_body = h._content(db, h._fact(db, aid, ep_id))
+        elem_targets = [
+            runtime.binding_target(runtime.CapturedArtifact(scope, aid), m, db=db)
+            for m in matches
+        ]
+        assert set(elem_targets).issubset(set(ep_body["review_target_ids"]))
+        intent_fact = db.scalar(
+            select(ValidationFact).where(
+                ValidationFact.artifact_id == aid,
+                ValidationFact.kind == "curator_revalidation_intent",
+                ValidationFact.parent_id == ep_id,
+            )
+        )
+        intent_body = h._content(db, intent_fact)
+        assert overlay_1 in intent_body["overlay_ids"]
+        assert intent_body["overlay_binding_targets"][overlay_1] == [elem_targets[1]]

@@ -430,7 +430,6 @@ def record_targets(db, envelope, artifact_id, object_id):
             obj
             for obj in envelope.extracted_objects
             if (obj.metadata.get("validation_history") or {}).get("target_id") == root_id
-            or object_id in (obj.object_id, obj.pending_ref_id)
         ),
         None,
     )

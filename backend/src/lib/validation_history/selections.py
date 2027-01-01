@@ -565,6 +565,7 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
         revalidation_intents,
     )
     from src.lib.validation_review.record_scope import (
+        canonical_object_id,
         compile_matches,
         delegated_matches_for_object,
         delegated_ownership_index,
@@ -586,7 +587,7 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
                 object_definitions=object_definitions,
             )
             roots = {obj.metadata["validation_history"]["target_id"] for obj in source.extracted_objects
-                     if obj.object_id in review_object_ids or obj.pending_ref_id in review_object_ids}
+                     if canonical_object_id(obj) in review_object_ids}
             from .episodes import latest_effective_episode
             previous = latest_effective_episode(
                 db, binding.artifact_id,
@@ -623,9 +624,13 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
                     **(bound.expected_result_fields or {}),
                     **(bound.optional_result_fields or {}),
                 }
-                all_dest_paths = {
-                    path for path in result_map.values() if isinstance(path, str) and path
+                resolve_path = getattr(match, "resolve_input_path", None)
+                resolved_result_map = {
+                    key: (resolve_path(path) if callable(resolve_path) else path)
+                    for key, path in result_map.items()
+                    if isinstance(path, str) and path
                 }
+                all_dest_paths = set(resolved_result_map.values())
                 if not intent_paths:
                     scoped_dest_paths = all_dest_paths
                 else:
@@ -642,24 +647,17 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
                     scoped_dest_paths = set()
                     for field_def in matching_fields:
                         rf = field_def.metadata.get("validation_result_field")
-                        if isinstance(rf, str) and isinstance(result_map.get(rf.strip()), str):
-                            scoped_dest_paths.add(result_map[rf.strip()])
+                        if isinstance(rf, str) and rf.strip() in resolved_result_map:
+                            scoped_dest_paths.add(resolved_result_map[rf.strip()])
                         else:
                             scoped_dest_paths.update(all_dest_paths)
-                child_ids = tuple(
-                    sorted(
-                        {
-                            key
-                            for key in (child.object_id, child.pending_ref_id)
-                            if key is not None
-                        }
-                    )
-                )
-                if child_ids and scoped_dest_paths:
+                child_target_id = child.metadata["validation_history"]["target_id"]
+                match_binding_target_id = binding_target(binding, match, db=db)
+                if scoped_dest_paths:
                     delegated_targets.append(
                         {
-                            "object_ids": child_ids,
-                            "binding_id": match.binding.binding_id,
+                            "target_id": child_target_id,
+                            "binding_target_id": match_binding_target_id,
                             "field_paths": tuple(sorted(scoped_dest_paths)),
                         }
                     )

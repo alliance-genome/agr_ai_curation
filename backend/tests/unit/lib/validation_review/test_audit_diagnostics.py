@@ -469,3 +469,93 @@ def test_allele_domain_pack_declares_ownership_for_allele_mention_only():
         "allele_label",
         "allele_taxon",
     }
+
+
+def test_delegated_matches_preserve_list_element_matches_and_canonical_parent_ids():
+    """Distinct list-element matches on a child are preserved, and parent alias collisions stay isolated."""
+    parent_def = DomainPackObjectDefinition(
+        object_type="ParentUnit",
+        display_name="Parent unit",
+        fields=[
+            DomainPackFieldDefinition(
+                field_path="resolved_terms",
+                field_type=DomainPackFieldType.ARRAY,
+                display_name="Resolved terms",
+                metadata={"validation_result_binding_id": "term_element_binding"},
+            )
+        ],
+    )
+    object_definitions = {"ParentUnit": parent_def}
+
+    child_a = CuratableObjectEnvelope(
+        object_type="ChildTarget",
+        object_id="child-a",
+        payload={"terms": [{"curie": None}, {"curie": None}]},
+        metadata={"validation_history": {"target_id": "t-child-a"}},
+    )
+    child_b = CuratableObjectEnvelope(
+        object_type="ChildTarget",
+        object_id="child-b",
+        payload={"terms": [{"curie": None}]},
+        metadata={"validation_history": {"target_id": "t-child-b"}},
+    )
+    # Parent A has object_id="alpha", pending_ref_id="shared"; Parent B has object_id="shared".
+    parent_a = CuratableObjectEnvelope(
+        object_type="ParentUnit",
+        object_id="alpha",
+        pending_ref_id="shared",
+        payload={},
+        object_refs=[ObjectRef(object_id="child-a", object_type="ChildTarget")],
+        metadata={"validation_history": {"target_id": "t-parent-a"}},
+    )
+    parent_b = CuratableObjectEnvelope(
+        object_type="ParentUnit",
+        object_id="shared",
+        payload={},
+        object_refs=[ObjectRef(object_id="child-b", object_type="ChildTarget")],
+        metadata={"validation_history": {"target_id": "t-parent-b"}},
+    )
+
+    @dataclass(frozen=True)
+    class _ElemMatch:
+        binding: _SyntheticBinding
+        envelope: DomainEnvelope
+        object_envelope: CuratableObjectEnvelope
+        element_index: int
+
+    for order in ([parent_a, parent_b], [parent_b, parent_a]):
+        envelope = DomainEnvelope(
+            envelope_id="env-elem",
+            domain_pack_id="synthetic.elem",
+            extracted_objects=[child_a, child_b, *order],
+        )
+        m_a0 = _ElemMatch(_SyntheticBinding("term_element_binding"), envelope, child_a, 0)
+        m_a1 = _ElemMatch(_SyntheticBinding("term_element_binding"), envelope, child_a, 1)
+        m_b0 = _ElemMatch(_SyntheticBinding("term_element_binding"), envelope, child_b, 0)
+        matches = [m_a0, m_a1, m_b0]
+
+        delegated_a = record_scope.delegated_matches_for_object(
+            envelope, matches, "alpha", object_definitions=object_definitions
+        )
+        assert [m.element_index for m, _ in delegated_a] == [0, 1]
+
+        delegated_b = record_scope.delegated_matches_for_object(
+            envelope, matches, "shared", object_definitions=object_definitions
+        )
+        assert [(m.object_envelope.object_id, m.element_index) for m, _ in delegated_b] == [
+            ("child-b", 0)
+        ]
+
+        with patch(
+            "src.lib.validation_history.runtime.binding_target",
+            side_effect=lambda _b, m: f"{m.object_envelope.object_id}:{m.element_index}",
+        ):
+            req_b, allow_b = record_scope.compile_matches(
+                SimpleNamespace(),
+                matches,
+                {"shared"},
+                envelope=envelope,
+                object_definitions=object_definitions,
+            )
+            assert req_b == {"child-b:0"}
+            assert allow_b == {"child-b:0"}

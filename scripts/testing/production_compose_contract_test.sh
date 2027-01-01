@@ -271,6 +271,9 @@ host_overrides=(
   SENTRY_AI_AGENTS_MONITORING_ENABLED=true
   SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=true
   SENTRY_OPENAI_INTEGRATION_ENABLED=true
+  SENTRY_STRUCTURED_ERROR_MAX_ENTRIES=45
+  SENTRY_STRUCTURED_ERROR_MAX_CHARS=8192
+  RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS=128
   EMBEDDING_MODEL=text-embedding-ada-002
   EMBEDDING_TOKEN_PREFLIGHT_ENABLED=true
   EMBEDDING_MODEL_TOKEN_LIMIT=2048
@@ -618,6 +621,9 @@ assert str(backend_env["SENTRY_OPENAI_INCLUDE_PROMPTS"]).lower() == "false"
 assert str(backend_env["SENTRY_AI_CONTENT_CAPTURE_TIER"]) == "2"
 assert str(backend_env["SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS"]) == "2000"
 assert str(backend_env["SENTRY_TRANSACTION_RETAINED_SPANS_MAX"]) == "50"
+assert str(backend_env["SENTRY_STRUCTURED_ERROR_MAX_ENTRIES"]) == "200"
+assert str(backend_env["SENTRY_STRUCTURED_ERROR_MAX_CHARS"]) == "60000"
+assert str(backend_env["RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS"]) == "500"
 assert str(backend_env["HEALTH_CHECK_REQUIRE_EXTERNAL_VALIDATION_DEPS"]).lower() == "false"
 assert str(backend_env["HEALTH_CHECK_REQUIRE_LITERATURE_DB"]).lower() == "false"
 assert backend_env["ELASTICSEARCH_HOST"] == ""
@@ -780,6 +786,13 @@ assert str(override_services["backend"]["environment"]["SENTRY_CONTENT_REDACTION
 assert str(override_services["benchmark_worker"]["environment"]["SENTRY_CONTENT_REDACTION_ENABLED"]) == "false"
 assert str(backend_env["SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS"]) == "2000"
 assert str(backend_env["SENTRY_TRANSACTION_RETAINED_SPANS_MAX"]) == "50"
+for service in ("backend", "benchmark_worker"):
+    assert str(config["services"][service]["environment"]["SENTRY_STRUCTURED_ERROR_MAX_ENTRIES"]) == "200"
+    assert str(config["services"][service]["environment"]["SENTRY_STRUCTURED_ERROR_MAX_CHARS"]) == "60000"
+    assert str(config["services"][service]["environment"]["RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS"]) == "500"
+    assert str(override_services[service]["environment"]["SENTRY_STRUCTURED_ERROR_MAX_ENTRIES"]) == "45"
+    assert str(override_services[service]["environment"]["SENTRY_STRUCTURED_ERROR_MAX_CHARS"]) == "8192"
+    assert str(override_services[service]["environment"]["RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS"]) == "128"
 assert str(backend_env["PDF_MAX_FILE_SIZE_BYTES"]) == "524288000"
 assert str(frontend_env["PDF_MAX_FILE_SIZE_BYTES"]) == "524288000"
 assert frontend_env["FRONTEND_RUNTIME_CONFIG_KEYS"] == (

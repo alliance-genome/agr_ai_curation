@@ -342,65 +342,96 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
                 anchor_for_path(refs_for(body), path), member, atomic=True)
                 for path in target_paths for member in members)
         return any(_covers(path, current_path(body)) for path in target_paths)
-    def requested(body):
+    def authorized_binding_targets_for(body):
+        """Return None (unrestricted direct authority), a non-empty set of authorized
+        binding target IDs (delegated authority), or False (not authorized).
+        """
         if body["object_id"] == object_id:
-            return matches_overlay_paths(body, field_paths, allow_empty_paths=True)
+            if matches_overlay_paths(body, field_paths, allow_empty_paths=True):
+                return None
+        binding_targets: set[str] = set()
         for delegated in delegated_list:
-            if body["object_id"] in delegated["object_ids"]:
+            if body["target_id"] == delegated["target_id"]:
                 if matches_overlay_paths(body, delegated["field_paths"], allow_empty_paths=False):
-                    return True
+                    binding_targets.add(delegated["binding_target_id"])
         contributor = body.get("contributor_completion_id")
-        if contributor is None:
-            return False
-        completion = store._fact(db, binding.artifact_id, contributor, kind="completion")
-        frozen = store._content(db, store._fact(db, binding.artifact_id, completion.parent_id, kind="attempt"))["input"]
-        target = store._content(db, store._fact(db, binding.artifact_id, frozen["target_id"], kind="target"))
-        root_id = target.get("object_target")
-        if root_id is None:
-            return False
-        root = store._content(db, store._fact(db, binding.artifact_id, root_id, kind="target"))
-        destinations = {**frozen["request"]["expected_result_fields"], **(frozen["request"].get("optional_result_fields") or {})}
-        if root["object_ref"] == object_id:
-            return not field_paths or any(isinstance(destination, str) and _overlap(destination, path)
-                for destination in destinations.values() for path in field_paths)
-        for delegated in delegated_list:
-            if (root["object_ref"] in delegated["object_ids"]
-                    and target.get("binding_id") == delegated["binding_id"]
-                    and delegated["field_paths"]
-                    and any(isinstance(destination, str) and _overlap(destination, path)
-                            for destination in destinations.values() for path in delegated["field_paths"])):
-                return True
-        return False
+        if contributor is not None:
+            completion = store._fact(db, binding.artifact_id, contributor, kind="completion")
+            frozen = store._content(db, store._fact(db, binding.artifact_id, completion.parent_id, kind="attempt"))["input"]
+            target = store._content(db, store._fact(db, binding.artifact_id, frozen["target_id"], kind="target"))
+            root_id = target.get("object_target")
+            if root_id is not None:
+                root = store._content(db, store._fact(db, binding.artifact_id, root_id, kind="target"))
+                destinations = {**frozen["request"]["expected_result_fields"], **(frozen["request"].get("optional_result_fields") or {})}
+                if root["object_ref"] == object_id and (
+                    not field_paths
+                    or any(isinstance(destination, str) and _overlap(destination, path)
+                           for destination in destinations.values() for path in field_paths)
+                ):
+                    return None
+                for delegated in delegated_list:
+                    if (root_id == delegated["target_id"]
+                            and frozen["target_id"] == delegated["binding_target_id"]
+                            and delegated["field_paths"]
+                            and any(isinstance(destination, str) and _overlap(destination, path)
+                                    for destination in destinations.values() for path in delegated["field_paths"])):
+                        binding_targets.add(delegated["binding_target_id"])
+        return binding_targets if binding_targets else False
+
     active = active_overlays(db, binding.artifact_id, through_sequence=through_sequence)
-    guard_scopes = [({object_id}, field_paths, True)]
+    for _, body in active:
+        if body["object_id"] != object_id or body.get("atomic"):
+            continue
+        path = current_path(body)
+        if field_paths and not any(_overlap(path, requested_path) for requested_path in field_paths):
+            continue
+        nested_scope = any(path != requested_path and _covers(path, requested_path) for requested_path in field_paths)
+        nested_edit = any(other["object_id"] == object_id and current_path(other) != path
+            and _covers(path, current_path(other)) for _, other in active)
+        if nested_scope or nested_edit or any(change.get("structural") or not change["present"]
+                or isinstance(change.get("value"), (dict, list)) for change in body["changes"]):
+            raise store.HistoryConflict("Revalidation cannot replace the structural curator edit at " + path
+                + "; individual-field validation cannot replace this aggregate edit")
     for delegated in delegated_list:
-        if delegated["field_paths"]:
-            guard_scopes.append((set(delegated["object_ids"]), delegated["field_paths"], False))
-    for scope_ids, scope_paths, allow_empty in guard_scopes:
+        scope_paths = delegated["field_paths"]
+        if not scope_paths:
+            continue
         for _, body in active:
-            if body["object_id"] not in scope_ids or body.get("atomic"):
+            if body["target_id"] != delegated["target_id"] or body.get("atomic"):
                 continue
             path = current_path(body)
-            if scope_paths:
-                if not any(_overlap(path, requested_path) for requested_path in scope_paths):
-                    continue
-            elif not allow_empty:
+            if not any(_overlap(path, requested_path) for requested_path in scope_paths):
                 continue
             nested_scope = any(path != requested_path and _covers(path, requested_path) for requested_path in scope_paths)
-            nested_edit = any(other["object_id"] == body["object_id"] and current_path(other) != path
+            nested_edit = any(other["target_id"] == delegated["target_id"] and current_path(other) != path
                 and _covers(path, current_path(other)) for _, other in active)
             if nested_scope or nested_edit or any(change.get("structural") or not change["present"]
                     or isinstance(change.get("value"), (dict, list)) for change in body["changes"]):
                 raise store.HistoryConflict("Revalidation cannot replace the structural curator edit at " + path
                     + "; individual-field validation cannot replace this aggregate edit")
-    overlays = [(fact, body) for fact, body in active if requested(body)]
+    overlays = []
+    overlay_binding_targets: dict[str, list[str]] = {}
+    for fact, body in active:
+        auth = authorized_binding_targets_for(body)
+        if auth is False:
+            continue
+        overlays.append((fact, body))
+        if isinstance(auth, set):
+            overlay_binding_targets[fact.id] = sorted(auth)
+    intent_body = {
+        "actor_id": actor_id,
+        "object_id": object_id,
+        "field_paths": list(field_paths),
+        "overlay_ids": [f.id for f, _ in overlays],
+        "overlay_paths": {f.id: current_path(body) for f, body in overlays},
+        "guidance": guidance,
+    }
+    if overlay_binding_targets:
+        intent_body["overlay_binding_targets"] = overlay_binding_targets
     return store._append(db, binding.artifact_id,
         operation_id="curator-revalidation:" + episode_id + ":" + object_id,
         kind="curator_revalidation_intent", parent_id=episode_id,
-        body={"actor_id": actor_id, "object_id": object_id,
-              "field_paths": list(field_paths), "overlay_ids": [f.id for f, _ in overlays],
-              "overlay_paths": {f.id: current_path(body) for f, body in overlays},
-              "guidance": guidance}).id
+        body=intent_body).id
 
 
 def _covers(parent, child):
@@ -432,7 +463,21 @@ def release_accepted_overlays(db, scope, artifact_id, *, episode_id, operation_i
     episode = store._fact(db, artifact_id, episode_id, kind="review_episode")
     intents = [store._content(db, fact) for fact in _facts(db, artifact_id, "curator_revalidation_intent")
                if fact.parent_id == episode_id]
-    authorized = {oid: intent["overlay_paths"][oid] for intent in intents if intent["actor_id"] == scope.owner_id for oid in intent["overlay_ids"]}
+    authorized = {}
+    authorized_binding_targets: dict[str, set[str] | None] = {}
+    for intent in intents:
+        if intent["actor_id"] != scope.owner_id:
+            continue
+        binding_restrictions = intent.get("overlay_binding_targets") or {}
+        for oid in intent["overlay_ids"]:
+            authorized[oid] = intent["overlay_paths"][oid]
+            restricted = binding_restrictions.get(oid)
+            if restricted is None:
+                authorized_binding_targets[oid] = None
+            elif oid not in authorized_binding_targets:
+                authorized_binding_targets[oid] = set(restricted)
+            elif authorized_binding_targets[oid] is not None:
+                authorized_binding_targets[oid].update(restricted)
     overlays = active_overlays(db, artifact_id)
     from .selections import manifest_in_transaction
     current_units = manifest_in_transaction(db, scope, artifact_id, episode_id=episode_id)["units"]
@@ -462,6 +507,9 @@ def release_accepted_overlays(db, scope, artifact_id, *, episode_id, operation_i
         for fact, body in overlays:
             if fact.id not in authorized:
                 continue  # Includes a later curator edit: the older intent cannot consume it.
+            allowed_targets = authorized_binding_targets.get(fact.id)
+            if allowed_targets is not None and frozen["target_id"] not in allowed_targets:
+                continue  # Delegated authority is bound to the owned binding target only.
             same_source = target.get("object_target") == body["target_id"]
             contributor = body.get("contributor_completion_id")
             same_contributor = False
