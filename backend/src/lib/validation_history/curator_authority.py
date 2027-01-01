@@ -274,8 +274,6 @@ def _atomic_identity_anchors(db, artifact_id, body, checkpoints):
         return objects[0]
 
     obj = object_at(envelope)
-    if obj.metadata["validation_history"]["target_id"] != body["target_id"]:
-        raise store.HistoryConflict("Atomic curator identity object target changed")
     previous = object_at(checkpoint(event.envelope_revision - 1))
     audits = obj.metadata.get(CURATOR_OVERRIDE_METADATA_KEY, [])
     old_audits = previous.metadata.get(CURATOR_OVERRIDE_METADATA_KEY, [])
