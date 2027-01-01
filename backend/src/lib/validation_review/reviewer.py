@@ -242,21 +242,33 @@ def create_supervisor_phase(
 async def run(context, agent, *, input, run_config=None, check_followup=None):
     """A model's final prose cannot mark the episode complete; consult the ledger."""
     from src.lib.validation_history import store
-    from src.lib.openai_agents.config import get_validation_review_initial_corrective_continuations
+    from src.lib.openai_agents.config import (
+        get_validation_review_initial_corrective_continuations,
+    )
     from . import continuation
     from .observations import Observations, observation_scope
 
-    observations = Observations()
     allowance = get_validation_review_initial_corrective_continuations()
     consecutive_idle = 0
     last_output = None
     try:
+
+        def policy_limits():
+            with store.SessionLocal.begin() as db:
+                return admission.episode_limits(
+                    db, context.history_scope, context.episode_id
+                )
 
         def policy_turns():
             with store.SessionLocal.begin() as db:
                 return admission.remaining_reviewer_turns(
                     db, context.history_scope, context.episode_id
                 )
+
+        episode_limits = await asyncio.to_thread(policy_limits)
+        observations = Observations(
+            max_repeated_tool_calls=episode_limits.max_repeated_tool_calls
+        )
 
         from src.lib.observability.cost_context import get_agent_cost_identity
 

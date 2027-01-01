@@ -25,6 +25,76 @@ CURATOR_ROUND_REFUSAL = ("The curator asked to re-review this record in this rou
                          "accept it or leave it pending with a reason, and the curator decides")
 
 
+def _require_followup_allows_retirement(db, artifact_id, ep, roots, supporting):
+    """Block direct supervisor retirement when targeted follow-up did not recommend it."""
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from .extraction_scheduling import review_round
+
+    target_owners = {root: root for root in roots}
+    for target, detail in supporting.items():
+        owners = detail.get("supporting_for") or ()
+        target_owners[target] = owners[0] if owners else target
+    current_round = review_round(db, ep)
+    episode_rounds = {}
+
+    def _round_for_episode(ep_id):
+        if ep_id not in episode_rounds:
+            ep_row = db.get(ValidationReviewEpisode, ep_id)
+            episode_rounds[ep_id] = review_round(db, ep_row) if ep_row is not None else None
+        return episode_rounds[ep_id]
+
+    latest_request_by_target = {}
+    for request_fact in db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == "extraction_followup_request",
+    ).order_by(ValidationFact.sequence.desc())):
+        if _round_for_episode(request_fact.parent_id) != current_round:
+            continue
+        entry_ids = store._shared_content(db, request_fact).get("entry_ids") or ()
+        for target_id in entry_ids:
+            if target_id in target_owners and target_id not in latest_request_by_target:
+                latest_request_by_target[target_id] = request_fact
+
+    if not latest_request_by_target:
+        return
+
+    contrib_by_req_target = {}
+    for contribution in db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == "extraction_contribution",
+        ValidationFact.target_id.in_(list(latest_request_by_target)),
+    ).order_by(ValidationFact.sequence.desc())):
+        key = (contribution.parent_id, contribution.target_id)
+        if key not in contrib_by_req_target:
+            contrib_by_req_target[key] = contribution
+
+    for target_id, request_fact in latest_request_by_target.items():
+        owner = target_owners[target_id]
+        contribution = contrib_by_req_target.get((request_fact.id, target_id))
+        if contribution is None:
+            raise store.HistoryConflict(
+                f"{owner}: Targeted follow-up was requested for this record without producing a "
+                "retirement recommendation. Do not retire it; accept it with remaining "
+                "uncertainty recorded or leave it pending for the curator."
+            )
+        body = store._shared_content(db, contribution)
+        proposal = body.get("proposal") or {}
+        outcome = proposal.get("outcome")
+        if outcome != "propose_retirement":
+            raise store.HistoryConflict(
+                f"{owner}: Targeted follow-up did not recommend retiring this record "
+                f"(outcome: {outcome or 'unknown'}). Do not retire it; accept it with "
+                "remaining uncertainty recorded or leave it pending for the curator."
+            )
+        if body.get("selectable") is False:
+            raise store.HistoryConflict(
+                f"{owner}: Targeted follow-up proposed retirement for this record, but "
+                "its retirement proposal is not selectable. Do not retire it via "
+                "record_validation_review; accept it with remaining uncertainty "
+                "recorded or leave it pending for the curator."
+            )
+
+
 def _require_no_curator_authority(db, artifact_id, root, descendants, source_envelope):
     """A curator decision, row decision, edit or authored record outranks any review actor."""
     if store._has_curator_subject(db, artifact_id, root.id):
@@ -350,8 +420,15 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
     if supplied_fact.body_sha != body["context_ref"]["sha256"]:
         raise store.HistoryConflict("Contribution input reference changed")
     supplied = store._content(db, supplied_fact)["current_selected_entries"][root.id]
-    if (current["payload"], current["metadata"]["validation_history"]) != (
-            supplied["payload"], supplied["metadata"]["validation_history"]):
+    if (
+        current["payload"],
+        current["metadata"]["validation_history"],
+        list(current.get("evidence_record_ids") or ()),
+    ) != (
+        supplied["payload"],
+        supplied["metadata"]["validation_history"],
+        list(supplied.get("evidence_record_ids") or ()),
+    ):
         raise store.HistoryConflict("The entry changed after this retirement proposal")
     state = store._current(db, artifact_id, root.id)
     family = None
@@ -473,6 +550,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     roots = list(snapshots)
     family = _family_removal(
         db, context, artifact_id, episode, source_envelope, roots, groups=groups, origin="review")
+    _require_followup_allows_retirement(db, artifact_id, ep, roots, family.supporting)
     primary = snapshots.pop(roots[0])
     fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=roots[0], parent_id=ep.id,

@@ -459,6 +459,12 @@ def _allowances(db, row):
 
 
 
+def episode_limits(db, history_scope, episode_id):
+    """Return the frozen ReviewLimits bound to this authorized episode."""
+    episode, _ = lock_episode(db, history_scope, episode_id, require_open=False)
+    return ReviewLimits.from_policy(episode.policy)
+
+
 def remaining_reviewer_turns(db, history_scope, episode_id):
     """The SDK and durable admission share every enclosing operator cap."""
     episode, chain = lock_episode(db, history_scope, episode_id)

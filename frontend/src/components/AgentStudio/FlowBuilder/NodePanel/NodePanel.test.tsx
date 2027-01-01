@@ -275,6 +275,30 @@ describe('NodePanel', () => {
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument()
   })
 
+  it('clarifies extraction-step custom-instruction boundaries without changing generic agent steps', () => {
+    renderPanel(buildNode())
+    expect(
+      screen.getByText(
+        'Guides extraction and quoting for this step only. These instructions cannot grant external database lookups or override locked validator rules.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('keeps generic agent step instruction help text for non-extraction agent steps', () => {
+    metadataMocks.agents = {
+      ...extractionMetadata,
+      helper_agent: { name: 'Helper Agent', icon: 'H', category: 'General', subcategory: 'General' },
+    }
+    renderPanel(
+      buildNode({
+        agent_id: 'helper_agent',
+        agent_display_name: 'Helper Agent',
+        validation_attachments: undefined,
+      }),
+    )
+    expect(screen.getByText("Added to the agent's prompt for this flow only.")).toBeInTheDocument()
+  })
+
   it('requires task instructions on the input node and reports authored instructions', async () => {
     const user = userEvent.setup()
     const node = buildNode({ agent_id: 'task_input', agent_display_name: 'Initial Instructions', output_key: 'task_input', task_instructions: '', validation_attachments: undefined }, 'task_input')

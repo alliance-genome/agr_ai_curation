@@ -5479,6 +5479,33 @@ def get_validation_review_initial_corrective_continuations() -> int:
     return value
 
 
+def get_validation_review_followup_max_turns() -> int:
+    """Maximum model turns per targeted follow-up extraction invocation."""
+    name = "VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS"
+    value = int(_get_env(name, "16"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def get_validation_review_max_followup_rounds() -> int:
+    """Maximum targeted follow-up invocations allowed per validation review round."""
+    name = "VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS"
+    value = int(_get_env(name, "3"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def get_validation_review_max_repeated_tool_calls() -> int:
+    """Maximum repeated no-progress reviewer tool calls allowed before stopping."""
+    name = "VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS"
+    value = int(_get_env(name, "3"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def get_validation_review_limits() -> dict[str, int | None]:
     """Frozen scientific policy and optional, explicit operator review caps."""
     defaults = {
@@ -5489,6 +5516,9 @@ def get_validation_review_limits() -> dict[str, int | None]:
     }
     limits = {key: _get_env_int_with_fallback("VALIDATION_REVIEW_" + key.upper(), value)
               for key, value in defaults.items()}
+    limits["followup_max_turns"] = get_validation_review_followup_max_turns()
+    limits["max_followup_rounds"] = get_validation_review_max_followup_rounds()
+    limits["max_repeated_tool_calls"] = get_validation_review_max_repeated_tool_calls()
     if any(value <= 0 for value in limits.values()):
         raise ValueError("Validation review limits must be positive")
     for key in ("reviewer_turns", "reviewer_tools", "deadline_seconds"):

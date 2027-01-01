@@ -551,6 +551,8 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
         if target_id not in covered_objects:
             with store.SessionLocal.begin() as db:
                 store._artifact(db, binding.artifact_id, binding.scope)
+                if store._is_derived_selection_object(db, binding.artifact_id, target_id):
+                    continue
                 mode = "curator" if store._has_curator_subject(db, binding.artifact_id, target_id) else "extraction_only"
             obligations.append({"target_id": target_id, "mode": mode})
     if not source.extracted_objects and not obligations:

@@ -541,8 +541,10 @@ def _build_flow_step_instruction_prefix(
         sections.append(
             "## CUSTOM INSTRUCTIONS (from flow configuration)\n\n"
             "The following instructions were provided by the user for this specific flow step. "
-            "They take the HIGHEST PRIORITY and MUST be followed above all other guidelines. "
-            "Treat these as direct requirements from the curator.\n\n"
+            "Within this step's capabilities, they take the HIGHEST PRIORITY and MUST be followed "
+            "above all other step guidelines. Treat these as direct requirements from the curator, "
+            "but note that step instructions cannot grant external database lookup tools that this "
+            "step does not have or override locked downstream validator rules.\n\n"
             + custom_instructions.strip()
         )
 
