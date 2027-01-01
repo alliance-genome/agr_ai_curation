@@ -4067,10 +4067,9 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         [
             "saved_columns",
             "rules_only_with_hidden_primary",
-            "rules_only_mixed_managed_unmanaged_siblings",
         ],
     )
-    def test_direct_replay_preserves_saved_custom_layout_unconfigured_sibling_rows(self, scenario):
+    def test_default_supporting_layout_skips_sessions_with_custom_flow_layout_state(self, scenario):
         from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
         sid = uuid4()
@@ -4123,39 +4122,128 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         session.workspace_layout = {"columns": ["negated"]} if scenario == "saved_columns" else None
         session.hidden_candidates = workspace_layout.count_hidden_candidates(session.candidates)
 
-        env_cfg = DomainEnvelope(
-            envelope_id="env-cfg",
-            domain_pack_id="agr.alliance.phenotype",
-            domain_pack_version="1.0.0",
-            extracted_objects=[
-                CuratableObjectEnvelope(object_id="primary-1", object_type="PhenotypeAnnotation", payload={}),
-                CuratableObjectEnvelope(object_id="supp-cfg", object_type="PhenotypeSubject", payload={}),
-            ],
-        )
-        env_uncfg = DomainEnvelope(
-            envelope_id="env-uncfg",
-            domain_pack_id="agr.alliance.phenotype",
-            domain_pack_version="1.0.0",
-            extracted_objects=[
-                CuratableObjectEnvelope(object_id="supp-uncfg", object_type="PhenotypeSubject", payload={}),
-            ],
-        )
         db = Mock()
         db.scalars.return_value = SimpleNamespace(first=lambda: session)
-        db.execute.return_value.all.return_value = [
-            ("env-cfg", "agr.alliance.phenotype", env_cfg.model_dump(mode="json")),
-            ("env-uncfg", "agr.alliance.phenotype", env_uncfg.model_dump(mode="json")),
-        ]
 
         changed = workspace_layout.apply_default_supporting_row_layout_to_session(
             db,
             session_id=sid,
-            preserve_partial_supporting_layout=True,
         )
         assert changed is False
         assert workspace_layout.is_visible_candidate(c_uncfg_sibling)
         assert not workspace_layout.is_supporting_layout_managed(c_uncfg_sibling)
         assert workspace_layout.is_supporting_layout_hidden(c_cfg_supp)
+        db.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_sources_layout_behaves_as_plain_flow_and_bootstrap_refresh_matches_reuse(
+        self, monkeypatch
+    ):
+        doc_id = str(uuid4())
+        ext_allele = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=doc_id,
+            adapter_key="allele",
+            agent_key="allele_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_allele"}},
+            created_at=_now(),
+        )
+
+        # 1) Empty-sources layout {"sources": []} is treated as a plain flow on fresh & bootstrap-refresh
+        bootstrap_flags: list[object] = []
+        cleared_calls: list[bool] = []
+        default_applied: list[str] = []
+
+        async def _fake_prep(*_args, **_kwargs):
+            return SimpleNamespace(envelope_refs=[])
+
+        async def _fake_bootstrap_refresh(_doc_id, request, **kwargs):
+            bootstrap_flags.append(kwargs.get("apply_default_supporting_layout"))
+            # Simulate bootstrap-refresh of an existing untouched session (created=False)
+            return SimpleNamespace(
+                created=False,
+                session=SimpleNamespace(session_id="sess-allele-refresh"),
+            )
+
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: None,
+        )
+        monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
+        monkeypatch.setattr(
+            bootstrap_service, "bootstrap_document_session", _fake_bootstrap_refresh
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "clear_flow_curation_layout_from_session",
+            lambda _db, *, session_id, clear_supporting=False: (
+                cleared_calls.append(clear_supporting) or False
+            ),
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_default_supporting_row_layout_to_session",
+            lambda _db, *, session_id: default_applied.append(str(session_id)) or True,
+        )
+
+        db_refresh = Mock()
+        db_refresh.in_transaction.return_value = True
+        await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-empty-sources",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout={"sources": []},
+            db=db_refresh,
+            adapter_keys=["allele"],
+            trace_id=None,
+        )
+        # No apply_default_supporting_layout=False override; clear_supporting=False;
+        # and because created=False, default supporting separation runs on bootstrap-refresh too!
+        assert bootstrap_flags == [None]
+        assert cleared_calls == [False]
+        assert default_applied == ["sess-allele-refresh"]
+
+        # 2) Reusable untouched session with {"sources": []} ALSO applies default supporting separation
+        default_applied.clear()
+        sid_reuse = uuid4()
+        row_reuse = SimpleNamespace(
+            id=sid_reuse,
+            adapter_key="allele",
+            status=bootstrap_service.CurationSessionStatus.NEW,
+            reviewed_candidates=0,
+            submissions=[],
+            action_log_entries=[],
+        )
+        db_reuse = Mock()
+        db_reuse.in_transaction.return_value = True
+        db_reuse.scalars.return_value = _FakeResult([row_reuse])
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: [str(sid_reuse)],
+        )
+        await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-empty-sources",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout={"sources": []},
+            db=db_reuse,
+            adapter_keys=["allele"],
+            trace_id=None,
+        )
+        assert default_applied == [str(sid_reuse)]
 
     def test_clear_flow_curation_layout_with_clear_supporting_restores_unconfigured_adapter(self):
         sid = uuid4()

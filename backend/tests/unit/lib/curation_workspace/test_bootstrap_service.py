@@ -1223,7 +1223,18 @@ async def test_bootstrap_document_session_applies_default_supporting_layout_for_
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_document_session_preserves_partial_supporting_layout_on_replay(monkeypatch):
+@pytest.mark.parametrize(
+    ("source_kind", "flow_run_id", "created", "expected_called"),
+    [
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", False, False),
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", True, True),
+        (CurationExtractionSourceKind.CHAT, "flow-run-1", False, False),
+        (CurationExtractionSourceKind.CHAT, None, False, True),
+    ],
+)
+async def test_bootstrap_document_session_preserves_existing_flow_session_layout_on_replay(
+    monkeypatch, source_kind, flow_run_id, created, expected_called
+):
     import src.lib.curation_workspace.workspace_layout as workspace_layout
 
     class FakeDb:
@@ -1241,12 +1252,12 @@ async def test_bootstrap_document_session_preserves_partial_supporting_layout_on
 
     extraction_result = SimpleNamespace(
         id=uuid4(),
-        source_kind=CurationExtractionSourceKind.FLOW,
-        flow_run_id="flow-run-1",
-        origin_session_id=None,
+        source_kind=source_kind,
+        flow_run_id=flow_run_id,
+        origin_session_id="chat-1" if flow_run_id is None else None,
         trace_id="trace-1",
     )
-    observed_kwargs: list[dict[str, object]] = []
+    layout_calls: list[str] = []
 
     monkeypatch.setattr(module, "_require_document", lambda db, document_id: object())
     monkeypatch.setattr(
@@ -1255,17 +1266,17 @@ async def test_bootstrap_document_session_preserves_partial_supporting_layout_on
         lambda db, *, document_id, request, current_user_id: extraction_result,
     )
     monkeypatch.setattr(module, "_replayable_prep_output", lambda extraction_result: object())
-    monkeypatch.setattr(module, "_resolved_adapter_key", lambda extraction_result: "phenotype")
+    monkeypatch.setattr(module, "_resolved_adapter_key", lambda extraction_result: "allele")
     monkeypatch.setattr(module, "find_reusable_prepared_session", lambda *args, **kwargs: None)
 
     async def _run_post_curation_pipeline(request, *, db):
-        return SimpleNamespace(session_id="session-pheno", created=False)
+        return SimpleNamespace(session_id="session-allele", created=created)
 
     monkeypatch.setattr(module, "run_post_curation_pipeline", _run_post_curation_pipeline)
     monkeypatch.setattr(
         workspace_layout,
         "apply_default_supporting_row_layout_to_session",
-        lambda db, **kwargs: observed_kwargs.append(kwargs) or False,
+        lambda db, *, session_id: layout_calls.append(str(session_id)) or True,
     )
     monkeypatch.setattr(
         module,
@@ -1280,14 +1291,15 @@ async def test_bootstrap_document_session_preserves_partial_supporting_layout_on
 
     await module.bootstrap_document_session(
         "document-1",
-        CurationDocumentBootstrapRequest(flow_run_id="flow-run-1"),
+        CurationDocumentBootstrapRequest(
+            origin_session_id="chat-1" if flow_run_id is None else None,
+            flow_run_id=flow_run_id,
+        ),
         current_user_id="user-1",
         db=FakeDb(),
     )
 
-    assert observed_kwargs == [
-        {"session_id": "session-pheno", "preserve_partial_supporting_layout": True}
-    ]
+    assert layout_calls == (["session-allele"] if expected_called else [])
 
 
 @pytest.mark.asyncio

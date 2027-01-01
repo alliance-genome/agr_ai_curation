@@ -523,6 +523,8 @@ async def _run_flow_curation_handoff_impl(
                 "Curation handoff requires extraction results for at least one adapter key."
             )
 
+        has_custom_flow_layout = bool(_layout_source_node_ids(curation_layout))
+
         prep_groups = _handoff_prep_groups(
             db,
             extraction_results,
@@ -565,7 +567,7 @@ async def _run_flow_curation_handoff_impl(
                     )
                 ).all()
             }
-            if curation_layout is not None:
+            if has_custom_flow_layout:
                 from src.lib.curation_workspace.workspace_layout import (
                     apply_flow_curation_layout_to_session,
                 )
@@ -663,7 +665,6 @@ async def _run_flow_curation_handoff_impl(
             exclude_session_ids: Sequence[str] = (),
             prep_extraction_result_id: str | None = None,
         ) -> str:
-            has_custom_flow_layout = curation_layout is not None
             apply_custom_layout = bool(group.apply_layout and has_custom_flow_layout)
             bootstrap_kwargs: dict[str, Any] = {
                 "current_user_id": runner_user_id,
@@ -708,7 +709,11 @@ async def _run_flow_curation_handoff_impl(
                     session_id=bootstrap_response.session.session_id,
                     clear_supporting=has_custom_flow_layout,
                 )
-                if not has_custom_flow_layout and cleared:
+                if (
+                    not has_custom_flow_layout
+                    and group.adapter_key not in {None, "generic"}
+                    and (cleared or not getattr(bootstrap_response, "created", True))
+                ):
                     apply_default_supporting_row_layout_to_session(
                         db,
                         session_id=bootstrap_response.session.session_id,
@@ -988,19 +993,18 @@ async def bootstrap_document_session(
                 detail="Bootstrap pipeline did not return a review session identifier",
             )
 
-        if apply_default_supporting_layout and adapter_key not in {None, "generic"}:
+        if (
+            apply_default_supporting_layout
+            and adapter_key not in {None, "generic"}
+            and (extraction_result.flow_run_id is None or bool(pipeline_result.created))
+        ):
             from src.lib.curation_workspace.workspace_layout import (
                 apply_default_supporting_row_layout_to_session,
             )
 
-            supporting_layout_kwargs: dict[str, Any] = {
-                "session_id": pipeline_result.session_id,
-            }
-            if not pipeline_result.created:
-                supporting_layout_kwargs["preserve_partial_supporting_layout"] = True
             apply_default_supporting_row_layout_to_session(
                 db,
-                **supporting_layout_kwargs,
+                session_id=pipeline_result.session_id,
             )
 
         response = CurationDocumentBootstrapResponse(

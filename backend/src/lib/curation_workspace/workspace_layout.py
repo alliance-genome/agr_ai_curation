@@ -1216,7 +1216,6 @@ def apply_default_supporting_row_layout_to_session(
     db: Session,
     *,
     session_id: str | UUID,
-    preserve_partial_supporting_layout: bool = False,
 ) -> bool:
     """Apply default supporting-reference separation to a built-in pack session.
 
@@ -1231,11 +1230,8 @@ def apply_default_supporting_row_layout_to_session(
     - Flow/batch sessions (``flow_run_id is not None``) hide clean supporting rows and
       keep blocking/unverified supporting rows visible, matching
       ``apply_flow_curation_layout_to_session`` and ``sync_supporting_row_layout_visibility``.
-    - Existing sessions carrying custom flow layout state (or, when
-      ``preserve_partial_supporting_layout`` is True on replay, a mix of managed and
-      unmanaged supporting rows from a mixed configured/unconfigured custom flow) are
-      left untouched so direct document bootstrap never overwrites saved custom layout
-      visibility decisions.
+    - Existing sessions carrying custom flow layout state (saved columns or hide-rule
+      hidden rows) are left untouched.
     """
 
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
@@ -1315,27 +1311,12 @@ def apply_default_supporting_row_layout_to_session(
         return spec_by_pack_id[pack_id]
 
     keep_supporting_separated = getattr(session_row, "flow_run_id", None) is None
-    classified_candidates: list[tuple[CandidateModel, bool, str | None]] = []
+    changed = False
     for candidate in ordered_candidates:
         if is_record_retired(candidate):
             continue
         spec = _spec_for_candidate(candidate)
         is_supporting, supp_display = _is_supporting_candidate_for_spec(candidate, spec)
-        classified_candidates.append((candidate, is_supporting, supp_display))
-
-    if not keep_supporting_separated and preserve_partial_supporting_layout:
-        supporting_rows = [
-            candidate
-            for candidate, is_supporting, _ in classified_candidates
-            if is_supporting
-        ]
-        if any(is_supporting_layout_managed(candidate) for candidate in supporting_rows) and any(
-            not is_supporting_layout_managed(candidate) for candidate in supporting_rows
-        ):
-            return False
-
-    changed = False
-    for candidate, is_supporting, supp_display in classified_candidates:
         meta = dict(candidate.candidate_metadata or {})
         if is_supporting:
             display_label = supp_display or "Supporting reference"

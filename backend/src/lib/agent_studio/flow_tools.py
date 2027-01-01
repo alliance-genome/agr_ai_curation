@@ -3439,7 +3439,9 @@ def _get_current_flow_projection_plan_handler():
                     "findings": [finding.to_dict() for finding in validation.findings],
                     "usage": (
                         "Configure curation_layout on this Curation Handoff step via update_step "
-                        "(or null to show all records and fields). Custom instructions on curation_handoff "
+                        "(or null for the default view: all fields, with clean supporting reference rows separated into "
+                        "Hidden records on built-in packs that emit them and blocking supporting rows kept visible). "
+                        "Custom instructions on curation_handoff "
                         "do nothing. Include only earlier steps with curation_layout_supported=true "
                         "(both custom-profile and built-in domain extraction steps; unprofiled free-form "
                         "extractors keep their full view). Use each field's ref verbatim in visible_fields "
@@ -3693,7 +3695,9 @@ def _curation_layout_tool_schema() -> Dict[str, Any]:
             "For Curation Handoff steps only. Controls visible field order and "
             "exact-match row hide rules for earlier supported extraction steps "
             "(custom-profile and built-in domain extractors, including custom domain clones); "
-            "set to null to show all records and fields."
+            "set to null for the default view (all fields, with clean supporting reference rows "
+            "separated into Hidden records on built-in packs that emit them and blocking supporting "
+            "rows kept visible)."
         ),
     }
 
