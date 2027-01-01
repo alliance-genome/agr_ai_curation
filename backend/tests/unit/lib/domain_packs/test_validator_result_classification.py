@@ -198,11 +198,39 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
 
     all_excluded_without_summary = DomainValidatorResultBase.model_validate({
         **base,
+        "lookup_attempts": [
+            {
+                "provider": "fixture",
+                "method": "search",
+                "query": {},
+                "result_count": 1,
+                "outcome": "ambiguous",
+                "coverage": {"complete": True},
+            },
+        ],
         "candidates": [
             {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
         ],
     })
     assert validator_failure_classification(all_excluded_without_summary) == "rejected_candidates"
+
+    incomplete_excluded_without_summary = DomainValidatorResultBase.model_validate({
+        **base,
+        "lookup_attempts": [
+            {
+                "provider": "fixture",
+                "method": "search",
+                "query": {},
+                "result_count": 2,
+                "outcome": "ambiguous",
+                "coverage": {"complete": False, "result_capped": True},
+            },
+        ],
+        "candidates": [
+            {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+        ],
+    })
+    assert validator_failure_classification(incomplete_excluded_without_summary) == "unresolved"
 
 
 def test_ambiguous_lookup_with_zero_retained_candidates_classifies_rejected_or_unresolved():

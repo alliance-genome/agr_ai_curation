@@ -599,6 +599,7 @@ export default function TypeaheadOptionPickerDialog({
       candidates={candidateMatches}
       disabled={isSaving}
       key={`${objectId}:${selectedPickerPath}`}
+      maxVisible={3}
       onSelectCandidate={(candidate) => {
         const searchValue = candidate.identifier
           ?? (candidate.label ? stripScientificMarkup(candidate.label) : '')
@@ -608,16 +609,32 @@ export default function TypeaheadOptionPickerDialog({
         setQuery(searchValue)
         onClearSaveError?.()
       }}
+      selectedBadgeLabel="Searching"
       selectedIdentifier={trimmedQuery || null}
       variant={pickerPaths.length === 1 ? 'selectable' : 'readonly'}
     />
   ) : null
 
-  const topSlot = (targetSelector || validatorContext || candidateSuggestions || scopeAndRouteControls) ? (
+  const validatorPanel = (validatorContext || candidateSuggestions) ? (
+    <Box
+      data-testid="typeahead-validator-panel"
+      sx={{
+        maxHeight: 'min(152px, 28vh)',
+        overflowY: 'auto',
+        pr: 0.25,
+      }}
+    >
+      <Stack spacing={0.75}>
+        {validatorContext}
+        {candidateSuggestions}
+      </Stack>
+    </Box>
+  ) : null
+
+  const topSlot = (targetSelector || validatorPanel || scopeAndRouteControls) ? (
     <Stack spacing={1}>
       {targetSelector}
-      {validatorContext}
-      {candidateSuggestions}
+      {validatorPanel}
       {scopeAndRouteControls}
     </Stack>
   ) : null

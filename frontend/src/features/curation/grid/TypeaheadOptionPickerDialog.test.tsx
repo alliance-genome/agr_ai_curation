@@ -901,16 +901,31 @@ describe('TypeaheadOptionPickerDialog', () => {
             explanation: 'Sole exact synonym hit for Ai47.',
           },
         },
+        ...Array.from({ length: 4 }, (_, index) => ({
+          label: `Gt(ROSA)26Sor<sup>tm${index + 1}</sup>`,
+          identifier: `MGI:${6000 + index}`,
+          scientific_assessment: {
+            disposition: 'plausible',
+            explanation: `Alternative ROSA26 reporter line #${index + 1}.`,
+          },
+        })),
       ],
     })
 
+    const validatorPanel = screen.getByTestId('typeahead-validator-panel')
+    expect(validatorPanel).toHaveStyle({ overflowY: 'auto' })
     expect(screen.getByTestId('typeahead-validator-context')).toHaveTextContent(
       'Review single plausible Ai47 candidate below.',
     )
+    // Expands safely within the bounded scrollable panel without hiding live search results.
+    fireEvent.click(within(validatorPanel).getByRole('button', { name: 'Show 2 more' }))
+    expect(screen.getByTestId('candidate-match-option-MGI:6003')).toBeInTheDocument()
+
     const optionBtn = screen.getByTestId('candidate-match-option-MGI:5750793')
     expect(optionBtn.querySelector('sup')?.textContent).toBe('tm47(CAG-EGFP*)Hze')
 
     fireEvent.click(optionBtn)
+    expect(within(optionBtn).getByText('Searching')).toBeInTheDocument()
 
     await waitFor(() => {
       expect(searchSpy).toHaveBeenLastCalledWith(

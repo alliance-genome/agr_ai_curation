@@ -21,6 +21,7 @@ export interface CandidateMatchListProps {
   variant: 'readonly' | 'selectable'
   maxVisible?: number
   actionHint?: string
+  selectedBadgeLabel?: string
   onSelectCandidate?: (candidate: NormalizedCandidateMatch) => void
   selectedIdentifier?: string | null
   selectedLabel?: string | null
@@ -68,6 +69,7 @@ export default function CandidateMatchList({
   variant,
   maxVisible = DEFAULT_VISIBLE_CANDIDATE_MATCHES,
   actionHint = 'Click a candidate to pre-fill',
+  selectedBadgeLabel = 'Filled',
   onSelectCandidate,
   selectedIdentifier,
   selectedLabel,
@@ -182,7 +184,7 @@ export default function CandidateMatchList({
               }}
             >
               <CheckRoundedIcon sx={{ fontSize: 13 }} />
-              Filled
+              {selectedBadgeLabel}
             </Box>
           ) : null}
         </Stack>

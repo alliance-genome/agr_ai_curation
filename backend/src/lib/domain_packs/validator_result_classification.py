@@ -52,6 +52,31 @@ ValidatorFailureClassification = Literal[
 VALIDATOR_FAILURE_CLASSIFICATIONS: tuple[str, ...] = get_args(ValidatorFailureClassification)
 
 
+def _ambiguous_attempts_complete_for_rejection(
+    result: DomainValidatorResultBase,
+) -> bool:
+    """Return True only when no ambiguous lookup attempt is capped/incomplete
+    and assessed candidates cover all returned rows."""
+
+    returned_total = 0
+    for attempt in result.lookup_attempts:
+        if attempt.outcome != "ambiguous":
+            continue
+        returned_total += attempt.result_count
+        coverage = attempt.coverage if isinstance(attempt.coverage, dict) else {}
+        if (
+            coverage.get("complete") is False
+            or coverage.get("result_capped")
+            or coverage.get("discovery_capped")
+            or coverage.get("display_capped")
+            or coverage.get("source_failed")
+            or coverage.get("detail_missing_count")
+            or coverage.get("input_cap_skipped")
+        ):
+            return False
+    return len(result.candidates) >= returned_total
+
+
 def _classify_ambiguous_outcomes(
     result: DomainValidatorResultBase,
 ) -> Literal["ambiguous", "unresolved", "rejected_candidates"]:
@@ -92,7 +117,9 @@ def _classify_ambiguous_outcomes(
         return "ambiguous"
     if len(retained_values) == 1:
         return "unresolved"
-    return "rejected_candidates"
+    if _ambiguous_attempts_complete_for_rejection(result):
+        return "rejected_candidates"
+    return "unresolved"
 
 
 def validator_failure_classification(
