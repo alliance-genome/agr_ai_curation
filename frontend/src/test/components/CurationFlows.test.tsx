@@ -220,6 +220,32 @@ describe('CurationFlows', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/complete, unambiguous extraction scope/i)
   })
 
+  it.each([
+    [
+      'followup_rounds_exhausted',
+      'Validation review reached its maximum number of follow-up rounds before finishing.',
+    ],
+    [
+      'followup_turns_exhausted',
+      'Targeted extraction follow-up reached its turn limit before finishing.',
+    ],
+    [
+      'repeated_tool_call_limit',
+      'Validation review paused after repeating the same unsuccessful review action.',
+    ],
+  ])('renders plain-language curator copy for %s', async (code, expectedCopy) => {
+    renderComponent([completedRunEvent({
+      status: 'review_exhausted',
+      review_reason: code,
+      review_session_ids: [],
+      review_details: { result_ref: 'extraction-result:extract-1' },
+    })])
+
+    expect(await screen.findByText('Review limit reached')).toBeInTheDocument()
+    expect(screen.getByText(expectedCopy)).toBeInTheDocument()
+    expect(screen.queryByText(code)).not.toBeInTheDocument()
+  })
+
   it('formats unknown snake_case stop codes into readable sentence case', async () => {
     renderComponent([completedRunEvent({
       status: 'failed',

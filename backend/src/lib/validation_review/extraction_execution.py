@@ -52,7 +52,10 @@ async def execute(scope, work_id, *, resolve_agent):
         agent = await asyncio.to_thread(resolve_agent, payload["receipt"])
         pinned = payload["receipt"]["contract"]
         extractor_phase.require_matching_contract(agent, pinned)
-        effective_max_turns = min(pinned["max_turns"], get_validation_review_followup_max_turns())
+        followup_turn_cap = policy.get("followup_max_turns")
+        if followup_turn_cap is None:
+            followup_turn_cap = get_validation_review_followup_max_turns()
+        effective_max_turns = min(pinned["max_turns"], followup_turn_cap)
         try:
             result = await extractor_phase.invoke(agent, scope=scope, artifact_id=artifact_id,
                 packet=payload["specialist_input"], packet_bytes=policy["packet_bytes"],

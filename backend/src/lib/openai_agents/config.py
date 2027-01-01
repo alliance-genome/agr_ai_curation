@@ -5467,7 +5467,7 @@ def get_validation_review_initial_corrective_continuations() -> int:
 def get_validation_review_followup_max_turns() -> int:
     """Maximum model turns per targeted follow-up extraction invocation."""
     name = "VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS"
-    value = int(_get_env(name, "8"))
+    value = int(_get_env(name, "16"))
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return value
@@ -5483,7 +5483,7 @@ def get_validation_review_max_followup_rounds() -> int:
 
 
 def get_validation_review_max_repeated_tool_calls() -> int:
-    """Maximum consecutive repeated no-progress reviewer tool calls before stopping."""
+    """Maximum repeated no-progress reviewer tool calls allowed before stopping."""
     name = "VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS"
     value = int(_get_env(name, "3"))
     if value <= 0:
@@ -5498,6 +5498,9 @@ def get_validation_review_limits() -> dict[str, int | None]:
         "warning_percent": 75, "critical_percent": 90,
         "instruction_chars": 8000,
         "packet_bytes": 65536, "lease_seconds": 60,
+        "followup_max_turns": 16,
+        "max_followup_rounds": 3,
+        "max_repeated_tool_calls": 3,
     }
     limits = {key: _get_env_int_with_fallback("VALIDATION_REVIEW_" + key.upper(), value)
               for key, value in defaults.items()}

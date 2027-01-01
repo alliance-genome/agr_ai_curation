@@ -249,8 +249,19 @@ async def run(context, agent, *, input, run_config=None, check_followup=None):
     from . import continuation
     from .observations import Observations, observation_scope
 
+    def _policy_repeat_limit():
+        from src.models.sql.validation_review import ValidationReviewEpisode
+        try:
+            with store.SessionLocal() as db:
+                ep = db.get(ValidationReviewEpisode, context.episode_id)
+                if ep is not None and isinstance(ep.policy, dict) and ep.policy.get("max_repeated_tool_calls") is not None:
+                    return ep.policy["max_repeated_tool_calls"]
+        except Exception:
+            pass
+        return get_validation_review_max_repeated_tool_calls()
+
     observations = Observations(
-        max_repeated_tool_calls=get_validation_review_max_repeated_tool_calls()
+        max_repeated_tool_calls=_policy_repeat_limit()
     )
     allowance = get_validation_review_initial_corrective_continuations()
     consecutive_idle = 0

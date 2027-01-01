@@ -34,6 +34,9 @@ PAUSE_WORDING = {
     admission.SOURCE_PROJECTION_INVALID:
         "a system error stopped a save before it changed anything, and it was reported",
     admission.CURATOR_REVALIDATION_REQUIRED: admission.CURATOR_REVALIDATION_WORDING,
+    "followup_rounds_exhausted": "targeted follow-up reached its round limit before finishing",
+    "followup_turns_exhausted": "targeted follow-up reached its turn limit before finishing",
+    "repeated_tool_call_limit": "the reviewer repeated the same unsuccessful action too many times",
 }
 
 

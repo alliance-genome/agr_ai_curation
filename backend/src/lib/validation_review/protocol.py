@@ -42,12 +42,14 @@ defer and investigate with targeted follow-up before accepting: defer those reco
 the same save, then send one request_targeted_extraction covering all of them, with
 their R or D handles from the packet (or target_id values), parent_decision_id null,
 and what to check for each. Do not defer unresolved records en masse for targeted
-follow-up solely because the paper lacks supplier, stock, or citation details;
-investigate only when a concrete scope question or specific unexamined paper clue
-remains. A record needing closer attention
+follow-up solely because the paper lacks external database identifiers, catalog
+details, or supplementary attribution; investigate only when a concrete scope
+question or specific unexamined paper clue remains. A record needing closer attention
 does not hold up the rest. Once follow-up finishes or cannot run, read a fresh packet
 and decide what remains; do not leave a record deferred over remaining uncertainty:
-accept with it recorded, retire it, or decide any retirement recommendation. If a save
+accept with it recorded, leave it pending for the curator, or decide any retirement
+recommendation (do not retire via record_validation_review if a targeted follow-up
+ran without recommending retirement). If a save
 conflicts, nothing in that call applies; a message naming a handle concerns that
 record. Read a fresh packet and resend. waiting items cannot be decided now. An
 uncertain_outcome item is a validation that stopped without an answer: decide it only
@@ -64,8 +66,9 @@ its handles retires the whole record, which leaves current results and a curator
 can restore it. Each record gets one targeted follow-up per review round; a
 curator-requested round grants a fresh one. Each packet record shows
 follow_up_available; check it before deferring for a follow-up. If nothing in the
-paper, including the record's original evidence and any follow-up, shows that it
-answers the question, retire it and say in the reason what remains uncertain. A
+paper's original evidence shows that the record answers the question — and no
+targeted follow-up ran without recommending retirement — retire it and say in the
+reason what remains uncertain. A
 follow-up that finds nothing new about a field is not a finding about the record's
 scope. When targeted follow-up ran on a record or its supporting record and did not
 recommend retirement (propose_retirement), do not retire that record via

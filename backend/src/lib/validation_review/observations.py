@@ -22,12 +22,13 @@ _MUTATING_REVIEW_TOOLS = frozenset({
 _current = ContextVar("validation_review_observations", default=None)
 
 
-def _tool_call_signature(name, arguments):
+def _tool_call_signature(name, arguments, *, ignore_keys=("operation_id",)):
     from src.lib.validation_history import store
 
+    ignored = set(ignore_keys)
     normalized = {}
     for key, value in (arguments or {}).items():
-        if key == "operation_id":
+        if key in ignored:
             continue
         if hasattr(value, "model_dump"):
             normalized[key] = value.model_dump()
@@ -49,8 +50,8 @@ class Observations:
     _packet_handles: set[str] = field(default_factory=set, repr=False)
     _seen_states: set[str] = field(default_factory=set, repr=False)
     _seen_reads: set[tuple] = field(default_factory=set, repr=False)
-    _last_tool_sig: tuple | None = field(default=None, repr=False)
-    _consecutive_same_tool: int = field(default=0, repr=False)
+    _unchanged_read_counts: dict[tuple, int] = field(default_factory=dict, repr=False)
+    _refused_call_counts: dict[tuple, int] = field(default_factory=dict, repr=False)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def progress(self, signature):
@@ -70,7 +71,9 @@ class Observations:
         end = None if page["offset"] == 0 and page.get("next_offset") is None else page["offset"] + len(page["content"])
         key = (page["sha256"], page["offset"], end)
         with self._lock:
-            self.reads.add(key)
+            if key not in self.reads:
+                self.reads.add(key)
+                self._unchanged_read_counts.clear()
 
     def record_tool(self, name, arguments, result, *, _track_repeat=True):
         if not isinstance(result, dict):
@@ -115,17 +118,20 @@ class Observations:
                     self.refusals.pop(key, None)
             if _track_repeat:
                 if name in _MUTATING_REVIEW_TOOLS and not is_refusal:
-                    self._last_tool_sig = None
-                    self._consecutive_same_tool = 0
+                    self._unchanged_read_counts.clear()
+                    self._refused_call_counts.clear()
+                elif name in _MUTATING_REVIEW_TOOLS and is_refusal:
+                    refusal_code = result.get("code") or result.get("reason") or result.get("state")
+                    sig = (*_tool_call_signature(name, arguments, ignore_keys=("operation_id", "packet_id")), refusal_code)
+                    count = self._refused_call_counts.get(sig, 0) + 1
+                    self._refused_call_counts[sig] = count
+                    if self.max_repeated_tool_calls is not None and count > self.max_repeated_tool_calls:
+                        repeat_exceeded = True
                 else:
                     sig = _tool_call_signature(name, arguments)
-                    if sig == self._last_tool_sig:
-                        self._consecutive_same_tool += 1
-                    else:
-                        self._last_tool_sig = sig
-                        self._consecutive_same_tool = 1
-                    if (self.max_repeated_tool_calls is not None
-                            and self._consecutive_same_tool >= self.max_repeated_tool_calls):
+                    count = self._unchanged_read_counts.get(sig, 0) + 1
+                    self._unchanged_read_counts[sig] = count
+                    if self.max_repeated_tool_calls is not None and count > self.max_repeated_tool_calls:
                         repeat_exceeded = True
         for outcome in result.get("dependent_work", []):
             # Parent decisions may succeed while a specific dependent cannot

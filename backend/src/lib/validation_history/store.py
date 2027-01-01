@@ -873,6 +873,16 @@ def _has_curator_subject(db, artifact_id: str, target_id: str) -> bool:
     return False
 
 
+def _is_derived_selection_object(db, artifact_id: str, target_id: str) -> bool:
+    """Derived supporting quote object materialized by an approved extraction selection."""
+    fact = _fact(db, artifact_id, target_id, kind="target")
+    origin = _content(db, fact).get("origin") or {}
+    return (
+        origin.get("kind") == "extraction_contribution"
+        and origin.get("derived_evidence_quote") is True
+    )
+
+
 def apply_decisions(
     scope: HistoryScope,
     artifact_id: str,

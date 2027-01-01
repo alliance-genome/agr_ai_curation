@@ -196,14 +196,12 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
             from src.lib.validation_review.item_relationships import value_at as selected_value_at
             selected_refs = selected["metadata"]["validation_history"]
             selected_marker = (
-                selected["metadata"].get("selected_extractor_contribution")
-                if "selected_extractor_contribution" in selected["metadata"]
-                else selected["metadata"].get("synced_extractor_contribution")
+                selected["metadata"].get("selected_extractor_contribution"),
+                selected["metadata"].get("synced_extractor_contribution"),
             )
             current_marker = (
-                obj.metadata.get("selected_extractor_contribution")
-                if "selected_extractor_contribution" in selected["metadata"]
-                else obj.metadata.get("synced_extractor_contribution")
+                obj.metadata.get("selected_extractor_contribution"),
+                obj.metadata.get("synced_extractor_contribution"),
             )
             if current_marker != selected_marker:
                 refs = selected_refs

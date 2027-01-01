@@ -25,6 +25,8 @@ from src.lib.validation_history.store import HistoryScope
 
 
 def test_new_validation_review_loop_limit_getters_defaults_and_validation(monkeypatch):
+    from src.lib.validation_review.policy import ReviewLimits
+
     for name in (
         "VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS",
         "VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS",
@@ -32,16 +34,36 @@ def test_new_validation_review_loop_limit_getters_defaults_and_validation(monkey
     ):
         monkeypatch.delenv(name, raising=False)
 
-    assert get_validation_review_followup_max_turns() == 8
+    assert get_validation_review_followup_max_turns() == 16
     assert get_validation_review_max_followup_rounds() == 3
     assert get_validation_review_max_repeated_tool_calls() == 3
 
-    monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "5")
+    configured = ReviewLimits.configured()
+    assert configured.followup_max_turns == 16
+    assert configured.max_followup_rounds == 3
+    assert configured.max_repeated_tool_calls == 3
+
+    # Existing persisted episode policies predating these keys still deserialize cleanly.
+    legacy_policy = {
+        k: v
+        for k, v in configured.snapshot().items()
+        if k not in {"followup_max_turns", "max_followup_rounds", "max_repeated_tool_calls"}
+    }
+    hydrated = ReviewLimits(**legacy_policy)
+    assert hydrated.followup_max_turns == 16
+    assert hydrated.max_followup_rounds == 3
+    assert hydrated.max_repeated_tool_calls == 3
+
+    monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "10")
     monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", "2")
     monkeypatch.setenv("VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS", "4")
-    assert get_validation_review_followup_max_turns() == 5
+    assert get_validation_review_followup_max_turns() == 10
     assert get_validation_review_max_followup_rounds() == 2
     assert get_validation_review_max_repeated_tool_calls() == 4
+    overridden = ReviewLimits.configured()
+    assert overridden.followup_max_turns == 10
+    assert overridden.max_followup_rounds == 2
+    assert overridden.max_repeated_tool_calls == 4
 
     for name, getter in (
         ("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", get_validation_review_followup_max_turns),
@@ -88,24 +110,69 @@ def test_review_protocol_enforces_over_retirement_and_mass_deferral_guardrails()
 
 
 def test_observations_repeated_tool_call_guard_stops_no_progress_loops():
+    # A limit of 1 allows the initial call and stops on the first repeat.
+    tight = Observations(max_repeated_tool_calls=1)
+    tight.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p1", "records": []})
+    with pytest.raises(admission.ReviewStopped) as tight_stopped:
+        tight.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p2", "records": []})
+    assert tight_stopped.value.reason == "repeated_tool_call_limit"
+    assert tight_stopped.value.resource == "read_review_packet"
+
     seen = Observations(max_repeated_tool_calls=3)
-    seen.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p1", "records": []})
-    seen.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p2", "records": []})
+    for idx in range(3):
+        seen.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": f"p{idx}", "records": []})
     with pytest.raises(admission.ReviewStopped) as stopped:
         seen.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p3", "records": []})
     assert stopped.value.reason == "repeated_tool_call_limit"
     assert stopped.value.resource == "read_review_packet"
 
 
-def test_observations_repeated_conflict_ignores_operation_id_and_resets_on_progress():
-    seen = Observations(max_repeated_tool_calls=3)
+def test_observations_alternating_packet_read_and_conflict_triggers_repeat_guard():
+    seen = Observations(max_repeated_tool_calls=2)
     conflict = {"state": "conflict", "code": "HistoryConflict", "message": "blocked"}
+    decisions = [{"handle": "D1", "action": "retire", "reason": "Try again"}]
+    # Alternating distinct read-only calls + conflicting record_validation_review with fresh packet_ids
+    # must NOT reset the refusal counter.
+    for idx in range(2):
+        seen.record_tool("read_review_packet", {"packet_id": f"p{idx}", "page": idx}, {"packet_id": f"p{idx}", "records": []})
+        seen.record_tool(
+            "record_validation_review",
+            {"operation_id": f"op-{idx}", "packet_id": f"p{idx}", "packet_decisions": decisions},
+            conflict,
+        )
+    seen.record_tool("read_review_packet", {"packet_id": "p2", "page": 2}, {"packet_id": "p2", "records": []})
+    with pytest.raises(admission.ReviewStopped) as stopped:
+        seen.record_tool(
+            "record_validation_review",
+            {"operation_id": "op-2", "packet_id": "p2", "packet_decisions": decisions},
+            conflict,
+        )
+    assert stopped.value.reason == "repeated_tool_call_limit"
+    assert stopped.value.resource == "record_validation_review"
+
+    # Identical packet_id=None refreshes alternating with conflicts also trip the guard.
+    seen_fresh = Observations(max_repeated_tool_calls=2)
+    for idx in range(2):
+        seen_fresh.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": f"p{idx}", "records": []})
+        seen_fresh.record_tool(
+            "record_validation_review",
+            {"operation_id": f"op-{idx}", "packet_id": f"p{idx}", "packet_decisions": decisions},
+            conflict,
+        )
+    with pytest.raises(admission.ReviewStopped) as fresh_stopped:
+        seen_fresh.record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p2", "records": []})
+    assert fresh_stopped.value.reason == "repeated_tool_call_limit"
+
+
+def test_observations_legitimate_pagination_and_progress_reset_repeat_guard():
+    seen = Observations(max_repeated_tool_calls=2)
+    conflict = {"state": "conflict", "code": "HistoryConflict", "message": "blocked"}
+    # Distinct pagination offsets never trip the repeat guard.
+    for offset in (0, 100, 200, 300):
+        seen.record_tool("read_validation_history", {"fact_id": "f1", "sha256": "s1", "offset": offset}, {"content": "x"})
     seen.record_tool("record_validation_review", {"operation_id": "op-1", "packet_id": "p1"}, conflict)
     seen.record_tool("record_validation_review", {"operation_id": "op-2", "packet_id": "p1"}, conflict)
-    # Different pagination read resets the streak.
-    seen.record_tool("read_validation_history", {"fact_id": "f1", "sha256": "s1", "offset": 0}, {"content": "a"})
-    seen.record_tool("read_validation_history", {"fact_id": "f1", "sha256": "s1", "offset": 100}, {"content": "b"})
-    # Successful mutating call resets the streak.
+    # Successful mutating call resets the refusal count.
     seen.record_tool("record_validation_review", {"operation_id": "op-3", "packet_id": "p1"}, {"ready": False, "applied": []})
     seen.record_tool("record_validation_review", {"operation_id": "op-4", "packet_id": "p1"}, conflict)
     seen.record_tool("record_validation_review", {"operation_id": "op-5", "packet_id": "p1"}, conflict)
@@ -154,6 +221,7 @@ async def test_reviewer_run_handles_repeated_tool_call_limit_gracefully(monkeypa
     async def looping_runner(*args, **kwargs):
         record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p1", "records": []})
         record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p2", "records": []})
+        record_tool("read_review_packet", {"packet_id": None, "page": None}, {"packet_id": "p3", "records": []})
         return SimpleNamespace(final_output="never reached", to_input_list=lambda: [])
 
     monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_with_owned_openai_resources", looping_runner)
