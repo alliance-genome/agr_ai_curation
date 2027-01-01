@@ -429,6 +429,82 @@ def test_mgi_allele_prompt_requires_independent_support_without_disabling_discov
     assert "Synonym matches identify candidates, not confirmed alleles" not in assembled_prompt_text("allele")
 
 
+def test_allele_prompt_and_contract_resolve_explicit_official_symbols_with_distributor_or_suffix(monkeypatch):
+    """KANBAN-2380 / ALL-2034: explicit official symbols resolve despite /J suffix or JAX distributor."""
+    from agr_ai_curation_alliance import compact_contracts as cc
+    from src.lib.domain_packs.compact_runtime import compact_finalization_instruction, runtime_for_schema
+    from src.schemas.domain_validator import DomainValidationRequest
+    from tests.unit.lib.prompts.phase_c_harness import assembled_prompt_text
+
+    base_prompt = assembled_prompt_text("allele")
+    mgi_prompt = assembled_prompt_text("allele", group_id="MGI")
+
+    # Base prompt covers official-symbol resolution cleanly (v0.15.6 runs without active_groups)
+    # while keeping gray-zone synonym/shorthand strictness and contradiction abstention pinned.
+    assert "explicit official allele symbol" in base_prompt
+    assert "matching the database record's official symbol rather than a synonym" in base_prompt
+    assert "repository/substrain suffix (such as `/J`)" in base_prompt
+    assert "uncorroborated difference between that distributor and the database creator" in base_prompt
+    assert "does not block direct resolution of an explicit official allele symbol" in base_prompt
+    assert "Keep requiring independent corroboration for informal synonyms, shorthand, or generic knockout/floxed mentions" in base_prompt
+    assert "still return unresolved if a supplied stock/catalog number, molecular design, or source detail contradicts the candidate" in base_prompt
+    # Keep MGI-specific examples in MGI group rules, not the base prompt.
+    assert "Il22<tm1.1(icre)Stck>/J" not in base_prompt
+    assert "Esr1<tm1Ksk>" not in base_prompt
+    assert "Ptprc<a>" not in base_prompt
+
+    # MGI group rules carry concrete examples, direct-resolution policy, contradiction abstention,
+    # fast-path escalation scoping, and preserved gray-zone strictness.
+    mgi_normalized = " ".join(mgi_prompt.split())
+    assert "Il22<tm1.1(icre)Stck>/J" in mgi_prompt
+    assert "Esr1<tm1Ksk>" in mgi_prompt
+    assert "Ptprc<a>" in mgi_prompt
+    assert "The Jackson" in mgi_prompt
+    assert "resolve directly in full validation" in mgi_normalized
+    assert "do not require database confirmation of JAX distribution" in mgi_normalized
+    assert (
+        "Always return unresolved if a supplied stock/catalog number, molecular design, "
+        "or source detail contradicts the record." in mgi_normalized
+    )
+    assert (
+        "During fast-path screening, still escalate an unconfirmed distributor/supplier "
+        "relationship to full validation" in mgi_normalized
+    )
+    assert "an exact synonym match—even a unique result—is insufficient" in mgi_prompt
+    assert "or author list alone" in mgi_prompt
+
+    # Compact domain contract agrees with both base and MGI prompts, and MGI fast-path
+    # rubric context explicitly keeps distributor escalation intact.
+    request = DomainValidationRequest(
+        request_id="official-symbol",
+        validator_binding_id="identity",
+        validator_agent={"package_id": "agr.alliance", "agent_id": "allele_validation"},
+        target={"domain_pack_id": "test"},
+        selected_inputs={"mention": "Il22tm1.1(icre)Stck/J"},
+        expected_result_fields={"curie": "allele_id"},
+    )
+    monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_ROOT / "packages"))
+    runtime = runtime_for_schema([request], result_schema=_schemas()["AlleleResultEnvelope"])
+    assert runtime is not None
+    instruction = compact_finalization_instruction(runtime, tool_name="finalize_validator_result")
+    assert "full official allele symbol" in instruction
+    assert "like /J" in instruction
+    assert "an uncorroborated distributor differing from the creator does not block an explicit official symbol" in instruction
+    assert "creator attribution alone does not establish supplier distribution" in instruction
+
+    cc._load_allele_group_rule_content.cache_clear()
+    try:
+        mgi_rubric = cc._build_fast_path_rubric(
+            "AlleleResultEnvelope", request, authenticated_groups=("MGI",)
+        )
+    finally:
+        cc._load_allele_group_rule_content.cache_clear()
+    assert mgi_rubric is not None
+    assert mgi_rubric.group_rules_context is not None
+    assert "During fast-path screening," in mgi_rubric.group_rules_context
+    assert "still escalate an unconfirmed distributor/supplier relationship to full validation" in mgi_rubric.group_rules_context
+
+
 @pytest.mark.parametrize("agent_name", [
     "agm", "allele", "chemical", "controlled_vocabulary", "data_provider",
     "experimental_condition", "gene", "gene_ontology", "go_annotations",
