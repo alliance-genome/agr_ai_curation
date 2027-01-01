@@ -1079,34 +1079,75 @@ async def test_compact_validator_runtime_exposes_cited_ref_and_reference_count(m
         assert len(reported) == 1
         assert reported[0][0] == "lookup_dependency_failure"
 
-        # Prefetch execution boundary rejects non-cacheable transient payloads AND reports once to Sentry.
+        # Prefetch execution boundary rejects non-cacheable transient payloads, reports
+        # each independent retry across ThreadPoolExecutor worker threads with hashed
+        # trace/session correlation, and never leaks raw query arguments or IDs.
+        from src.lib.context import (
+            get_current_session_id,
+            get_current_trace_id,
+            set_current_session_id,
+            set_current_trace_id,
+        )
         from src.lib.domain_packs.validation_prefetch import (
             PrefetchCall,
             PrefetchStore,
-            _execute_single_prefetch_call,
+            _execute_prefetch_call_batch,
         )
+        from src.lib.observability.sentry import hash_sentry_identifier
 
-        store = PrefetchStore()
-        prefetch_runner = SimpleNamespace(
-            execute_tool=lambda _tool_id, **_kwargs: SimpleNamespace(ok=True, result=transient_payload, error=None)
-        )
-        prefetch_call = PrefetchCall(
-            tool_id="agr_curation_query",
-            arguments={"method": "search_alleles", "allele_symbol": "Elf5-Cre"},
-            package_id="agr.alliance",
-            is_bulk=False,
-        )
-        _execute_single_prefetch_call(
-            prefetch_call,
-            store=store,
-            runner=prefetch_runner,
-            timeout_seconds=5.0,
-            tool_policy_checker=lambda _tools: None,
-        )
+        prev_trace = get_current_trace_id()
+        prev_session = get_current_session_id()
+        set_current_trace_id("trace-secret-prefetch-123")
+        set_current_session_id("session-secret-prefetch-456")
+        try:
+            store = PrefetchStore()
+            prefetch_runner = SimpleNamespace(
+                execute_tool=lambda _tool_id, **_kwargs: SimpleNamespace(ok=True, result=transient_payload, error=None)
+            )
+            prefetch_call = PrefetchCall(
+                tool_id="agr_curation_query",
+                arguments={"method": "search_alleles", "allele_symbol": "SECRET-ALLELE-TOKEN-999"},
+                package_id="agr.alliance",
+                is_bulk=False,
+            )
+            # Two independent sequential failures against the same store and identical
+            # query arguments MUST both report (no over-deduplication by query key).
+            _execute_prefetch_call_batch(
+                [prefetch_call],
+                store=store,
+                runner=prefetch_runner,
+                max_workers=1,
+                timeout_seconds=5.0,
+                tool_policy_checker=lambda _tools: None,
+            )
+            _execute_prefetch_call_batch(
+                [prefetch_call],
+                store=store,
+                runner=prefetch_runner,
+                max_workers=1,
+                timeout_seconds=5.0,
+                tool_policy_checker=lambda _tools: None,
+            )
+        finally:
+            set_current_trace_id(prev_trace)
+            set_current_session_id(prev_session)
+
         assert store.get("agr_curation_query", prefetch_call.arguments) is None
-        assert store.stats["skipped_transient"] == 1
-        assert len(reported) == 2
-        assert reported[1][0] == "lookup_dependency_failure"
+        assert store.stats["skipped_transient"] == 2
+        assert len(reported) == 3
+        expected_trace_hash = hash_sentry_identifier("trace-secret-prefetch-123")
+        expected_session_hash = hash_sentry_identifier("session-secret-prefetch-456")
+        assert expected_trace_hash is not None
+        assert expected_session_hash is not None
+        for exc_msg, kwargs in reported[1:]:
+            assert exc_msg == "lookup_dependency_failure"
+            tags = kwargs["tags"]
+            assert tags["ai_curation.trace.id_hash"] == expected_trace_hash
+            assert tags["ai_curation.chat.session_id_hash"] == expected_session_hash
+            serialized = json.dumps({"msg": exc_msg, "kwargs": kwargs}, default=str)
+            assert "SECRET-ALLELE-TOKEN-999" not in serialized
+            assert "trace-secret-prefetch-123" not in serialized
+            assert "session-secret-prefetch-456" not in serialized
 
         # Missing provenance marks coverage.complete=False, which MUST propagate to
         # search_summary.search_incomplete=True so downstream classification never
