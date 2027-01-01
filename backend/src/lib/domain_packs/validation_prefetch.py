@@ -155,10 +155,13 @@ class PrefetchStore:
     """Thread-safe run-scoped cache of completed deterministic lookup payloads."""
 
     def __init__(self) -> None:
+        from src.lib.observability.tool_results import ToolFailureState
+
         self._lock = threading.Lock()
         self._by_key: dict[str, PrefetchRecord] = {}
         self._bulk_results: list[PrefetchRecord] = []
         self._in_flight_keys: set[str] = set()
+        self._tool_failures = ToolFailureState()
         self.stats: dict[str, Any] = {
             "executed_calls": 0,
             "cache_hits": 0,
@@ -197,6 +200,24 @@ class PrefetchStore:
     def record_transient_skip(self) -> None:
         with self._lock:
             self.stats["skipped_transient"] += 1
+
+    def record_operational_failure(
+        self,
+        *,
+        code: str,
+        tool_name: str,
+        invocation_id: str,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._tool_failures.capture(
+                code=code,
+                tool_name=tool_name,
+                invocation_id=invocation_id,
+                trace_id=trace_id,
+                session_id=session_id,
+            )
 
     def record_policy_skip(self) -> None:
         with self._lock:
@@ -506,6 +527,18 @@ def _execute_single_prefetch_call(
                     except ValueError:
                         payload = None
                 if res.ok and isinstance(payload, dict):
+                    from src.lib.context import get_current_session_id, get_current_trace_id
+                    from src.lib.observability.tool_results import classify_tool_result
+
+                    outcome = classify_tool_result(payload)
+                    if outcome.operational_code is not None:
+                        store.record_operational_failure(
+                            code=outcome.operational_code,
+                            tool_name=active_call.tool_id,
+                            invocation_id=f"prefetch:{canonical_query_key(active_call.tool_id, active_call.arguments)}",
+                            trace_id=get_current_trace_id(),
+                            session_id=get_current_session_id(),
+                        )
                     if _is_cacheable_lookup_payload(payload):
                         store.put(
                             PrefetchRecord(

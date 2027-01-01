@@ -73,6 +73,7 @@ def _allele_search_summary(attempts, candidates, status):
             if (group["outcome"] in {"error", "blocked", "conflict"}
                     or (attempt.method in {"search_alleles", "search_alleles_bulk", "get_alleles_by_reference"} and "discovered_count" not in facts)
                     or facts.get("allele_search_performed") is False
+                    or facts.get("complete") is False
                     or facts.get("discovery_capped") or facts.get("display_capped")
                     or facts.get("detail_missing_count") or facts.get("source_failed")):
                 incomplete = True

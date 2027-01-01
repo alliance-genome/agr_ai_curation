@@ -776,6 +776,21 @@ def test_cited_references_builder_handoff_and_catalog_fingerprint_stability(monk
     )
     assert harmless_non_cited_empty.status == "ok"
 
+    # Populated cited_references_value on a non-cited_references field MUST be rejected
+    # and MUST NOT silently clear associated_gene!
+    bad_misplaced_citations = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[
+            {
+                "field_path": "associated_gene",
+                "cited_references_value": [{"pmid": "29532590"}],
+            }
+        ],
+    )
+    assert bad_misplaced_citations.status == "error"
+    assert workspace.get_candidate(cand_id).staged_fields["associated_gene"] == "Elf5"
+
     # Explicit empty list clears cited_references cleanly
     cleared = patch_fn(
         candidate_id=cand_id,
@@ -1025,31 +1040,123 @@ async def test_compact_validator_runtime_exposes_cited_ref_and_reference_count(m
         async def _invoke_transient(_ctx, _args):
             return json.dumps(transient_payload)
 
-        wrapped_transient = runtime.wrap_lookup_tool(
+        # Streaming compact wrapper (capture_operational_failures=False, the default)
+        # MUST NOT double-capture, because streaming_tools.py owns streamed capture.
+        wrapped_stream = runtime.wrap_lookup_tool(
             SimpleNamespace(
                 name="agr_curation_query",
                 on_invoke_tool=_invoke_transient,
                 params_json_schema={"type": "object", "properties": {"method": {"type": "string"}}},
             )
         )
-        raw_transient = await wrapped_transient.on_invoke_tool(
-            tool_context(wrapped_transient.name, tool_call_id="call-ref-transient"),
+        raw_stream = await wrapped_stream.on_invoke_tool(
+            tool_context(wrapped_stream.name, tool_call_id="call-ref-stream"),
             json.dumps({"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI"}),
         )
-        parsed_transient = json.loads(raw_transient)
-        assert parsed_transient["data"][0]["curie"] == "MGI:7439765"
+        assert json.loads(raw_stream)["data"][0]["curie"] == "MGI:7439765"
+        assert len(reported) == 0
+
+        # Non-streaming validator_dispatch path opts in via prepare_compact_tools(..., capture_lookup_failures=True)
+        # and reports operational failures ONCE while retaining partial rows.
+        from src.lib.domain_packs.compact_runtime import prepare_compact_tools
+
+        dispatch_agent = SimpleNamespace(
+            tools=[
+                SimpleNamespace(
+                    name="agr_curation_query",
+                    on_invoke_tool=_invoke_transient,
+                    params_json_schema={"type": "object", "properties": {"method": {"type": "string"}}},
+                )
+            ],
+            output_type=schemas["AlleleResultEnvelope"],
+        )
+        prepare_compact_tools(dispatch_agent, runtime, capture_lookup_failures=True)
+        raw_dispatch = await dispatch_agent.tools[0].on_invoke_tool(
+            tool_context("agr_curation_query", tool_call_id="call-ref-dispatch"),
+            json.dumps({"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI"}),
+        )
+        assert json.loads(raw_dispatch)["data"][0]["curie"] == "MGI:7439765"
         assert len(reported) == 1
         assert reported[0][0] == "lookup_dependency_failure"
 
-        runtime.seed_prefetched_lookup(
-            ["req-elf5"],
-            tool_name="agr_curation_query",
-            arguments={"method": "search_alleles", "allele_symbol": "Elf5-Cre"},
-            payload=transient_payload,
-            call_id="prefetch-transient-1",
+        # Prefetch execution boundary rejects non-cacheable transient payloads AND reports once to Sentry.
+        from src.lib.domain_packs.validation_prefetch import (
+            PrefetchCall,
+            PrefetchStore,
+            _execute_single_prefetch_call,
         )
+
+        store = PrefetchStore()
+        prefetch_runner = SimpleNamespace(
+            execute_tool=lambda _tool_id, **_kwargs: SimpleNamespace(ok=True, result=transient_payload, error=None)
+        )
+        prefetch_call = PrefetchCall(
+            tool_id="agr_curation_query",
+            arguments={"method": "search_alleles", "allele_symbol": "Elf5-Cre"},
+            package_id="agr.alliance",
+            is_bulk=False,
+        )
+        _execute_single_prefetch_call(
+            prefetch_call,
+            store=store,
+            runner=prefetch_runner,
+            timeout_seconds=5.0,
+            tool_policy_checker=lambda _tools: None,
+        )
+        assert store.get("agr_curation_query", prefetch_call.arguments) is None
+        assert store.stats["skipped_transient"] == 1
         assert len(reported) == 2
         assert reported[1][0] == "lookup_dependency_failure"
+
+        # Missing provenance marks coverage.complete=False, which MUST propagate to
+        # search_summary.search_incomplete=True so downstream classification never
+        # misclassifies an incomplete corroborating search as rejected_candidates.
+        from agr_ai_curation_alliance.compact_contracts import _allele_search_summary
+        from src.lib.domain_packs.validator_result_classification import validator_failure_classification
+        from src.schemas.domain_validator import (
+            CandidateSearchSummary,
+            ValidatorCandidate,
+        )
+
+        incomplete_attempt = ValidatorLookupAttempt(
+            provider="agr_curation_query",
+            method="get_alleles_by_reference",
+            query={"method": "get_alleles_by_reference", "reference_id": "DOI:10.1000/shared"},
+            result_count=1,
+            outcome="ambiguous",
+            coverage={
+                "retrieval_method": "cited_reference",
+                "discovered_count": 1,
+                "returned_count": 1,
+                "display_capped": False,
+                "detail_missing_count": 0,
+                "provenance_missing_count": 1,
+                "complete": False,
+            },
+        )
+        excluded_candidate = ValidatorCandidate(
+            value="MGI:11",
+            label="GeneA<sup>tm1</sup>",
+            details={"scientific_assessment": {"disposition": "excluded", "rationale": "Wrong gene"}},
+        )
+        summary = _allele_search_summary([incomplete_attempt], [excluded_candidate], "unresolved")
+        assert summary["search_incomplete"] is True
+        unresolved_result = schemas["AlleleResultEnvelope"](
+            request_id="req-elf5",
+            validator_binding_id="allele_mention_reference_validation",
+            validator_agent={"package_id": "agr.alliance", "agent_id": "allele_validation"},
+            target={"domain_pack_id": "agr.alliance.allele", "object_id": "mention-1"},
+            status="unresolved",
+            resolved_values={},
+            resolved_objects=[],
+            missing_expected_fields=["curie", "symbol"],
+            explanation="Only candidate belonged to another gene while reference provenance was incomplete.",
+            curator_message="Reference provenance was incomplete; cannot reject as complete.",
+            lookup_attempts=[incomplete_attempt],
+            candidates=[excluded_candidate],
+            search_summary=CandidateSearchSummary.model_validate(summary),
+        )
+        assert validator_failure_classification(unresolved_result) == "unresolved"
     finally:
         schema_discovery.reset_cache()
 

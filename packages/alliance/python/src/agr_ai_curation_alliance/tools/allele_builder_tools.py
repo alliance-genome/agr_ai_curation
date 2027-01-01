@@ -253,6 +253,10 @@ class AllelePatchUpdateInput(_StrictToolModel):
                 raise ValueError(
                     "cited_references patch requires cited_references_value (pass [] explicitly to clear)"
                 )
+        elif self.cited_references_value:
+            raise ValueError(
+                "cited_references_value is only valid when field_path is 'cited_references'"
+            )
         return self
 
 

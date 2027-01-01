@@ -26,6 +26,7 @@ from src.lib.agent_studio.tool_policy_service import require_registered_tool_pol
 from src.lib.domain_packs.compact_decisions import (
     CanonicalValidatorRecord, DecisionContract, ValidatorDecisionWorkspace,
 )
+from src.lib.context import get_current_session_id, get_current_trace_id
 from src.lib.observability.tool_results import ToolFailureState, classify_tool_result
 from src.lib.openai_agents.tool_result_bounds import bounded_json_result, full_tool_results_requested, json_pointer_for_row, result_view_schema_properties
 from src.schemas.domain_validator import DomainValidatorResultBase, ValidatorLookupAttempt
@@ -73,7 +74,12 @@ class CompactValidatorRuntime:
         # The complete responses stay in the workspace ledger.
         self._lookup_views: dict[str, dict[str, Any]] = {}
 
-    def wrap_lookup_tool(self, tool: Any) -> Any:
+    def wrap_lookup_tool(
+        self,
+        tool: Any,
+        *,
+        capture_operational_failures: bool = False,
+    ) -> Any:
         """Capture raw facts before downstream presentation/trace compaction.
 
         Batch lookup callers explicitly name their request scope. The adapter
@@ -168,18 +174,20 @@ class CompactValidatorRuntime:
             # Tool-call IDs are runtime-owned. Test/direct invocation contexts
             # may not carry one; still allocate a unique concrete call identity.
             call_id = getattr(context, "tool_call_id", None) or f"lookup:{uuid4().hex}"
-            # Route non-streaming lookup operational failures through the shared
-            # sanitized Sentry capture owner so transient DB/hydration failures
-            # in package-scoped validators are never silent.
-            outcome = classify_tool_result(payload)
-            if outcome.operational_code is not None:
-                self._tool_failures.capture(
-                    code=outcome.operational_code,
-                    tool_name=tool.name,
-                    invocation_id=call_id,
-                    trace_id=None,
-                    session_id=None,
-                )
+            # Non-streaming validator dispatch opts into wrapper capture so
+            # transient DB/hydration failures report once to Sentry; streamed
+            # specialist runs leave capture_operational_failures=False because
+            # the stream consumer already owns returned-tool capture.
+            if capture_operational_failures:
+                outcome = classify_tool_result(payload)
+                if outcome.operational_code is not None:
+                    self._tool_failures.capture(
+                        code=outcome.operational_code,
+                        tool_name=tool.name,
+                        invocation_id=call_id,
+                        trace_id=get_current_trace_id(),
+                        session_id=get_current_session_id(),
+                    )
             captures = {
                 request_id: self.adapter(self.contracts[request_id], tool.name,
                                          deepcopy(supplied), deepcopy(payload))
@@ -317,15 +325,6 @@ class CompactValidatorRuntime:
             ],
         }
         self._lookup_views[concrete_call_id] = stored
-        outcome = classify_tool_result(payload)
-        if outcome.operational_code is not None:
-            self._tool_failures.capture(
-                code=outcome.operational_code,
-                tool_name=tool_name,
-                invocation_id=concrete_call_id,
-                trace_id=None,
-                session_id=None,
-            )
         return {
             "tool_name": tool_name,
             "query": deepcopy(dict(arguments)),
@@ -461,9 +460,16 @@ def runtime_for_schema(
     )
 
 
-def prepare_compact_tools(agent, runtime):
-    agent.tools = [runtime.wrap_lookup_tool(tool) if getattr(tool, "name", None) in runtime.lookup_tool_names else tool
-                   for tool in getattr(agent, "tools", [])]
+def prepare_compact_tools(agent, runtime, *, capture_lookup_failures: bool = False):
+    agent.tools = [
+        runtime.wrap_lookup_tool(
+            tool,
+            capture_operational_failures=capture_lookup_failures,
+        )
+        if getattr(tool, "name", None) in runtime.lookup_tool_names
+        else tool
+        for tool in getattr(agent, "tools", [])
+    ]
     # Canonical output is the accepted server-side assembly, never another
     # model-authored copy after the finalization tool returns.
     agent.output_type = None

@@ -2383,7 +2383,7 @@ def run_package_scoped_validator_agent(
         ),
     ]
     if compact_runtime is not None:
-        prepare_compact_tools(agent, compact_runtime)
+        prepare_compact_tools(agent, compact_runtime, capture_lookup_failures=True)
     _append_validator_source_context_instructions(agent)
     _append_validator_finalization_instructions(
         agent, batch=False,
@@ -2660,7 +2660,7 @@ def run_package_scoped_validator_agent_batch(
         ),
     ]
     if compact_runtime is not None:
-        prepare_compact_tools(agent, compact_runtime)
+        prepare_compact_tools(agent, compact_runtime, capture_lookup_failures=True)
     _append_validator_source_context_instructions(agent)
     _append_validator_finalization_instructions(
         agent, batch=True,

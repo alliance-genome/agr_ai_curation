@@ -388,22 +388,25 @@ def test_live_db_cited_reference_allele_lookup_and_reference_counts(live_db_engi
         doi_row = conn.execute(
             text(
                 """
-                SELECT cr.referencedcurie
+                SELECT rc.reference_id, cr.referencedcurie
                 FROM public.crossreference cr
                 JOIN public.reference_crossreference rc ON rc.crossreferences_id = cr.id
-                WHERE rc.reference_id = :rid
-                  AND cr.referencedcurie LIKE 'DOI:%'
+                JOIN public.reference r ON r.id = rc.reference_id
+                WHERE cr.referencedcurie LIKE 'DOI:%'
+                  AND NULLIF(r.curie, '') IS NOT NULL
                   AND NOT cr.obsolete
                   AND NOT cr.internal
-                ORDER BY cr.referencedcurie ASC
+                  AND NOT r.obsolete
+                  AND NOT r.internal
+                ORDER BY (rc.reference_id = :rid) DESC, cr.referencedcurie ASC
                 LIMIT 1
                 """
             ),
             {"rid": ref_ids[0]},
         ).fetchone()
-        if doi_row and doi_row[0]:
-            doi_refs = conn.execute(ref_sql, {"ref_curie": str(doi_row[0])}).fetchall()
-            assert ref_ids[0] in {int(row[0]) for row in doi_refs}
+        assert doi_row and doi_row[0] and doi_row[1]
+        doi_refs = conn.execute(ref_sql, {"ref_curie": str(doi_row[1])}).fetchall()
+        assert int(doi_row[0]) in {int(row[0]) for row in doi_refs}
 
         # 4) Reference counts separate 5XFAD 6799Vas (MGI:3693208) from 7031Vas (MGI:8350160)
         counts = dict(
