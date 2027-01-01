@@ -116,12 +116,12 @@ def test_single_retained_candidate_classifies_as_unresolved_not_ambiguous():
         **_result(("ambiguous",)).model_dump(),
         "candidates": [
             {
-                "value": "MGI:5750793",
+                "value": "ENTITY:5750793",
                 "label": "Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>",
                 "details": {"scientific_assessment": {"disposition": "plausible", "explanation": "Sole Ai47 hit."}},
             },
             {
-                "value": "MGI:9999999",
+                "value": "ENTITY:9999999",
                 "label": "Other<sup>1</sup>",
                 "details": {"scientific_assessment": {"disposition": "excluded", "explanation": "Wrong gene."}},
             },
@@ -143,12 +143,12 @@ def test_single_retained_candidate_classifies_as_unresolved_not_ambiguous():
         **_result(("ambiguous",)).model_dump(),
         "candidates": [
             {
-                "value": "MGI:3590684",
+                "value": "ENTITY:3590684",
                 "label": "Pvalb<sup>tm1(cre)Arbr</sup>",
                 "details": {"scientific_assessment": {"disposition": "plausible"}},
             },
             {
-                "value": "MGI:4421793",
+                "value": "ENTITY:4421793",
                 "label": "Pvalb<sup>tm1.1(cre)Aibs</sup>",
                 "details": {"scientific_assessment": {"disposition": "plausible"}},
             },
@@ -170,8 +170,8 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
     single_without_summary = DomainValidatorResultBase.model_validate({
         **base,
         "candidates": [
-            {"value": "MGI:5750793", "label": "Ai47", "details": {"scientific_assessment": {"disposition": "plausible"}}},
-            {"value": "MGI:111", "label": "Wrong", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "ENTITY:5750793", "label": "Ai47", "details": {"scientific_assessment": {"disposition": "plausible"}}},
+            {"value": "ENTITY:111", "label": "Wrong", "details": {"scientific_assessment": {"disposition": "excluded"}}},
         ],
     })
     assert validator_failure_classification(single_without_summary) == "unresolved"
@@ -179,8 +179,8 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
     two_without_summary = DomainValidatorResultBase.model_validate({
         **base,
         "candidates": [
-            {"value": "MGI:1", "label": "A"},
-            {"value": "MGI:2", "label": "B"},
+            {"value": "ENTITY:1", "label": "A"},
+            {"value": "ENTITY:2", "label": "B"},
         ],
     })
     assert validator_failure_classification(two_without_summary) == "ambiguous"
@@ -191,7 +191,7 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
             {"provider": "fixture", "method": "search", "query": {}, "result_count": 1, "outcome": "ambiguous"},
         ],
         "candidates": [
-            {"value": "MGI:1", "label": "A"},
+            {"value": "ENTITY:1", "label": "A"},
         ],
     })
     assert validator_failure_classification(unassessed_single_without_summary) == "ambiguous"
@@ -209,7 +209,7 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
             },
         ],
         "candidates": [
-            {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "ENTITY:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
         ],
     })
     assert validator_failure_classification(all_excluded_without_summary) == "rejected_candidates"
@@ -227,7 +227,7 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
             },
         ],
         "candidates": [
-            {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "ENTITY:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
         ],
     })
     assert validator_failure_classification(incomplete_excluded_without_summary) == "unresolved"
@@ -253,8 +253,8 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
             },
         ],
         "candidates": [
-            {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
-            {"value": "MGI:2", "label": "B", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "ENTITY:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "ENTITY:2", "label": "B", "details": {"scientific_assessment": {"disposition": "excluded"}}},
         ],
     })
     assert validator_failure_classification(mixed_attempts_unassessed_row) == "unresolved"
@@ -270,7 +270,7 @@ def test_ambiguous_lookup_with_zero_retained_candidates_classifies_rejected_or_u
         **_result(("ambiguous",)).model_dump(),
         "candidates": [
             {
-                "value": "MGI:1",
+                "value": "ENTITY:1",
                 "label": "Wrong<sup>1</sup>",
                 "details": {"scientific_assessment": {"disposition": "excluded"}},
             },

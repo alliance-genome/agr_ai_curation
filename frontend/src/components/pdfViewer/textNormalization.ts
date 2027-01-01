@@ -28,13 +28,12 @@ export const flattenSuperscriptBrackets = (value: string, separator = ''): strin
   }
 
   let current = value
-  while (true) {
-    const next = current.replace(ATTACHED_SUPERSCRIPT_PATTERN, `$1${separator}$2`)
-    if (next === current) {
-      return current
-    }
+  let next = current.replace(ATTACHED_SUPERSCRIPT_PATTERN, `$1${separator}$2`)
+  while (next !== current) {
     current = next
+    next = current.replace(ATTACHED_SUPERSCRIPT_PATTERN, `$1${separator}$2`)
   }
+  return current
 }
 
 export const sanitizeEvidenceSearchText = (value: string): string => {

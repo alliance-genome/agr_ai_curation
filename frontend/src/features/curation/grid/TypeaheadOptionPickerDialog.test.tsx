@@ -859,7 +859,7 @@ describe('TypeaheadOptionPickerDialog', () => {
         options: [
           {
             candidate_key: 'ta1.opt1',
-            identifier: 'MGI:5750793',
+            identifier: 'ENTITY:5750793',
             label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
             details: { subtitle: 'Mouse (Mus musculus)' },
           },
@@ -895,7 +895,7 @@ describe('TypeaheadOptionPickerDialog', () => {
       candidateMatches: [
         {
           label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
-          identifier: 'MGI:5750793',
+          identifier: 'ENTITY:5750793',
           scientific_assessment: {
             disposition: 'plausible',
             explanation: 'Sole exact synonym hit for Ai47.',
@@ -903,7 +903,7 @@ describe('TypeaheadOptionPickerDialog', () => {
         },
         ...Array.from({ length: 4 }, (_, index) => ({
           label: `Gt(ROSA)26Sor<sup>tm${index + 1}</sup>`,
-          identifier: `MGI:${6000 + index}`,
+          identifier: `ENTITY:${6000 + index}`,
           scientific_assessment: {
             disposition: 'plausible',
             explanation: `Alternative ROSA26 reporter line #${index + 1}.`,
@@ -919,9 +919,9 @@ describe('TypeaheadOptionPickerDialog', () => {
     )
     // Expands safely within the bounded scrollable panel without hiding live search results.
     fireEvent.click(within(validatorPanel).getByRole('button', { name: 'Show 2 more' }))
-    expect(screen.getByTestId('candidate-match-option-MGI:6003')).toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-option-ENTITY:6003')).toBeInTheDocument()
 
-    const optionBtn = screen.getByTestId('candidate-match-option-MGI:5750793')
+    const optionBtn = screen.getByTestId('candidate-match-option-ENTITY:5750793')
     expect(optionBtn.querySelector('sup')?.textContent).toBe('tm47(CAG-EGFP*)Hze')
 
     fireEvent.click(optionBtn)
@@ -931,7 +931,7 @@ describe('TypeaheadOptionPickerDialog', () => {
       expect(searchSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           fieldPath: 'allele_label',
-          query: 'MGI:5750793',
+          query: 'ENTITY:5750793',
         }),
         expect.anything(),
       )
@@ -939,9 +939,9 @@ describe('TypeaheadOptionPickerDialog', () => {
 
     const list = screen.getByTestId('static-option-picker-list')
     await waitFor(() => {
-      expect(within(list).getByText('MGI:5750793')).toBeInTheDocument()
+      expect(within(list).getByText('ENTITY:5750793')).toBeInTheDocument()
     })
-    fireEvent.click(within(list).getByText('MGI:5750793'))
+    fireEvent.click(within(list).getByText('ENTITY:5750793'))
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => {

@@ -14,7 +14,7 @@ function sampleAlleleCandidates(): ValidationCandidateMatch[] {
   return [
     {
       label: 'Nfatc3<sup>tm1</sup>',
-      identifier: 'MGI:6502862',
+      identifier: 'ENTITY:6502862',
       scientific_assessment: {
         disposition: 'excluded',
         explanation: 'Wrong gene (Nfatc3 instead of Nfatc1).',
@@ -22,7 +22,7 @@ function sampleAlleleCandidates(): ValidationCandidateMatch[] {
     },
     {
       label: 'Nfatc1<sup>tm1Rao</sup>',
-      identifier: 'MGI:5295237',
+      identifier: 'ENTITY:5295237',
       scientific_assessment: {
         disposition: 'plausible',
         explanation: 'Conditional-ready Nfatc1 allele consistent with fl/fl.',
@@ -30,16 +30,16 @@ function sampleAlleleCandidates(): ValidationCandidateMatch[] {
     },
     {
       label: 'Nfatc1<sup>tm3Glm</sup>',
-      identifier: 'MGI:3831720',
+      identifier: 'ENTITY:3831720',
       scientific_assessment: {
         disposition: 'plausible',
         explanation: 'Alternative conditional Nfatc1 allele.',
       },
     },
-    // Duplicate of MGI:5295237 from a mirrored field finding
+    // Duplicate of ENTITY:5295237 from a mirrored field finding
     {
       label: 'Nfatc1<sup>tm1Rao</sup>',
-      identifier: 'MGI:5295237',
+      identifier: 'ENTITY:5295237',
       scientific_assessment: {
         disposition: 'plausible',
         explanation: 'Conditional-ready Nfatc1 allele consistent with fl/fl.',
@@ -76,15 +76,15 @@ describe('normalizeCandidateMatches', () => {
   it('deduplicates candidates and orders plausible ahead of unassessed and excluded', () => {
     const normalized = normalizeCandidateMatches([
       ...sampleAlleleCandidates(),
-      { label: 'Unassessed<sup>1</sup>', identifier: 'MGI:1111111' },
+      { label: 'Unassessed<sup>1</sup>', identifier: 'ENTITY:1111111' },
       {
         label: 'Selected<sup>1</sup>',
-        identifier: 'MGI:2222222',
+        identifier: 'ENTITY:2222222',
         scientific_assessment: { disposition: 'selected', explanation: 'Strongest match.' },
       },
       {
         label: 'Nfatc1<sup>tm1Rao</sup>',
-        identifier: 'MGI:5295237',
+        identifier: 'ENTITY:5295237',
         scientific_assessment: {
           disposition: 'plausible',
           explanation: 'Second distinct supporting observation from gene-scoped search.',
@@ -93,11 +93,11 @@ describe('normalizeCandidateMatches', () => {
     ])
 
     expect(normalized.map((item) => [item.identifier, item.disposition])).toEqual([
-      ['MGI:2222222', 'selected'],
-      ['MGI:5295237', 'plausible'],
-      ['MGI:3831720', 'plausible'],
-      ['MGI:1111111', 'unassessed'],
-      ['MGI:6502862', 'excluded'],
+      ['ENTITY:2222222', 'selected'],
+      ['ENTITY:5295237', 'plausible'],
+      ['ENTITY:3831720', 'plausible'],
+      ['ENTITY:1111111', 'unassessed'],
+      ['ENTITY:6502862', 'excluded'],
     ])
     expect(normalized[0]?.reason).toBe('Strongest match.')
     expect(normalized[1]?.assessments.map((entry) => entry.explanation)).toEqual([
@@ -116,7 +116,7 @@ describe('CandidateMatchList', () => {
           ...sampleAlleleCandidates(),
           {
             label: 'Bad<script>alert(1)</script><sup>x</sup>',
-            identifier: 'MGI:7777777',
+            identifier: 'ENTITY:7777777',
             scientific_assessment: { disposition: 'plausible', explanation: 'Sanitization check.' },
           },
         ]}
@@ -125,42 +125,42 @@ describe('CandidateMatchList', () => {
     )
 
     expect(screen.getByText('Validator candidate matches (3)')).toBeInTheDocument()
-    const firstItem = screen.getByTestId('candidate-match-item-MGI:5295237')
-    expect(within(firstItem).getByText('MGI:5295237')).toBeInTheDocument()
+    const firstItem = screen.getByTestId('candidate-match-item-ENTITY:5295237')
+    expect(within(firstItem).getByText('ENTITY:5295237')).toBeInTheDocument()
     expect(within(firstItem).getByText('Plausible')).toBeInTheDocument()
     expect(firstItem.querySelector('sup')?.textContent).toBe('tm1Rao')
 
     // Disallowed <script> tags stay escaped text, never executable DOM elements.
     expect(container.querySelector('script')).toBeNull()
-    expect(screen.getByTestId('candidate-match-item-MGI:7777777')).toHaveTextContent(
+    expect(screen.getByTestId('candidate-match-item-ENTITY:7777777')).toHaveTextContent(
       'Bad<script>alert(1)</script>x',
     )
 
     // Excluded candidate is collapsed initially and expandable on click.
-    expect(screen.queryByTestId('candidate-match-item-MGI:6502862')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('candidate-match-item-ENTITY:6502862')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Show 1 excluded' }))
-    expect(screen.getByTestId('candidate-match-item-MGI:6502862')).toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-item-ENTITY:6502862')).toBeInTheDocument()
   })
 
   it('bounds long candidate lists with Show N more / Show fewer controls', async () => {
     const user = userEvent.setup()
     const many: ValidationCandidateMatch[] = Array.from({ length: 7 }, (_, index) => ({
       label: `Il1b<sup>tm${index + 1}</sup>`,
-      identifier: `MGI:${1000 + index}`,
+      identifier: `ENTITY:${1000 + index}`,
       scientific_assessment: { disposition: 'plausible' },
     }))
 
     render(<CandidateMatchList candidates={many} maxVisible={3} variant="readonly" />)
 
-    expect(screen.getByTestId('candidate-match-item-MGI:1000')).toBeInTheDocument()
-    expect(screen.getByTestId('candidate-match-item-MGI:1002')).toBeInTheDocument()
-    expect(screen.queryByTestId('candidate-match-item-MGI:1003')).not.toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-item-ENTITY:1000')).toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-item-ENTITY:1002')).toBeInTheDocument()
+    expect(screen.queryByTestId('candidate-match-item-ENTITY:1003')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Show 4 more' }))
-    expect(screen.getByTestId('candidate-match-item-MGI:1006')).toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-item-ENTITY:1006')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Show fewer' }))
-    expect(screen.queryByTestId('candidate-match-item-MGI:1003')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('candidate-match-item-ENTITY:1003')).not.toBeInTheDocument()
   })
 })
 
@@ -188,11 +188,11 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
 
     expect(screen.getByText(/Review plausible conditional Nfatc1 candidates below\./)).toBeInTheDocument()
 
-    const option = screen.getByTestId('candidate-match-option-MGI:5295237')
+    const option = screen.getByTestId('candidate-match-option-ENTITY:5295237')
     expect(option.querySelector('sup')?.textContent).toBe('tm1Rao')
     await user.click(option)
 
-    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('MGI:5295237')
+    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('ENTITY:5295237')
     expect(screen.getByLabelText(/Name/i)).toHaveValue('Nfatc1<sup>tm1Rao</sup>')
     expect(option).toHaveAttribute('aria-pressed', 'true')
 
@@ -200,7 +200,7 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({ id_key: 'allele_identifier', label_key: 'allele_label' }),
       expect.objectContaining({
-        allele_identifier: 'MGI:5295237',
+        allele_identifier: 'ENTITY:5295237',
         allele_label: 'Nfatc1<sup>tm1Rao</sup>',
         allele_taxon: '',
       }),
@@ -216,12 +216,12 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
         candidateMatches={[
           {
             label: 'Nfatc1<sup>tm1Rao</sup>',
-            identifier: 'MGI:5295237',
+            identifier: 'ENTITY:5295237',
             scientific_assessment: { disposition: 'plausible' },
           },
           {
             label: null,
-            identifier: 'MGI:9999999',
+            identifier: 'ENTITY:9999999',
             scientific_assessment: { disposition: 'plausible' },
           },
         ]}
@@ -239,12 +239,12 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
       />,
     )
 
-    await user.click(screen.getByTestId('candidate-match-option-MGI:5295237'))
-    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('MGI:5295237')
+    await user.click(screen.getByTestId('candidate-match-option-ENTITY:5295237'))
+    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('ENTITY:5295237')
     expect(screen.getByLabelText(/Name/i)).toHaveValue('Nfatc1<sup>tm1Rao</sup>')
 
-    await user.click(screen.getByTestId('candidate-match-option-MGI:9999999'))
-    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('MGI:9999999')
+    await user.click(screen.getByTestId('candidate-match-option-ENTITY:9999999'))
+    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('ENTITY:9999999')
     expect(screen.getByLabelText(/Name/i)).toHaveValue('')
 
     await user.click(screen.getByRole('button', { name: 'Save override' }))
@@ -275,7 +275,7 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
       />,
     )
 
-    expect(screen.getByTestId('candidate-match-item-MGI:5295237')).toBeInTheDocument()
-    expect(screen.queryByTestId('candidate-match-option-MGI:5295237')).not.toBeInTheDocument()
+    expect(screen.getByTestId('candidate-match-item-ENTITY:5295237')).toBeInTheDocument()
+    expect(screen.queryByTestId('candidate-match-option-ENTITY:5295237')).not.toBeInTheDocument()
   })
 })

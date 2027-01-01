@@ -337,12 +337,12 @@ describe('HorizontalGridFieldCellContent', () => {
       candidate_matches: [
         {
           label: 'Nfatc3<sup>tm1</sup>',
-          identifier: 'MGI:6502862',
+          identifier: 'ENTITY:6502862',
           scientific_assessment: { disposition: 'excluded' },
         },
         ...Array.from({ length: 6 }, (_, index) => ({
           label: `Nfatc1<sup>tm${index + 1}</sup>`,
-          identifier: `MGI:${5000 + index}`,
+          identifier: `ENTITY:${5000 + index}`,
           scientific_assessment: {
             disposition: 'plausible',
             explanation: `Conditional allele candidate #${index + 1}.`,
@@ -358,10 +358,10 @@ describe('HorizontalGridFieldCellContent', () => {
 
     const tooltip = await screen.findByRole('tooltip')
     expect(within(tooltip).getByText('Candidate matches (6)')).toBeInTheDocument()
-    expect(within(tooltip).getByText('MGI:5000')).toBeInTheDocument()
+    expect(within(tooltip).getByText('ENTITY:5000')).toBeInTheDocument()
     expect(within(tooltip).getByText('Conditional allele candidate #1.')).toBeInTheDocument()
     expect(within(tooltip).getByText('+1 more')).toBeInTheDocument()
-    expect(within(tooltip).queryByText('MGI:6502862')).not.toBeInTheDocument()
+    expect(within(tooltip).queryByText('ENTITY:6502862')).not.toBeInTheDocument()
     expect(tooltip.querySelector('sup')?.textContent).toBe('tm1')
   })
 

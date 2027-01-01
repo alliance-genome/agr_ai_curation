@@ -173,6 +173,13 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     # verified against the installed Alliance domain packs (ALL-1481).
     Path("backend/tests/unit/lib/flows/test_curation_layout.py"),
     Path("backend/tests/unit/lib/curation_workspace/test_workspace_layout.py"),
+    # KANBAN-2375 / ALL-2029 verifies delegated object_refs traversal and
+    # sanitized diagnostics against the installed Alliance allele pack.
+    Path("backend/tests/integration/persistence/test_delegated_workspace_revalidation_and_history.py"),
+    Path("backend/tests/unit/lib/validation_review/test_audit_diagnostics.py"),
+    # KANBAN-2376 / ALL-2030 verifies default object.candidate_matches CSV
+    # export against the installed Alliance allele pack alongside generic packs.
+    Path("backend/tests/unit/lib/flows/test_candidate_matches_export.py"),
     # Custom-agent contract lookup exercises Alliance group visibility and
     # packaged validator bindings (ALL-1295).
     Path("backend/tests/unit/lib/test_agent_contract_custom_agents.py"),

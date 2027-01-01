@@ -696,7 +696,7 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
       candidateMatches: [
         {
           label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
-          identifier: 'MGI:5750793',
+          identifier: 'ENTITY:5750793',
           scientific_assessment: {
             disposition: 'plausible',
             explanation: 'Sole exact synonym hit for Ai47.',
@@ -720,7 +720,7 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
 
     const panel = screen.getByTestId('validator-candidate-matches')
     expect(within(panel).getByText('Validator candidate matches (1)')).toBeInTheDocument()
-    expect(within(panel).getByText('MGI:5750793')).toBeInTheDocument()
+    expect(within(panel).getByText('ENTITY:5750793')).toBeInTheDocument()
     expect(within(panel).getByText('Plausible')).toBeInTheDocument()
     expect(panel.querySelector('sup')?.textContent).toBe('tm47(CAG-EGFP*)Hze')
 
