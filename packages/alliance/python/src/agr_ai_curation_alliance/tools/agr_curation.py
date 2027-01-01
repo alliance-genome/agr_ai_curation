@@ -1718,6 +1718,38 @@ def _apply_unrecognized_functional_impact_warning(
     return result
 
 
+def _apply_unverified_functional_impact_note(
+    result: AgrQueryResult,
+    impact: str,
+) -> AgrQueryResult:
+    cleaned = impact.strip()
+    if not cleaned:
+        return result
+    note = (
+        f"Note: allele_functional_impact {cleaned!r} is not in the static known term set and "
+        "could not be verified against the Alliance functional-impact vocabulary because no "
+        "direct SQL session was available."
+    )
+    warnings = list(result.warnings or [])
+    warning_code = f"functional_impact_verification_unavailable:{cleaned}"
+    if warning_code not in warnings:
+        warnings.append(warning_code)
+    result.warnings = warnings
+
+    coverage = dict(result.coverage or {})
+    coverage["functional_impact_verification_unavailable"] = True
+    result.coverage = coverage
+
+    result.message = " ".join(filter(None, (result.message, note)))
+    result.explanation = " ".join(filter(None, (result.explanation, note)))
+    for attempt in result.lookup_attempts or []:
+        attempt_cov = dict(attempt.get("coverage") or {})
+        attempt_cov["functional_impact_verification_unavailable"] = True
+        attempt["coverage"] = attempt_cov
+        attempt["explanation"] = " ".join(filter(None, (attempt.get("explanation"), note)))
+    return result
+
+
 def _allele_fuzzy_min_token_length() -> int:
     return _positive_env_int("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", 3)
 
@@ -2595,10 +2627,15 @@ def _rich_allele_search(
         return err_result
 
     normalized_attribution = _normalize_allele_attribution(attribution)
+    # When allele_attribution is supplied, request the bounded discovery pool in one call
+    # (the pinned client already hydrates the full discovered pool before slicing) so
+    # apostrophe-insensitive attribution ranking runs consistently across all discovered
+    # candidates regardless of display limit without an extra DB round-trip.
+    fetch_limit = max(limit, discovery_limit) if normalized_attribution else limit
     try:
         result = db.search_allele_candidates(symbol, taxon_curie=taxon, gene_identifier=gene,
             attribution_hint=normalized_attribution, functional_impact_hint=impact,
-            include_synonyms=include_synonyms, limit=limit, discovery_limit=discovery_limit)
+            include_synonyms=include_synonyms, limit=fetch_limit, discovery_limit=discovery_limit)
     except Exception as exc:
         return _literal_search_error(exc, stage="Allele literal search")
     rows = result["candidates"]
@@ -2619,7 +2656,7 @@ def _rich_allele_search(
                     attribution_hint=normalized_attribution,
                     functional_impact_hint=impact,
                     include_synonyms=include_synonyms,
-                    limit=limit,
+                    limit=fetch_limit,
                     discovery_limit=discovery_limit,
                 )
             except Exception as exc:
@@ -2636,63 +2673,17 @@ def _rich_allele_search(
                 matched_query_variant = query_variant
                 coverage["matched_query_variant"] = query_variant
                 break
-    # When a display-capped literal/gene-scoped search had 0 SQL attribution matches
-    # (for example, "Jinan University" vs stored "Ji'nan University" or vice versa),
-    # rerank the bounded discovered pool apostrophe-insensitively before slicing to limit.
-    if (
-        rows
-        and normalized_attribution
-        and coverage.get("display_capped")
-        and not any(
-            isinstance(row.get("match_reasons"), list)
-            and "full_name_attribution_text" in row["match_reasons"]
-            for row in rows
-        )
-    ):
-        pool_limit = min(
-            max(limit, int(coverage.get("discovered_count") or discovery_limit)),
-            discovery_limit,
-        )
-        retry_attr = (
-            normalized_attribution.replace("'", "")
-            if "'" in normalized_attribution
-            else normalized_attribution
-        )
-        if pool_limit > limit or retry_attr != normalized_attribution:
-            try:
-                attr_retry = db.search_allele_candidates(
-                    matched_query_variant or symbol,
-                    taxon_curie=taxon,
-                    gene_identifier=gene,
-                    attribution_hint=retry_attr or normalized_attribution,
-                    functional_impact_hint=impact,
-                    include_synonyms=include_synonyms,
-                    limit=pool_limit,
-                    discovery_limit=discovery_limit,
-                )
-            except Exception as exc:
-                return _literal_search_error(exc, stage="Allele attribution retry")
-            full_rows = _apply_allele_attribution_ranking(
-                list(attr_retry["candidates"]),
-                normalized_attribution,
-                preserve_literal_tier=True,
+    if normalized_attribution:
+        coverage["display_limit"] = limit
+        if rows:
+            pool_rows = _apply_allele_attribution_ranking(
+                list(rows), normalized_attribution, preserve_literal_tier=True
             )
-            if any(
-                isinstance(row.get("match_reasons"), list)
-                and "full_name_attribution_text" in row["match_reasons"]
-                for row in full_rows
-            ):
-                rows = full_rows[:limit]
-                coverage = dict(attr_retry["coverage"])
-                coverage["returned_count"] = len(rows)
-                coverage["display_limit"] = limit
-                coverage["display_capped"] = len(full_rows) > limit
-                if matched_query_variant:
-                    coverage["matched_query_variant"] = matched_query_variant
-    if rows and normalized_attribution:
-        rows = _apply_allele_attribution_ranking(
-            rows, normalized_attribution, preserve_literal_tier=True
-        )
+            rows = pool_rows[:limit]
+            coverage["returned_count"] = len(rows)
+            coverage["display_capped"] = (
+                bool(coverage.get("display_capped")) or len(pool_rows) > limit
+            )
     if gene_scope:
         coverage["gene_scope"] = gene_scope
     # Retain existing fuzzy discovery only when literal search found nothing.
@@ -2850,12 +2841,12 @@ def _rich_allele_search(
         # allele_attribution is applied on hydrated fuzzy candidates; only impact remains unsupported.
         _report_unsupported_allele_hints(result, None, impact)
     impact_check = supplementary_status.get("functional_impact_check")
-    if (
-        need_impact_db_check
-        and isinstance(impact_check, Mapping)
-        and impact_check.get("status") in {"invalid", "skipped_no_session"}
-    ):
-        _apply_unrecognized_functional_impact_warning(result, need_impact_db_check)
+    if need_impact_db_check and isinstance(impact_check, Mapping):
+        impact_check_status = impact_check.get("status")
+        if impact_check_status == "invalid":
+            _apply_unrecognized_functional_impact_warning(result, need_impact_db_check)
+        elif impact_check_status == "skipped_no_session":
+            _apply_unverified_functional_impact_note(result, need_impact_db_check)
     return result
 
 

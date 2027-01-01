@@ -1149,13 +1149,91 @@ def test_apostrophe_attribution_reranks_before_display_cap_in_both_directions(
         discovery_limit=50,
     )
     assert res.status == "ok"
-    assert requested_limits == [1, 3]
+    assert requested_limits == [50]
     assert len(res.data) == 1
     assert res.data[0]["curie"] == "MGI:7256541"
     assert "full_name_attribution_text" in res.data[0]["match_reasons"]
     assert res.coverage["discovered_count"] == 3
     assert res.coverage["returned_count"] == 1
+    assert res.coverage["display_limit"] == 1
     assert res.coverage["display_capped"] is True
+
+
+def test_mixed_spelling_attribution_ranks_consistently_across_display_limits(monkeypatch):
+    # MGI:1 matched SQL attribution ("Jinan University", no impact);
+    # MGI:2 has apostrophe spelling ("Ji'nan University") PLUS functional_impact match.
+    # Both limit=1 and limit=2 must rank MGI:2 first.
+    mgi_1 = _allele_row(
+        "MGI:1",
+        "Ffar4<sup>em1Jnu</sup>",
+        "endonuclease-mediated mutation 1, Jinan University",
+        match_type="gene_association",
+        match_reasons=["gene_association", "full_name_attribution_text"],
+    )
+    mgi_2 = _allele_row(
+        "MGI:2",
+        "Ffar4<sup>em2Jnu</sup>",
+        "endonuclease-mediated mutation 2, Ji'nan University",
+        match_type="gene_association",
+        match_reasons=["gene_association", "structured_functional_impact"],
+    )
+    all_rows = [mgi_1, mgi_2]
+
+    class DB:
+        def search_allele_candidates(self, _symbol, **kwargs):
+            lim = kwargs["limit"]
+            sliced = all_rows[:lim]
+            return _search_response(
+                sliced,
+                discovered_count=len(all_rows),
+                display_capped=len(sliced) < len(all_rows),
+            )
+
+    query = _install_context(monkeypatch, DB(), [])
+    res_lim1 = query(
+        method="search_alleles",
+        allele_symbol="Ffar4",
+        data_provider="MGI",
+        allele_attribution="Jinan University",
+        allele_functional_impact="amorphic_(null/knockout)",
+        limit=1,
+        discovery_limit=50,
+    )
+    res_lim2 = query(
+        method="search_alleles",
+        allele_symbol="Ffar4",
+        data_provider="MGI",
+        allele_attribution="Jinan University",
+        allele_functional_impact="amorphic_(null/knockout)",
+        limit=2,
+        discovery_limit=50,
+    )
+    assert res_lim1.data[0]["curie"] == "MGI:2"
+    assert res_lim1.coverage["display_capped"] is True
+    assert res_lim1.coverage["display_limit"] == 1
+    assert [row["curie"] for row in res_lim2.data] == ["MGI:2", "MGI:1"]
+    assert res_lim2.coverage["display_capped"] is False
+
+
+def test_functional_impact_skipped_no_session_reports_unverified_not_invalid(monkeypatch):
+    row = _allele_row("MGI:7288872", "Cd8a<sup>em3Smoc</sup>", "mutation 3, SMOC")
+
+    class DB:
+        def search_allele_candidates(self, *_args, **_kwargs):
+            return _search_response([row])
+
+    query = _install_context(monkeypatch, DB(), [])
+    res = query(
+        method="search_alleles",
+        allele_symbol="Cd8a",
+        data_provider="MGI",
+        allele_functional_impact="custom_db_impact",
+    )
+    assert res.status == "ok"
+    assert "functional_impact_verification_unavailable:custom_db_impact" in (res.warnings or [])
+    assert not any(w.startswith("unrecognized_allele_functional_impact:") for w in (res.warnings or []))
+    assert res.coverage["functional_impact_verification_unavailable"] is True
+    assert "unrecognized_functional_impact" not in res.coverage
 
 
 def test_get_allele_by_exact_symbol_multi_variant_does_not_poison_seen_curies(monkeypatch):
@@ -1418,5 +1496,146 @@ def test_allele_search_summary_gene_exclusion_and_capped_dedup_and_supersession(
             "search_incomplete": False,
         }
         assert validator_failure_classification(assembled_c) == "rejected_candidates"
+
+        # (d) Wider retry that remains capped (display 2 of 4, then 3 of 4) MUST NOT inflate discovered to 5
+        rt_d = build_compact_validator_runtime([req], result_schema=schemas["AlleleResultEnvelope"])
+        contract_d = rt_d.contracts["req-summary"]
+        rows_3 = rows_4[:3]
+        capped_3_payload = {
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "count": 3,
+            "data": rows_3,
+            "coverage": {"discovered_count": 4, "returned_count": 3, "display_capped": True, "discovery_capped": False},
+        }
+        d1 = rt_d.adapter(contract_d, "agr_curation_query", {"method": "search_alleles", "allele_symbol": "Tlr4", "limit": 2}, capped_payload)
+        rt_d.workspace.record_lookup("req-summary", call_id="d1", attempt=d1.attempt, records=d1.records)
+        d2 = rt_d.adapter(contract_d, "agr_curation_query", {"method": "search_alleles", "allele_symbol": "Tlr4", "limit": 3}, capped_3_payload)
+        refs_d2 = rt_d.workspace.record_lookup("req-summary", call_id="d2", attempt=d2.attempt, records=d2.records)
+        assembled_d = rt_d.assemble({
+            "request_id": "req-summary",
+            "status": "unresolved",
+            "explanation": "Still capped at 3 of 4.",
+            "candidates": [
+                {"record_ref": ref, "disposition": "excluded", "explanation": "Wrong lab."}
+                for ref in refs_d2
+            ],
+        })
+        assert assembled_d.search_summary.model_dump() == {
+            "discovered_count": 4,
+            "displayed_count": 3,
+            "assessed_count": 3,
+            "retained_count": 0,
+            "resolved_count": 0,
+            "search_incomplete": True,
+        }
+
+        # (e) Bulk prefetch (omits include_synonyms) + single uncapped retry with explicit include_synonyms=True
+        rt_e = build_compact_validator_runtime([req], result_schema=schemas["AlleleResultEnvelope"])
+        contract_e = rt_e.contracts["req-summary"]
+        bulk_capped = {
+            "status": "ok",
+            "lookup_status": "ambiguous",
+            "data": {
+                "items": [
+                    {
+                        "input": "Tlr4 KO",
+                        "lookup_status": "ambiguous",
+                        "results": rows_2,
+                        "coverage": {"discovered_count": 4, "returned_count": 2, "display_capped": True, "discovery_capped": False},
+                    }
+                ]
+            },
+        }
+        e1 = rt_e.adapter(
+            contract_e,
+            "agr_curation_query",
+            {"method": "search_alleles_bulk", "allele_symbols": ["Tlr4 KO"], "data_provider": "MGI"},
+            bulk_capped,
+        )
+        rt_e.workspace.record_lookup("req-summary", call_id="e1", attempt=e1.attempt, records=e1.records)
+        e2 = rt_e.adapter(
+            contract_e,
+            "agr_curation_query",
+            {"method": "search_alleles", "allele_symbol": "Tlr4 KO", "data_provider": "MGI", "include_synonyms": True, "limit": 20},
+            uncapped_payload,
+        )
+        refs_e2 = rt_e.workspace.record_lookup("req-summary", call_id="e2", attempt=e2.attempt, records=e2.records)
+        assembled_e = rt_e.assemble({
+            "request_id": "req-summary",
+            "status": "unresolved",
+            "explanation": "All 4 alleles inspected after uncapped retry.",
+            "candidates": [
+                {"record_ref": ref, "disposition": "excluded", "explanation": "Wrong construct."}
+                for ref in refs_e2
+            ],
+        })
+        assert assembled_e.search_summary.model_dump() == {
+            "discovered_count": 4,
+            "displayed_count": 4,
+            "assessed_count": 4,
+            "retained_count": 0,
+            "resolved_count": 0,
+            "search_incomplete": False,
+        }
+
+        # (f) Auxiliary gene record marked plausible MUST NOT enter allele_candidates; selecting it raises ValueError
+        rt_f = build_compact_validator_runtime([req], result_schema=schemas["AlleleResultEnvelope"])
+        contract_f = rt_f.contracts["req-summary"]
+        g_cap = rt_f.adapter(
+            contract_f,
+            "agr_curation_query",
+            {"method": "search_genes", "gene_symbol": "Tlr4"},
+            {
+                "status": "ok",
+                "lookup_status": "ambiguous",
+                "count": 1,
+                "data": [{"curie": "MGI:98765", "symbol": "Tlr4"}],
+                "coverage": {"returned_count": 1, "complete": True, "result_capped": False},
+            },
+        )
+        g_refs = rt_f.workspace.record_lookup("req-summary", call_id="fg", attempt=g_cap.attempt, records=g_cap.records)
+        a_cap = rt_f.adapter(
+            contract_f,
+            "agr_curation_query",
+            {"method": "search_alleles", "allele_symbol": "Tlr4"},
+            {
+                "status": "ok",
+                "lookup_status": "ambiguous",
+                "count": 1,
+                "data": [rows_2[0]],
+                "coverage": {"discovered_count": 1, "returned_count": 1, "display_capped": False, "discovery_capped": False},
+            },
+        )
+        a_refs = rt_f.workspace.record_lookup("req-summary", call_id="fa", attempt=a_cap.attempt, records=a_cap.records)
+        assembled_f = rt_f.assemble({
+            "request_id": "req-summary",
+            "status": "unresolved",
+            "explanation": "Gene plausible as scope, allele excluded.",
+            "candidates": [
+                {"record_ref": g_refs[0], "disposition": "plausible", "explanation": "Gene match."},
+                {"record_ref": a_refs[0], "disposition": "excluded", "explanation": "Wrong allele."},
+            ],
+        })
+        assert assembled_f.search_summary.model_dump() == {
+            "discovered_count": 1,
+            "displayed_count": 1,
+            "assessed_count": 1,
+            "retained_count": 0,
+            "resolved_count": 0,
+            "search_incomplete": False,
+        }
+        assert assembled_f.allele_candidates == []
+        assert len(assembled_f.candidates) == 2
+
+        with pytest.raises(ValueError, match="authoritative allele lookup"):
+            rt_f.assemble({
+                "request_id": "req-summary",
+                "status": "resolved",
+                "explanation": "Invalid attempt to select gene as allele.",
+                "candidates": [
+                    {"record_ref": g_refs[0], "disposition": "selected", "explanation": "Wrongly selected gene."},
+                ],
+            })
     finally:
         schema_discovery.reset_cache()

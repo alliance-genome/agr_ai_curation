@@ -347,8 +347,8 @@ class CandidateSearchSummary(DomainValidatorBaseModel):
     """Bounded retrieval and assessment for a single validator request."""
 
     discovered_count: int = Field(ge=0, description="Distinct displayed candidates plus conservative undisplayed counts from unsuperseded capped scopes")
-    displayed_count: int = Field(ge=0, description="Distinct candidate identifiers returned across allele attempts for this request")
-    assessed_count: int = Field(ge=0, description="Distinct allele candidate identifiers with an explicit scientific assessment")
+    displayed_count: int = Field(ge=0, description="Distinct candidate identifiers returned across applicable lookup attempts")
+    assessed_count: int = Field(ge=0, description="Distinct candidate identifiers with an explicit scientific assessment")
     retained_count: int = Field(ge=0, description="Distinct candidate identifiers selected or judged plausible")
     resolved_count: int = Field(ge=0, description="Distinct selected identifiers in a resolved scientific decision")
     search_incomplete: bool = Field(description="Discovery was bounded, failed, or returned rows lack assessments")
