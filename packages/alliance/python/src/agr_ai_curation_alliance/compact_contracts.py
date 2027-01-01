@@ -51,29 +51,67 @@ _DOMAIN_CONTRACTS = {
                             "coverage.reference_found. When a synonym leaves source clues unexplained or "
                             "discovery/display is capped, continue with a paper-supported gene_id or gene_symbol, "
                             "alone or with literal design text and separate ranking hints. Compare reference_count "
-                            "as corroborating context only. Do not invent synonyms. If further assessment is "
-                            "bounded, explain why. Give the evidence for retaining or excluding assessed records. "
-                            "Retain plausible alternatives and return unresolved when identity remains uncertain.",
+                            "and mutation_description notes as corroborating molecular-design context. Do not invent "
+                            "synonyms. If further assessment is bounded, explain why. Give the evidence for retaining "
+                            "or excluding assessed records. Retain plausible alternatives and return unresolved when "
+                            "identity remains uncertain.",
     },
 }
 
 
-def _allele_search_summary(attempts, candidates, status):
-    """Count row observations across calls without claiming a distinct database total."""
-    discovered = displayed = 0
-    incomplete = not attempts
-    for attempt in attempts:
+_ALLELE_SUMMARY_METHODS = frozenset({
+    "search_alleles",
+    "search_alleles_bulk",
+    "get_allele_by_id",
+    "get_allele_by_exact_symbol",
+    "get_alleles_by_reference",
+})
+
+
+def _is_allele_summary_attempt(attempt) -> bool:
+    method = getattr(attempt, "method", None)
+    if method in _ALLELE_SUMMARY_METHODS:
+        return True
+    if method in {"map_entity_names_to_curies", "map_entity_curies_to_info"}:
+        query = getattr(attempt, "query", None) or {}
+        if str(query.get("entity_type") or "").strip().casefold() == "allele":
+            return True
+    return False
+
+
+def _allele_search_summary(attempts, candidates, status, *, attempt_records=None):
+    """Count allele discovery and assessment without conflating non-allele calls or double-counting repeat CURIEs."""
+    if attempt_records is not None:
+        pairs = [
+            (attempt, recs)
+            for attempt, recs in attempt_records
+            if _is_allele_summary_attempt(attempt)
+        ]
+    else:
+        pairs = [
+            (attempt, None)
+            for attempt in attempts
+            if _is_allele_summary_attempt(attempt)
+        ]
+
+    distinct_displayed: set[str] = set()
+    opaque_displayed = 0
+    unreturned_discovered = 0
+    incomplete = not pairs
+    for attempt, recs in pairs:
         coverage = attempt.coverage or {}
         groups = coverage.get("items") if attempt.method == "search_alleles_bulk" else None
         if coverage.get("input_cap_skipped"):
             incomplete = True
         if groups is None:
             groups = [{"coverage": coverage, "outcome": attempt.outcome, "returned_count": attempt.result_count}]
+        attempt_returned = 0
         for group in groups:
             facts = group["coverage"] or {}
             returned = group["returned_count"]
-            discovered += facts.get("discovered_count", returned)
-            displayed += returned
+            group_discovered = facts.get("discovered_count", returned)
+            attempt_returned += returned
+            unreturned_discovered += max(0, group_discovered - returned)
             if (group["outcome"] in {"error", "blocked", "conflict"}
                     or (attempt.method in {"search_alleles", "search_alleles_bulk", "get_alleles_by_reference"} and "discovered_count" not in facts)
                     or facts.get("allele_search_performed") is False
@@ -81,18 +119,32 @@ def _allele_search_summary(attempts, candidates, status):
                     or facts.get("discovery_capped") or facts.get("display_capped")
                     or facts.get("detail_missing_count") or facts.get("source_failed")):
                 incomplete = True
+        if recs is not None and (recs or attempt_returned == 0):
+            distinct_displayed.update(rec.candidate.value for rec in recs)
+        else:
+            opaque_displayed += attempt_returned
+
+    displayed = len(distinct_displayed) + opaque_displayed
+    discovered = displayed + unreturned_discovered
+
+    assessed_ids = set()
     retained = set()
     selected = set()
     for candidate in candidates:
+        assessed_ids.add(candidate.value)
         disposition = candidate.details["scientific_assessment"]["disposition"]
         if disposition != "excluded":
             retained.add(candidate.value)
         if disposition == "selected":
             selected.add(candidate.value)
+    assessed_count = len(assessed_ids)
+    if assessed_count > displayed:
+        displayed = assessed_count
+        discovered = max(discovered, displayed)
     return {
-        "discovered_count": discovered, "displayed_count": displayed, "assessed_count": len(candidates),
+        "discovered_count": discovered, "displayed_count": displayed, "assessed_count": assessed_count,
         "retained_count": len(retained), "resolved_count": len(selected) if status == "resolved" else 0,
-        "search_incomplete": incomplete or len(candidates) < discovered,
+        "search_incomplete": incomplete or assessed_count < discovered,
     }
 
 
@@ -1146,7 +1198,12 @@ def simple_decision_contract(
                     raise ValueError("Resolved identity decisions require a selected authoritative record")
         if name == "AlleleResultEnvelope":
             candidates = payload["candidates"]
-            additions["search_summary"] = _allele_search_summary(attempts, candidates, decision.status)
+            additions["search_summary"] = _allele_search_summary(
+                attempts,
+                candidates,
+                decision.status,
+                attempt_records=workspace.scoped_lookup_records(request.request_id),
+            )
             additions["allele_candidates"] = [
                 row for row, assessment in zip(payload.get("allele_candidates", []), decision.candidates, strict=True)
                 if assessment.disposition != "excluded"

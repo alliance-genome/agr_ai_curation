@@ -125,6 +125,16 @@ def get_allele_reference_max_limit() -> int:
     return max(1, _get_env_int_with_fallback("AGR_ALLELE_REFERENCE_MAX_LIMIT", 200))
 
 
+def get_allele_mutation_description_max_notes() -> int:
+    """Maximum public mutation_description notes joined per allele record (AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES, default 3)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES", 3))
+
+
+def get_allele_mutation_description_max_chars() -> int:
+    """Maximum characters retained in an allele's mutation_description text (AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS, default 1000)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS", 1000))
+
+
 def get_allele_max_cited_references() -> int:
     """Maximum structured cited_references allowed per staged allele mention (ALLELE_MAX_CITED_REFERENCES, default 10)."""
     return max(1, _get_env_int_with_fallback("ALLELE_MAX_CITED_REFERENCES", 10))

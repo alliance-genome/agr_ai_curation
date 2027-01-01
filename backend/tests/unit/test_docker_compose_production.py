@@ -312,6 +312,8 @@ def test_compose_forwards_validation_fast_path_settings_to_consumers(
         ("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "3"),
         ("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "50"),
         ("AGR_ALLELE_REFERENCE_MAX_LIMIT", "200"),
+        ("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES", "3"),
+        ("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS", "1000"),
         ("ALLELE_MAX_CITED_REFERENCES", "10"),
         ("AGR_ONTOLOGY_SEARCH_MIN_LIMIT", "25"),
         ("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", "500"),
