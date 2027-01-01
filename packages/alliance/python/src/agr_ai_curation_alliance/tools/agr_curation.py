@@ -77,6 +77,9 @@ from agr_ai_curation_alliance.provider_mappings import (
     load_provider_mapping_state as _shared_load_provider_mapping_state,
     taxon_provider_mapping as _taxon_provider_mapping,
 )
+from agr_ai_curation_alliance.reference_curies import (
+    normalize_reference_curie as _normalize_reference_curie,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1384,54 +1387,50 @@ def _allele_query_timeout_ms() -> int:
     return _positive_env_int("AGR_ALLELE_QUERY_TIMEOUT_MS", 15000)
 
 
-_BARE_PMID_RE = re.compile(r"^\d+$")
-_PMID_PREFIX_RE = re.compile(r"^pmid\s*:?\s*(\d+)$", re.IGNORECASE)
-_PMCID_PREFIX_RE = re.compile(r"^(?:pmcid|pmc)\s*:?\s*(pmc\d+)$", re.IGNORECASE)
-_BARE_PMC_RE = re.compile(r"^(pmc\d+)$", re.IGNORECASE)
-_DOI_PREFIX_RE = re.compile(r"^(?:doi\s*:\s*|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/\S+)$", re.IGNORECASE)
-_BARE_DOI_RE = re.compile(r"^(10\.\d{4,9}/\S+)$")
-_GENERIC_REFERENCE_CURIE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*)\s*:\s*(\S+)$")
-_UPPERCASE_REFERENCE_PREFIXES = frozenset(
-    {"PMID", "PMCID", "AGRKB", "MGI", "DOI", "FB", "WB", "ZFIN", "RGD", "SGD", "J"}
-)
-
-
-def _normalize_reference_curie(raw: Optional[str]) -> Optional[str]:
-    """Normalize a cited reference identifier into a canonical CURIE, or None if invalid.
-
-    Accepts PMID/AGRKB/MGI/DOI/PMCID/MOD CURIEs and bare numeric PMIDs (normalized to
-    ``PMID:<digits>``). Preserves suffix case so mixed-case identifiers (such as DOIs,
-    FlyBase ``FBrf``, and WormBase ``WBPaper`` IDs) remain exact for indexed DB lookups.
-    """
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if _BARE_PMID_RE.fullmatch(cleaned):
-        return f"PMID:{cleaned}"
-    pmid_match = _PMID_PREFIX_RE.fullmatch(cleaned)
-    if pmid_match:
-        return f"PMID:{pmid_match.group(1)}"
-    pmcid_match = _PMCID_PREFIX_RE.fullmatch(cleaned)
-    if pmcid_match:
-        return f"PMCID:{pmcid_match.group(1).upper()}"
-    bare_pmc = _BARE_PMC_RE.fullmatch(cleaned)
-    if bare_pmc:
-        return f"PMCID:{bare_pmc.group(1).upper()}"
-    doi_match = _DOI_PREFIX_RE.fullmatch(cleaned)
-    if doi_match:
-        return f"DOI:{doi_match.group(1)}"
-    bare_doi = _BARE_DOI_RE.fullmatch(cleaned)
-    if bare_doi:
-        return f"DOI:{bare_doi.group(1)}"
-    generic_match = _GENERIC_REFERENCE_CURIE_RE.fullmatch(cleaned)
-    if generic_match:
-        prefix, suffix = generic_match.group(1), generic_match.group(2)
-        if prefix.upper() in _UPPERCASE_REFERENCE_PREFIXES:
-            prefix = prefix.upper()
-        return f"{prefix}:{suffix}"
-    return None
+def _apply_reference_count_hydration_error(
+    result: AgrQueryResult,
+    hydration_status: Mapping[str, Any],
+) -> AgrQueryResult:
+    """Surface a reference-count hydration failure without discarding discovered allele rows."""
+    if hydration_status.get("status") != "error":
+        return result
+    error_info = hydration_status.get("error") if isinstance(hydration_status.get("error"), Mapping) else {}
+    note = (
+        "Curated allele reference counts could not be hydrated due to a database failure; "
+        "allele rows are retained without reference_count."
+    )
+    coverage = {
+        **(result.coverage or {}),
+        "reference_count_unavailable": True,
+        "source_failed": True,
+        "complete": False,
+    }
+    if error_info.get("category"):
+        coverage["reference_count_error_category"] = error_info["category"]
+    if error_info.get("sqlstate"):
+        coverage["reference_count_sqlstate"] = error_info["sqlstate"]
+    result.coverage = coverage
+    warnings = list(result.warnings or [])
+    if "reference_count_hydration_failed" not in warnings:
+        warnings.append("reference_count_hydration_failed")
+    result.warnings = warnings
+    result.status = "error"
+    result.lookup_status = LOOKUP_STATUS_TRANSIENT
+    result.failure_classification = LOOKUP_STATUS_TRANSIENT
+    result.message = " ".join(filter(None, (result.message, note)))
+    result.explanation = " ".join(filter(None, (result.explanation, note)))
+    for projection in result.result_projections or []:
+        projection["projection_status"] = "candidate"
+    for attempt in result.lookup_attempts or []:
+        attempt["lookup_status"] = LOOKUP_STATUS_TRANSIENT
+        attempt["coverage"] = dict(coverage)
+        attempt.pop("resolved_id", None)
+        attempt.pop("resolved_label", None)
+        if error_info and not attempt.get("error"):
+            attempt["error"] = dict(error_info)
+        if attempt.get("target_projection"):
+            attempt["target_projection"]["projection_status"] = "candidate"
+    return result
 
 
 def _get_alleles_by_reference(
@@ -1512,21 +1511,25 @@ def _get_alleles_by_reference(
         )
 
     default_limit = _allele_reference_default_limit()
-    max_limit = _allele_reference_max_limit()
+    global_hard_max = _positive_env_int("AGR_HARD_MAX", 500)
+    max_limit = min(_allele_reference_max_limit(), global_hard_max)
+    effective_default = min(default_limit, max_limit)
     limit_warnings: List[str] = []
     if limit is None:
-        limit_value = min(default_limit, max_limit)
+        limit_value = effective_default
+        if default_limit > max_limit:
+            limit_warnings.append(f"limit_capped_at:{max_limit}")
     elif isinstance(limit, bool):
-        limit_value = min(default_limit, max_limit)
+        limit_value = effective_default
         limit_warnings.append(f"invalid_limit_defaulted:{limit_value}")
     else:
         try:
             limit_int = int(limit)
         except (TypeError, ValueError):
-            limit_int = min(default_limit, max_limit)
+            limit_int = effective_default
             limit_warnings.append(f"invalid_limit_defaulted:{limit_int}")
         if limit_int <= 0:
-            limit_int = min(default_limit, max_limit)
+            limit_int = effective_default
             limit_warnings.append(f"non_positive_limit_defaulted:{limit_int}")
         if limit_int > max_limit:
             limit_warnings.append(f"limit_capped_at:{max_limit}")
@@ -1706,15 +1709,20 @@ def _get_alleles_by_reference(
         ref_ids = [ref["id"] for ref in matched_refs]
         allele_sql = text(
             """
-            SELECT DISTINCT
-                COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, '')) AS curie
+            SELECT
+                COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, '')) AS curie,
+                ARRAY_AGG(DISTINCT r.curie ORDER BY r.curie) AS matched_references
             FROM public.allele_reference ar
+            JOIN public.reference r ON r.id = ar.references_id
             JOIN public.allele a ON a.id = ar.allele_id
             JOIN public.biologicalentity be ON be.id = a.id
             LEFT JOIN public.ontologyterm taxon ON taxon.id = be.taxon_id
             WHERE ar.references_id IN :ref_ids
+              AND NOT r.obsolete
+              AND NOT r.internal
               AND NOT be.obsolete
               AND NOT be.internal
+              AND (NULLIF(be.primaryexternalid, '') IS NOT NULL OR NULLIF(be.curie, '') IS NOT NULL)
               AND (:taxon_curie IS NULL OR taxon.curie = :taxon_curie)
               AND (
                   :gene_curie IS NULL OR EXISTS (
@@ -1733,6 +1741,7 @@ def _get_alleles_by_reference(
                         AND (gb.primaryexternalid = :gene_curie OR gb.curie = :gene_curie)
                   )
               )
+            GROUP BY COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, ''))
             ORDER BY curie ASC
             LIMIT :probe
             """
@@ -1779,9 +1788,25 @@ def _get_alleles_by_reference(
     finally:
         session.close()
 
-    matched_curies = [str(row[0]) for row in allele_rows if row[0]]
-    display_capped = len(matched_curies) > limit_value
-    page_curies = matched_curies[:limit_value]
+    matched_entries: List[Tuple[str, List[str]]] = []
+    fallback_ref_curies = [ref["curie"] for ref in matched_refs_meta if ref.get("curie")]
+    for row in allele_rows:
+        if not row or not row[0]:
+            continue
+        allele_curie = str(row[0])
+        raw_refs = row[1] if len(row) > 1 and row[1] else None
+        if isinstance(raw_refs, (list, tuple)):
+            allele_ref_curies = [str(ref) for ref in raw_refs if ref]
+        elif isinstance(raw_refs, str) and raw_refs.strip():
+            allele_ref_curies = [raw_refs.strip()]
+        else:
+            allele_ref_curies = list(fallback_ref_curies)
+        matched_entries.append((allele_curie, allele_ref_curies))
+
+    display_capped = len(matched_entries) > limit_value
+    page_entries = matched_entries[:limit_value]
+    page_curies = [curie for curie, _ in page_entries]
+    refs_by_allele = {curie: refs for curie, refs in page_entries}
 
     if not page_curies:
         coverage = {
@@ -1853,13 +1878,17 @@ def _get_alleles_by_reference(
             row["fullname_attribution"] = _extract_fullname_attribution(
                 row.get("name"), row.get("taxon") or ""
             )
+        allele_refs = refs_by_allele.get(curie) or [primary_ref_curie]
         row["match_type"] = "cited_reference"
-        row["matched_reference"] = primary_ref_curie
+        row["matched_reference"] = allele_refs[0]
+        row["matched_references"] = allele_refs
         row["match_reasons"] = ["cited_reference_allele_link"]
         row["identity_status"] = "unconfirmed"
         rows.append(row)
 
-    _hydrate_allele_reference_counts(db, rows, timeout_ms=_allele_query_timeout_ms())
+    hydration_status = _hydrate_allele_reference_counts(
+        db, rows, timeout_ms=_allele_query_timeout_ms()
+    )
     rows, invalid_curies = _validate_curie_list(rows)
     if invalid_curies:
         limit_warnings.append(f"invalid_curie_prefixes:{invalid_curies}")
@@ -1890,8 +1919,13 @@ def _get_alleles_by_reference(
             else {}
         ),
     }
+    matched_ref_summary = (
+        ", ".join(ref["curie"] for ref in matched_refs_meta)
+        if matched_refs_meta
+        else normalized_ref
+    )
     message = (
-        f"Reference {normalized_ref!r} ({primary_ref_curie}) linked {len(rows)} active allele candidate(s) "
+        f"Reference {normalized_ref!r} ({matched_ref_summary}) linked {len(rows)} active allele candidate(s) "
         f"in the searched scope (display capped: {display_capped}; missing details: {detail_missing_count}). "
         "Cited-reference links are corroborating evidence and candidate discovery only — never blind "
         "auto-resolution, because a cited paper may index multiple lines, derivative alleles, or unrelated "
@@ -1936,6 +1970,7 @@ def _get_alleles_by_reference(
     result = _ok(**payload)
     if source_failed:
         result.status = "error"
+    _apply_reference_count_hydration_error(result, hydration_status)
     return _report_unsupported_allele_hints(
         result, allele_attribution, allele_functional_impact
     )
@@ -2101,7 +2136,9 @@ def _rich_allele_search(
                 discovery_capped=len(matches) > discovery_limit, display_capped=len(rows) > limit,
                 detail_missing_count=len(discovered) - len(rows))
             rows = rows[:limit]
-    _hydrate_allele_reference_counts(db, rows, timeout_ms=_allele_query_timeout_ms())
+    hydration_status = _hydrate_allele_reference_counts(
+        db, rows, timeout_ms=_allele_query_timeout_ms()
+    )
     rows, invalid_curies = _validate_curie_list(rows)
     coverage["retrieval_method"] = retrieval_method
     coverage["unsupported_hints"] = []
@@ -2157,6 +2194,7 @@ def _rich_allele_search(
     result = _ok(**payload)
     if coverage.get("source_failed"):
         result.status = "error"
+    _apply_reference_count_hydration_error(result, hydration_status)
     if retrieval_method == "fuzzy_trigram":
         _report_unsupported_allele_hints(result, attribution, impact)
     return result
@@ -3641,7 +3679,7 @@ def agr_curation_query(
                         )
 
             validated_data = alleles_data[:limit_value]
-            _hydrate_allele_reference_counts(
+            hydration_status = _hydrate_allele_reference_counts(
                 db, validated_data, timeout_ms=_allele_query_timeout_ms()
             )
             validated_data, invalid_curie_count = _validate_curie_list(validated_data)
@@ -3682,6 +3720,7 @@ def agr_curation_query(
                 "detail_missing_count": len(discovered_curies) - len(alleles_data),
                 "source_failed": source_failed,
             }
+            _apply_reference_count_hydration_error(result, hydration_status)
             return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
         # BOUNDED ALLELE SEARCH: shared rich discovery for single and bulk calls.
@@ -3782,7 +3821,7 @@ def agr_curation_query(
             if not allele_id:
                 return _err("get_allele_by_id requires allele_id", method=method)
             details = db.get_allele_candidate_details([allele_id])
-            _hydrate_allele_reference_counts(
+            hydration_status = _hydrate_allele_reference_counts(
                 db, details, timeout_ms=_allele_query_timeout_ms()
             )
             if len(details) > 1:
@@ -3795,6 +3834,7 @@ def agr_curation_query(
                     coverage={"returned_count": len(details), "result_capped": False, "complete": True})
                 for projection in result.result_projections or []:
                     projection["projection_status"] = "candidate"
+                _apply_reference_count_hydration_error(result, hydration_status)
                 return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
             row = details[0] if details else None
             if row:
@@ -3803,6 +3843,7 @@ def agr_curation_query(
                 message=None if row else "Allele not found",
                 attempted_query=_attempt_query(method, allele_id=allele_id), exact_lookup=True,
                 coverage={"returned_count": 1 if row else 0, "result_capped": False, "complete": True})
+            _apply_reference_count_hydration_error(result, hydration_status)
             return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
         elif method == "get_alleles_by_reference":

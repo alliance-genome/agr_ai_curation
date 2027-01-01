@@ -98,18 +98,6 @@ content: |
   full designation, or distinguishing design evidence. Do not surface unrelated-gene
   hits merely because they share attribution text.
 
-  ### Cited-reference lookups and reference counts
-
-  When `selected_inputs.cited_references` supplies a PMID, AGRKB, MGI, or DOI
-  reference identifier, use `get_alleles_by_reference` as corroborating evidence and
-  candidate discovery—never blind auto-resolution. Cited mouse papers can index
-  multiple insertions (for example two transgenic Cre lines), derivative alleles
-  (floxed vs Cre-excised), or unrelated background lines, or omit alleles used in
-  their methods. Cross-check linked alleles against gene, design, and provenance;
-  leave ambiguous multi-line references unresolved with the plausible candidates
-  retained. Treat curated `reference_count` on search/detail rows as supporting
-  context only, never as standalone proof of identity.
-
   Report the searches performed, candidate evidence, independent identifying support
   (or its absence), material discrepancies, and the resolved/unresolved decision
   concisely through the active result contract.

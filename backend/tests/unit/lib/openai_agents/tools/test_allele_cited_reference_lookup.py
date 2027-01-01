@@ -29,8 +29,10 @@ from src.lib.config import schema_discovery
 from src.lib.domain_packs.input_selectors import build_domain_validation_request
 from src.lib.domain_packs.validation_registry import DomainPackValidationRegistry
 from src.lib.flows import export_fields
+from src.lib.observability.tool_results import classify_tool_result
 from src.lib.openai_agents.config import (
     get_allele_max_cited_references as config_get_allele_max_cited_references,
+    get_allele_query_timeout_ms,
     get_allele_reference_default_limit,
     get_allele_reference_max_limit,
 )
@@ -172,7 +174,7 @@ def test_get_alleles_by_reference_single_allele_and_hydration(monkeypatch):
 
     ref_session = _FakeSession(
         ref_rows=[(9001, "AGRKB:101000000314865", "Kong et al., 2018")],
-        allele_rows=[("MGI:7439765",)],
+        allele_rows=[("MGI:7439765", ["AGRKB:101000000314865"])],
     )
     count_session = _FakeSession(count_rows=[("MGI:7439765", 4)])
     query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
@@ -194,6 +196,7 @@ def test_get_alleles_by_reference_single_allele_and_hydration(monkeypatch):
     assert row["curie"] == "MGI:7439765"
     assert row["match_type"] == "cited_reference"
     assert row["matched_reference"] == "AGRKB:101000000314865"
+    assert row["matched_references"] == ["AGRKB:101000000314865"]
     assert row["match_reasons"] == ["cited_reference_allele_link"]
     assert row["identity_status"] == "unconfirmed"
     assert row["reference_count"] == 4
@@ -232,7 +235,11 @@ def test_get_alleles_by_reference_multi_allele_and_display_cap(monkeypatch):
 
     ref_session = _FakeSession(
         ref_rows=[(9002, "AGRKB:101000000359591", "Wang et al., 2021")],
-        allele_rows=[("MGI:3028853",), ("MGI:7258403",), ("MGI:7258405",)],
+        allele_rows=[
+            ("MGI:3028853", ["AGRKB:101000000359591"]),
+            ("MGI:7258403", ["AGRKB:101000000359591"]),
+            ("MGI:7258405", ["AGRKB:101000000359591"]),
+        ],
     )
     count_session = _FakeSession(
         count_rows=[("MGI:3028853", 120), ("MGI:7258403", 5)]
@@ -333,7 +340,7 @@ def test_get_alleles_by_reference_gene_symbol_filter_and_validation_errors(monke
 
     ref_session = _FakeSession(
         ref_rows=[(9004, "AGRKB:101000000888888", "Wang et al., 2022")],
-        allele_rows=[("MGI:7460359",)],
+        allele_rows=[("MGI:7460359", ["AGRKB:101000000888888"])],
     )
     count_session = _FakeSession(count_rows=[])  # 0 active refs -> hydrated as 0!
     query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
@@ -437,15 +444,146 @@ def test_reference_count_hydration_on_search_detail_exact_and_stub_fallback(monk
     )
     assert exact_res.data[0]["reference_count"] == 1806
 
-    # 4) Transient SQL failure in count hydration does NOT fail search or fabricate 0
+    # 4) Transient SQL failure in count hydration surfaces operational error while retaining rows without fabricating 0
     fallback_res = query(method="search_alleles", allele_symbol="5XFAD", data_provider="MGI")
-    assert fallback_res.status == "ok"
+    assert fallback_res.status == "error"
+    assert fallback_res.lookup_status == "transient"
+    assert fallback_res.coverage["reference_count_unavailable"] is True
+    assert fallback_res.coverage["source_failed"] is True
+    assert "reference_count_hydration_failed" in (fallback_res.warnings or [])
+    assert len(fallback_res.data) == 2
     assert "reference_count" not in fallback_res.data[0]
+    outcome = classify_tool_result(fallback_res)
+    assert outcome.success is False
+    assert outcome.operational_code == "lookup_dependency_failure"
 
     # 5) Stubbed DB with no SQL session (session=None) preserves backwards compatibility
     stub_res = query(method="get_allele_by_id", allele_id="MGI:3693208")
     assert stub_res.status == "ok"
     assert "reference_count" not in stub_res.data
+
+
+def test_get_alleles_by_reference_preserves_per_allele_provenance_across_multiple_references(monkeypatch):
+    a1 = _allele_detail("MGI:11", "GeneA<sup>tm1</sup>", "targeted mutation 1, Lab A")
+    a2 = _allele_detail("MGI:12", "GeneB<sup>tm1</sup>", "targeted mutation 1, Lab B")
+
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            rows = {"MGI:11": a1, "MGI:12": a2}
+            return [deepcopy(rows[c]) for c in curies if c in rows]
+
+    ref_session = _FakeSession(
+        ref_rows=[
+            (101, "AGRKB:A", "Paper A, 2020"),
+            (102, "AGRKB:B", "Paper B, 2020"),
+        ],
+        allele_rows=[
+            ("MGI:11", ["AGRKB:A"]),
+            ("MGI:12", ["AGRKB:B"]),
+        ],
+    )
+    count_session = _FakeSession(count_rows=[("MGI:11", 3), ("MGI:12", 9)])
+    query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+
+    result = query(method="get_alleles_by_reference", reference_id="DOI:10.1000/shared", data_provider="MGI")
+    assert result.status == "ok"
+    assert result.count == 2
+    by_curie = {row["curie"]: row for row in result.data}
+    assert by_curie["MGI:11"]["matched_reference"] == "AGRKB:A"
+    assert by_curie["MGI:11"]["matched_references"] == ["AGRKB:A"]
+    assert by_curie["MGI:12"]["matched_reference"] == "AGRKB:B"
+    assert by_curie["MGI:12"]["matched_references"] == ["AGRKB:B"]
+    # Verify NULL CURIE guard in allele_sql
+    allele_sql = [sql for sql, _ in ref_session.executed if "FROM public.allele_reference ar" in sql][0]
+    assert "NULLIF(be.primaryexternalid, '') IS NOT NULL OR NULLIF(be.curie, '') IS NOT NULL" in allele_sql
+
+
+def test_get_alleles_by_reference_respects_global_agr_hard_max(monkeypatch):
+    monkeypatch.setenv("AGR_HARD_MAX", "1")
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "50")
+    monkeypatch.setenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", "200")
+
+    a1 = _allele_detail("MGI:11", "GeneA<sup>tm1</sup>", "targeted mutation 1, Lab A")
+    a2 = _allele_detail("MGI:12", "GeneB<sup>tm1</sup>", "targeted mutation 1, Lab B")
+
+    class DB:
+        def get_allele_candidate_details(self, curies):
+            rows = {"MGI:11": a1, "MGI:12": a2}
+            return [deepcopy(rows[c]) for c in curies if c in rows]
+
+    for kwargs in (
+        {"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI"},
+        {"method": "get_alleles_by_reference", "reference_id": "PMID:29532590", "data_provider": "MGI", "limit": 10},
+    ):
+        ref_session = _FakeSession(
+            ref_rows=[(9001, "AGRKB:101000000314865", "Kong et al., 2018")],
+            allele_rows=[("MGI:11", ["AGRKB:101000000314865"]), ("MGI:12", ["AGRKB:101000000314865"])],
+        )
+        count_session = _FakeSession(count_rows=[("MGI:11", 4)])
+        query = _install_tool_context(monkeypatch, DB(), [ref_session, count_session])
+        res = query(**kwargs)
+        assert res.status == "ok"
+        assert res.count == 1
+        assert res.coverage["limit"] == 1
+        assert res.coverage["display_capped"] is True
+        assert "limit_capped_at:1" in (res.warnings or [])
+
+
+def test_get_alleles_by_reference_transient_sql_and_partial_detail_failures(monkeypatch):
+    a1 = _allele_detail("MGI:11", "GeneA<sup>tm1</sup>", "targeted mutation 1, Lab A")
+
+    # 1) Session unavailable -> transient error
+    query_no_sess = _install_tool_context(monkeypatch, SimpleNamespace(), [])
+    no_sess = query_no_sess(method="get_alleles_by_reference", reference_id="PMID:29532590")
+    assert no_sess.status == "error"
+    assert no_sess.lookup_status == "transient"
+    assert no_sess.coverage["source_failed"] is True
+    assert classify_tool_result(no_sess).operational_code == "lookup_dependency_failure"
+
+    # 2) SQL timeout -> transient error
+    timeout_session = _FakeSession(raise_on_sql="FROM matched_refs")
+    query_timeout = _install_tool_context(monkeypatch, SimpleNamespace(), [timeout_session])
+    timed_out = query_timeout(method="get_alleles_by_reference", reference_id="PMID:29532590")
+    assert timed_out.status == "error"
+    assert timed_out.lookup_status == "transient"
+    assert timed_out.coverage["source_failed"] is True
+    assert timeout_session.closed
+
+    # 3) Partial detail failure retains hydrated row and sets source_failed
+    class PartialDB:
+        def get_allele_candidate_details(self, curies):
+            if curies == ["MGI:11"]:
+                return [deepcopy(a1)]
+            raise TimeoutError("chunk failed")
+
+    monkeypatch.setattr(agr_lookup, "chunk_values", lambda vals: [[v] for v in vals])
+    ref_session = _FakeSession(
+        ref_rows=[(9001, "AGRKB:101000000314865", "Kong et al., 2018")],
+        allele_rows=[("MGI:11", ["AGRKB:101000000314865"]), ("MGI:12", ["AGRKB:101000000314865"])],
+    )
+    count_session = _FakeSession(count_rows=[("MGI:11", 4)])
+    query_partial = _install_tool_context(monkeypatch, PartialDB(), [ref_session, count_session])
+    partial = query_partial(method="get_alleles_by_reference", reference_id="PMID:29532590", data_provider="MGI")
+    assert partial.status == "error"
+    assert partial.lookup_status == "transient"
+    assert partial.count == 1
+    assert partial.data[0]["curie"] == "MGI:11"
+    assert partial.data[0]["reference_count"] == 4
+    assert partial.coverage["source_failed"] is True
+    assert partial.coverage["detail_missing_count"] == 1
+
+
+def test_hydrate_allele_reference_counts_session_error_is_sanitized(monkeypatch, caplog):
+    def _boom(_db):
+        raise RuntimeError("secret-db-password-leak-should-not-appear")
+
+    monkeypatch.setattr(agr_lookup, "create_db_session", _boom)
+    rows = [{"curie": "MGI:7439765"}]
+    with caplog.at_level("WARNING"):
+        status = agr_lookup.hydrate_allele_reference_counts(object(), rows)
+    assert status["status"] == "error"
+    assert "reference_count" not in rows[0]
+    assert "secret-db-password-leak-should-not-appear" not in caplog.text
 
 
 def test_cited_references_builder_handoff_and_catalog_fingerprint_stability(monkeypatch):
@@ -464,100 +602,123 @@ def test_cited_references_builder_handoff_and_catalog_fingerprint_stability(monk
     patch_fn = tool._unwrap_function_tool_callable(
         allele_builder_tools.patch_allele_observation, "patch_allele_observation"
     )
-    if True:
-        # Exceeding ALLELE_MAX_CITED_REFERENCES is rejected cleanly
-        over_cap = stage(
-            pending_ref_id="allele-elf5",
-            mention="Elf5-Cre",
-            evidence_record_ids=["ev-1"],
-            source_mentions=["Elf5-Cre"],
-            rationale="Used in trophoblast deletion cross.",
-            cited_references=[
-                {"citation_label": "1", "pmid": "111"},
-                {"citation_label": "2", "pmid": "222"},
-                {"citation_label": "3", "pmid": "333"},
-            ],
-        )
-        assert over_cap.status == "error"
+    # Exceeding ALLELE_MAX_CITED_REFERENCES is rejected cleanly
+    over_cap = stage(
+        pending_ref_id="allele-elf5",
+        mention="Elf5-Cre",
+        evidence_record_ids=["ev-1"],
+        source_mentions=["Elf5-Cre"],
+        rationale="Used in trophoblast deletion cross.",
+        cited_references=[
+            {"citation_label": "1", "pmid": "111"},
+            {"citation_label": "2", "pmid": "222"},
+            {"citation_label": "3", "pmid": "333"},
+        ],
+    )
+    assert over_cap.status == "error"
 
-        # Empty cited_references dict is rejected
-        empty_ref = stage(
-            pending_ref_id="allele-elf5",
-            mention="Elf5-Cre",
-            evidence_record_ids=["ev-1"],
-            source_mentions=["Elf5-Cre"],
-            rationale="Used in trophoblast deletion cross.",
-            cited_references=[{}],
-        )
-        assert empty_ref.status == "error"
+    # Empty cited_references dict is rejected
+    empty_ref = stage(
+        pending_ref_id="allele-elf5",
+        mention="Elf5-Cre",
+        evidence_record_ids=["ev-1"],
+        source_mentions=["Elf5-Cre"],
+        rationale="Used in trophoblast deletion cross.",
+        cited_references=[{}],
+    )
+    assert empty_ref.status == "error"
 
-        # Valid stage with bare PMID/DOI normalization and deduplication
-        staged = stage(
-            pending_ref_id="allele-elf5",
-            mention="Elf5-Cre",
-            evidence_record_ids=["ev-1"],
-            source_mentions=["Elf5-Cre"],
-            rationale="Used in trophoblast deletion cross.",
-            associated_gene="Elf5",
-            taxon="NCBITaxon:10090",
-            cited_references=[
-                {
-                    "citation_label": "28",
-                    "author_year": "Kong et al., 2018",
-                    "pmid": "29532590",
-                    "doi": "https://doi.org/10.1002/advs.201800001",
-                },
-                {
-                    "citation_label": "28",
-                    "author_year": "Kong et al., 2018",
-                    "pmid": "PMID:29532590",
-                    "doi": "DOI:10.1002/advs.201800001",
-                },
-            ],
-        )
-        assert staged.status == "ok"
-        cand_id = staged.data["candidate_id"]
-
-        # Patch can update cited_references
-        patched = patch_fn(
-            candidate_id=cand_id,
-            pending_ref_id="allele-elf5",
-            updates=[
-                {
-                    "field_path": "cited_references",
-                    "cited_references_value": [
-                        {
-                            "citation_label": "28",
-                            "author_year": "Kong et al., 2018",
-                            "pmid": "29532590",
-                        },
-                        {
-                            "citation_label": "47",
-                            "author_year": "Wang et al., 2021",
-                            "pmid": "PMID:34437534",
-                        },
-                    ],
-                }
-            ],
-        )
-        assert patched.status == "ok"
-
-        evidence_records = [
+    # Valid stage with bare PMID/DOI normalization and deduplication
+    staged = stage(
+        pending_ref_id="allele-elf5",
+        mention="Elf5-Cre",
+        evidence_record_ids=["ev-1"],
+        source_mentions=["Elf5-Cre"],
+        rationale="Used in trophoblast deletion cross.",
+        associated_gene="Elf5",
+        taxon="NCBITaxon:10090",
+        cited_references=[
             {
-                "evidence_record_id": "ev-1",
-                "entity": "Elf5-Cre",
-                "verified_quote": "Elf5-Cre mice were provided by Dr. Haibin Wang [28].",
-                "page": 8,
-                "section": "Methods",
-                "chunk_id": "chunk-44",
+                "citation_label": "28",
+                "author_year": "Kong et al., 2018",
+                "pmid": "29532590",
+                "doi": "https://doi.org/10.1002/advs.201800001",
+            },
+            {
+                "citation_label": "28",
+                "author_year": "Kong et al., 2018",
+                "pmid": "PMID:29532590",
+                "doi": "DOI:10.1002/advs.201800001",
+            },
+        ],
+    )
+    assert staged.status == "ok"
+    cand_id = staged.data["candidate_id"]
+
+    # Malformed patches on cited_references MUST fail and leave existing citations intact
+    bad_missing = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[{"field_path": "cited_references"}],
+    )
+    assert bad_missing.status == "error"
+    bad_wrong_field = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[{"field_path": "cited_references", "string_list_value": ["PMID:123"]}],
+    )
+    assert bad_wrong_field.status == "error"
+    assert len(workspace.get_candidate(cand_id).staged_fields["cited_references"]) == 1
+
+    # Explicit empty list clears cited_references cleanly
+    cleared = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[{"field_path": "cited_references", "cited_references_value": []}],
+    )
+    assert cleared.status == "ok"
+    assert "cited_references" not in workspace.get_candidate(cand_id).staged_fields
+
+    # Patch can set cited_references cleanly
+    patched = patch_fn(
+        candidate_id=cand_id,
+        pending_ref_id="allele-elf5",
+        updates=[
+            {
+                "field_path": "cited_references",
+                "cited_references_value": [
+                    {
+                        "citation_label": "28",
+                        "author_year": "Kong et al., 2018",
+                        "pmid": "29532590",
+                    },
+                    {
+                        "citation_label": "47",
+                        "author_year": "Wang et al., 2021",
+                        "pmid": "PMID:34437534",
+                    },
+                ],
             }
-        ]
-        mat = materialize_allele_builder_state(
-            workspace=workspace,
-            candidate_ids=[cand_id],
-            evidence_records=evidence_records,
-        )
-        assert mat.ok, mat.issues
+        ],
+    )
+    assert patched.status == "ok"
+
+    evidence_records = [
+        {
+            "evidence_record_id": "ev-1",
+            "entity": "Elf5-Cre",
+            "verified_quote": "Elf5-Cre mice were provided by Dr. Haibin Wang [28].",
+            "page": 8,
+            "section": "Methods",
+            "chunk_id": "chunk-44",
+        }
+    ]
+    mat = materialize_allele_builder_state(
+        workspace=workspace,
+        candidate_ids=[cand_id],
+        evidence_records=evidence_records,
+    )
+    assert mat.ok, mat.issues
 
     record = CurationExtractionResultRecord.model_validate(
         {
@@ -648,8 +809,27 @@ async def test_compact_validator_runtime_exposes_cited_ref_and_reference_count(m
         assert "never blind auto-resolution" in contract.domain_contract["identity"]
         assert "get_alleles_by_reference" in contract.domain_contract["candidate_search"]
         assert "reference_count" in contract.domain_contract["candidate_search"]
-        # Fast-path must NOT auto-resolve cited-reference lookups
+        # Fast-path must NOT auto-resolve cited-reference lookups OR citation-bearing requests,
+        # and must strip unframed reference_count from candidate views.
         assert "get_alleles_by_reference" not in contract.fast_path_rubric.eligible_lookup_methods
+        sanitized = contract.fast_path_rubric.sanitize_candidate_record(
+            {"curie": "MGI:7439765", "identity_status": "unconfirmed", "reference_count": 4}
+        )
+        assert "reference_count" not in sanitized
+        assert "identity_status" not in sanitized
+        from src.schemas.domain_validator import ValidatorLookupAttempt
+        seeded_attempt = ValidatorLookupAttempt(
+            provider="agr_curation_query",
+            method="search_alleles",
+            query={"method": "search_alleles", "allele_symbol": "Elf5-Cre"},
+            result_count=1,
+            outcome="ambiguous",
+            coverage={"discovered_count": 1, "returned_count": 1, "discovery_capped": False, "display_capped": False},
+        )
+        assert (
+            contract.fast_path_rubric.check_eligibility(req, [seeded_attempt], [], {})
+            == "cited_references_require_full_validator"
+        )
 
         # Captured get_alleles_by_reference response preserves reference_count into AlleleCandidateDetail
         lookup_payload = {
@@ -727,13 +907,17 @@ def test_operational_limit_config_getters(monkeypatch):
     monkeypatch.delenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", raising=False)
     monkeypatch.delenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", raising=False)
     monkeypatch.delenv("ALLELE_MAX_CITED_REFERENCES", raising=False)
+    monkeypatch.delenv("AGR_ALLELE_QUERY_TIMEOUT_MS", raising=False)
     assert get_allele_reference_default_limit() == 50
     assert get_allele_reference_max_limit() == 200
     assert config_get_allele_max_cited_references() == 10
+    assert get_allele_query_timeout_ms() == 15000
 
     monkeypatch.setenv("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "35")
     monkeypatch.setenv("AGR_ALLELE_REFERENCE_MAX_LIMIT", "150")
     monkeypatch.setenv("ALLELE_MAX_CITED_REFERENCES", "12")
+    monkeypatch.setenv("AGR_ALLELE_QUERY_TIMEOUT_MS", "20000")
     assert get_allele_reference_default_limit() == 35
     assert get_allele_reference_max_limit() == 150
     assert config_get_allele_max_cited_references() == 12
+    assert get_allele_query_timeout_ms() == 20000

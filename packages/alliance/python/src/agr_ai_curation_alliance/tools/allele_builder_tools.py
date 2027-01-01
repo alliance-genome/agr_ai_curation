@@ -242,6 +242,23 @@ class AllelePatchUpdateInput(_StrictToolModel):
     ) -> Optional[List[AlleleCitedReferenceInput]]:
         return _validate_cited_references_list(value)
 
+    @model_validator(mode="after")
+    def _validate_cited_references_patch_shape(self) -> "AllelePatchUpdateInput":
+        if self.field_path == "cited_references":
+            if self.string_value is not None or self.string_list_value is not None:
+                raise ValueError(
+                    "cited_references patch must supply cited_references_value, not string_value or string_list_value"
+                )
+            if self.cited_references_value is None:
+                raise ValueError(
+                    "cited_references patch requires cited_references_value (pass [] explicitly to clear)"
+                )
+        elif self.cited_references_value is not None:
+            raise ValueError(
+                "cited_references_value is only valid when field_path is 'cited_references'"
+            )
+        return self
+
 
 class AllelePatchInput(_StrictToolModel):
     candidate_id: StrictStr

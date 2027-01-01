@@ -1535,6 +1535,11 @@ tools:
             required: false
             default: null
             description: The file name of the uploaded paper the allele was read from.
+          - name: cited_references
+            type: any
+            required: false
+            default: null
+            description: Structured citations from the paper for this allele's provenance (citation_label, author_year, and bibliography-stated pmid, doi, or reference_curie), passed to allele_validation as corroborating context.
   - tool_id: patch_allele_observation
     binding_kind: static
     callable: agr_ai_curation_alliance.tools.allele_builder_tools:patch_allele_observation

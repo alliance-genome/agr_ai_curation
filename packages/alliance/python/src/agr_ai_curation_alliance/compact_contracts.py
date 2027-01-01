@@ -443,11 +443,27 @@ def _check_gene_eligibility(
 
 
 def _sanitize_allele_candidate_record(facts: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip routine ``identity_status: unconfirmed`` stamped by Alliance DB ``search_alleles_literal`` on exact literal rows."""
+    """Strip routine ``identity_status: unconfirmed`` and unframed ``reference_count`` before fast-path judging."""
     cleaned = dict(facts)
     if cleaned.get("identity_status") == "unconfirmed":
         cleaned.pop("identity_status", None)
+    cleaned.pop("reference_count", None)
     return cleaned
+
+
+def _has_lookupable_cited_reference(request: DomainValidationRequest) -> bool:
+    inputs = _merged_request_inputs(request)
+    cited = inputs.get("cited_references")
+    if not isinstance(cited, list):
+        return False
+    for entry in cited:
+        if not isinstance(entry, Mapping):
+            continue
+        for key in ("pmid", "doi", "reference_curie"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
 
 
 def _check_allele_eligibility(
@@ -456,7 +472,9 @@ def _check_allele_eligibility(
     records: Sequence[tuple[str, CanonicalValidatorRecord]],
     source_payloads: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
-    del request, source_payloads
+    del source_payloads
+    if _has_lookupable_cited_reference(request):
+        return "cited_references_require_full_validator"
     if not attempts:
         return "no_lookup_attempts"
     total_discovered = 0

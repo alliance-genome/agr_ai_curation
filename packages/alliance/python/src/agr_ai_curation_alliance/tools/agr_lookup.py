@@ -485,16 +485,19 @@ def hydrate_allele_reference_counts(
     rows: Iterable[dict[str, Any]],
     *,
     timeout_ms: int = 15000,
-) -> None:
+) -> dict[str, Any]:
     """Attach curated active reference counts from public.allele_reference in batched SQL.
 
     Preserves any integer ``reference_count`` already supplied on a row. When the DB client
-    does not expose a SQL session (for example, lightweight unit-test stubs) or the count
-    query fails transiently, leaves ``reference_count`` unset rather than fabricating 0.
+    does not expose a SQL session (for example, lightweight unit-test stubs), returns
+    ``{"status": "skipped_no_session"}`` and leaves ``reference_count`` unset. When session
+    setup or SQL execution fails, returns ``{"status": "error", "error": <sanitized_info>}``
+    and leaves ``reference_count`` unset rather than fabricating 0, so callers can surface
+    the operational failure cleanly.
     """
     row_list = [row for row in rows if isinstance(row, dict)]
     if not row_list:
-        return
+        return {"status": "ok"}
 
     missing_curies = list(
         dict.fromkeys(
@@ -509,31 +512,40 @@ def hydrate_allele_reference_counts(
         )
     )
     if not missing_curies:
-        return
+        return {"status": "ok"}
 
     try:
         from sqlalchemy import bindparam, text
 
         session = create_db_session(db)
     except Exception as exc:
-        logger.warning("Allele reference-count session setup failed: %s", exc)
-        return
+        error_info = structured_error_payload(exc)
+        logger.warning(
+            "Allele reference-count session setup failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+            len(missing_curies),
+            error_info.get("type"),
+            error_info.get("cause_type"),
+            error_info.get("category"),
+            error_info.get("sqlstate"),
+            extra={"sentry_skip_event": True},
+        )
+        return {"status": "error", "error": error_info}
     if session is None:
-        return
+        return {"status": "skipped_no_session"}
 
     counts_by_curie: dict[str, int] = {}
     sql_query = text(
         """
         WITH target_alleles AS (
             SELECT be.id,
-                   COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, '')) AS curie
+                   be.primaryexternalid AS curie
             FROM public.biologicalentity be
             WHERE be.primaryexternalid IN :allele_curies
               AND NOT be.obsolete
               AND NOT be.internal
             UNION
             SELECT be.id,
-                   COALESCE(NULLIF(be.primaryexternalid, ''), NULLIF(be.curie, '')) AS curie
+                   be.curie AS curie
             FROM public.biologicalentity be
             WHERE be.curie IN :allele_curies
               AND NOT be.obsolete
@@ -573,8 +585,9 @@ def hydrate_allele_reference_counts(
             error_info.get("cause_type"),
             error_info.get("category"),
             error_info.get("sqlstate"),
+            extra={"sentry_skip_event": True},
         )
-        return
+        return {"status": "error", "error": error_info}
     finally:
         session.close()
 
@@ -583,6 +596,7 @@ def hydrate_allele_reference_counts(
         curie = row.get("curie")
         if isinstance(curie, str) and curie.strip() in queried_set:
             row["reference_count"] = counts_by_curie.get(curie.strip(), 0)
+    return {"status": "ok"}
 
 
 __all__ = [
