@@ -68,6 +68,7 @@ import {
   horizontalGridRemoveOverridePatch,
   type HorizontalGridOverridePatch,
 } from './horizontalGridOverride'
+import { collectRowCandidateMatches } from './candidateMatches'
 
 interface EditingTarget {
   candidateId: string
@@ -616,6 +617,7 @@ export default function InteractiveHorizontalCurationGrid({
       envelopeRevision,
       pickerPaths,
       resolutionValues: cell?.resolution?.values ?? [],
+      candidateMatches: cell?.fieldValidation?.candidate_matches ?? [],
       recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
     }
   }, [candidates, model, typeaheadPickerTarget])
@@ -1125,6 +1127,7 @@ export default function InteractiveHorizontalCurationGrid({
         curatorOverride: false,
         validatorResolved: false,
         validationMessages: row.validation.summaries.flatMap((summary) => summary.messages),
+        candidateMatches: collectRowCandidateMatches(row.cells),
       }
     }
 
@@ -1172,6 +1175,7 @@ export default function InteractiveHorizontalCurationGrid({
           status === 'resolved' || status === 'waived'
         )),
       validationMessages: activeCell.validation.summaries.flatMap((summary) => summary.messages),
+      candidateMatches: activeCell.fieldValidation?.candidate_matches ?? [],
       canEdit: Boolean(field && !readOnly),
       onEdit: field && !readOnly
         ? () => openFieldEditor(row.candidateId, activeCell, field)
@@ -1591,6 +1595,7 @@ export default function InteractiveHorizontalCurationGrid({
       />
       {overrideTarget ? (
         <HorizontalGridOverrideEditorDialog
+          candidateMatches={overrideCell?.fieldValidation?.candidate_matches ?? []}
           cvPickerPaths={overrideCvPickerPaths}
           typeaheadPickerPaths={overrideTypeaheadPickerPaths}
           cvResolutionValues={overrideCvResolutionValues}
@@ -1675,6 +1680,7 @@ export default function InteractiveHorizontalCurationGrid({
       ) : null}
       {typeaheadPickerTarget && typeaheadPickerContext ? (
         <TypeaheadOptionPickerDialog
+          candidateMatches={typeaheadPickerContext.candidateMatches}
           envelopeId={typeaheadPickerContext.envelopeId}
           envelopeRevision={typeaheadPickerContext.envelopeRevision}
           fieldLabel={typeaheadPickerTarget.fieldLabel}

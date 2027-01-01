@@ -4737,6 +4737,16 @@ def get_flow_projection_max_object_items() -> int:
     return max(1, _get_env_int_with_fallback("FLOW_PROJECTION_MAX_OBJECT_ITEMS", 12))
 
 
+def get_flow_projection_max_candidate_matches() -> int:
+    """Max plausible validator candidate matches formatted per exported row (FLOW_PROJECTION_MAX_CANDIDATE_MATCHES).
+
+    Bounds how many candidate matches are formatted into the exported
+    ``object.candidate_matches`` column before appending a ``+N more`` summary.
+    Default 10.
+    """
+    return max(1, _get_env_int_with_fallback("FLOW_PROJECTION_MAX_CANDIDATE_MATCHES", 10))
+
+
 def get_flow_output_projection_preview_max_depth() -> int:
     """Max nested depth shown in flow output projection previews (FLOW_OUTPUT_PROJECTION_PREVIEW_MAX_DEPTH).
 

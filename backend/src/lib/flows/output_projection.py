@@ -22,6 +22,7 @@ from src.lib.curation_workspace.domain_envelope_normalization import (
 from src.lib.openai_agents.config import (
     get_flow_output_split_list_max_columns,
     get_flow_output_projection_preview_max_depth,
+    get_flow_projection_max_candidate_matches,
     get_flow_projection_max_field_examples,
     get_flow_projection_max_list_items,
     get_flow_projection_max_object_items,
@@ -36,6 +37,7 @@ from src.lib.agent_studio.profile_conformance import ProfileIdentityError, Resol
 from src.lib.flows.profile_projection import ProfileProjectionField, profile_projection_fields
 from src.lib.domain_packs.resolvable_values import has_resolution_state, without_overruled
 from src.lib.flows.export_fields import (
+    CANDIDATE_MATCHES_REF,
     REVIEW_REASON_ACCEPTED_EARLIER_LABEL, REVIEW_REASON_REF, REVIEW_REASON_SET_ASIDE_LATER_LABEL,
     REVIEW_STATUS_ACCEPTED, REVIEW_STATUS_REF, REVIEW_STATUS_SET_ASIDE, REVIEW_UNCERTAINTY_REF,
 )
@@ -180,6 +182,7 @@ _FIELD_LABEL_OVERRIDES = {
     "object.supporting_evidence": "Supporting evidence (saved quotes and locations)",
     "object.evidence_link_issues": "Evidence linkage issues",
     "object.validation_status": "Validation Status",
+    CANDIDATE_MATCHES_REF: "Candidate matches",
     "object.review_status": "Review status",
     "object.review_uncertainty": "Review uncertainty",
     "object.review_reason": "Review reason",
@@ -1884,9 +1887,11 @@ def _build_artifact_from_step(
         export_fields = source.fields if source is not None else []
         if source is not None:
             display_specs = source.display_specs
-            default_object_refs = source.default_layout(
-                sorted({str(item.get("object_type") or "") for item in object_items}),
-            )
+            present_types = sorted({str(item.get("object_type") or "") for item in object_items})
+            default_object_refs = [
+                *source.default_layout(present_types),
+                *source.default_extra_refs(present_types),
+            ]
             default_object_types = list(source.curatable_unit_types)
         if domain_pack_id and domain_pack_id != "generic":
             label_paths = source.object_label_paths if source is not None else {}
@@ -1939,6 +1944,7 @@ def _build_artifact_from_step(
                                  for field in export_fields if "payload_path" in field}
     _attach_review_fields(object_rows, object_items, rows_by_source["validation_finding"], decision_reasons,
                           declared_field_labels)
+    _attach_candidate_matches(object_rows, rows_by_source["validation_finding"])
     for row, label in zip(rows_by_source["object"], declared_labels):
         row["object.label"] = label
     catalog = source_catalog(export_fields, receipt.model_dump(mode="json") if receipt else None)
@@ -3537,6 +3543,111 @@ _REASON_ROLE_LABELS = {
     ACCEPTED_EARLIER: REVIEW_REASON_ACCEPTED_EARLIER_LABEL,
     SET_ASIDE_LATER: REVIEW_REASON_SET_ASIDE_LATER_LABEL,
 }
+
+
+_CANDIDATE_DISPOSITION_PRIORITY = {
+    "selected": 0,
+    "plausible": 1,
+    "": 2,
+    "excluded": 3,
+}
+
+
+def _candidate_disposition(raw_match: Mapping[str, Any]) -> str:
+    details = raw_match.get("details")
+    assessment = (
+        details.get("scientific_assessment")
+        if isinstance(details, Mapping)
+        else raw_match.get("scientific_assessment")
+    )
+    if not isinstance(assessment, Mapping):
+        return ""
+    return _string_value(assessment.get("disposition")).lower()
+
+
+def _format_candidate_matches_for_export(
+    raw_matches: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int,
+) -> str | None:
+    """Format plausible/unassessed validator candidates as 'Label (ID); ...'."""
+
+    deduped: dict[tuple[str, str], tuple[int, int, str, str]] = {}
+    for index, raw_match in enumerate(raw_matches):
+        if not isinstance(raw_match, Mapping):
+            continue
+        identifier = _string_value(raw_match.get("value") or raw_match.get("identifier"))
+        label = _string_value(raw_match.get("label"))
+        if not identifier and not label:
+            continue
+        disposition = _candidate_disposition(raw_match)
+        priority = _CANDIDATE_DISPOSITION_PRIORITY.get(disposition, 2)
+        key = ("id", identifier) if identifier else ("label", label)
+        existing = deduped.get(key)
+        if existing is None:
+            deduped[key] = (priority, index, label, identifier)
+        else:
+            best_priority = min(priority, existing[0])
+            best_label = existing[2] or label
+            best_identifier = existing[3] or identifier
+            deduped[key] = (best_priority, existing[1], best_label, best_identifier)
+
+    kept = [
+        entry
+        for entry in deduped.values()
+        if entry[0] < _CANDIDATE_DISPOSITION_PRIORITY["excluded"]
+    ]
+    if not kept:
+        return None
+
+    kept.sort(key=lambda entry: (entry[0], entry[1]))
+    formatted: list[str] = []
+    for _, _, label, identifier in kept[:max_items]:
+        if label and identifier and label != identifier:
+            formatted.append(f"{label} ({identifier})")
+        else:
+            formatted.append(label or identifier)
+    remaining = len(kept) - max_items
+    if remaining > 0:
+        formatted.append(f"+{remaining} more")
+    return LIST_SEPARATOR.join(formatted)
+
+
+def _attach_candidate_matches(
+    object_rows: Sequence[dict[str, Any]],
+    finding_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Copy deduplicated open-finding candidate matches onto each object row."""
+
+    max_items = get_flow_projection_max_candidate_matches()
+    by_typed_key: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    by_untyped_key: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for finding in finding_rows:
+        if finding.get("validation.status") != "open":
+            continue
+        raw_matches = finding.get("validation.candidate_matches")
+        if not isinstance(raw_matches, list) or not raw_matches:
+            continue
+        object_type = _string_value(finding.get("object.object_type"))
+        keys = _object_keys(finding)
+        target_map = by_typed_key if object_type else by_untyped_key
+        for key in keys:
+            scoped = f"{object_type}:{key}" if object_type else key
+            target_map[scoped].extend(
+                match for match in raw_matches if isinstance(match, Mapping)
+            )
+
+    for row in object_rows:
+        object_type = _string_value(row.get("object.object_type"))
+        collected: list[Mapping[str, Any]] = []
+        for key in _object_keys(row):
+            if object_type:
+                collected.extend(by_typed_key.get(f"{object_type}:{key}", ()))
+            collected.extend(by_untyped_key.get(key, ()))
+        row[CANDIDATE_MATCHES_REF] = _format_candidate_matches_for_export(
+            collected,
+            max_items=max_items,
+        )
 
 
 def _uncertainty_field_label(

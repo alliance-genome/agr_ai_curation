@@ -36,6 +36,7 @@ export type {
   SubmissionPayloadJson,
   SubmissionTargetKey,
   ValidationCandidateMatch,
+  ValidationCandidateScientificAssessment,
 } from './contracts'
 
 import type {

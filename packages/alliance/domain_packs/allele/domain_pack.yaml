@@ -194,6 +194,8 @@ object_definitions:
             label: Rationale
             fields:
               - rationale
+      export_default_refs:
+        - object.candidate_matches
       export_behavior:
         status: blocked
         mode: verified_association_targets_only

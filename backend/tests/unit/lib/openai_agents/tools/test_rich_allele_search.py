@@ -911,7 +911,7 @@ def test_mixed_bulk_requests_keep_their_own_outcomes_and_references(context):
     ]
     assert [c.value for c in hit.candidates] == ["MGI:0"]
     assert outage.candidates == []
-    assert validator_failure_classification(hit) == "ambiguous"
+    assert validator_failure_classification(hit) == "unresolved"
     assert validator_failure_classification(outage) == "transient"
     assert not hit.search_summary.search_incomplete and outage.search_summary.search_incomplete
 

@@ -840,4 +840,113 @@ describe('TypeaheadOptionPickerDialog', () => {
     })
     searchSpy.mockRestore()
   })
+
+  it('surfaces persisted validator candidates and curator message on root typeahead picker and populates signed live search on click', async () => {
+    const onSave = vi.fn().mockResolvedValue(true)
+    const searchSpy = vi.spyOn(workspaceService, 'searchCurationTypeahead')
+      .mockResolvedValueOnce({
+        status: 'query_too_short',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Mouse alleles',
+        options: [],
+      })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        envelope_revision: 3,
+        min_query_chars: 3,
+        scope_label: 'Mouse alleles',
+        options: [
+          {
+            candidate_key: 'ta1.opt1',
+            identifier: 'MGI:5750793',
+            label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
+            details: { subtitle: 'Mouse (Mus musculus)' },
+          },
+        ],
+      })
+
+    renderDialog({
+      debounceMs: 5,
+      fieldLabel: 'Allele label',
+      fieldPath: 'allele_label',
+      pickerPaths: [''],
+      onSave,
+      resolutionValues: [
+        {
+          value_path: '',
+          display_text: 'UNRESOLVED',
+          mention: 'Ai47',
+          resolution_state: 'unresolved',
+          lookup_outcome: 'unresolved',
+          lookup_result: 'Unresolved by validator',
+          validator_explanation: 'Synonym match requires confirmation.',
+          validator_curator_message: 'Review single plausible Ai47 candidate below.',
+          override_disagreements: [],
+          identity_field_paths: ['allele_identifier', 'allele_label', 'allele_taxon'],
+          id_key: 'allele_identifier',
+          label_key: 'allele_label',
+          validated_keys: ['allele_taxon'],
+          stored_identity: {},
+          container_protected: false,
+          overridable: true,
+        },
+      ],
+      candidateMatches: [
+        {
+          label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
+          identifier: 'MGI:5750793',
+          scientific_assessment: {
+            disposition: 'plausible',
+            explanation: 'Sole exact synonym hit for Ai47.',
+          },
+        },
+        ...Array.from({ length: 4 }, (_, index) => ({
+          label: `Gt(ROSA)26Sor<sup>tm${index + 1}</sup>`,
+          identifier: `MGI:${6000 + index}`,
+          scientific_assessment: {
+            disposition: 'plausible',
+            explanation: `Alternative ROSA26 reporter line #${index + 1}.`,
+          },
+        })),
+      ],
+    })
+
+    const validatorPanel = screen.getByTestId('typeahead-validator-panel')
+    expect(validatorPanel).toHaveStyle({ overflowY: 'auto' })
+    expect(screen.getByTestId('typeahead-validator-context')).toHaveTextContent(
+      'Review single plausible Ai47 candidate below.',
+    )
+    // Expands safely within the bounded scrollable panel without hiding live search results.
+    fireEvent.click(within(validatorPanel).getByRole('button', { name: 'Show 2 more' }))
+    expect(screen.getByTestId('candidate-match-option-MGI:6003')).toBeInTheDocument()
+
+    const optionBtn = screen.getByTestId('candidate-match-option-MGI:5750793')
+    expect(optionBtn.querySelector('sup')?.textContent).toBe('tm47(CAG-EGFP*)Hze')
+
+    fireEvent.click(optionBtn)
+    expect(within(optionBtn).getByText('Searching')).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          fieldPath: 'allele_label',
+          query: 'MGI:5750793',
+        }),
+        expect.anything(),
+      )
+    })
+
+    const list = screen.getByTestId('static-option-picker-list')
+    await waitFor(() => {
+      expect(within(list).getByText('MGI:5750793')).toBeInTheDocument()
+    })
+    fireEvent.click(within(list).getByText('MGI:5750793'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith('allele_label', 'ta1.opt1', 3)
+    })
+    searchSpy.mockRestore()
+  })
 })
