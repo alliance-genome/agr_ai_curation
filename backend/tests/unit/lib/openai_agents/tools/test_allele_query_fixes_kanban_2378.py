@@ -1666,5 +1666,51 @@ def test_allele_search_summary_gene_exclusion_and_capped_dedup_and_supersession(
                     {"record_ref": g_refs[0], "disposition": "selected", "explanation": "Wrongly selected gene."},
                 ],
             })
+
+        # (g) Auxiliary gene success (or ambiguity) + complete empty allele search classifies as not_found
+        for gene_outcome in ("success", "ambiguous"):
+            rt_g = build_compact_validator_runtime([req], result_schema=schemas["AlleleResultEnvelope"])
+            contract_g = rt_g.contracts["req-summary"]
+            gene_ok = rt_g.adapter(
+                contract_g,
+                "agr_curation_query",
+                {"method": "get_gene_by_symbol", "gene_symbol": "Tlr4"},
+                {
+                    "status": "ok",
+                    "lookup_status": gene_outcome,
+                    "count": 1,
+                    "data": [{"curie": "MGI:98765", "symbol": "Tlr4"}],
+                    "coverage": {"returned_count": 1, "complete": True, "result_capped": False},
+                },
+            )
+            rt_g.workspace.record_lookup("req-summary", call_id="g-ok", attempt=gene_ok.attempt, records=gene_ok.records)
+            allele_empty = rt_g.adapter(
+                contract_g,
+                "agr_curation_query",
+                {"method": "search_alleles", "allele_symbol": "Tlr4-nonexistent", "gene_id": "MGI:98765"},
+                {
+                    "status": "ok",
+                    "lookup_status": "not_found",
+                    "count": 0,
+                    "data": [],
+                    "coverage": {"discovered_count": 0, "returned_count": 0, "display_capped": False, "discovery_capped": False},
+                },
+            )
+            rt_g.workspace.record_lookup("req-summary", call_id="a-empty", attempt=allele_empty.attempt, records=allele_empty.records)
+            assembled_g = rt_g.assemble({
+                "request_id": "req-summary",
+                "status": "unresolved",
+                "explanation": "Gene resolved, but no matching allele exists in database.",
+                "candidates": [],
+            })
+            assert assembled_g.search_summary.model_dump() == {
+                "discovered_count": 0,
+                "displayed_count": 0,
+                "assessed_count": 0,
+                "retained_count": 0,
+                "resolved_count": 0,
+                "search_incomplete": False,
+            }
+            assert validator_failure_classification(assembled_g) == "not_found"
     finally:
         schema_discovery.reset_cache()
