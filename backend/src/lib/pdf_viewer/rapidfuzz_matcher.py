@@ -219,8 +219,10 @@ def _build_single_page_candidate(
             raw_dest_start,
             raw_dest_end,
         )
-        score = float(alignment.score)
         token_expanded = start != raw_dest_start or end != raw_dest_end
+        score = float(alignment.score)
+        if token_expanded and end > start:
+            score = min(score, float(fuzz.ratio(quote, page.raw_text[start:end])))
     if end <= start:
         return None
 
@@ -323,8 +325,10 @@ def _build_stitched_page_candidate(
             raw_dest_start,
             raw_dest_end,
         )
-        score = float(alignment.score)
         token_expanded = start != raw_dest_start or end != raw_dest_end
+        score = float(alignment.score)
+        if token_expanded and end > start:
+            score = min(score, float(fuzz.ratio(quote, stitched_text[start:end])))
     if end <= start:
         return None
 

@@ -207,3 +207,19 @@ def test_exact_superscript_match_is_not_displaced_by_expanded_spaced_variant(
     assert result.matched_query == expected_matched
     assert result.matched_range is not None
     assert page_text[result.matched_range.raw_start:result.matched_range.raw_end_exclusive] == expected_matched
+
+
+def test_page_hint_on_expanded_partial_match_does_not_override_exact_superscript_match():
+    result = match_quote_to_pdf_pages(
+        "Ptprc<a>",
+        [
+            PdfPageText(page_number=1, raw_text="The Ptprc allele was used."),
+            PdfPageText(page_number=2, raw_text="Mice carrying Ptprc a were tested."),
+        ],
+        page_hints=[1],
+    )
+
+    assert result.found is True
+    assert result.score == 100.0
+    assert result.matched_page == 2
+    assert result.matched_query == "Ptprc a"
