@@ -312,7 +312,7 @@ def revalidation_intents(value):
     return [] if value is None else [value] if isinstance(value, dict) else list(value)
 
 
-def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_id, object_id, field_paths, actor_id, guidance=None, through_sequence=None):
+def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_id, object_id, field_paths, actor_id, guidance=None, through_sequence=None, delegated_object_ids=()):
     from .selections import _lock_artifact
     _lock_artifact(db, binding.scope, binding.artifact_id, write=True)
     if actor_id != binding.scope.owner_id:
@@ -320,6 +320,8 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
     store._fact(db, binding.artifact_id, episode_id, kind="review_episode")
     by_target, by_object = projection_refs(envelope)
     checkpoints = {}
+    delegated_ids = set(delegated_object_ids)
+    owned_object_ids = {object_id, *delegated_ids}
     def refs_for(body):
         refs = overlay_refs(by_target, by_object, body)
         if refs is None:
@@ -342,6 +344,8 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
                     anchor_for_path(refs_for(body), path), member, atomic=True)
                     for path in field_paths for member in members)
             return any(_covers(path, current_path(body)) for path in field_paths)
+        if body["object_id"] in delegated_ids:
+            return True
         contributor = body.get("contributor_completion_id")
         if contributor is None:
             return False
@@ -352,7 +356,7 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
         if root_id is None:
             return False
         root = store._content(db, store._fact(db, binding.artifact_id, root_id, kind="target"))
-        if root["object_ref"] != object_id:
+        if root["object_ref"] not in owned_object_ids:
             return False
         destinations = {**frozen["request"]["expected_result_fields"], **(frozen["request"].get("optional_result_fields") or {})}
         return not field_paths or any(isinstance(destination, str) and _overlap(destination, path)

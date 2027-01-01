@@ -141,6 +141,10 @@ def _safe_context(
     for key, value in (context or {}).items():
         if value is None or isinstance(value, (bool, int, float)):
             safe[str(key)] = value
+        elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+            safe[str(key)] = [
+                _safe_text(item, max_chars=context_value_max_chars) for item in value
+            ]
         else:
             safe[str(key)] = _safe_text(value, max_chars=context_value_max_chars)
     return safe

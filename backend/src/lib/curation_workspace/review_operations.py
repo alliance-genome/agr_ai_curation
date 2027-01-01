@@ -465,6 +465,9 @@ def prepare(operation_id, lease_token):
                 )
                 if item["origin"] == "curator":
                     from src.lib.validation_review.audit import append_fact
+                    from src.lib.validation_review.record_scope import (
+                        delegated_matches_for_object,
+                    )
 
                     with store.SessionLocal.begin() as db:
                         objects = {
@@ -473,6 +476,39 @@ def prepare(operation_id, lease_token):
                             for key in (obj.object_id, obj.pending_ref_id)
                             if key is not None
                         }
+                        object_definitions = plan.registry.object_definitions_by_type
+                        request_entries = []
+                        seen_entries = set()
+                        for intent in item["intents"]:
+                            reason = intent["guidance"] or "Curator requested revalidation"
+                            target_ids = [
+                                objects[intent["object_id"]].metadata[
+                                    "validation_history"
+                                ]["target_id"]
+                            ]
+                            for delegated_match, _ in delegated_matches_for_object(
+                                plan.envelope,
+                                plan.matches,
+                                intent["object_id"],
+                                object_definitions=object_definitions,
+                            ):
+                                child = delegated_match.object_envelope
+                                if child is not None:
+                                    target_ids.append(
+                                        child.metadata["validation_history"]["target_id"]
+                                    )
+                            for target_id in target_ids:
+                                entry_key = (target_id, reason)
+                                if entry_key in seen_entries:
+                                    continue
+                                seen_entries.add(entry_key)
+                                request_entries.append(
+                                    {
+                                        "target_id": target_id,
+                                        "action": "request_revalidation",
+                                        "reason": reason,
+                                    }
+                                )
                         request_fact = append_fact(
                             db,
                             item["artifact_id"],
@@ -484,17 +520,7 @@ def prepare(operation_id, lease_token):
                             parent_id=plan.envelope.metadata["review_episode_id"],
                             body={
                                 "actor": {"type": "curator", "id": owner},
-                                "entries": [
-                                    {
-                                        "target_id": objects[
-                                            intent["object_id"]
-                                        ].metadata["validation_history"]["target_id"],
-                                        "action": "request_revalidation",
-                                        "reason": intent["guidance"]
-                                        or "Curator requested revalidation",
-                                    }
-                                    for intent in item["intents"]
-                                ],
+                                "entries": request_entries,
                                 "operation_id": operation_id,
                             },
                         )
@@ -671,9 +697,13 @@ async def _execute(operation_id, lease_token, trace_id):
     from src.lib.validation_review.extractor_adapter import ExtractorAdapter
     from src.lib.observability.cost_context import get_agent_cost_identity
     from src.lib.validation_review.stops import review_stop, stop_reason
-    from src.lib.validation_review.audit import report_operational_failure
+    from src.lib.validation_review.audit import (
+        report_operational_failure,
+        sanitized_failure_diagnostics,
+    )
     import json
 
+    failure_diagnostics = None
     try:
         owner, groups, artifacts = await asyncio.to_thread(
             prepare, operation_id, lease_token
@@ -765,10 +795,16 @@ async def _execute(operation_id, lease_token, trace_id):
                 },
             )
         else:
-            report_operational_failure(error)
+            failure_diagnostics = sanitized_failure_diagnostics(error)
+            report_operational_failure(
+                error, operation="workspace_review_operation"
+            )
             state, result = (
                 "failed",
-                {"message": "Validation could not finish. Saved history is retained."},
+                {
+                    "message": "Validation could not finish. Saved history is retained.",
+                    "diagnostics": failure_diagnostics,
+                },
             )
     close_prepared_children = None
     with store.SessionLocal.begin() as db:
@@ -809,7 +845,11 @@ async def _execute(operation_id, lease_token, trace_id):
 
     write_extraction_trace_event(
         event_type="validation_review.workspace_operation",
-        output_summary={"operation_id": operation_id, "state": terminal_state},
+        output_summary={
+            "operation_id": operation_id,
+            "state": terminal_state,
+            **({"diagnostics": failure_diagnostics} if failure_diagnostics else {}),
+        },
     )
 
 

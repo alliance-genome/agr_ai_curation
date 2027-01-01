@@ -500,7 +500,7 @@ def selected_prerequisites(manifest, target_ids):
     return pins
 
 
-def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, review_object_ids=None, unavailable_bindings=(), curator_revalidation=None, authenticated_groups=None, flow_selections=None):
+def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, review_object_ids=None, unavailable_bindings=(), curator_revalidation=None, authenticated_groups=None, flow_selections=None, object_definitions=None):
     """Declare all matching obligations before selectors/preflight can skip work."""
     from uuid import uuid4
     from .runtime import binding_target
@@ -559,7 +559,26 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
             "mode": "extraction_only",
         })
     obligations = list({item["target_id"]: item for item in obligations}.values())
-    from .curator_authority import record_revalidation_intent_in_transaction, revalidation_intents
+    if object_definitions is None and (review_object_ids is not None or curator_revalidation):
+        from src.lib.curation_workspace.adapter_registry import (
+            resolve_curation_domain_pack_by_id,
+        )
+        pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
+        if pack is not None:
+            object_definitions = {
+                definition.object_type: definition
+                for definition in pack.metadata.object_definitions
+            }
+    from .curator_authority import (
+        _overlap,
+        record_revalidation_intent_in_transaction,
+        revalidation_intents,
+    )
+    from src.lib.validation_review.record_scope import (
+        compile_matches,
+        delegated_matches_for_object,
+        retained_coverage,
+    )
     with store.SessionLocal.begin() as db:
         _lock_artifact(db, binding.scope, binding.artifact_id, write=True)
         own_episode = db.scalar(select(ValidationFact).where(
@@ -568,8 +587,13 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
         )) if episode_key is not None else None
         scoped = {}
         if review_object_ids is not None:
-            from src.lib.validation_review.record_scope import compile_matches, retained_coverage
-            requested, allowed = compile_matches(binding, matches, set(review_object_ids))
+            requested, allowed = compile_matches(
+                binding,
+                matches,
+                set(review_object_ids),
+                envelope=source,
+                object_definitions=object_definitions,
+            )
             roots = {obj.metadata["validation_history"]["target_id"] for obj in source.extracted_objects
                      if obj.object_id in review_object_ids or obj.pending_ref_id in review_object_ids}
             from .episodes import latest_effective_episode
@@ -585,8 +609,37 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
             "obligations": obligations, "unavailable_bindings": list(unavailable_bindings), "excluded_bindings": exclusions,
             **scoped,
         })
-        intent_ids = [record_revalidation_intent_in_transaction(db, binding, envelope=envelope,
-            episode_id=episode_id, **intent) for intent in revalidation_intents(curator_revalidation)]
+        intent_ids = []
+        for intent in revalidation_intents(curator_revalidation):
+            delegated_ids = set()
+            intent_paths = intent.get("field_paths") or ()
+            for match, parent_field_paths in delegated_matches_for_object(
+                source,
+                matches,
+                intent["object_id"],
+                object_definitions=object_definitions,
+            ):
+                if not intent_paths or any(
+                    _overlap(parent_path, requested_path)
+                    for parent_path in parent_field_paths
+                    for requested_path in intent_paths
+                ):
+                    for key in (
+                        match.object_envelope.object_id,
+                        match.object_envelope.pending_ref_id,
+                    ):
+                        if key is not None:
+                            delegated_ids.add(key)
+            intent_ids.append(
+                record_revalidation_intent_in_transaction(
+                    db,
+                    binding,
+                    envelope=envelope,
+                    episode_id=episode_id,
+                    delegated_object_ids=tuple(sorted(delegated_ids)),
+                    **intent,
+                )
+            )
     intent_reference = {"curator_revalidation_intent": {"fact_ids": intent_ids, "episode_id": episode_id}} if intent_ids else {}
     return envelope.model_copy(update={"metadata": {
         **{key: value for key, value in envelope.metadata.items() if key != "curator_revalidation_intent"},

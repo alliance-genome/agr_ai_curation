@@ -90,6 +90,7 @@ def history_page(db, candidate_id, *, owner_id, after=0):
         body
         for _, body in active_overlays(db, artifact_id)
         if body["anchor"]["target_id"] in targets
+        or any(change.get("target_id") in targets for change in body.get("changes", ()))
     ]
     original = db.get(ValidationBody, artifact.baseline_sha).content["normalized"]
     original_objects = [
@@ -185,14 +186,29 @@ def history_page(db, candidate_id, *, owner_id, after=0):
             visible = visible or bool(targets.intersection(affected))
         elif fact.kind == "completion":
             visible = store._fact(db, artifact_id, fact.parent_id).target_id in targets
-        elif fact.kind == "curator_revalidation_release":
-            released_overlays = select(ValidationFact.id).where(
-                ValidationFact.artifact_id == artifact_id,
-                ValidationFact.kind == "curator_value",
-                ValidationFact.id.in_(body["overlay_ids"]),
-                ValidationFact.target_id.in_(targets),
+        elif fact.kind == "curator_value":
+            visible = visible or any(
+                change.get("target_id") in targets
+                for change in body.get("changes", ())
             )
-            visible = db.scalar(select(released_overlays.exists()))
+        elif fact.kind == "curator_revalidation_release":
+            released_facts = list(
+                db.scalars(
+                    select(ValidationFact).where(
+                        ValidationFact.artifact_id == artifact_id,
+                        ValidationFact.kind == "curator_value",
+                        ValidationFact.id.in_(body["overlay_ids"]),
+                    )
+                )
+            )
+            visible = any(
+                released.target_id in targets
+                or any(
+                    change.get("target_id") in targets
+                    for change in store._content(db, released).get("changes", ())
+                )
+                for released in released_facts
+            )
         if not visible:
             continue
         result = body.get("result") if fact.kind == "completion" else None
@@ -320,24 +336,163 @@ def decide(candidate_id, *, owner_id, request, groups):
     return result
 
 
+def _object_definitions_for_history(db, envelope, artifact_id):
+    from src.lib.curation_workspace.adapter_registry import (
+        resolve_curation_domain_pack_by_id,
+    )
+
+    pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
+    if pack is not None:
+        return {
+            definition.object_type: definition
+            for definition in pack.metadata.object_definitions
+        }
+    plan_fact = db.scalar(
+        select(ValidationFact)
+        .where(
+            ValidationFact.artifact_id == artifact_id,
+            ValidationFact.kind == "review_chat_plan",
+        )
+        .order_by(ValidationFact.sequence.desc())
+        .limit(1)
+    )
+    if plan_fact is None:
+        return {}
+    from src.schemas.domain_pack_metadata import DomainPackObjectDefinition
+
+    raw_defs = (
+        store._content(db, plan_fact)
+        .get("registry", {})
+        .get("domain_pack", {})
+        .get("metadata", {})
+        .get("object_definitions", [])
+    )
+    definitions = {}
+    for raw in raw_defs:
+        definition = DomainPackObjectDefinition.model_validate(raw)
+        definitions[definition.object_type] = definition
+    return definitions
+
+
+def _ref_keys_from_raw_refs(raw_refs) -> set[tuple[str, str]]:
+    keys: set[tuple[str, str]] = set()
+    for ref in raw_refs or ():
+        if not isinstance(ref, dict):
+            continue
+        if isinstance(ref.get("object_id"), str) and ref["object_id"]:
+            keys.add(("object_id", ref["object_id"]))
+        if isinstance(ref.get("pending_ref_id"), str) and ref["pending_ref_id"]:
+            keys.add(("pending_ref_id", ref["pending_ref_id"]))
+    return keys
+
+
 def record_targets(db, envelope, artifact_id, object_id):
     # The selected projection deliberately omits retired records. Resolve the
     # immutable object identity so the curator can still inspect its history.
-    roots = [fact.id for fact in db.scalars(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target"))
-        if store._content(db, fact).get("object_ref") == object_id]
-    if len(roots) != 1:
-        raise store.HistoryConflict("Record has no unique immutable history identity")
-    descendants = (
-        select(ValidationFact.id)
-        .where(ValidationFact.artifact_id == artifact_id, ValidationFact.id == roots[0])
-        .cte(recursive=True)
-    )
-    descendants = descendants.union_all(
-        select(ValidationFact.id)
-        .join(descendants, ValidationFact.parent_id == descendants.c.id)
-        .where(
-            ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target"
+    from src.lib.validation_review.record_scope import declared_result_bindings
+    from src.models.sql.validation_history import ValidationArtifact
+
+    target_rows = list(
+        db.scalars(
+            select(ValidationFact).where(
+                ValidationFact.artifact_id == artifact_id,
+                ValidationFact.kind == "target",
+            )
         )
     )
-    return set(db.scalars(select(descendants.c.id)))
+    bodies = {fact.id: store._content(db, fact) for fact in target_rows}
+    children_by_parent: dict[str | None, list[str]] = {}
+    for fact in target_rows:
+        children_by_parent.setdefault(fact.parent_id, []).append(fact.id)
+
+    roots = [
+        fact.id for fact in target_rows if bodies[fact.id].get("object_ref") == object_id
+    ]
+    if len(roots) != 1:
+        raise store.HistoryConflict("Record has no unique immutable history identity")
+    root_id = roots[0]
+
+    def subtree(start_id: str) -> set[str]:
+        collected: set[str] = set()
+        stack = [start_id]
+        while stack:
+            current = stack.pop()
+            if current in collected:
+                continue
+            collected.add(current)
+            stack.extend(children_by_parent.get(current, ()))
+        return collected
+
+    result = subtree(root_id)
+    object_definitions = _object_definitions_for_history(db, envelope, artifact_id)
+    if not object_definitions:
+        return result
+
+    root_body = bodies[root_id]
+    live_parent = next(
+        (
+            obj
+            for obj in envelope.extracted_objects
+            if object_id in (obj.object_id, obj.pending_ref_id)
+        ),
+        None,
+    )
+    parent_object_type = root_body.get("object_type") or (
+        live_parent.object_type if live_parent is not None else None
+    )
+    declared_bindings = declared_result_bindings(
+        object_definitions.get(parent_object_type)
+    )
+    if not declared_bindings:
+        return result
+
+    parent_ref_keys = _ref_keys_from_raw_refs(root_body.get("object_refs"))
+    if live_parent is not None:
+        parent_ref_keys.update(ref.ref_key() for ref in live_parent.object_refs)
+    if not parent_ref_keys:
+        return result
+
+    # Map every non-self object target to all of its known object_id / pending_ref_id keys,
+    # checking live envelope objects and the immutable baseline so retired rows resolve too.
+    ref_keys_by_object_ref: dict[str, set[tuple[str, str]]] = {}
+    for obj in envelope.extracted_objects:
+        keys = set(obj.ref_keys())
+        for identity in (obj.object_id, obj.pending_ref_id):
+            if identity is not None:
+                ref_keys_by_object_ref.setdefault(identity, set()).update(keys)
+    artifact = db.get(ValidationArtifact, artifact_id)
+    if artifact is not None:
+        baseline_body = db.get(ValidationBody, artifact.baseline_sha)
+        if baseline_body is not None:
+            for raw_obj in (
+                baseline_body.content.get("normalized", {}).get("extracted_objects")
+                or ()
+            ):
+                if not isinstance(raw_obj, dict):
+                    continue
+                keys = _ref_keys_from_raw_refs([raw_obj])
+                for identity in (
+                    raw_obj.get("object_id"),
+                    raw_obj.get("pending_ref_id"),
+                ):
+                    if isinstance(identity, str) and identity:
+                        ref_keys_by_object_ref.setdefault(identity, set()).update(keys)
+
+    for fact in target_rows:
+        if fact.id == root_id:
+            continue
+        obj_ref = bodies[fact.id].get("object_ref")
+        if not isinstance(obj_ref, str) or not obj_ref:
+            continue
+        child_keys = {
+            ("object_id", obj_ref),
+            ("pending_ref_id", obj_ref),
+            *ref_keys_by_object_ref.get(obj_ref, ()),
+        }
+        if not parent_ref_keys.intersection(child_keys):
+            continue
+        for candidate_tid in subtree(fact.id):
+            if bodies[candidate_tid].get("binding_id") in declared_bindings:
+                result.update(subtree(candidate_tid))
+
+    return result
