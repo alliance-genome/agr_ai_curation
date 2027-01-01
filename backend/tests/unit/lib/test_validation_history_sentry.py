@@ -120,13 +120,19 @@ def test_a_source_integrity_stop_reports_one_identifiable_event_without_content(
     (captured, details), = reports
     assert str(captured) == "Validation review operational failure (ValidationError)"
     assert captured.__cause__ is None and captured.__context__ is None
-    assert details == {
-        "component": "validation_review", "operation": "source_projection_invalid",
-        "tags": {"phase": "published_match"},
-        "context": {"stage": "published_match", "artifact_id": "artifact-fixture",
-                    "episode_id": "episode-fixture"},
-        "fingerprint": ["validation_review", "source_projection_invalid", "published_match"],
-    }
+    assert details["component"] == "validation_review"
+    assert details["operation"] == "source_projection_invalid"
+    assert details["tags"] == {"phase": "published_match"}
+    assert details["fingerprint"] == [
+        "validation_review",
+        "source_projection_invalid",
+        "published_match",
+    ]
+    assert details["context"]["stage"] == "published_match"
+    assert details["context"]["artifact_id"] == "artifact-fixture"
+    assert details["context"]["episode_id"] == "episode-fixture"
+    assert details["context"]["exception_type"] == "ValidationError"
+    assert "origin_file" in details["context"]
     assert "FAKE_PAPER_QUOTE" not in repr(reports) and "FAKE_PAPER_QUOTE" not in caplog.text
     logged, = [entry for entry in caplog.records if entry.name == "src.lib.validation_review.validator_adapter"]
     assert logged.sentry_skip_event is True, "the explicit report owns the one event"

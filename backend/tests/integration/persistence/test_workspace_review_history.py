@@ -568,7 +568,9 @@ async def test_worker_finishes_real_runner_admission_and_publication_with_fake_m
         error, tags = reported[0]
         assert str(error) == "Validation review operational failure (ReviewerStalled)"
         assert error.__cause__ is None and error.__context__ is None
-        assert tags == {"component": "validation_review", "operation": "execute_review_work"}
+        assert tags["component"] == "validation_review"
+        assert tags["operation"] == "execute_review_work"
+        assert tags["context"]["exception_type"] == "ReviewerStalled"
     with h.SessionLocal() as db:
         from src.models.sql.validation_review import ValidationReviewEpisode
         row = db.get(WorkspaceReviewOperation, saved["operation_id"])
