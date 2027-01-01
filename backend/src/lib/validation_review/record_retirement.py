@@ -420,8 +420,15 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
     if supplied_fact.body_sha != body["context_ref"]["sha256"]:
         raise store.HistoryConflict("Contribution input reference changed")
     supplied = store._content(db, supplied_fact)["current_selected_entries"][root.id]
-    if (current["payload"], current["metadata"]["validation_history"]) != (
-            supplied["payload"], supplied["metadata"]["validation_history"]):
+    if (
+        current["payload"],
+        current["metadata"]["validation_history"],
+        list(current.get("evidence_record_ids") or ()),
+    ) != (
+        supplied["payload"],
+        supplied["metadata"]["validation_history"],
+        list(supplied.get("evidence_record_ids") or ()),
+    ):
         raise store.HistoryConflict("The entry changed after this retirement proposal")
     state = store._current(db, artifact_id, root.id)
     family = None

@@ -1653,3 +1653,456 @@ async def test_post_review_evidence_sync_on_directly_selected_owner_updates_payl
             "ev-1",
             "ev-direct",
         ]
+
+
+@pytest.mark.asyncio
+async def test_whole_list_evidence_addition_preserves_planned_target_relationship_and_label_routing(
+    scope,
+):
+    from src.lib.domain_packs.evidence_scope import EvidenceRecordView
+    from src.lib.validation_history.evidence_labels import projected_evidence_record
+
+    item = _build_multi_object_fixture(scope)
+    assoc1_tid = item.targets["entity-assoc-1"]
+    ev_b = {
+        **_ev("ev-b-whole", "Verified Methods quote for evidence_record_ids[1].", page=6, section="Methods"),
+        "field_paths": ["evidence_record_ids[1]"],
+    }
+    with store.SessionLocal.begin() as db:
+        op = uuid4().hex
+        parent = store._append(
+            db,
+            item.aid,
+            operation_id="decision:" + op,
+            kind="decision",
+            body={
+                "actor": {"type": "agent", "id": "supervisor.validation_review"},
+                "entries": [{"target_id": assoc1_tid, "action": "defer", "reason": "Check evidence list"}],
+            },
+        )
+        store._append(
+            db,
+            item.aid,
+            operation_id="episode-disposition:" + op,
+            kind="episode_disposition",
+            parent_id=item.ep,
+            body={"selection_ids": []},
+        )
+        parent_id = parent.id
+
+    current_obj = next(
+        obj.model_dump(mode="json")
+        for obj in item.checkpoint().envelope.extracted_objects
+        if obj.metadata["validation_history"]["target_id"] == assoc1_tid
+    )
+    orig_vh = current_obj["metadata"]["validation_history"]
+    orig_ev1_tid = orig_vh["elements"]["evidence_record_ids"][0]
+    ev_field_tid = orig_vh["fields"]["evidence_record_ids"]
+    wid = extraction_scheduling.request(
+        item.context,
+        operation_id="whole-list-evidence-add",
+        parent_decision_id=parent_id,
+        entry_ids=[assoc1_tid],
+        instructions="Add verified Methods quote to evidence_record_ids.",
+        receipt={"agent_key": "saved-extractor", "execution_receipt": None, "contract": {"instructions": "Keep."}},
+        current_entries={assoc1_tid: current_obj},
+    )
+    claim = work.claim(item.scope, wid)
+    assert claim is not None
+    work.mark_submitted(item.scope, wid, claim["lease_token"])
+    retained = extraction_results.retain(
+        item.scope,
+        wid,
+        claim["lease_token"],
+        {
+            "entries": [
+                {
+                    "entry_id": assoc1_tid,
+                    "outcome": "additional_information",
+                    "assessment": "Appended Methods evidence.",
+                    "remaining_uncertainty": "",
+                    "proposed_values": [
+                        {
+                            "field_path": "evidence_record_ids",
+                            "value": ["ev-1", "ev-b-whole"],
+                            "evidence_record_ids": ["ev-b-whole"],
+                            "collection_mappings": [
+                                {
+                                    "collection_path": "evidence_record_ids",
+                                    "source_collection_id": ev_field_tid,
+                                    "items": [
+                                        {
+                                            "item_key": "keep-ev-1",
+                                            "relationship": "retain",
+                                            "predecessor_ids": [orig_ev1_tid],
+                                            "reason": "Retain original evidence.",
+                                        },
+                                        {
+                                            "item_key": "add-ev-b",
+                                            "relationship": "add",
+                                            "predecessor_ids": [],
+                                            "reason": "Add new Methods evidence.",
+                                        },
+                                    ],
+                                    "retired_item_ids": [],
+                                    "retirement_reason": "",
+                                }
+                            ],
+                        }
+                    ],
+                    "evidence_record_ids": ["ev-b-whole"],
+                }
+            ]
+        },
+        evidence_records=[ev_b],
+    )
+    work.finish(item.scope, wid, claim["lease_token"], outcome=retained)
+    contribution_ref = retained["contributions"][0]
+
+    with store.SessionLocal() as db:
+        digest = selections.source_state_digest(db, item.aid)
+    res = await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-whole-list-add",
+        contribution_ref=contribution_ref,
+        field_paths=["evidence_record_ids"],
+        evidence_ids=["ev-b-whole"],
+        expected_source_sha=digest,
+        reason="Apply whole-list retain + add.",
+    )
+    with store.SessionLocal() as db:
+        sel_fact = store._fact(db, item.aid, res["selection_id"], kind="extraction_source_selection")
+        sel_body = store._content(db, sel_fact)
+        added_rel = next(r for r in sel_body["relationships"] if r["item_key"] == "add-ev-b")
+        planned_new_tid = added_rel["target_id"]
+        assert sel_body["retired_ids"] == []
+        assert store._current(db, item.aid, orig_ev1_tid)["active"] is True
+        assert store._current(db, item.aid, planned_new_tid)["active"] is True
+
+    for env in (
+        item.checkpoint().envelope,
+        projection.read_dispatch_source(item.plan.history_binding, item.plan.envelope),
+    ):
+        assoc1 = next(o for o in env.extracted_objects if o.pending_ref_id == "entity-assoc-1")
+        assert assoc1.evidence_record_ids == ["ev-1", "ev-b-whole"]
+        assert assoc1.payload["evidence_record_ids"] == ["ev-1", "ev-b-whole"]
+        vh = assoc1.metadata["validation_history"]
+        assert vh["elements"]["evidence_record_ids"] == [orig_ev1_tid, planned_new_tid]
+        projected = projected_evidence_record(
+            EvidenceRecordView(record=ev_b, field_paths=("evidence_record_ids[1]",)),
+            vh,
+            {},
+            whole_record=False,
+        )
+        assert projected is not None
+        assert projected.field_paths == ("evidence_record_ids[1]",)
+
+
+@pytest.mark.asyncio
+async def test_evidence_only_freshness_guards_parents_without_payload_evidence_list(
+    scope, monkeypatch
+):
+    """Parents lacking payload.evidence_record_ids still enforce top-level evidence freshness."""
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", "6")
+    pack = resolve_curation_domain_pack_by_id("generic")
+    ev1 = _ev("ev-plain-1", "Original quote.", page=2, section="Results")
+    ev_child_sep = _ev("ev-plain-child-sep", "Separate request child quote.", page=3, section="Methods")
+    ev_parent_sep = _ev("ev-plain-parent-sep", "Separate request parent quote.", page=3, section="Results")
+    ev_child_same = _ev("ev-plain-child-same", "Same request child quote.", page=4, section="Methods")
+    ev_parent_same = _ev("ev-plain-parent-same", "Same request parent quote.", page=5, section="Methods")
+    objects = [
+        CuratableObjectEnvelope(
+            object_type="EntityMention",
+            object_role="metadata_only",
+            pending_ref_id="plain-mention-1",
+            payload={"mention": "Plain-A"},
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "metadata_only"},
+        ),
+        CuratableObjectEnvelope(
+            object_type="EntityAssociation",
+            object_role="curatable_unit",
+            pending_ref_id="plain-assoc-1",
+            payload={"label": "Plain-A"},
+            object_refs=[ObjectRef(pending_ref_id="plain-mention-1", object_type="EntityMention")],
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "curatable_unit"},
+        ),
+        CuratableObjectEnvelope(
+            object_type="EntityMention",
+            object_role="metadata_only",
+            pending_ref_id="plain-mention-2",
+            payload={"mention": "Plain-B"},
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "metadata_only"},
+        ),
+        CuratableObjectEnvelope(
+            object_type="EntityAssociation",
+            object_role="curatable_unit",
+            pending_ref_id="plain-assoc-2",
+            payload={"label": "Plain-B"},
+            object_refs=[ObjectRef(pending_ref_id="plain-mention-2", object_type="EntityMention")],
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "curatable_unit"},
+        ),
+        CuratableObjectEnvelope(
+            object_type="EntityMention",
+            object_role="metadata_only",
+            pending_ref_id="plain-mention-3",
+            payload={"mention": "Plain-C"},
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "metadata_only"},
+        ),
+        CuratableObjectEnvelope(
+            object_type="EntityAssociation",
+            object_role="curatable_unit",
+            pending_ref_id="plain-assoc-3",
+            payload={"label": "Plain-C"},
+            object_refs=[ObjectRef(pending_ref_id="plain-mention-3", object_type="EntityMention")],
+            evidence_record_ids=["ev-plain-1"],
+            metadata={"object_role": "curatable_unit"},
+        ),
+    ]
+    envelope = DomainEnvelope(
+        envelope_id=uuid4().hex,
+        domain_pack_id="generic",
+        extracted_objects=objects,
+        metadata={"extraction_metadata": {"evidence_records": [ev1]}},
+    )
+    envelope = runtime.capture_extraction(
+        scope=scope,
+        producer_id=uuid4().hex,
+        envelope=envelope,
+        typed=envelope.model_dump(mode="json"),
+        provenance={},
+    )
+    runtime_context = ValidatorRuntimeContext(
+        user_id=scope.owner_id, document_id=scope.document_id, authenticated_groups=()
+    )
+    plan = prepare_validator_dispatch(envelope, pack, runtime_context=runtime_context)
+    plan_ref = save_plan(plan, context=runtime_context)
+    aid = plan.history_binding.artifact_id
+    ep = plan.envelope.metadata["review_episode_id"]
+    sid = admission.create_scope(
+        scope, operation_id=uuid4().hex, kind="document_run", targets=len(objects), episodes=1
+    )
+    admission.attach_episode(scope, artifact_id=aid, episode_id=ep, scope_id=sid)
+    request = DomainEnvelopeCheckpointRequest(
+        project_key="fixture",
+        envelope=plan.envelope,
+        expected_revision=0,
+        document_id=scope.document_id,
+        adapter_key="fixture",
+        source_extraction_result_id=uuid4(),
+    )
+
+    def checkpoint():
+        with store.SessionLocal() as db:
+            row = db.get(DomainEnvelopeModel, plan.envelope.envelope_id)
+            return (
+                request
+                if row is None
+                else replace(
+                    request,
+                    envelope=load_domain_envelope(db, plan.envelope.envelope_id),
+                    expected_revision=row.revision,
+                )
+            )
+
+    item = SimpleNamespace(
+        scope=scope,
+        aid=aid,
+        ep=ep,
+        plan=plan,
+        adapter=ValidatorAdapter(scope, aid, ep, plan_ref, authenticated_groups=()),
+        checkpoint=checkpoint,
+        targets={
+            obj.pending_ref_id: obj.metadata["validation_history"]["target_id"]
+            for obj in plan.envelope.extracted_objects
+        },
+        context=ReviewContext(scope, ep, "supervisor.validation_review"),
+    )
+    m1, a1 = item.targets["plain-mention-1"], item.targets["plain-assoc-1"]
+    m2, a2 = item.targets["plain-mention-2"], item.targets["plain-assoc-2"]
+    m3, a3 = item.targets["plain-mention-3"], item.targets["plain-assoc-3"]
+
+    # 1) Separate requests: parent1 retirement proposal must fail after child1 sync.
+    retire_ref = _retain_followup(item, target_id=a1, outcome="propose_retirement", operation_id="plain-retire-1")
+    child1_ref = _retain_followup(
+        item,
+        target_id=m1,
+        outcome="additional_information",
+        new_evidence=[ev_child_sep],
+        operation_id="plain-child-1",
+    )
+    with store.SessionLocal() as db:
+        d1 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-plain-child-1",
+        contribution_ref=child1_ref,
+        field_paths=[],
+        evidence_ids=["ev-plain-child-sep"],
+        expected_source_sha=d1,
+        reason="Attach child evidence.",
+    )
+    with store.SessionLocal() as db:
+        d2 = selections.source_state_digest(db, item.aid)
+    with pytest.raises(store.HistoryConflict, match="The entry changed after this retirement proposal"):
+        await item.adapter.select_source(
+            item.context,
+            item.checkpoint,
+            operation_id="approve-stale-plain-retire",
+            contribution_ref=retire_ref,
+            retirement_decision="approve",
+            expected_source_sha=d2,
+            reason="Attempt stale retire on plain parent.",
+        )
+
+    # 2) Separate requests: parent3 selection proposal must ALSO fail after child3 sync.
+    parent3_ref = _retain_followup(
+        item,
+        target_id=a3,
+        outcome="additional_information",
+        new_evidence=[ev_parent_sep],
+        operation_id="plain-parent-3",
+    )
+    child3_ref = _retain_followup(
+        item,
+        target_id=m3,
+        outcome="additional_information",
+        new_evidence=[ev_child_sep],
+        operation_id="plain-child-3",
+    )
+    with store.SessionLocal() as db:
+        d3_sep = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-plain-child-3",
+        contribution_ref=child3_ref,
+        field_paths=[],
+        evidence_ids=["ev-plain-child-sep"],
+        expected_source_sha=d3_sep,
+        reason="Attach child evidence from separate request.",
+    )
+    with store.SessionLocal() as db:
+        d4_sep = selections.source_state_digest(db, item.aid)
+    with pytest.raises(store.HistoryConflict, match="The entry changed after this extractor proposal"):
+        await item.adapter.select_source(
+            item.context,
+            item.checkpoint,
+            operation_id="select-stale-plain-parent-3",
+            contribution_ref=parent3_ref,
+            field_paths=[],
+            evidence_ids=["ev-plain-parent-sep"],
+            expected_source_sha=d4_sep,
+            reason="Attempt stale selection on plain parent.",
+        )
+
+    # 3) Same follow-up request on plain-mention-2 + plain-assoc-2: child first, then parent succeeds.
+    with store.SessionLocal.begin() as db:
+        op = uuid4().hex
+        p = store._append(
+            db,
+            item.aid,
+            operation_id="decision:" + op,
+            kind="decision",
+            body={
+                "actor": {"type": "agent", "id": "supervisor.validation_review"},
+                "entries": [
+                    {"target_id": m2, "action": "defer", "reason": "Check mention 2"},
+                    {"target_id": a2, "action": "defer", "reason": "Check assoc 2"},
+                ],
+            },
+        )
+        store._append(
+            db,
+            item.aid,
+            operation_id="episode-disposition:" + op,
+            kind="episode_disposition",
+            parent_id=item.ep,
+            body={"selection_ids": []},
+        )
+        parent_dec_id = p.id
+    env_now = item.checkpoint().envelope
+    by_tid = {
+        o.metadata["validation_history"]["target_id"]: o.model_dump(mode="json")
+        for o in env_now.extracted_objects
+    }
+    wid = extraction_scheduling.request(
+        item.context,
+        operation_id="plain-same-req",
+        parent_decision_id=parent_dec_id,
+        entry_ids=[m2, a2],
+        instructions="Check mention 2 and assoc 2.",
+        receipt={"agent_key": "saved-extractor", "execution_receipt": None, "contract": {"instructions": "Keep."}},
+        current_entries={m2: by_tid[m2], a2: by_tid[a2]},
+    )
+    claim = work.claim(item.scope, wid)
+    assert claim is not None
+    work.mark_submitted(item.scope, wid, claim["lease_token"])
+    retained = extraction_results.retain(
+        item.scope,
+        wid,
+        claim["lease_token"],
+        {
+            "entries": [
+                {
+                    "entry_id": m2,
+                    "outcome": "additional_information",
+                    "assessment": "Found child quote.",
+                    "remaining_uncertainty": "",
+                    "proposed_values": [],
+                    "evidence_record_ids": ["ev-plain-child-same"],
+                },
+                {
+                    "entry_id": a2,
+                    "outcome": "additional_information",
+                    "assessment": "Clarified label.",
+                    "remaining_uncertainty": "",
+                    "proposed_values": [
+                        {
+                            "field_path": "label",
+                            "value": "Plain-B-updated",
+                            "evidence_record_ids": ["ev-plain-parent-same"],
+                        }
+                    ],
+                    "evidence_record_ids": ["ev-plain-parent-same"],
+                },
+            ]
+        },
+        evidence_records=[ev_child_same, ev_parent_same],
+    )
+    work.finish(item.scope, wid, claim["lease_token"], outcome=retained)
+    c_m2, c_a2 = retained["contributions"]
+
+    with store.SessionLocal() as db:
+        d3 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-plain-m2",
+        contribution_ref=c_m2,
+        field_paths=[],
+        evidence_ids=["ev-plain-child-same"],
+        expected_source_sha=d3,
+        reason="Attach same-request child evidence.",
+    )
+    with store.SessionLocal() as db:
+        d4 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-plain-a2",
+        contribution_ref=c_a2,
+        field_paths=["label"],
+        evidence_ids=["ev-plain-parent-same"],
+        expected_source_sha=d4,
+        reason="Apply same-request parent selection.",
+    )
+    a2_obj = next(o for o in item.checkpoint().envelope.extracted_objects if o.pending_ref_id == "plain-assoc-2")
+    assert a2_obj.payload["label"] == "Plain-B-updated"
+    assert a2_obj.evidence_record_ids == ["ev-plain-1", "ev-plain-child-same", "ev-plain-parent-same"]

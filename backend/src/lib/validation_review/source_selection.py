@@ -54,9 +54,11 @@ def _entry_matches_supplied(
     """Compare current vs supplied entry, ignoring only child-synced evidence from the same request."""
     cur_payload = current["payload"]
     cur_vh = current["metadata"]["validation_history"]
+    cur_eids = list(current.get("evidence_record_ids") or ())
     sup_payload = supplied["payload"]
     sup_vh = supplied["metadata"]["validation_history"]
-    if (cur_payload, cur_vh) == (sup_payload, sup_vh):
+    sup_eids = list(supplied.get("evidence_record_ids") or ())
+    if (cur_payload, cur_vh, cur_eids) == (sup_payload, sup_vh, sup_eids):
         return True
     cur_payload = deepcopy(cur_payload)
     cur_vh = deepcopy(cur_vh)
@@ -90,11 +92,13 @@ def _entry_matches_supplied(
             kept_tids.append(tid)
         cur_payload["evidence_record_ids"] = kept_ids
         cur_vh["elements"]["evidence_record_ids"] = kept_tids
-    if current.get("metadata", {}).get("synced_followup_request_id") == followup_request_id:
-        synced_eids.update(
-            set(current.get("evidence_record_ids") or ())
-            - set(supplied.get("evidence_record_ids") or ())
-        )
+    synced_by_request = current.get("metadata", {}).get("synced_child_evidence_by_request")
+    if isinstance(synced_by_request, dict):
+        synced_eids.update(synced_by_request.get(followup_request_id) or ())
+    sup_eid_set = set(sup_eids)
+    stripped_cur_eids = [
+        eid for eid in cur_eids if not (eid in synced_eids and eid not in sup_eid_set)
+    ]
     if synced_eids and isinstance(cur_vh.get("evidence_label_anchors"), dict):
         sup_anchors = sup_vh.get("evidence_label_anchors") or {}
         for eid in synced_eids:
@@ -102,7 +106,7 @@ def _entry_matches_supplied(
                 cur_vh["evidence_label_anchors"].pop(eid, None)
         if not cur_vh["evidence_label_anchors"] and "evidence_label_anchors" not in sup_vh:
             cur_vh.pop("evidence_label_anchors", None)
-    return (cur_payload, cur_vh) == (sup_payload, sup_vh)
+    return (cur_payload, cur_vh, stripped_cur_eids) == (sup_payload, sup_vh, sup_eids)
 
 
 def _sync_payload_evidence_ids(
@@ -118,7 +122,9 @@ def _sync_payload_evidence_ids(
     """Reconcile payload.evidence_record_ids and stable element targets to exact object order.
 
     When ``original_entry`` is supplied, surviving evidence IDs preserve their immutable
-    pre-proposal element target IDs instead of inheriting reassigned positional targets.
+    pre-proposal element target IDs, genuinely new targets allocated by
+    ``source_projection.plan`` are reused for new evidence IDs, and synthetic targets are
+    allocated only for remaining unmatched evidence IDs.
     """
     payload = entry_dict.get("payload")
     if not isinstance(payload, dict) or not isinstance(payload.get("evidence_record_ids"), list):
@@ -149,9 +155,16 @@ def _sync_payload_evidence_ids(
         return []
 
     existing_by_eid: dict[str, list[str]] = {}
+    baseline_element_set = set(baseline_elements or ())
     if baseline_elements is not None and len(baseline_elements) == len(baseline_ids):
         for eid, tid in zip(baseline_ids, baseline_elements):
             existing_by_eid.setdefault(eid, []).append(tid)
+
+    planned_new_by_eid: dict[str, list[str]] = {}
+    if current_elements is not None and len(current_elements) == len(current_ids):
+        for eid, tid in zip(current_ids, current_elements):
+            if tid not in baseline_element_set:
+                planned_new_by_eid.setdefault(eid, []).append(tid)
 
     new_elements: list[str] = []
     origin = {
@@ -167,8 +180,11 @@ def _sync_payload_evidence_ids(
     for idx, eid in enumerate(desired_ids):
         if field_target is not None:
             reusable = existing_by_eid.get(eid)
+            planned_reusable = planned_new_by_eid.get(eid)
             if reusable:
                 tid = reusable.pop(0)
+            elif planned_reusable:
+                tid = planned_reusable.pop(0)
             else:
                 tid = str(uuid5(
                     NAMESPACE_URL,
@@ -473,12 +489,12 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
             kind="target", body=addition["body"], fact_id=addition["id"], parent_id=addition["parent_id"])
     selected = planned["entry"]
     new_target_eids = [key for key in evidence_ids if key not in original["evidence_record_ids"]]
-    bind_evidence_labels(selected["metadata"]["validation_history"],
-                         (evidence[key] for key in new_target_eids))
     selected["evidence_record_ids"] = list(dict.fromkeys([*selected["evidence_record_ids"], *evidence_ids]))
     extra_retired_ids = _sync_payload_evidence_ids(
         db, artifact_id, selected, contribution_id=contribution.id, original_entry=original
     )
+    bind_evidence_labels(selected["metadata"]["validation_history"],
+                         (evidence[key] for key in new_target_eids))
     surviving_evidence_targets = set(
         selected["metadata"]["validation_history"].get("elements", {}).get("evidence_record_ids") or ()
     )
@@ -548,10 +564,6 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                 ]
                 parent_changed = False
                 if parent_new_eids:
-                    bind_evidence_labels(
-                        parent_dict["metadata"]["validation_history"],
-                        (evidence[key] for key in parent_new_eids),
-                    )
                     parent_dict["evidence_record_ids"] = list(
                         dict.fromkeys([*parent_dict["evidence_record_ids"], *parent_new_eids])
                     )
@@ -563,9 +575,18 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                         synced_from_child=True,
                         followup_request_id=contribution.parent_id,
                     )
+                    bind_evidence_labels(
+                        parent_dict["metadata"]["validation_history"],
+                        (evidence[key] for key in parent_new_eids),
+                    )
                     _sync_verified_evidence_metadata_refs(
                         parent_dict, parent_new_eids, extraction_ev_positions
                     )
+                    by_req = dict(parent_dict["metadata"].get("synced_child_evidence_by_request") or {})
+                    by_req[contribution.parent_id] = list(
+                        dict.fromkeys([*(by_req.get(contribution.parent_id) or ()), *parent_new_eids])
+                    )
+                    parent_dict["metadata"]["synced_child_evidence_by_request"] = by_req
                     parent_changed = True
                 if _sync_owner_quote_objects(
                     parent_dict,
