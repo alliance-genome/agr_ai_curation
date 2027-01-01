@@ -34,8 +34,11 @@ structurally-clean envelope the envelope path does. ``metadata_refs`` are RELATI
 from __future__ import annotations
 
 import copy
+import os
 from collections.abc import Mapping
 from typing import Any, Sequence
+
+from agr_ai_curation_alliance.reference_curies import normalize_reference_curie
 
 from pydantic import ValidationError, model_validator
 
@@ -96,6 +99,71 @@ from .constants import (
 # pending without a durable reference_id (see approach-doc Open Question 4 — preserve posture).
 _SHARED_REFERENCE_REF_ID = "paper-reference-1"
 _REFERENCE_PENDING_STATE = "pending_reference_resolution"
+
+ALLELE_MAX_CITED_REFERENCES_ENV = "ALLELE_MAX_CITED_REFERENCES"
+ALLELE_MAX_CITED_REFERENCES_DEFAULT = 10
+
+
+def get_allele_max_cited_references() -> int:
+    """Maximum structured cited_references allowed per staged allele mention.
+
+    Controlled by ALLELE_MAX_CITED_REFERENCES (positive integer, default 10).
+    Read directly from os.getenv because isolated package processes cannot import
+    the backend config module.
+    """
+    raw = os.getenv(
+        ALLELE_MAX_CITED_REFERENCES_ENV,
+        str(ALLELE_MAX_CITED_REFERENCES_DEFAULT),
+    ).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{ALLELE_MAX_CITED_REFERENCES_ENV} must be a positive integer"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"{ALLELE_MAX_CITED_REFERENCES_ENV} must be a positive integer"
+        )
+    return value
+
+
+def normalize_cited_reference(raw: Mapping[str, Any]) -> dict[str, str] | None:
+    """Normalize one structured cited-reference mapping; return None if all fields are blank."""
+    entry: dict[str, str] = {}
+    citation_label = _clean_text(raw.get("citation_label"))
+    if citation_label is not None:
+        entry["citation_label"] = citation_label
+    author_year = _clean_text(raw.get("author_year"))
+    if author_year is not None:
+        entry["author_year"] = author_year
+    for field_name in ("pmid", "doi", "reference_curie"):
+        normalized = normalize_reference_curie(
+            _clean_text(raw.get(field_name)), strict=False
+        )
+        if normalized is not None:
+            entry[field_name] = normalized
+    return entry or None
+
+
+def normalize_cited_references(raw_items: Any) -> list[dict[str, str]]:
+    """Normalize and deduplicate structured cited_references from staged allele fields."""
+    if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes, bytearray)):
+        return []
+    normalized: list[dict[str, str]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        entry = normalize_cited_reference(item)
+        if entry is None:
+            continue
+        key = tuple(sorted(entry.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(entry)
+    return normalized
 
 
 def _clean_text(value: Any) -> str | None:
@@ -256,6 +324,9 @@ def _mention_payload(
     if taxon is not None:
         payload["taxon"] = {"curie": taxon}
     payload["source_mentions"] = list(source_mentions)
+    cited_references = normalize_cited_references(staged_fields.get("cited_references"))
+    if cited_references:
+        payload["cited_references"] = cited_references
     return payload
 
 
@@ -990,8 +1061,13 @@ def materialize_allele_builder_state(
 __all__ = [
     "ALLELE_DOMAIN_PACK_ID",
     "ALLELE_DOMAIN_PACK_VERSION",
+    "ALLELE_MAX_CITED_REFERENCES_DEFAULT",
+    "ALLELE_MAX_CITED_REFERENCES_ENV",
     "AlleleBuilderExtractionOutput",
     "AlleleMaterializationResult",
+    "get_allele_max_cited_references",
     "materialize_allele_builder_state",
+    "normalize_cited_reference",
+    "normalize_cited_references",
     "validate_allele_builder_objects",
 ]

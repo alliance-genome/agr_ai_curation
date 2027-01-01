@@ -88,12 +88,41 @@ def is_supporting_layout_hidden(candidate: Any) -> bool:
 
 
 def is_supporting_layout_managed(candidate: Any) -> bool:
-    """True when this supporting candidate belongs to a layout-configured source step."""
+    """True when this supporting candidate is managed by supporting-row layout visibility."""
 
     metadata = getattr(candidate, "candidate_metadata", None)
     if not isinstance(metadata, Mapping):
         return False
     return bool(metadata.get(LAYOUT_SUPPORTING_MANAGED_KEY, False))
+
+
+def has_custom_flow_layout_state(
+    session_row: ReviewSessionModel,
+    candidates: Sequence[Any] | None = None,
+) -> bool:
+    """True when a session carries custom flow layout columns or non-supporting hidden rows.
+
+    Default supporting-reference separation on built-in domain packs (``supporting_reference``
+    hidden rows and ``layout_supporting_managed`` markers) is NOT custom flow layout state,
+    so plain-flow session reuse and layout clearing do not mistake it for a custom
+    ``curation_layout``.
+    """
+
+    if getattr(session_row, "workspace_layout", None) is not None:
+        return True
+    session_candidates = (
+        list(getattr(session_row, "candidates", ()) or ())
+        if candidates is None
+        else candidates
+    )
+    is_generic_or_unknown = getattr(session_row, "adapter_key", None) in {None, "generic"}
+    for candidate in session_candidates:
+        if has_persisted_layout_hidden(candidate):
+            if is_generic_or_unknown or not is_supporting_layout_hidden(candidate):
+                return True
+        elif is_generic_or_unknown and is_supporting_layout_managed(candidate):
+            return True
+    return False
 
 
 def is_layout_hidden(candidate: Any) -> bool:
@@ -1188,14 +1217,21 @@ def apply_default_supporting_row_layout_to_session(
     *,
     session_id: str | UUID,
 ) -> bool:
-    """Apply default supporting-reference separation to a non-flow built-in pack session.
+    """Apply default supporting-reference separation to a built-in pack session.
 
     Uses the domain pack's own object-role metadata (``domain_pack_curation_layout_spec``)
     so packs with explicit ``curatable_unit`` definitions separate supporting
-    ``validated_reference`` / ``supporting_reference`` rows into supporting records
-    (surfacing any unresolved validation status/summary there while keeping the primary
-    review grid focused on primary curation decisions), while packs without
-    ``curatable_unit`` definitions keep all primary rows visible.
+    ``validated_reference`` / ``supporting_reference`` rows into supporting records,
+    while packs without ``curatable_unit`` definitions (e.g. ``gene``) keep all primary
+    rows visible.
+
+    - Chat sessions (``flow_run_id is None``) always keep supporting rows separated into
+      ``HiddenRecordsPanel`` and surface any unresolved validation status/summary there.
+    - Flow/batch sessions (``flow_run_id is not None``) hide clean supporting rows and
+      keep blocking/unverified supporting rows visible, matching
+      ``apply_flow_curation_layout_to_session`` and ``sync_supporting_row_layout_visibility``.
+    - Existing sessions carrying custom flow layout state (saved columns or hide-rule
+      hidden rows) are left untouched.
     """
 
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
@@ -1212,11 +1248,13 @@ def apply_default_supporting_row_layout_to_session(
     ).first()
     if session_row is None:
         return False
-    if session_row.flow_run_id is not None or session_row.adapter_key in {None, "generic"}:
+    if session_row.adapter_key in {None, "generic"}:
         return False
 
     ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
     if not ordered_candidates:
+        return False
+    if has_custom_flow_layout_state(session_row, ordered_candidates):
         return False
 
     envelope_ids = sorted(
@@ -1229,6 +1267,8 @@ def apply_default_supporting_row_layout_to_session(
     domain_pack_id_by_envelope: dict[str, str] = {}
     object_validation_states: dict[tuple[str, str], str] = {}
     object_finding_summaries: dict[tuple[str, str], str] = {}
+    verified_envelope_ids: set[str] = set()
+    unverified_envelope_ids: set[str] = set()
     if envelope_ids:
         session_owner = getattr(session_row, "created_by_id", None)
         session_doc_id = getattr(session_row, "document_id", None)
@@ -1239,19 +1279,23 @@ def apply_default_supporting_row_layout_to_session(
                 DomainEnvelopeModel.envelope_json,
             ).where(DomainEnvelopeModel.envelope_id.in_(envelope_ids))
         ).all():
+            env_key = str(env_id)
             if env_pack_key is not None:
-                domain_pack_id_by_envelope[str(env_id)] = str(env_pack_key)
+                domain_pack_id_by_envelope[env_key] = str(env_pack_key)
             states, summaries, verified = _envelope_validation_details_for_json(
                 db,
                 envelope_json=env_json,
                 document_id=session_doc_id,
                 user_id=session_owner,
             )
-            if verified:
-                for obj_id, state in states.items():
-                    object_validation_states[(str(env_id), obj_id)] = state
-                for obj_id, summary in summaries.items():
-                    object_finding_summaries[(str(env_id), obj_id)] = summary
+            if not verified:
+                unverified_envelope_ids.add(env_key)
+                continue
+            verified_envelope_ids.add(env_key)
+            for obj_id, state in states.items():
+                object_validation_states[(env_key, obj_id)] = state
+            for obj_id, summary in summaries.items():
+                object_finding_summaries[(env_key, obj_id)] = summary
 
     spec_by_pack_id: dict[str, Any | None] = {}
 
@@ -1266,6 +1310,7 @@ def apply_default_supporting_row_layout_to_session(
             spec_by_pack_id[pack_id] = spec
         return spec_by_pack_id[pack_id]
 
+    keep_supporting_separated = getattr(session_row, "flow_run_id", None) is None
     changed = False
     for candidate in ordered_candidates:
         if is_record_retired(candidate):
@@ -1277,12 +1322,6 @@ def apply_default_supporting_row_layout_to_session(
             display_label = supp_display or "Supporting reference"
             meta[LAYOUT_SUPPORTING_MANAGED_KEY] = True
             meta[LAYOUT_SUPPORTING_DISPLAY_NAME_KEY] = display_label
-            meta["layout_hidden"] = True
-            meta["layout_hidden_reason"] = LAYOUT_HIDDEN_REASON_SUPPORTING
-            meta["layout_hidden_by"] = {
-                "field_label": "Supporting reference",
-                "value": display_label,
-            }
             env_id = getattr(candidate, "envelope_id", None)
             obj_id = getattr(candidate, "object_id", None)
             if (
@@ -1296,10 +1335,28 @@ def apply_default_supporting_row_layout_to_session(
                     meta[LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY] = summary
                 else:
                     meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
+            should_hide = keep_supporting_separated or not _candidate_has_blocking_validation_issue(
+                candidate,
+                object_validation_states=object_validation_states,
+                verified_envelope_ids=verified_envelope_ids,
+                unverified_envelope_ids=unverified_envelope_ids,
+            )
+            if should_hide:
+                meta["layout_hidden"] = True
+                meta["layout_hidden_reason"] = LAYOUT_HIDDEN_REASON_SUPPORTING
+                meta["layout_hidden_by"] = {
+                    "field_label": "Supporting reference",
+                    "value": display_label,
+                }
+            else:
+                meta.pop("layout_hidden", None)
+                meta.pop("layout_hidden_reason", None)
+                meta.pop("layout_hidden_by", None)
         elif is_supporting_layout_managed(candidate) or is_supporting_layout_hidden(candidate):
-            meta.pop("layout_hidden", None)
-            meta.pop("layout_hidden_reason", None)
-            meta.pop("layout_hidden_by", None)
+            if is_supporting_layout_hidden(candidate):
+                meta.pop("layout_hidden", None)
+                meta.pop("layout_hidden_reason", None)
+                meta.pop("layout_hidden_by", None)
             meta.pop(LAYOUT_SUPPORTING_MANAGED_KEY, None)
             meta.pop(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY, None)
             meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
@@ -1325,12 +1382,19 @@ def clear_flow_curation_layout_from_session(
     db: Session,
     *,
     session_id: str | UUID,
-) -> None:
-    """Clear any stale flow Curation layout and hidden flags from a handoff session."""
+    clear_supporting: bool = False,
+) -> bool:
+    """Clear stale custom flow Curation layout columns and hide-rule flags from a session.
+
+    Preserves default supporting-reference separation on built-in domain-pack sessions
+    unless ``clear_supporting`` is explicitly requested (e.g. an unconfigured built-in
+    adapter group inside a flow with a custom ``curation_layout``). Returns ``True``
+    when any layout state was cleared.
+    """
 
     normalized_session_id = _safe_uuid(session_id)
     if normalized_session_id is None or not hasattr(db, "scalars"):
-        return
+        return False
     session_row = db.scalars(
         select(ReviewSessionModel)
         .where(ReviewSessionModel.id == normalized_session_id)
@@ -1343,42 +1407,52 @@ def clear_flow_curation_layout_from_session(
         .execution_options(populate_existing=True)
     ).first()
     if session_row is None:
-        return
+        return False
 
     ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
-    had_layout_state = (
-        session_row.workspace_layout is not None
-        or int(session_row.hidden_candidates or 0) > 0
-        or any(
+    had_layout_state = has_custom_flow_layout_state(session_row, ordered_candidates) or (
+        clear_supporting
+        and any(
             has_persisted_layout_hidden(candidate) or is_supporting_layout_managed(candidate)
             for candidate in ordered_candidates
         )
     )
     if not had_layout_state:
-        return
+        return False
 
+    clear_all_layout_keys = clear_supporting or getattr(session_row, "adapter_key", None) in {
+        None,
+        "generic",
+    }
     session_row.workspace_layout = None
     for candidate in ordered_candidates:
         meta = dict(candidate.candidate_metadata or {})
-        if (
-            "layout_hidden" in meta
-            or "layout_hidden_reason" in meta
-            or "layout_hidden_by" in meta
-            or LAYOUT_SUPPORTING_MANAGED_KEY in meta
-            or LAYOUT_SUPPORTING_DISPLAY_NAME_KEY in meta
-            or LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY in meta
-        ):
-            meta.pop("layout_hidden", None)
-            meta.pop("layout_hidden_reason", None)
-            meta.pop("layout_hidden_by", None)
-            meta.pop(LAYOUT_SUPPORTING_MANAGED_KEY, None)
-            meta.pop(LAYOUT_SUPPORTING_DISPLAY_NAME_KEY, None)
-            meta.pop(LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY, None)
+        if clear_all_layout_keys:
+            keys_to_pop: tuple[str, ...] = (
+                "layout_hidden",
+                "layout_hidden_reason",
+                "layout_hidden_by",
+                LAYOUT_SUPPORTING_MANAGED_KEY,
+                LAYOUT_SUPPORTING_DISPLAY_NAME_KEY,
+                LAYOUT_SUPPORTING_VALIDATION_SUMMARY_KEY,
+            )
+        elif is_supporting_layout_hidden(candidate):
+            keys_to_pop = ()
+        else:
+            keys_to_pop = (
+                "layout_hidden",
+                "layout_hidden_reason",
+                "layout_hidden_by",
+            )
+        if any(key in meta for key in keys_to_pop):
+            for key in keys_to_pop:
+                meta.pop(key, None)
             candidate.candidate_metadata = meta
             db.add(candidate)
 
     recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
     db.flush()
+    return True
 
 
 def require_visible_envelope_object_for_curator_write(

@@ -164,17 +164,7 @@ def _is_evidence_record(value: Mapping[str, Any]) -> bool:
     )
 
 
-def _evidence_record_text(value: Mapping[str, Any]) -> str:
-    """Concise curator-facing text for one saved evidence record.
-
-    Shows only human-readable fields (entity, location, verbatim quote) and
-    never dumps internal provenance such as file/chunk/span UUIDs or char offsets.
-    """
-
-    quote = _first(value, _EVIDENCE_QUOTE_KEYS)
-    if not quote:
-        return ""
-    entity = _first(value, ("entity",))
+def _format_evidence_location(value: Mapping[str, Any]) -> str:
     page = _first(
         value,
         ("page_label", "page", "page_number", "anchor.page_label", "anchor.page", "anchor.page_number"),
@@ -204,7 +194,95 @@ def _evidence_record_text(value: Mapping[str, Any]) -> str:
         location_parts.append(figure_ref)
     if table_ref:
         location_parts.append(table_ref)
-    location = ", ".join(location_parts)
+    return ", ".join(location_parts)
+
+
+def _multi_fragment_evidence_groups(
+    value: Mapping[str, Any],
+    quote: str,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return per-location fragment groups when fragments cover ``quote`` completely.
+
+    If any fragment omits text or the fragment texts do not cover ``quote``,
+    returns no groups (so the caller preserves the full ``verified_quote``)
+    along with any distinct fragment locations for explicit attribution.
+    """
+
+    raw_fragments = value.get("source_fragments")
+    if not isinstance(raw_fragments, Sequence) or isinstance(raw_fragments, (str, bytes)):
+        return [], []
+    if len(raw_fragments) < 2:
+        return [], []
+
+    fragment_items: list[tuple[str, str]] = []
+    locations_seen: list[str] = []
+    complete_text_coverage = True
+    for fragment in raw_fragments:
+        if not isinstance(fragment, Mapping):
+            complete_text_coverage = False
+            continue
+        location = _format_evidence_location(fragment)
+        if location and location not in locations_seen:
+            locations_seen.append(location)
+        fragment_text = _first(fragment, ("text", *_EVIDENCE_QUOTE_KEYS))
+        if not fragment_text:
+            complete_text_coverage = False
+            continue
+        fragment_items.append((location, fragment_text))
+
+    if not complete_text_coverage or len(fragment_items) < 2:
+        return [], locations_seen if len(locations_seen) >= 2 else []
+
+    joined_fragment_text = "\n\n".join(text for _, text in fragment_items)
+    if " ".join(joined_fragment_text.split()) != " ".join(quote.split()):
+        return [], locations_seen if len(locations_seen) >= 2 else []
+
+    groups: list[tuple[str, str]] = []
+    for location, fragment_text in fragment_items:
+        if groups and groups[-1][0] == location:
+            prev_location, prev_text = groups[-1]
+            groups[-1] = (prev_location, f"{prev_text}\n\n{fragment_text}")
+        else:
+            groups.append((location, fragment_text))
+
+    distinct_locations = {location for location, _ in groups}
+    if len(groups) < 2 or not any(distinct_locations):
+        return [], []
+    return groups, []
+
+
+def _evidence_record_text(value: Mapping[str, Any]) -> str:
+    """Concise curator-facing text for one saved evidence record.
+
+    Shows only human-readable fields (entity, location, verbatim quote) and
+    never dumps internal provenance such as file/chunk/span UUIDs or char offsets.
+    When an evidence record spans multiple source fragments with distinct
+    locations and complete fragment text coverage, each fragment group renders
+    with its own location label rather than attributing later fragments to only
+    the first fragment's section.
+    """
+
+    quote = _first(value, _EVIDENCE_QUOTE_KEYS)
+    if not quote:
+        return ""
+    entity = _first(value, ("entity",))
+
+    fragment_groups, fallback_locations = _multi_fragment_evidence_groups(value, quote)
+    if fragment_groups:
+        rendered_groups = [
+            f'({group_location}) "{group_text}"' if group_location else f'"{group_text}"'
+            for group_location, group_text in fragment_groups
+        ]
+        joined_groups = LIST_SEPARATOR.join(rendered_groups)
+        if entity:
+            return f"{entity}: {joined_groups}"
+        return joined_groups
+
+    location = (
+        LIST_SEPARATOR.join(fallback_locations)
+        if fallback_locations
+        else _format_evidence_location(value)
+    )
 
     if entity and location:
         return f'{entity} ({location}): "{quote}"'

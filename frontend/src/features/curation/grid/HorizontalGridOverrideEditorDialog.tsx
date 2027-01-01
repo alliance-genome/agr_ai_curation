@@ -16,7 +16,11 @@ import {
 } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 
-import type { DomainEnvelopeReviewResolvedValue } from '@/features/curation/types'
+import type {
+  DomainEnvelopeReviewResolvedValue,
+  ValidationCandidateMatch,
+} from '@/features/curation/types'
+import CandidateMatchList from './CandidateMatchList'
 import {
   horizontalGridIdentityKeyLabel,
   horizontalGridIdentityKeyRequired,
@@ -47,6 +51,7 @@ export interface HorizontalGridOverrideEditorDialogProps {
   // The values this cell can override: one, or each element of a list. They
   // come from the current review row, so a refresh updates their stored state.
   targets: readonly DomainEnvelopeReviewResolvedValue[]
+  candidateMatches?: readonly ValidationCandidateMatch[]
   // Optional server-declared CV / typeahead picker paths sharing this composite cell
   // (e.g. condition_relations[0].condition_relation_type alongside condition_class).
   cvPickerPaths?: readonly string[]
@@ -97,6 +102,7 @@ export default function HorizontalGridOverrideEditorDialog({
   onSelectValue,
   open,
   targets,
+  candidateMatches = [],
   cvPickerPaths = [],
   typeaheadPickerPaths = [],
   cvResolutionValues = [],
@@ -150,7 +156,9 @@ export default function HorizontalGridOverrideEditorDialog({
       open={open && (value !== null || selectedCvPickerPath !== null || selectedTypeaheadPickerPath !== null)}
       slotProps={{ paper: {
         sx: (theme) => ({
-          width: 'min(480px, calc(100vw - 32px))',
+          width: candidateMatches.length > 0
+            ? 'min(540px, calc(100vw - 32px))'
+            : 'min(480px, calc(100vw - 32px))',
           m: 2,
           border: `1px solid ${theme.palette.mode === 'light' ? theme.palette.grey[400] : alpha(theme.palette.common.white, 0.28)}`,
           borderRadius: '8px',
@@ -264,7 +272,41 @@ export default function HorizontalGridOverrideEditorDialog({
                   {value.validator_explanation}
                 </Typography>
               ) : null}
+              {value.validator_curator_message ? (
+                <Typography color="text.secondary" sx={{ fontSize: 12 }}>
+                  <Box component="span" sx={{ fontWeight: 700 }}>Validator message: </Box>
+                  {value.validator_curator_message}
+                </Typography>
+              ) : null}
             </Box>
+            {candidateMatches.length > 0 ? (
+              <CandidateMatchList
+                candidates={candidateMatches}
+                disabled={isSaving}
+                key={value.value_path}
+                onSelectCandidate={(candidate) => {
+                  const nextIdentity: HorizontalGridOverrideIdentity = { ...identity }
+                  if (value.id_key) {
+                    nextIdentity[value.id_key] = candidate.identifier ?? ''
+                  }
+                  if (value.label_key) {
+                    nextIdentity[value.label_key] = candidate.label ?? ''
+                  }
+                  setEntries((current) => ({
+                    ...current,
+                    [value.value_path]: nextIdentity,
+                  }))
+                  setProblem(null)
+                }}
+                selectedIdentifier={value.id_key ? (identity[value.id_key] ?? null) : null}
+                selectedLabel={value.label_key ? (identity[value.label_key] ?? null) : null}
+                variant={
+                  targets.length === 1 && cvPickerPaths.length === 0 && typeaheadPickerPaths.length === 0
+                    ? 'selectable'
+                    : 'readonly'
+                }
+              />
+            ) : null}
             {shownError ? (
               <Alert data-testid="horizontal-grid-override-error" severity="error">
                 {shownError}

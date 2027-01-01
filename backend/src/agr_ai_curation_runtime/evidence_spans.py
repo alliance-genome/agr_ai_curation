@@ -46,9 +46,19 @@ _COMMON_ABBREVIATIONS = frozenset(
         "no.",
         "prof.",
         "sr.",
+        "supp.",
+        "suppl.",
         "vs.",
     }
 )
+_TRAILING_BRACKET_CITATION_PATTERN = re.compile(
+    r"(?:[ \t]*\[\s*\d+[A-Za-z]?(?:\s*[,;\-\u2010-\u2014]\s*\d+[A-Za-z]?)*\s*\])+(?=\s|$)"
+)
+_BRACKET_REFERENCE_PREFIX_PATTERN = re.compile(r"^\[\s*\d+[A-Za-z]?\s*\](?=\s)")
+_TRAILING_SUPERSCRIPT_CITATION_PATTERN = re.compile(
+    r"[1-9]\d*(?:\s*[,;\-\u2010-\u2014]\s*[1-9]\d*)*(?=\s|$)"
+)
+_BIBLIOGRAPHY_NUMBER_PATTERN = re.compile(r"(?:\d+(?:\.\d+)*|\d+[A-Za-z])")
 
 
 class EvidenceSpanResolutionError(ValueError):
@@ -312,11 +322,46 @@ def _iter_sentence_offsets(text: str) -> list[tuple[int, int]]:
         while end < len(text) and text[end] in _CLOSING_PUNCTUATION:
             end += 1
 
+        newline_index = text.rfind("\n", 0, index)
+        physical_line_start = newline_index + 1 if newline_index >= 0 else 0
+        starts_bracket_ref = bool(
+            _BRACKET_REFERENCE_PREFIX_PATTERN.match(text[physical_line_start:index].lstrip())
+        )
+
+        # Keep trailing bracketed citations (attached or inline-spaced, e.g.
+        # "previously.[23]", "previously. [23] [9b]", "before.[9b]") and
+        # post-period numeric superscript citations ("previously.23",
+        # "previously.1,2") on the sentence they cite, then split cleanly
+        # before the next sentence. On a bracket-numbered reference line
+        # ("[23] Liu et al. 2019. [24] Li et al. 2018."), do not pull a
+        # space-separated next reference label back onto the prior entry.
+        citation_match = (
+            None
+            if (starts_bracket_ref and end < len(text) and text[end] in " \t")
+            else _TRAILING_BRACKET_CITATION_PATTERN.match(text, end)
+        )
+        if citation_match is not None:
+            end = citation_match.end()
+        elif (
+            not _is_decimal_point(text, index)
+            and not _is_abbreviation_period(text, index)
+        ):
+            superscript_citation_match = _TRAILING_SUPERSCRIPT_CITATION_PATTERN.match(text, end)
+            if superscript_citation_match is not None:
+                end = superscript_citation_match.end()
+
         next_start = _next_non_whitespace(text, end)
         if next_start >= len(text):
             break
 
-        if _is_sentence_boundary(text, punctuation_index=index, next_start=next_start):
+        if _is_sentence_boundary(
+            text,
+            cursor=cursor,
+            punctuation_index=index,
+            end=end,
+            next_start=next_start,
+            starts_bracket_ref=starts_bracket_ref,
+        ):
             if end > cursor:
                 spans.append((cursor, end))
             cursor = next_start
@@ -345,11 +390,29 @@ def _previous_non_whitespace_end(text: str, end: int) -> int:
     return index
 
 
-def _is_sentence_boundary(text: str, *, punctuation_index: int, next_start: int) -> bool:
-    if not _looks_like_sentence_start(text[next_start]):
+def _is_sentence_boundary(
+    text: str,
+    *,
+    cursor: int,
+    punctuation_index: int,
+    end: int,
+    next_start: int,
+    starts_bracket_ref: bool = False,
+) -> bool:
+    if next_start <= end:
+        return False
+
+    next_starts_bracket_ref = (
+        ("\n" in text[end:next_start] or starts_bracket_ref)
+        and bool(_BRACKET_REFERENCE_PREFIX_PATTERN.match(text[next_start:]))
+    )
+    if not next_starts_bracket_ref and not _looks_like_sentence_start(text[next_start]):
         return False
 
     if _is_decimal_point(text, punctuation_index):
+        return False
+
+    if _is_bibliography_or_list_number(text, cursor=cursor, punctuation_index=punctuation_index):
         return False
 
     if _is_abbreviation_period(text, punctuation_index):
@@ -359,7 +422,22 @@ def _is_sentence_boundary(text: str, *, punctuation_index: int, next_start: int)
 
 
 def _looks_like_sentence_start(char: str) -> bool:
-    return char.isupper() or char.isdigit() or char in "\"'([{“‘"
+    return char.isupper() or char.isdigit() or char in "\"'({“‘"
+
+
+def _is_bibliography_or_list_number(
+    text: str,
+    *,
+    cursor: int,
+    punctuation_index: int,
+) -> bool:
+    if text[punctuation_index] != ".":
+        return False
+
+    newline_index = text.rfind("\n", cursor, punctuation_index)
+    line_start = newline_index + 1 if newline_index >= 0 else cursor
+    prefix = text[line_start:punctuation_index].strip()
+    return bool(prefix and _BIBLIOGRAPHY_NUMBER_PATTERN.fullmatch(prefix))
 
 
 def _is_decimal_point(text: str, punctuation_index: int) -> bool:
@@ -377,8 +455,11 @@ def _is_abbreviation_period(text: str, punctuation_index: int) -> bool:
         return False
 
     tail = text[max(0, punctuation_index - 16): punctuation_index + 1].lower()
-    if any(tail.endswith(abbreviation) for abbreviation in _COMMON_ABBREVIATIONS):
-        return True
+    for abbreviation in _COMMON_ABBREVIATIONS:
+        if tail.endswith(abbreviation):
+            before_index = punctuation_index + 1 - len(abbreviation) - 1
+            if before_index < 0 or not text[before_index].isalpha():
+                return True
 
     prefix = text[:punctuation_index].rstrip()
     token_match = re.search(r"([A-Za-z]+)$", prefix)

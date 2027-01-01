@@ -16,7 +16,8 @@
           "search_alleles",
           "search_alleles_bulk",
           "get_allele_by_exact_symbol",
-          "get_allele_by_id"
+          "get_allele_by_id",
+          "get_alleles_by_reference"
         ]
       },
       "controlled_vocabulary_validation": {
@@ -227,6 +228,7 @@
                 "search_alleles_bulk",
                 "get_allele_by_exact_symbol",
                 "get_allele_by_id",
+                "get_alleles_by_reference",
                 "get_data_providers",
                 "get_data_provider",
                 "map_entity_names_to_curies",
@@ -249,6 +251,10 @@
             },
             "provider_name": {
               "description": "Data provider display name for provider lookup",
+              "type": "string"
+            },
+            "reference_id": {
+              "description": "Cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) for get_alleles_by_reference",
               "type": "string"
             },
             "synonym": {
@@ -492,7 +498,7 @@
         ]
       },
       "get_allele_by_id": {
-        "description": "Get full details for one allele by its ID.",
+        "description": "Get full details for one allele by its ID, including curated reference_count when available.",
         "example": {
           "allele_id": "WB:WBVar00143949",
           "method": "get_allele_by_id"
@@ -501,6 +507,25 @@
         "optional_params": [],
         "required_params": [
           "allele_id"
+        ]
+      },
+      "get_alleles_by_reference": {
+        "description": "Read-only lookup of active alleles linked to a cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) via public.allele_reference, optionally filtered by data_provider/taxon_id and gene_id/gene_symbol. Returned rows are unconfirmed candidates for corroboration and discovery, never blind auto-resolution.",
+        "example": {
+          "data_provider": "MGI",
+          "method": "get_alleles_by_reference",
+          "reference_id": "PMID:29532590"
+        },
+        "name": "Get Alleles by Cited Reference",
+        "optional_params": [
+          "data_provider",
+          "taxon_id",
+          "gene_id",
+          "gene_symbol",
+          "limit"
+        ],
+        "required_params": [
+          "reference_id"
         ]
       },
       "get_data_provider": {
@@ -2722,7 +2747,7 @@
   "get_allele_by_id": {
     "agent_methods": null,
     "category": "Database",
-    "description": "Get full details for one allele by its ID.",
+    "description": "Get full details for one allele by its ID, including curated reference_count when available.",
     "documentation": {
       "parameters": [
         {
@@ -2732,7 +2757,7 @@
           "type": "string"
         }
       ],
-      "summary": "Get full details for one allele by its ID."
+      "summary": "Get full details for one allele by its ID, including curated reference_count when available."
     },
     "example": {
       "allele_id": "WB:WBVar00143949",
@@ -2740,6 +2765,61 @@
     },
     "methods": null,
     "name": "Get Allele by ID",
+    "parent_tool": "agr_curation_query",
+    "source_file": "python/src/agr_ai_curation_alliance/tools/agr_curation.py"
+  },
+  "get_alleles_by_reference": {
+    "agent_methods": null,
+    "category": "Database",
+    "description": "Read-only lookup of active alleles linked to a cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) via public.allele_reference, optionally filtered by data_provider/taxon_id and gene_id/gene_symbol. Returned rows are unconfirmed candidates for corroboration and discovery, never blind auto-resolution.",
+    "documentation": {
+      "parameters": [
+        {
+          "description": "Required parameter: reference_id",
+          "name": "reference_id",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Filter by group/provider: MGI, FB, WB, ZFIN, RGD, SGD, HGNC.",
+          "name": "data_provider",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional parameter: taxon_id",
+          "name": "taxon_id",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "A gene ID for a direct lookup.",
+          "name": "gene_id",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Gene symbol to search for.",
+          "name": "gene_symbol",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum results to return.",
+          "name": "limit",
+          "required": false,
+          "type": "integer"
+        }
+      ],
+      "summary": "Read-only lookup of active alleles linked to a cited reference CURIE (PMID:..., AGRKB:..., MGI:..., DOI:..., or bare numeric PMID) via public.allele_reference, optionally filtered by data_provider/taxon_id and gene_id/gene_symbol. Returned rows are unconfirmed candidates for corroboration and discovery, never blind auto-resolution."
+    },
+    "example": {
+      "data_provider": "MGI",
+      "method": "get_alleles_by_reference",
+      "reference_id": "PMID:29532590"
+    },
+    "methods": null,
+    "name": "Get Alleles by Cited Reference",
     "parent_tool": "agr_curation_query",
     "source_file": "python/src/agr_ai_curation_alliance/tools/agr_curation.py"
   },
@@ -5321,6 +5401,13 @@
           "default": null,
           "description": "The file name of the uploaded paper the allele was read from.",
           "name": "reference_filename",
+          "required": false,
+          "type": "any"
+        },
+        {
+          "default": null,
+          "description": "Structured citations from the paper for this allele's provenance (citation_label, author_year, and bibliography-stated pmid, doi, or reference_curie), passed to allele_validation as corroborating context.",
+          "name": "cited_references",
           "required": false,
           "type": "any"
         }

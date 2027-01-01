@@ -549,8 +549,7 @@ def test_review_and_followup_text_state_reject_retire_and_follow_up_rules():
                  "Each record gets one targeted follow-up per review round; a curator-requested round grants a fresh one",
                  "retire on any of its handles retires the whole record",
                  "Each packet record shows follow_up_available; check it before deferring for a follow-up",
-                 "If nothing in the paper, including the record's original evidence and any follow-up, "
-                 "shows that it answers the question, retire it",
+                 "If nothing in the paper's original evidence shows that the record answers the question",
                  "A follow-up that finds nothing new about a field is not a finding about the record's scope",
                  "In a curator-requested round, do not retire the records the curator asked to re-review",
                  "lists what is open and what clears it under blocking"):

@@ -19,10 +19,18 @@ class ReviewLimits:
     instruction_chars: int
     packet_bytes: int
     lease_seconds: int
+    followup_max_turns: int = 16
+    max_followup_rounds: int = 3
+    max_repeated_tool_calls: int = 3
 
     @classmethod
     def configured(cls):
         return cls(**get_validation_review_limits())
+
+    @classmethod
+    def from_policy(cls, policy):
+        """Hydrate a persisted episode policy, filling legacy missing keys with frozen defaults."""
+        return cls(**policy)
 
     def snapshot(self):
         return asdict(self)

@@ -194,6 +194,8 @@ object_definitions:
             label: Rationale
             fields:
               - rationale
+      export_default_refs:
+        - object.candidate_matches
       export_behavior:
         status: blocked
         mode: verified_association_targets_only
@@ -512,6 +514,14 @@ object_definitions:
       - field_path: source_mentions[0]
         field_type: string
         display_name: First source mention
+      - field_path: cited_references
+        field_type: array
+        display_name: Cited references
+        description: Structured bibliography citations associated with this allele mention in the paper, passed to allele_validation as corroborating context.
+        metadata:
+          protected: true
+          exported: false
+          curator_action_note: Paper-cited references preserve provenance context for validator lookup, not normalized edit targets.
       - field_path: allele
         field_type: object
         display_name: Allele
@@ -666,6 +676,18 @@ metadata:
             associated_gene: {value_schema: {kind: string}, nullable: true, allow_constant: true}
             taxon: {value_schema: {kind: string}, nullable: true, allow_constant: true}
             source_mentions: {value_schema: {kind: array, items: {kind: string}}, nullable: true}
+            cited_references:
+              value_schema:
+                kind: array
+                items:
+                  kind: object
+                  fields:
+                    - {key: citation_label, value_schema: {kind: string}}
+                    - {key: author_year, value_schema: {kind: string}}
+                    - {key: pmid, value_schema: {kind: string}}
+                    - {key: doi, value_schema: {kind: string}}
+                    - {key: reference_curie, value_schema: {kind: string}}
+              nullable: true
             evidence_quotes:
               value_schema:
                 kind: array
@@ -732,6 +754,12 @@ metadata:
           source_mentions:
             source: payload
             path: source_mentions
+            required: false
+            allow_multiple: true
+            context_only: true
+          cited_references:
+            source: payload
+            path: cited_references
             required: false
             allow_multiple: true
             context_only: true

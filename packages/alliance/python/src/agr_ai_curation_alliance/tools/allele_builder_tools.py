@@ -30,6 +30,7 @@ from pydantic import (
     StrictStr,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from agr_ai_curation_runtime.agr_lookup import (
@@ -49,7 +50,10 @@ from agr_ai_curation_alliance.domain_packs.allele import (
     ALLELE_ASSOCIATION_OBJECT_TYPE,
     ALLELE_DOMAIN_PACK_ID,
     ALLELE_MATERIALIZER_ID,
+    ALLELE_MAX_CITED_REFERENCES_ENV,
+    get_allele_max_cited_references,
     materialize_allele_builder_state,
+    normalize_cited_reference,
 )
 
 # Shared result/builder-summary helpers live in the sibling agr_curation module.
@@ -83,6 +87,7 @@ _ALLELE_PATCH_FIELD_PATHS = frozenset(
         "reference_title",
         "reference_filename",
         "source_mentions",
+        "cited_references",
         "evidence_record_ids",
         "rationale",
     }
@@ -91,6 +96,69 @@ _ALLELE_PATCH_FIELD_PATHS = frozenset(
 
 class _StrictToolModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class AlleleCitedReferenceInput(_StrictToolModel):
+    """Structured bibliography citation associated with an allele mention in the paper."""
+
+    citation_label: Optional[StrictStr] = Field(
+        default=None,
+        description="In-text citation number or label as written in the paper (for example '28', '[47]', or 'Ref 19').",
+    )
+    author_year: Optional[StrictStr] = Field(
+        default=None,
+        description="First author and publication year from the paper or bibliography (for example 'Kong et al., 2018').",
+    )
+    pmid: Optional[StrictStr] = Field(
+        default=None,
+        description="PubMed ID when explicitly present in the paper's bibliography (for example 'PMID:29532590' or '29532590'). Never fabricate from memory.",
+    )
+    doi: Optional[StrictStr] = Field(
+        default=None,
+        description="DOI when explicitly present in the paper's bibliography (for example 'DOI:10.1002/advs.202505491' or '10.1002/advs.202505491'). Never fabricate from memory.",
+    )
+    reference_curie: Optional[StrictStr] = Field(
+        default=None,
+        description="Other explicit reference CURIE from the paper's bibliography when present (for example 'AGRKB:...', 'MGI:...', or 'PMCID:PMC...').",
+    )
+
+    @model_validator(mode="after")
+    def _normalize_and_require_any(self) -> "AlleleCitedReferenceInput":
+        normalized = normalize_cited_reference(self.model_dump())
+        if normalized is None:
+            raise ValueError(
+                "cited_references entry must include at least one non-empty field "
+                "(citation_label, author_year, pmid, doi, or reference_curie)"
+            )
+        self.citation_label = normalized.get("citation_label")
+        self.author_year = normalized.get("author_year")
+        self.pmid = normalized.get("pmid")
+        self.doi = normalized.get("doi")
+        self.reference_curie = normalized.get("reference_curie")
+        return self
+
+
+def _validate_cited_references_list(
+    value: Optional[List[AlleleCitedReferenceInput]],
+) -> Optional[List[AlleleCitedReferenceInput]]:
+    if value is None:
+        return None
+    limit = get_allele_max_cited_references()
+    if len(value) > limit:
+        raise ValueError(
+            f"cited_references must contain at most {limit} entries "
+            f"(configured by {ALLELE_MAX_CITED_REFERENCES_ENV})"
+        )
+    deduped: List[AlleleCitedReferenceInput] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for item in value:
+        dumped = {k: v for k, v in item.model_dump().items() if v is not None}
+        key = tuple(sorted(dumped.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
 
 
 class AlleleStageInput(_StrictToolModel):
@@ -115,6 +183,14 @@ class AlleleStageInput(_StrictToolModel):
     taxon: Optional[StrictStr] = None
     reference_title: Optional[StrictStr] = None
     reference_filename: Optional[StrictStr] = None
+    cited_references: Optional[List[AlleleCitedReferenceInput]] = Field(
+        default=None,
+        description=(
+            "Structured citations from the paper that point to the provenance of this allele "
+            "(citation_label, author_year, and resolved pmid/doi/reference_curie when present in the bibliography). "
+            "Validators use these as corroborating evidence and candidate discovery, never blind auto-resolution."
+        ),
+    )
 
     @field_validator("pending_ref_id", "mention")
     @classmethod
@@ -132,6 +208,13 @@ class AlleleStageInput(_StrictToolModel):
             raise ValueError("source_mentions must contain at least one non-empty value")
         return cleaned
 
+    @field_validator("cited_references")
+    @classmethod
+    def _bounded_cited_references(
+        cls, value: Optional[List[AlleleCitedReferenceInput]]
+    ) -> Optional[List[AlleleCitedReferenceInput]]:
+        return _validate_cited_references_list(value)
+
     @field_validator("rationale")
     @classmethod
     def _valid_rationale(cls, value: str) -> str:
@@ -142,6 +225,7 @@ class AllelePatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
     string_value: Optional[StrictStr] = None
     string_list_value: Optional[List[StrictStr]] = Field(default=None)
+    cited_references_value: Optional[List[AlleleCitedReferenceInput]] = Field(default=None)
 
     @field_validator("field_path")
     @classmethod
@@ -150,6 +234,30 @@ class AllelePatchUpdateInput(_StrictToolModel):
         if cleaned not in _ALLELE_PATCH_FIELD_PATHS:
             raise ValueError(f"field_path must be one of {sorted(_ALLELE_PATCH_FIELD_PATHS)}")
         return cleaned
+
+    @field_validator("cited_references_value")
+    @classmethod
+    def _bounded_cited_references(
+        cls, value: Optional[List[AlleleCitedReferenceInput]]
+    ) -> Optional[List[AlleleCitedReferenceInput]]:
+        return _validate_cited_references_list(value)
+
+    @model_validator(mode="after")
+    def _validate_cited_references_patch_shape(self) -> "AllelePatchUpdateInput":
+        if self.field_path == "cited_references":
+            if (self.string_value and self.string_value.strip()) or self.string_list_value:
+                raise ValueError(
+                    "cited_references patch must supply cited_references_value, not string_value or string_list_value"
+                )
+            if self.cited_references_value is None:
+                raise ValueError(
+                    "cited_references patch requires cited_references_value (pass [] explicitly to clear)"
+                )
+        elif self.cited_references_value:
+            raise ValueError(
+                "cited_references_value is only valid when field_path is 'cited_references'"
+            )
+        return self
 
 
 class AllelePatchInput(_StrictToolModel):
@@ -278,6 +386,11 @@ def _stage_payload_from_allele_input(stage_input: AlleleStageInput) -> dict[str,
         value = getattr(stage_input, field_name)
         if value is not None and value.strip():
             payload[field_name] = value.strip()
+    if stage_input.cited_references:
+        payload["cited_references"] = [
+            item.model_dump(exclude_none=True)
+            for item in stage_input.cited_references
+        ]
     return payload
 
 
@@ -293,11 +406,15 @@ def _stage_allele_observation_impl(
     taxon: Optional[str] = None,
     reference_title: Optional[str] = None,
     reference_filename: Optional[str] = None,
+    cited_references: Optional[List[AlleleCitedReferenceInput]] = None,
     validation_guidance: Optional[str] = None,
 ) -> AgrQueryResult:
     """Stage one retained, evidence-backed allele mention through the builder workspace.
 
     Args:
+        cited_references: Optional structured citations from the paper for this allele's
+            provenance (citation_label, author_year, and resolved pmid/doi/reference_curie
+            when present in the paper's bibliography). Never fabricate identifiers from memory.
         validation_guidance: Optional short sentence forwarding relevant rules from your
             configured prompt and case-specific paper context to this finding's validators.
             Distinguish domain rules from paper facts. Do not copy whole prompts, quote
@@ -326,6 +443,7 @@ def _stage_allele_observation_impl(
             taxon=taxon,
             reference_title=reference_title,
             reference_filename=reference_filename,
+            cited_references=cited_references,
         )
     except ValidationError as exc:
         return _allele_validation_result(
@@ -448,6 +566,15 @@ def _patch_allele_observation_impl(
                     attempted_query=attempted_query,
                 )
             payload["source_mentions"] = new_mentions
+            continue
+        if update.field_path == "cited_references":
+            if update.cited_references_value:
+                payload["cited_references"] = [
+                    item.model_dump(exclude_none=True)
+                    for item in update.cited_references_value
+                ]
+            else:
+                payload.pop("cited_references", None)
             continue
         if update.field_path == "rationale":
             try:

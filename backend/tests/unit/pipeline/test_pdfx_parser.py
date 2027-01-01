@@ -135,12 +135,56 @@ Signal from **B cells** depends on Ca<sup>2+</sup> and *kinase* activity.
 
     assert [element["text"] for element in elements] == [
         "Results 2+",
-        "Signal from B cells depends on Ca2+ and kinase activity.",
+        "Signal from B cells depends on Ca<2+> and kinase activity.",
     ]
     assert elements[0]["metadata"]["section_title"] == "Results 2+"
     assert elements[0]["metadata"]["section_path"] == ["Results 2+"]
     assert elements[1]["metadata"]["section_title"] == "Results 2+"
     assert elements[1]["metadata"]["section_path"] == ["Results 2+"]
+
+
+def test_markdown_to_pipeline_elements_preserves_attached_allele_superscripts():
+    markdown = """# Materials and methods
+
+*Ptprc<sup>a</sup> (B6 CD45.1)* and *Esr1<sup>tm1Ksk+/-</sup>* mice were purchased from JAX.
+
+| Strain | Genotype |
+| --- | --- |
+| B6 CD45.1 | *Ptprc<sup>a</sup>* |
+"""
+
+    elements = markdown_to_pipeline_elements(markdown)
+
+    assert [element["text"] for element in elements] == [
+        "Materials and methods",
+        "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.",
+        "| Strain | Genotype |\n| --- | --- |\n| B6 CD45.1 | Ptprc<a> |",
+    ]
+
+
+def test_markdown_to_pipeline_elements_keeps_bracket_numbered_references_separate():
+    markdown = """# References
+
+[23] Liu et al. 2019.
+[24] Li et al. 2018.
+"""
+
+    elements = markdown_to_pipeline_elements(markdown)
+
+    assert [element["type"] for element in elements] == ["Title", "ListItem", "ListItem"]
+    assert [element["text"] for element in elements] == [
+        "References",
+        "[23] Liu et al. 2019.",
+        "[24] Li et al. 2018.",
+    ]
+
+    # Wrapped inline prose citations stay inside their paragraph rather than becoming ListItems.
+    wrapped_prose = "Mice were described previously\n[23] and crossed with controls. Genotypes were identified by PCR [21]."
+    prose_elements = markdown_to_pipeline_elements(wrapped_prose)
+    assert [element["type"] for element in prose_elements] == ["NarrativeText"]
+    assert [element["text"] for element in prose_elements] == [
+        "Mice were described previously [23] and crossed with controls. Genotypes were identified by PCR [21].",
+    ]
 
 
 def test_markdown_to_pipeline_elements_cleans_each_text_exactly_once():

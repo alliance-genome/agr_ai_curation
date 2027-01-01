@@ -28,6 +28,12 @@ COMMON_FIELDS = [
 REVIEW_STATUS_REF = "object.review_status"
 REVIEW_UNCERTAINTY_REF = "object.review_uncertainty"
 REVIEW_REASON_REF = "object.review_reason"
+CANDIDATE_MATCHES_REF = "object.candidate_matches"
+CANDIDATE_MATCHES_FIELD = {
+    "ref": CANDIDATE_MATCHES_REF,
+    "label": "Candidate matches",
+    "value_type": "string",
+}
 REVIEW_STATUS_ACCEPTED = "accepted"
 # Curator-facing labels in Review reason for a set-aside record whose shown
 # value an earlier decision accepted: "Accepted earlier: ... | Set aside later: ..."
@@ -41,6 +47,7 @@ REVIEW_FIELDS = [
     {"ref": REVIEW_REASON_REF, "label": "Review reason", "value_type": "string"},
 ]
 _REVIEW_REFS = frozenset(field["ref"] for field in REVIEW_FIELDS)
+_NON_FINGERPRINT_REFS = _REVIEW_REFS | {CANDIDATE_MATCHES_REF}
 
 
 def packaged_domain_pack(agent_id: str, entry: dict | None = None) -> Any:
@@ -183,14 +190,15 @@ def source_catalog(
 ) -> dict:
     if fields:
         common = deepcopy(COMMON_FIELDS)
+        candidate_matches = deepcopy(CANDIDATE_MATCHES_FIELD)
         review = deepcopy(REVIEW_FIELDS)
         if curation_layout_supported is not None:
-            for item in (*common, *review):
+            for item in (*common, candidate_matches, *review):
                 item["curation_column_eligible"] = False
                 item["curation_rule_eligible"] = False
                 item["curation_locked"] = False
                 item["curation_lock_reason"] = None
-        declared = [*fields, *common, *review]
+        declared = [*fields, *common, candidate_matches, *review]
     else:
         declared = []
     catalog: dict[str, Any] = {
@@ -227,7 +235,7 @@ def catalog_fingerprint(declared: list[dict], receipt: Any) -> str:
         }
 
     identity = {
-        "fields": [_identity_field(field) for field in declared if field["ref"] not in _REVIEW_REFS],
+        "fields": [_identity_field(field) for field in declared if field["ref"] not in _NON_FINGERPRINT_REFS],
         "execution_receipt": receipt,
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
@@ -438,6 +446,21 @@ class PackagedExportSource:
                     continue
                 chosen_paths.append(chosen)
                 refs.append(f"object.pack.{obj.object_type}.{chosen}")
+        return refs
+
+    def default_extra_refs(self, object_types: list[str]) -> list[str]:
+        """Declared non-payload default export refs (e.g. ``object.candidate_matches``) for curatable units."""
+
+        has_units = bool(self.curatable_unit_types)
+        refs: list[str] = []
+        for obj in self.domain_pack.metadata.object_definitions:
+            if obj.object_type not in object_types:
+                continue
+            if has_units and self._roles[obj.object_type] != "curatable_unit":
+                continue
+            for extra_ref in obj.metadata.get("export_default_refs") or ():
+                if isinstance(extra_ref, str) and extra_ref.strip() and extra_ref.strip() not in refs:
+                    refs.append(extra_ref.strip())
         return refs
 
 

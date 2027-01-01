@@ -266,6 +266,8 @@ def runtime(monkeypatch):
     monkeypatch.setattr("src.lib.validation_history.store.SessionLocal", MagicMock())
     turns = Mock(return_value=None)
     monkeypatch.setattr(reviewer.admission, "remaining_reviewer_turns", turns)
+    from src.lib.validation_review.policy import ReviewLimits
+    monkeypatch.setattr(reviewer.admission, "episode_limits", Mock(return_value=ReviewLimits.configured()))
     deadline = Mock(return_value=None)
     monkeypatch.setattr("src.lib.validation_review.provider.remaining_seconds", deadline)
     reports = Mock()

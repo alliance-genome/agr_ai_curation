@@ -37,11 +37,9 @@ function validationStatusDisplay(
 export default function HiddenRecordsPanel({
   records,
   defaultExpanded = false,
-  isFlowSession = true,
 }: {
   records: CurationHiddenRecord[]
   defaultExpanded?: boolean
-  isFlowSession?: boolean
 }) {
   if (!records.length) {
     return null
@@ -50,7 +48,7 @@ export default function HiddenRecordsPanel({
   const hasSupportingRows = records.some(
     (record) => record.layout_hidden_by?.field_label?.trim() === 'Supporting reference',
   )
-  const isSupportingOnlyChatSession = !isFlowSession && hasSupportingRows && records.every(
+  const isSupportingOnly = records.every(
     (record) => record.layout_hidden_by?.field_label?.trim() === 'Supporting reference',
   )
   const hasUnresolvedSupporting = records.some((record) => validationStatusDisplay(record) !== null)
@@ -63,14 +61,14 @@ export default function HiddenRecordsPanel({
       sx={{ flexShrink: 0, maxHeight: defaultExpanded ? 'none' : '50%', overflowY: 'auto' }}
     >
       <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-        {isSupportingOnlyChatSession
+        {isSupportingOnly
           ? `Supporting reference records (${records.length})`
           : `Hidden by this flow's layout (${records.length})`}
       </AccordionSummary>
       <AccordionDetails>
         <Stack spacing={1.25}>
           <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-            {isSupportingOnlyChatSession ? (
+            {isSupportingOnly ? (
               hasUnresolvedSupporting
                 ? (
                   'These supporting reference records are kept out of the main review table and excluded '

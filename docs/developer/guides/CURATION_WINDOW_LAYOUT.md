@@ -5,7 +5,12 @@ records are hidden in the Curation window by setting `curation_layout` on a
 flow's **Curation Handoff** (`curation_handoff`) step.
 
 When `curation_layout` is `null` or omitted, the Curation window keeps its
-default behavior (all records and all fields in profile order).
+default behavior: all fields in default order, with clean supporting reference
+rows on built-in domain packs that define primary curatable units (e.g.,
+Disease, Allele, Phenotype) automatically separated into **Hidden records**
+while any supporting row with a blocking validation issue stays visible. Generic
+sessions and domain packs without `curatable_unit` definitions (e.g., Gene) keep
+all extracted records visible.
 
 ## Scope and Rules
 
@@ -17,12 +22,17 @@ default behavior (all records and all fields in profile order).
   by flow validation.
 - **Supporting reference rows on built-in steps:** On built-in domain packs
   that emit supporting reference rows alongside primary curatable units
-  (e.g., Disease, Allele, Phenotype), configuring a layout for that step moves
-  clean supporting reference rows into **Hidden records** automatically while
-  keeping any supporting row with a blocking validation issue visible. Clean
-  hidden supporting reference rows remain eligible to supply reference links
-  when visible primary annotations are submitted, and revalidation reveals or
-  re-hides managed supporting rows as blocking findings appear or clear.
+  (e.g., Disease, Allele, Phenotype), plain flow/batch sessions (where
+  `curation_layout` is `null` or omitted) and steps configured in a custom
+  `curation_layout` both move clean supporting reference rows into **Hidden
+  records** automatically while keeping any supporting row with a blocking
+  validation issue visible. Clean hidden supporting reference rows remain
+  eligible to supply reference links when visible primary annotations are
+  submitted, and revalidation reveals or re-hides managed supporting rows as
+  blocking findings appear or clear. When a flow defines a custom
+  `curation_layout`, adapters and sibling steps omitted from
+  `curation_layout.sources` remain untouched so explicit per-source layout
+  configuration never alters other steps unexpectedly.
 - **One layout per flow:** At most one `curation_handoff` node in a flow may
   define `curation_layout`.
 - **No fallback on stale layouts:** If a named field or fixed-choice value is

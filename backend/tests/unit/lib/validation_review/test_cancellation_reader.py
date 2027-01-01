@@ -142,8 +142,14 @@ async def test_watcher_failure_uses_existing_sanitized_reporter(monkeypatch):
     from src.lib.validation_review.audit import report_operational_failure
     # The outer flow owner can see the same failure without a duplicate event.
     report_operational_failure(client.read_error)
-    assert captured == [("Validation review operational failure (RuntimeError)",
-                         {"component": "validation_review", "operation": "execute_review_work"}, None, None)]
+    assert len(captured) == 1
+    message, kwargs, cause, exc_context = captured[0]
+    assert message == "Validation review operational failure (RuntimeError)"
+    assert cause is None and exc_context is None
+    assert kwargs["component"] == "validation_review"
+    assert kwargs["operation"] == "execute_review_work"
+    assert kwargs["context"]["exception_type"] == "RuntimeError"
+    assert kwargs["context"]["origin_function"] == "get"
     assert sensitive not in repr(captured)
     assert client.closed == 1
 
@@ -187,7 +193,11 @@ async def test_cancel_during_reader_close_reports_discarded_work_failure(monkeyp
     (safe,), details = capture.call_args
     assert str(safe) == "Validation review operational failure (RuntimeError)"
     assert safe.__context__ is safe.__cause__ is None
-    assert details == {"component": "validation_review", "operation": "execute_review_work"}
+    assert details["component"] == "validation_review"
+    assert details["operation"] == "execute_review_work"
+    assert details["context"]["exception_type"] == "RuntimeError"
+    assert details["context"]["origin_function"] == "work"
+    assert "FAKE sensitive" not in repr(details)
 
 
 @pytest.mark.asyncio

@@ -23,18 +23,132 @@ def require_units(body, target_ids):
         )
 
 
-def compile_matches(binding, matches, object_ids):
+def declared_result_bindings(object_definition) -> dict[str, tuple[str, ...]]:
+    """Return declared validation_result_binding_id -> field_paths for one object definition."""
+    return {
+        binding_id: tuple(field.field_path for field in fields)
+        for binding_id, fields in declared_result_binding_fields(object_definition).items()
+    }
+
+
+def declared_result_binding_fields(object_definition) -> dict[str, tuple]:
+    """Return declared validation_result_binding_id -> field definitions for one object definition."""
+    if object_definition is None:
+        return {}
+    by_binding: dict[str, list] = {}
+    for field in object_definition.fields:
+        binding_id = field.metadata.get("validation_result_binding_id")
+        if isinstance(binding_id, str) and binding_id.strip():
+            by_binding.setdefault(binding_id.strip(), []).append(field)
+    return {binding_id: tuple(fields) for binding_id, fields in by_binding.items()}
+
+
+def canonical_object_id(obj) -> str | None:
+    """Return the canonical stable identity used by validation_history and workspace rows."""
+    return obj.object_id if obj.object_id is not None else obj.pending_ref_id
+
+
+def _parents_by_id(envelope) -> dict[str, list]:
+    by_id: dict[str, list] = {}
+    for obj in envelope.extracted_objects:
+        key = canonical_object_id(obj)
+        if key is not None:
+            by_id.setdefault(key, []).append(obj)
+    return by_id
+
+
+def delegated_ownership_index(envelope, matches, *, object_definitions):
+    """Index active matches by ``(binding_id, child_ref_key)`` once for O(1) lookup."""
+    if envelope is None or not object_definitions or not matches:
+        return {}, {}
+    matches_by_key: dict[tuple[str, tuple[str, str]], list] = {}
+    for match in matches:
+        child = match.object_envelope
+        if child is None:
+            continue
+        for ref_key in child.ref_keys():
+            matches_by_key.setdefault((match.binding.binding_id, ref_key), []).append(match)
+    return _parents_by_id(envelope), matches_by_key
+
+
+def delegated_matches_for_object(
+    envelope,
+    matches,
+    object_id,
+    *,
+    object_definitions,
+    parents_by_id=None,
+    matches_by_key=None,
+):
+    """Return ``(match, parent_field_defs)`` pairs owned by ``object_id`` via declared
+    ``object_refs`` and ``validation_result_binding_id`` metadata.
+
+    Preserves individual list-element matches by deduplicating on match identity
+    rather than collapsing all elements of a child object.
+    """
+    if envelope is None or not object_definitions or not matches:
+        return []
+    if parents_by_id is None or matches_by_key is None:
+        parents_by_id, matches_by_key = delegated_ownership_index(
+            envelope, matches, object_definitions=object_definitions
+        )
+    parents = parents_by_id.get(object_id, ())
+    if not parents:
+        return []
+    found = []
+    seen: set[int] = set()
+    for parent in parents:
+        declared = declared_result_binding_fields(object_definitions.get(parent.object_type))
+        if not declared:
+            continue
+        parent_keys = set(parent.ref_keys())
+        ref_keys = [ref.ref_key() for ref in parent.object_refs]
+        if not ref_keys:
+            continue
+        for binding_id, field_defs in declared.items():
+            for ref_key in ref_keys:
+                for match in matches_by_key.get((binding_id, ref_key), ()):
+                    child = match.object_envelope
+                    if child is None:
+                        continue
+                    child_keys = set(child.ref_keys())
+                    if parent_keys.intersection(child_keys):
+                        continue
+                    match_identity = id(match)
+                    if match_identity in seen:
+                        continue
+                    seen.add(match_identity)
+                    found.append((match, field_defs))
+    return found
+
+
+def compile_matches(binding, matches, object_ids, *, envelope=None, object_definitions=None):
     """Use saved selectors/dependency declarations, never text similarity."""
     from src.lib.validation_history.runtime import binding_target
 
     all_matches = {binding_target(binding, match): match for match in matches}
+    delegated_match_ids: set[int] = set()
+    if envelope is not None and object_definitions and matches:
+        parents_by_id, matches_by_key = delegated_ownership_index(
+            envelope, matches, object_definitions=object_definitions
+        )
+        for object_id in object_ids:
+            for match, _ in delegated_matches_for_object(
+                envelope,
+                matches,
+                object_id,
+                object_definitions=object_definitions,
+                parents_by_id=parents_by_id,
+                matches_by_key=matches_by_key,
+            ):
+                delegated_match_ids.add(id(match))
     requested = {
         tid
         for tid, match in all_matches.items()
         if match.object_envelope is not None
         and (
-            match.object_envelope.object_id in object_ids
-            or match.object_envelope.pending_ref_id in object_ids
+            canonical_object_id(match.object_envelope) in object_ids
+            or id(match) in delegated_match_ids
         )
     }
     allowed = set(requested)

@@ -115,6 +115,31 @@ def get_allele_fuzzy_min_token_length() -> int:
     return max(1, _get_env_int_with_fallback("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", 3))
 
 
+def get_allele_reference_default_limit() -> int:
+    """Default maximum alleles returned per cited-reference lookup (AGR_ALLELE_REFERENCE_DEFAULT_LIMIT, default 50)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", 50))
+
+
+def get_allele_reference_max_limit() -> int:
+    """Hard maximum alleles returned per cited-reference lookup (AGR_ALLELE_REFERENCE_MAX_LIMIT, default 200)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_REFERENCE_MAX_LIMIT", 200))
+
+
+def get_allele_mutation_description_max_notes() -> int:
+    """Maximum public mutation_description notes joined per allele record (AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES, default 3)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES", 3))
+
+
+def get_allele_mutation_description_max_chars() -> int:
+    """Maximum characters retained in an allele's mutation_description text (AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS, default 1000)."""
+    return max(1, _get_env_int_with_fallback("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS", 1000))
+
+
+def get_allele_max_cited_references() -> int:
+    """Maximum structured cited_references allowed per staged allele mention (ALLELE_MAX_CITED_REFERENCES, default 10)."""
+    return max(1, _get_env_int_with_fallback("ALLELE_MAX_CITED_REFERENCES", 10))
+
+
 def _get_env_bool(key: str, default: bool) -> bool:
     """Parse boolean environment variable with resilient fallback."""
     raw = os.getenv(key)
@@ -4737,6 +4762,16 @@ def get_flow_projection_max_object_items() -> int:
     return max(1, _get_env_int_with_fallback("FLOW_PROJECTION_MAX_OBJECT_ITEMS", 12))
 
 
+def get_flow_projection_max_candidate_matches() -> int:
+    """Max plausible validator candidate matches formatted per exported row (FLOW_PROJECTION_MAX_CANDIDATE_MATCHES).
+
+    Bounds how many candidate matches are formatted into the exported
+    ``object.candidate_matches`` column before appending a ``+N more`` summary.
+    Default 10.
+    """
+    return max(1, _get_env_int_with_fallback("FLOW_PROJECTION_MAX_CANDIDATE_MATCHES", 10))
+
+
 def get_flow_output_projection_preview_max_depth() -> int:
     """Max nested depth shown in flow output projection previews (FLOW_OUTPUT_PROJECTION_PREVIEW_MAX_DEPTH).
 
@@ -5459,6 +5494,33 @@ def get_validation_review_initial_corrective_continuations() -> int:
     return value
 
 
+def get_validation_review_followup_max_turns() -> int:
+    """Maximum model turns per targeted follow-up extraction invocation."""
+    name = "VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS"
+    value = int(_get_env(name, "16"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def get_validation_review_max_followup_rounds() -> int:
+    """Maximum targeted follow-up invocations allowed per validation review round."""
+    name = "VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS"
+    value = int(_get_env(name, "3"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def get_validation_review_max_repeated_tool_calls() -> int:
+    """Maximum repeated no-progress reviewer tool calls allowed before stopping."""
+    name = "VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS"
+    value = int(_get_env(name, "3"))
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def get_validation_review_limits() -> dict[str, int | None]:
     """Frozen scientific policy and optional, explicit operator review caps."""
     defaults = {
@@ -5469,6 +5531,9 @@ def get_validation_review_limits() -> dict[str, int | None]:
     }
     limits = {key: _get_env_int_with_fallback("VALIDATION_REVIEW_" + key.upper(), value)
               for key, value in defaults.items()}
+    limits["followup_max_turns"] = get_validation_review_followup_max_turns()
+    limits["max_followup_rounds"] = get_validation_review_max_followup_rounds()
+    limits["max_repeated_tool_calls"] = get_validation_review_max_repeated_tool_calls()
     if any(value <= 0 for value in limits.values()):
         raise ValueError("Validation review limits must be positive")
     for key in ("reviewer_turns", "reviewer_tools", "deadline_seconds"):

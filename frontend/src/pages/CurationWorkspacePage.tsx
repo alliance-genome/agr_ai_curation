@@ -2026,7 +2026,6 @@ function CurationWorkspacePageContent({
         <DialogContent dividers>
           <HiddenRecordsPanel
             defaultExpanded
-            isFlowSession={Boolean(workspace.session.flow_run_id)}
             records={hiddenRecords}
           />
         </DialogContent>

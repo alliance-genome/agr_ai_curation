@@ -3278,7 +3278,7 @@ async def test_undo_reports_sanitized_secondary_row_fail_error_once_and_reraises
     assert event["contexts"]["runtime_exception"] == {
         "component": "document_files",
         "operation": "supplement_add_rollback_row_fail_failed",
-        "exception_type": "[Filtered]" if content_redaction == "true" else "OperationalError",
+        "exception_type": "OperationalError",
     }
     assert "request" not in event
     assert "Supplement add rollback could not mark surviving rows failed (OperationalError)" in caplog.text
@@ -3549,7 +3549,7 @@ async def test_undo_deleted_paper_reports_sanitized_file_cleanup_error_without_m
     assert event["contexts"]["runtime_exception"] == {
         "component": "document_files",
         "operation": "supplement_add_deleted_paper_file_cleanup_failed",
-        "exception_type": "[Filtered]" if content_redaction == "true" else "OSError",
+        "exception_type": "OSError",
     }
     assert "request" not in event
 

@@ -870,16 +870,28 @@ A validation review source that fails envelope validation
 `validation_review`, operation `source_projection_invalid`, tag `phase` naming the
 check (`selection_source`, `published_source` or `published_match`), a fingerprint of
 those fixed codes so these stops group as one issue per check, and context with the
-stage and the hashed `artifact_id` and `episode_id`. The wrapper is chain-free and
-names only the exception class; validation messages and record content are omitted,
-and the companion ERROR log, which names the raw identifiers and the failing
-reference locations, skips event promotion.
+stage, hashed `artifact_id` and `episode_id`, plus the sanitized structural
+failure diagnostics (`exception_type`, `exception_module`, `origin_file`,
+`origin_function`, `origin_line`, and `traceback_frames`). The wrapper is
+chain-free and names only the exception class; validation messages and record
+content are omitted, and the companion ERROR log, which names the raw
+identifiers and the failing reference locations, skips event promotion.
 
-When cancellation interrupts chat or flow validation review, cleanup reports
-any independent work failure through `validation_review` / `execute_review_work`.
-The event carries only the exception class in a fixed, chain-free message.
-Expected review stops stay quiet, and propagated work errors retain their
-existing reporting owner.
+When cancellation interrupts chat or flow validation review, or when a
+workspace review operation hits an unexpected operational failure
+(`validation_review` / `execute_review_work` or `workspace_review_operation`),
+`report_operational_failure` wraps the failure in a chain-free `RuntimeError`
+carrying the exception class (plus safe structural `error_code` and
+`provider_operation` identifiers when present) and preserves the root
+traceback (safe because `include_local_variables` is `False` and `before_send`
+strips stack frame variables). Sanitized, secret-scrubbed structural
+diagnostics (`exception_type`, `exception_module`, `error_code`,
+`provider_operation`, `http_status`, `sqlstate`, `db_error_type`, `errno`,
+`origin_file`, `origin_function`, `origin_line`, `cause_types`, and
+`traceback_frames`) are merged into runtime context without raw exception
+messages, credentials, SQL parameters, or document content, and the companion
+ERROR log skips event promotion. Expected review stops stay quiet, and
+propagated work errors retain their existing reporting owner.
 
 Chat partial-result recovery reports failures saving access to durable extraction
 results after a summary failure with component `chat_stream` and operation

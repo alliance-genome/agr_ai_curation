@@ -26,6 +26,8 @@ from src.lib.agent_studio.tool_policy_service import require_registered_tool_pol
 from src.lib.domain_packs.compact_decisions import (
     CanonicalValidatorRecord, DecisionContract, ValidatorDecisionWorkspace,
 )
+from src.lib.context import get_current_session_id, get_current_trace_id
+from src.lib.observability.tool_results import ToolFailureState, classify_tool_result
 from src.lib.openai_agents.tool_result_bounds import bounded_json_result, full_tool_results_requested, json_pointer_for_row, result_view_schema_properties
 from src.schemas.domain_validator import DomainValidatorResultBase, ValidatorLookupAttempt
 from src.lib.domain_packs.validator_guidance import VALIDATOR_FOLLOW_UP_GUIDANCE
@@ -63,12 +65,42 @@ def fail_compact_assembly() -> NoReturn:
     raise failure from None
 
 
+def _stored_response_cap_metadata(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Detect whether a captured provider response was already truncated before buffering."""
+    cap_keys = ("display_capped", "discovery_capped", "result_capped", "bulk_display_capped")
+
+    def _is_capped(mapping: Any) -> bool:
+        return isinstance(mapping, Mapping) and any(bool(mapping.get(key)) for key in cap_keys)
+
+    coverage = payload.get("coverage")
+    data = payload.get("data")
+    capped = _is_capped(coverage)
+    if not capped and isinstance(coverage, Mapping) and isinstance(coverage.get("items"), list):
+        capped = any(
+            _is_capped(item.get("coverage")) for item in coverage["items"] if isinstance(item, Mapping)
+        )
+    if not capped and isinstance(data, Mapping) and isinstance(data.get("items"), list):
+        capped = any(
+            _is_capped(item.get("coverage")) for item in data["items"] if isinstance(item, Mapping)
+        )
+    if not capped:
+        return None
+    info: dict[str, Any] = {"provider_capped": True}
+    if isinstance(coverage, Mapping):
+        for key in ("discovered_count", "returned_count", "display_limit", "limit"):
+            value = coverage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                info[key] = value
+    return info
+
+
 class CompactValidatorRuntime:
     """One runtime per invocation, shared by its lookup and finalization tools."""
 
     def __init__(self, contracts: list[DecisionContract], adapter: LookupAdapter):
         self.workspace = ValidatorDecisionWorkspace(contracts)
         self.contracts = {contract.request.request_id: contract for contract in contracts}
+        self._tool_failures = ToolFailureState()
         self.adapter = adapter
         self.lookup_tool_names: frozenset[str] = frozenset()
         self.source_catalog: list[dict[str, Any]] = []
@@ -77,7 +109,12 @@ class CompactValidatorRuntime:
         # The complete responses stay in the workspace ledger.
         self._lookup_views: dict[str, dict[str, Any]] = {}
 
-    def wrap_lookup_tool(self, tool: Any) -> Any:
+    def wrap_lookup_tool(
+        self,
+        tool: Any,
+        *,
+        capture_operational_failures: bool = False,
+    ) -> Any:
         """Capture raw facts before downstream presentation/trace compaction.
 
         Batch lookup callers explicitly name their request scope. The adapter
@@ -100,12 +137,23 @@ class CompactValidatorRuntime:
             "lookup_ref": {
                 "type": ["string", "null"],
                 "description": (
-                    "Only to continue a lookup whose result was paged: its lookup_ref. "
-                    "The stored result is paged; the lookup is not run again."
+                    "Only to read a slice or detail field of an already-returned stored lookup "
+                    "(the lookup is not run again). If coverage reports display_capped or "
+                    "result_capped, omitted rows are not in the stored buffer; run a new lookup "
+                    "without lookup_ref using a higher limit (or narrower filters) instead."
                 ),
             },
             **{name: view_properties[name] for name in ("result_offset", "detail_path", "detail_cursor")},
         })
+        if "result_offset" in properties and isinstance(properties["result_offset"], dict):
+            properties["result_offset"] = {
+                **properties["result_offset"],
+                "description": (
+                    "Optional starting row offset within the stored lookup buffer. Cannot "
+                    "retrieve rows omitted by a provider's limit/display_capped cutoff; run a "
+                    "new lookup without lookup_ref using a higher limit for those."
+                ),
+            }
         if getattr(tool, "strict_json_schema", False):
             schema["required"] = sorted({*schema.get("required", []), *_LOOKUP_VIEW_ARGUMENTS})
         batch = len(self.contracts) != 1
@@ -178,6 +226,20 @@ class CompactValidatorRuntime:
             # Tool-call IDs are runtime-owned. Test/direct invocation contexts
             # may not carry one; still allocate a unique concrete call identity.
             call_id = getattr(context, "tool_call_id", None) or f"lookup:{uuid4().hex}"
+            # Non-streaming validator dispatch opts into wrapper capture so
+            # transient DB/hydration failures report once to Sentry; streamed
+            # specialist runs leave capture_operational_failures=False because
+            # the stream consumer already owns returned-tool capture.
+            if capture_operational_failures:
+                outcome = classify_tool_result(payload)
+                if outcome.operational_code is not None:
+                    self._tool_failures.capture(
+                        code=outcome.operational_code,
+                        tool_name=tool.name,
+                        invocation_id=call_id,
+                        trace_id=get_current_trace_id(),
+                        session_id=get_current_session_id(),
+                    )
             captures = {
                 request_id: self.adapter(self.contracts[request_id], tool.name,
                                          deepcopy(supplied), deepcopy(payload), request_scoped=False)
@@ -206,6 +268,7 @@ class CompactValidatorRuntime:
                 "catalog": catalog,
                 "lookup_refs": [{"request_id": request_id, "lookup_ref": call_id}
                                 for request_id in request_ids],
+                "cap_info": _stored_response_cap_metadata(payload),
             }
             self._lookup_views[call_id] = stored
             return json.dumps(self._bounded_lookup_view(stored, {}))
@@ -314,6 +377,7 @@ class CompactValidatorRuntime:
                 {"request_id": request_id, "lookup_ref": concrete_call_id}
                 for request_id in request_ids
             ],
+            "cap_info": _stored_response_cap_metadata(model_payload),
         }
         self._lookup_views[concrete_call_id] = stored
         return {
@@ -352,16 +416,61 @@ class CompactValidatorRuntime:
                             if not (entry.get("source_path") or "").startswith(root + "/"))
             return _record_refs_view(rows)
 
-        return bounded_json_result(
-            {**model_view, "validator_lookup_refs": stored["lookup_refs"]},
-
-            offset=view.get("result_offset", 0),
-            detail_path=view.get("detail_path"),
-            detail_cursor=view.get("detail_cursor"),
-            continuation_args={"lookup_ref": stored["call_id"]},
-            stateless=False,
-            page_extras=refs_for_page,
-        )
+        cap_info = stored.get("cap_info")
+        offset = view.get("result_offset", 0)
+        detail_path = view.get("detail_path")
+        try:
+            bounded = bounded_json_result(
+                {**model_view, "validator_lookup_refs": stored["lookup_refs"]},
+                offset=offset,
+                detail_path=detail_path,
+                detail_cursor=view.get("detail_cursor"),
+                continuation_args={"lookup_ref": stored["call_id"]},
+                stateless=False,
+                page_extras=refs_for_page,
+            )
+        except ValueError as exc:
+            if (
+                cap_info
+                and not detail_path
+                and isinstance(offset, int)
+                and not isinstance(offset, bool)
+                and offset > 0
+                and "past the end of the" in str(exc)
+            ):
+                raise ValueError(
+                    f"result_offset {offset} is past the buffered rows of this provider-capped "
+                    "lookup; lookup_ref only pages rows already returned by the provider. "
+                    "Run a new lookup without lookup_ref using a higher limit or narrower query "
+                    "filters to retrieve additional rows."
+                ) from exc
+            raise
+        if cap_info and not detail_path and isinstance(bounded, dict):
+            page_meta = bounded.get("result_page")
+            if isinstance(page_meta, dict):
+                total_buffered = page_meta.get("total_items", 0)
+                returned_items = page_meta.get("returned_items", 0)
+                actual_offset = page_meta.get("offset", 0)
+                page_meta["complete"] = False
+                page_meta["provider_capped"] = True
+                if "discovered_count" in cap_info:
+                    page_meta["discovered_count"] = cap_info["discovered_count"]
+                if returned_items == 0:
+                    page_meta["instructions"] = (
+                        f"The stored lookup buffer contains only {total_buffered} row(s) because "
+                        f"the provider response was capped; result_offset={actual_offset} "
+                        "is at the end of the buffered rows. Do not keep paging with "
+                        "lookup_ref/result_offset; run a new lookup without lookup_ref using a "
+                        "higher limit or narrower query filters to retrieve remaining rows."
+                    )
+                else:
+                    page_meta["instructions"] = (
+                        f"Returned {returned_items} buffered row(s) from offset {actual_offset} of "
+                        f"{total_buffered} stored row(s), but the underlying provider response was "
+                        "capped. Run a new lookup without lookup_ref using a higher limit or "
+                        "narrower query filters to retrieve rows beyond the stored buffer."
+                    )
+        return bounded
 
     def assemble(
         self,
@@ -451,9 +560,16 @@ def runtime_for_schema(
     )
 
 
-def prepare_compact_tools(agent, runtime):
-    agent.tools = [runtime.wrap_lookup_tool(tool) if getattr(tool, "name", None) in runtime.lookup_tool_names else tool
-                   for tool in getattr(agent, "tools", [])]
+def prepare_compact_tools(agent, runtime, *, capture_lookup_failures: bool = False):
+    agent.tools = [
+        runtime.wrap_lookup_tool(
+            tool,
+            capture_operational_failures=capture_lookup_failures,
+        )
+        if getattr(tool, "name", None) in runtime.lookup_tool_names
+        else tool
+        for tool in getattr(agent, "tools", [])
+    ]
     # Canonical output is the accepted server-side assembly, never another
     # model-authored copy after the finalization tool returns.
     agent.output_type = None

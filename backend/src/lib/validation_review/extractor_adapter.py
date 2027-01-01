@@ -104,5 +104,6 @@ class ExtractorAdapter:
         if exhausted:
             result = {**result, "exhausted": exhausted,
                       "exhausted_note": "These records had no follow-up left and were not investigated; "
-                                        "decide them now: accept, retire, or leave pending."}
+                                        "decide them now: accept, leave pending, or retire only if no "
+                                        "follow-up ran without a retirement recommendation."}
         return result

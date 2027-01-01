@@ -22,6 +22,22 @@ STITCHED_CONTEXT_MIN_CHARS = get_pdf_stitched_context_min_chars()
 STITCHED_CONTEXT_MAX_CHARS = get_pdf_stitched_context_max_chars()
 STITCHED_ADJACENT_WORD_MIN = 4
 WORD_PATTERN = re.compile(r"\S+")
+ATTACHED_SUPERSCRIPT_PATTERN = re.compile(r"(?<=[^\s<])<([^\s<>]+)>")
+
+
+def _quote_variants(quote: str) -> tuple[str, ...]:
+    """Return preserved, flattened, and spaced superscript forms for PDF matching."""
+
+    variants: list[str] = [quote]
+    if ATTACHED_SUPERSCRIPT_PATTERN.search(quote):
+        for separator in ("", " "):
+            candidate = ATTACHED_SUPERSCRIPT_PATTERN.sub(
+                lambda match: f"{separator}{match.group(1)}",
+                quote,
+            ).strip()
+            if candidate and candidate not in variants:
+                variants.append(candidate)
+    return tuple(variants)
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,8 @@ class _FuzzyCandidate:
     cross_page: bool
     anchor_word_count: int
     full_match_length: int
+    token_expanded: bool = False
+    variant_priority: int = 0
 
 
 def _count_words(value: str) -> int:
@@ -152,16 +170,59 @@ def _map_stitched_range_to_page_ranges(
     return tuple(page_ranges)
 
 
-def _build_single_page_candidate(page: PdfPageText, quote: str) -> _FuzzyCandidate | None:
+def _find_exact_token_aligned_range(text: str, query: str) -> tuple[int, int] | None:
+    """Return the first exact occurrence of ``query`` in ``text`` at token boundaries."""
+
+    if not query:
+        return None
+    start_search = 0
+    while True:
+        match_start = text.find(query, start_search)
+        if match_start < 0:
+            return None
+        match_end = match_start + len(query)
+        left_ok = not (
+            match_start > 0
+            and _is_token_char(text[match_start - 1])
+            and _is_token_char(text[match_start])
+        )
+        right_ok = not (
+            match_end < len(text)
+            and _is_token_char(text[match_end - 1])
+            and _is_token_char(text[match_end])
+        )
+        if left_ok and right_ok:
+            return match_start, match_end
+        start_search = match_start + 1
+
+
+def _build_single_page_candidate(
+    page: PdfPageText,
+    quote: str,
+    *,
+    variant_priority: int = 0,
+) -> _FuzzyCandidate | None:
     if not page.raw_text.strip():
         return None
 
-    alignment = fuzz.partial_ratio_alignment(quote, page.raw_text)
-    start, end = _expand_match_to_token_boundaries(
-        page.raw_text,
-        int(alignment.dest_start),
-        int(alignment.dest_end),
-    )
+    exact_range = _find_exact_token_aligned_range(page.raw_text, quote)
+    if exact_range is not None:
+        start, end = exact_range
+        score = 100.0
+        token_expanded = False
+    else:
+        alignment = fuzz.partial_ratio_alignment(quote, page.raw_text)
+        raw_dest_start = int(alignment.dest_start)
+        raw_dest_end = int(alignment.dest_end)
+        start, end = _expand_match_to_token_boundaries(
+            page.raw_text,
+            raw_dest_start,
+            raw_dest_end,
+        )
+        token_expanded = start != raw_dest_start or end != raw_dest_end
+        score = float(alignment.score)
+        if token_expanded and end > start:
+            score = min(score, float(fuzz.ratio(quote, page.raw_text[start:end])))
     if end <= start:
         return None
 
@@ -174,7 +235,7 @@ def _build_single_page_candidate(page: PdfPageText, quote: str) -> _FuzzyCandida
     )
     return _FuzzyCandidate(
         strategy='rapidfuzz-single-page',
-        score=float(alignment.score),
+        score=score,
         matched_page=page.page_number,
         matched_query=matched_query,
         matched_range=matched_range,
@@ -183,6 +244,8 @@ def _build_single_page_candidate(page: PdfPageText, quote: str) -> _FuzzyCandida
         cross_page=False,
         anchor_word_count=_count_words(matched_query),
         full_match_length=max(0, end - start),
+        token_expanded=token_expanded,
+        variant_priority=variant_priority,
     )
 
 
@@ -190,6 +253,8 @@ def _build_stitched_page_candidate(
     pages: Sequence[PdfPageText],
     center_index: int,
     quote: str,
+    *,
+    variant_priority: int = 0,
 ) -> _FuzzyCandidate | None:
     center_page = pages[center_index]
     context_chars = _context_chars_for_quote(quote)
@@ -246,12 +311,24 @@ def _build_stitched_page_candidate(
     if not stitched_text.strip():
         return None
 
-    alignment = fuzz.partial_ratio_alignment(quote, stitched_text)
-    start, end = _expand_match_to_token_boundaries(
-        stitched_text,
-        int(alignment.dest_start),
-        int(alignment.dest_end),
-    )
+    exact_range = _find_exact_token_aligned_range(stitched_text, quote)
+    if exact_range is not None:
+        start, end = exact_range
+        score = 100.0
+        token_expanded = False
+    else:
+        alignment = fuzz.partial_ratio_alignment(quote, stitched_text)
+        raw_dest_start = int(alignment.dest_start)
+        raw_dest_end = int(alignment.dest_end)
+        start, end = _expand_match_to_token_boundaries(
+            stitched_text,
+            raw_dest_start,
+            raw_dest_end,
+        )
+        token_expanded = start != raw_dest_start or end != raw_dest_end
+        score = float(alignment.score)
+        if token_expanded and end > start:
+            score = min(score, float(fuzz.ratio(quote, stitched_text[start:end])))
     if end <= start:
         return None
 
@@ -275,7 +352,7 @@ def _build_stitched_page_candidate(
 
     return _FuzzyCandidate(
         strategy='rapidfuzz-stitched-page',
-        score=float(alignment.score),
+        score=score,
         matched_page=center_page.page_number,
         matched_query=center_page_range.query,
         matched_range=center_page_range,
@@ -284,15 +361,22 @@ def _build_stitched_page_candidate(
         cross_page=cross_page,
         anchor_word_count=_count_words(center_page_range.query),
         full_match_length=max(0, end - start),
+        token_expanded=token_expanded,
+        variant_priority=variant_priority,
     )
 
 
-def _candidate_sort_key(candidate: _FuzzyCandidate, page_hints: Sequence[int]) -> tuple[float, int, int, int, int, int]:
+def _candidate_sort_key(
+    candidate: _FuzzyCandidate,
+    page_hints: Sequence[int],
+) -> tuple[float, int, int, int, int, int, int, int]:
     distance = _page_distance(candidate.matched_page, page_hints)
     return (
         candidate.score,
         1 if page_hints and distance == 0 else 0,
         -distance,
+        1 if not candidate.token_expanded else 0,
+        -candidate.variant_priority,
         candidate.anchor_word_count,
         candidate.full_match_length,
         1 if candidate.strategy == 'rapidfuzz-single-page' else 0,
@@ -324,14 +408,24 @@ def match_quote_to_pdf_pages(
         )
 
     candidates: list[_FuzzyCandidate] = []
-    for index, page in enumerate(pages):
-        single_page_candidate = _build_single_page_candidate(page, normalized_quote)
-        if single_page_candidate is not None:
-            candidates.append(single_page_candidate)
+    for variant_priority, query_variant in enumerate(_quote_variants(normalized_quote)):
+        for index, page in enumerate(pages):
+            single_page_candidate = _build_single_page_candidate(
+                page,
+                query_variant,
+                variant_priority=variant_priority,
+            )
+            if single_page_candidate is not None:
+                candidates.append(single_page_candidate)
 
-        stitched_page_candidate = _build_stitched_page_candidate(pages, index, normalized_quote)
-        if stitched_page_candidate is not None:
-            candidates.append(stitched_page_candidate)
+            stitched_page_candidate = _build_stitched_page_candidate(
+                pages,
+                index,
+                query_variant,
+                variant_priority=variant_priority,
+            )
+            if stitched_page_candidate is not None:
+                candidates.append(stitched_page_candidate)
 
     if not candidates:
         return FuzzyQuoteMatchResult(

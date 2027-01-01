@@ -112,6 +112,7 @@ class FigureLocatorAnnotation(BaseModel):
     kind: Literal["figure", "table", "unknown"]
     number: Optional[str] = None
     panels: List[str] = Field(default_factory=list)
+    supplemental: bool = False
     canonical_reference: Optional[str] = None
 
     @model_validator(mode="after")
@@ -163,6 +164,7 @@ class ProviderFigureReference(BaseModel):
     kind: Optional[Literal["figure", "table"]] = None
     number: Optional[str] = None
     panels: List[str] = Field(default_factory=list)
+    supplemental: bool = False
     canonical_reference: Optional[str] = None
     semantic_ranges: List[ProviderSemanticRange] = Field(default_factory=list)
 

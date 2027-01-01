@@ -178,11 +178,22 @@ class ValidationPrefetchPlanner(Protocol):
 class PrefetchStore:
     """Thread-safe run-scoped cache of completed deterministic lookup payloads."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        from src.lib.context import get_current_session_id, get_current_trace_id
+        from src.lib.observability.tool_results import ToolFailureState
+
         self._lock = threading.Lock()
         self._by_key: dict[str, PrefetchRecord] = {}
         self._bulk_results: list[PrefetchRecord] = []
         self._in_flight_keys: set[str] = set()
+        self._tool_failures = ToolFailureState()
+        self._trace_id = trace_id if trace_id is not None else get_current_trace_id()
+        self._session_id = session_id if session_id is not None else get_current_session_id()
         self.stats: dict[str, Any] = {
             "executed_calls": 0,
             "cache_hits": 0,
@@ -221,6 +232,24 @@ class PrefetchStore:
     def record_transient_skip(self) -> None:
         with self._lock:
             self.stats["skipped_transient"] += 1
+
+    def record_operational_failure(
+        self,
+        *,
+        code: str,
+        tool_name: str,
+        invocation_id: str,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._tool_failures.capture(
+                code=code,
+                tool_name=tool_name,
+                invocation_id=invocation_id,
+                trace_id=trace_id or self._trace_id,
+                session_id=session_id or self._session_id,
+            )
 
     def record_policy_skip(self) -> None:
         with self._lock:
@@ -372,7 +401,13 @@ def _resolve_planner(
     return registry.get_validation_prefetch_planner(package_id)
 
 
-def _report_unexpected_prefetch_error(failure: Exception | str, *, operation: str) -> None:
+def _report_unexpected_prefetch_error(
+    failure: Exception | str,
+    *,
+    operation: str,
+    trace_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
     try:
         if isinstance(failure, str):
             if failure not in _PREFETCH_FAILURE_CODES:
@@ -386,12 +421,28 @@ def _report_unexpected_prefetch_error(failure: Exception | str, *, operation: st
             report_runtime_exception,
             sanitized_runtime_error,
         )
+        from src.lib.observability.sentry import hash_sentry_identifier
+
+        tags: dict[str, str] = {}
+        trace_hash = hash_sentry_identifier(trace_id)
+        if trace_hash:
+            tags["ai_curation.trace.id_hash"] = trace_hash
+        session_hash = hash_sentry_identifier(session_id)
+        if session_hash:
+            tags["ai_curation.chat.session_id_hash"] = session_hash
+
+        kwargs: dict[str, Any] = {
+            "component": "validation_prefetch",
+            "operation": operation,
+            "context": {"type": failure_type},
+            "include_request": False,
+        }
+        if tags:
+            kwargs["tags"] = tags
+
         report_runtime_exception(
             sanitized_runtime_error(f"Background validation prefetch failed ({operation})"),
-            component="validation_prefetch",
-            operation=operation,
-            context={"type": failure_type},
-            include_request=False,
+            **kwargs,
         )
     except Exception:
         LOGGER.debug("Failed to report background validation prefetch error (%s)", operation)
@@ -476,6 +527,8 @@ def _execute_single_prefetch_call(
     tool_policy_checker: Callable[[Collection[str]], None] | None = None,
     prepare_live_calls: Callable[[PrefetchCall], list[PrefetchCall]] | None = None,
     is_call_unchanged_and_live: Callable[[PrefetchCall], bool] | None = None,
+    trace_id: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     queue: list[PrefetchCall] = (
         prepare_live_calls(call) if prepare_live_calls is not None else [call]
@@ -544,15 +597,30 @@ def _execute_single_prefetch_call(
                     except ValueError:
                         payload = None
                 if isinstance(payload, dict):
+                    from src.lib.context import get_current_session_id, get_current_trace_id
+
+                    effective_trace_id = trace_id or store._trace_id or get_current_trace_id()
+                    effective_session_id = session_id or store._session_id or get_current_session_id()
                     if code := lookup_configuration_failure(payload):
-                        _report_unexpected_prefetch_error(code, operation=f"prefetch_{code}")
+                        _report_unexpected_prefetch_error(
+                            code,
+                            operation=f"prefetch_{code}",
+                            trace_id=effective_trace_id,
+                            session_id=effective_session_id,
+                        )
                     elif active_call.is_bulk and has_partial_lookup_failure(payload):
                         _report_unexpected_prefetch_error(
-                            PARTIAL_LOOKUP_FAILURE, operation="prefetch_lookup_partial_failure",
+                            PARTIAL_LOOKUP_FAILURE,
+                            operation="prefetch_lookup_partial_failure",
+                            trace_id=effective_trace_id,
+                            session_id=effective_session_id,
                         )
                     elif classify_tool_result(payload).operational_code == LOOKUP_DEPENDENCY_FAILURE:
                         _report_unexpected_prefetch_error(
-                            LOOKUP_DEPENDENCY_FAILURE, operation="prefetch_lookup_dependency_failure",
+                            LOOKUP_DEPENDENCY_FAILURE,
+                            operation="prefetch_lookup_dependency_failure",
+                            trace_id=effective_trace_id,
+                            session_id=effective_session_id,
                         )
                     if _is_cacheable_lookup_payload(payload):
                         store.put(
@@ -637,6 +705,10 @@ def _execute_prefetch_call_batch(
 ) -> None:
     if not calls:
         return
+    from src.lib.context import get_current_session_id, get_current_trace_id
+
+    caller_trace_id = get_current_trace_id()
+    caller_session_id = get_current_session_id()
     with ThreadPoolExecutor(
         max_workers=min(max_workers, len(calls)),
         thread_name_prefix="val-prefetch",
@@ -649,6 +721,8 @@ def _execute_prefetch_call_batch(
                 runner=runner,
                 timeout_seconds=timeout_seconds,
                 tool_policy_checker=tool_policy_checker,
+                trace_id=caller_trace_id,
+                session_id=caller_session_id,
             )
             for call in calls
         ]

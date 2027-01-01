@@ -11,6 +11,8 @@ from src.lib.openai_agents.config import (
     get_document_max_files_per_paper,
     get_runtime_observability_context_value_max_chars,
     get_runtime_observability_tag_value_max_chars,
+    get_sentry_structured_error_max_chars,
+    get_sentry_structured_error_max_entries,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,10 +139,24 @@ def _safe_context(
         return pool_exhaustion
 
     context_value_max_chars = get_runtime_observability_context_value_max_chars()
+    list_max_entries = max(1, int(get_sentry_structured_error_max_entries()))
+    list_max_chars = max(1, int(get_sentry_structured_error_max_chars()))
     safe: dict[str, Any] = {}
     for key, value in (context or {}).items():
         if value is None or isinstance(value, (bool, int, float)):
             safe[str(key)] = value
+        elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+            bounded: list[str] = []
+            used_chars = 0
+            for item in value[:list_max_entries]:
+                entry = _safe_text(item, max_chars=context_value_max_chars)
+                if bounded and used_chars + len(entry) > list_max_chars:
+                    break
+                if not bounded and len(entry) > list_max_chars:
+                    entry = entry[:list_max_chars]
+                bounded.append(entry)
+                used_chars += len(entry)
+            safe[str(key)] = bounded
         else:
             safe[str(key)] = _safe_text(value, max_chars=context_value_max_chars)
     return safe

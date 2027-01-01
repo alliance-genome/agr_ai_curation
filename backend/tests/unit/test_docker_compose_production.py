@@ -308,7 +308,13 @@ def test_compose_forwards_validation_fast_path_settings_to_consumers(
     [
         ("AGR_BULK_SYMBOL_SOFT_CAP", "40"),
         ("AGR_ALLELE_DISPLAY_LIMIT", "20"),
+        ("AGR_ALLELE_QUERY_TIMEOUT_MS", "15000"),
         ("AGR_ALLELE_FUZZY_MIN_TOKEN_LENGTH", "3"),
+        ("AGR_ALLELE_REFERENCE_DEFAULT_LIMIT", "50"),
+        ("AGR_ALLELE_REFERENCE_MAX_LIMIT", "200"),
+        ("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_NOTES", "3"),
+        ("AGR_ALLELE_MUTATION_DESCRIPTION_MAX_CHARS", "1000"),
+        ("ALLELE_MAX_CITED_REFERENCES", "10"),
         ("AGR_ONTOLOGY_SEARCH_MIN_LIMIT", "25"),
         ("AGR_VOCABULARY_SUBSET_SCAN_LIMIT", "500"),
     ],
@@ -2787,7 +2793,6 @@ _LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS = frozenset({
     "AGR_ALLELE_ANNOTATION_LIMIT",
     "AGR_ALLELE_DISCOVERY_LIMIT",
     "AGR_ALLELE_DISCOVERY_MAX",
-    "AGR_ALLELE_QUERY_TIMEOUT_MS",
     "ASYNC_CANDIDATE_THRESHOLD",
     "BACKGROUND_TASK_OBSERVABILITY_VALUE_MAX_CHARS",
     "BATCHING_NUDGE_THRESHOLD",
@@ -2917,10 +2922,7 @@ _LEGACY_UNFORWARDED_PRODUCTION_CONFIG_ENV_KEYS = frozenset({
     "PDF_STITCHED_CONTEXT_MAX_CHARS",
     "PDF_STITCHED_CONTEXT_MIN_CHARS",
     "RECORD_EVIDENCE_PREVIEW_CHARS",
-    "RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS",
     "RUNTIME_OBSERVABILITY_TAG_VALUE_MAX_CHARS",
-    "SENTRY_STRUCTURED_ERROR_MAX_CHARS",
-    "SENTRY_STRUCTURED_ERROR_MAX_ENTRIES",
     "STRUCTURED_FINALIZATION_HARD_MAX_ATTEMPTS",
     "STRUCTURED_FINALIZATION_MAX_ATTEMPTS",
     "SUBMISSION_ATTEMPT_CLEANUP_INTERVAL_SECONDS",
@@ -3110,3 +3112,34 @@ def test_production_preflight_rejects_benchmark_worker_execution_setting_drift(
         f"backend.{key}" in error and f"benchmark_worker.{key}" in error
         for error in errors
     )
+
+
+def test_production_compose_forwards_diagnostic_limits_on_backend_and_benchmark_worker(
+    monkeypatch,
+):
+    from src.lib.openai_agents.config import (
+        get_runtime_observability_context_value_max_chars,
+        get_sentry_structured_error_max_chars,
+        get_sentry_structured_error_max_entries,
+    )
+
+    compose = _load_compose()
+    env_example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    cases = (
+        ("SENTRY_STRUCTURED_ERROR_MAX_ENTRIES", 200, 25, get_sentry_structured_error_max_entries),
+        ("SENTRY_STRUCTURED_ERROR_MAX_CHARS", 60000, 4096, get_sentry_structured_error_max_chars),
+        (
+            "RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS",
+            500,
+            120,
+            get_runtime_observability_context_value_max_chars,
+        ),
+    )
+    for key, default_val, override_val, getter in cases:
+        assert env_example[key] == str(default_val)
+        for service in ("backend", "benchmark_worker"):
+            assert compose["services"][service]["environment"][key] == f"${{{key}:-{default_val}}}"
+        monkeypatch.delenv(key, raising=False)
+        assert getter() == default_val
+        monkeypatch.setenv(key, str(override_val))
+        assert getter() == override_val
