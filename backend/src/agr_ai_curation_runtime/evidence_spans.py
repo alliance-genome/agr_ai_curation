@@ -322,10 +322,10 @@ def _iter_sentence_offsets(text: str) -> list[tuple[int, int]]:
         while end < len(text) and text[end] in _CLOSING_PUNCTUATION:
             end += 1
 
-        newline_index = text.rfind("\n", cursor, index)
-        line_start = newline_index + 1 if newline_index >= 0 else cursor
+        newline_index = text.rfind("\n", 0, index)
+        physical_line_start = newline_index + 1 if newline_index >= 0 else 0
         starts_bracket_ref = bool(
-            _BRACKET_REFERENCE_PREFIX_PATTERN.match(text[line_start:index].lstrip())
+            _BRACKET_REFERENCE_PREFIX_PATTERN.match(text[physical_line_start:index].lstrip())
         )
 
         # Keep trailing bracketed citations (attached or inline-spaced, e.g.

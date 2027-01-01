@@ -184,9 +184,18 @@ def test_preserved_superscript_quotes_match_raw_pdf_text_exactly(
     assert page_raw_text[result.matched_range.raw_start:result.matched_range.raw_end_exclusive] == expected_matched
 
 
-def test_exact_superscript_match_is_not_displaced_by_expanded_spaced_variant():
-    page_text = "Mice carrying Ptprc<a> were tested. The Ptprc allele was used."
-
+@pytest.mark.parametrize(
+    ("page_text", "expected_matched"),
+    [
+        ("Mice carrying Ptprc<a> were tested. The Ptprc allele was used.", "Ptprc<a>"),
+        ("Mice carrying Ptprc a were tested. The Ptprc allele was used.", "Ptprc a"),
+    ],
+    ids=["exact-preserved", "exact-spaced"],
+)
+def test_exact_superscript_match_is_not_displaced_by_expanded_spaced_variant(
+    page_text: str,
+    expected_matched: str,
+):
     result = match_quote_to_pdf_pages(
         "Ptprc<a>",
         [PdfPageText(page_number=2, raw_text=page_text)],
@@ -195,6 +204,6 @@ def test_exact_superscript_match_is_not_displaced_by_expanded_spaced_variant():
 
     assert result.found is True
     assert result.score == 100.0
-    assert result.matched_query == "Ptprc<a>"
+    assert result.matched_query == expected_matched
     assert result.matched_range is not None
-    assert page_text[result.matched_range.raw_start:result.matched_range.raw_end_exclusive] == "Ptprc<a>"
+    assert page_text[result.matched_range.raw_start:result.matched_range.raw_end_exclusive] == expected_matched

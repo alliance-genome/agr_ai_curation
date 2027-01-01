@@ -1112,7 +1112,19 @@ def markdown_to_pipeline_elements(
     i = 0
 
     heading_re = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
-    list_re = re.compile(r"^\s*([-*+]|\d+[.)]|\[\d+[A-Za-z]?\])\s+(.+)$")
+    list_re = re.compile(r"^\s*([-*+]|\d+[.)])\s+(.+)$")
+    bracket_ref_re = re.compile(r"^\s*\[\d+[A-Za-z]?\]\s+(.+)$")
+
+    def is_bracket_reference_list_line(line_idx: int, *, in_paragraph: bool) -> bool:
+        if not bracket_ref_re.match(lines[line_idx]):
+            return False
+        if not in_paragraph:
+            return True
+        prev_stripped = lines[line_idx - 1].strip() if line_idx > 0 else ""
+        next_is_bracket_ref = (
+            line_idx + 1 < len(lines) and bool(bracket_ref_re.match(lines[line_idx + 1]))
+        )
+        return bool(prev_stripped and prev_stripped[-1] in ".!?" and next_is_bracket_ref)
     page_markers = [
         re.compile(r"^<!--\s*page\s*[:=]?\s*(\d+)\s*-->$", re.IGNORECASE),
         re.compile(r"^\[\s*page\s+(\d+)\s*\]$", re.IGNORECASE),
@@ -1240,7 +1252,7 @@ def markdown_to_pipeline_elements(
             continue
 
         list_match = list_re.match(raw_line)
-        if list_match:
+        if list_match or is_bracket_reference_list_line(i, in_paragraph=False):
             add_element("ListItem", normalize_text(stripped), "list_item", "markdown_list_item", i)
             i += 1
             continue
@@ -1253,7 +1265,13 @@ def markdown_to_pipeline_elements(
             if not peek:
                 i += 1
                 break
-            if heading_re.match(peek) or peek.startswith("|") or peek.startswith("```") or list_re.match(lines[i]):
+            if (
+                heading_re.match(peek)
+                or peek.startswith("|")
+                or peek.startswith("```")
+                or list_re.match(lines[i])
+                or is_bracket_reference_list_line(i, in_paragraph=True)
+            ):
                 break
             paragraph_lines.append(peek)
             i += 1

@@ -170,6 +170,32 @@ def _map_stitched_range_to_page_ranges(
     return tuple(page_ranges)
 
 
+def _find_exact_token_aligned_range(text: str, query: str) -> tuple[int, int] | None:
+    """Return the first exact occurrence of ``query`` in ``text`` at token boundaries."""
+
+    if not query:
+        return None
+    start_search = 0
+    while True:
+        match_start = text.find(query, start_search)
+        if match_start < 0:
+            return None
+        match_end = match_start + len(query)
+        left_ok = not (
+            match_start > 0
+            and _is_token_char(text[match_start - 1])
+            and _is_token_char(text[match_start])
+        )
+        right_ok = not (
+            match_end < len(text)
+            and _is_token_char(text[match_end - 1])
+            and _is_token_char(text[match_end])
+        )
+        if left_ok and right_ok:
+            return match_start, match_end
+        start_search = match_start + 1
+
+
 def _build_single_page_candidate(
     page: PdfPageText,
     quote: str,
@@ -179,14 +205,22 @@ def _build_single_page_candidate(
     if not page.raw_text.strip():
         return None
 
-    alignment = fuzz.partial_ratio_alignment(quote, page.raw_text)
-    raw_dest_start = int(alignment.dest_start)
-    raw_dest_end = int(alignment.dest_end)
-    start, end = _expand_match_to_token_boundaries(
-        page.raw_text,
-        raw_dest_start,
-        raw_dest_end,
-    )
+    exact_range = _find_exact_token_aligned_range(page.raw_text, quote)
+    if exact_range is not None:
+        start, end = exact_range
+        score = 100.0
+        token_expanded = False
+    else:
+        alignment = fuzz.partial_ratio_alignment(quote, page.raw_text)
+        raw_dest_start = int(alignment.dest_start)
+        raw_dest_end = int(alignment.dest_end)
+        start, end = _expand_match_to_token_boundaries(
+            page.raw_text,
+            raw_dest_start,
+            raw_dest_end,
+        )
+        score = float(alignment.score)
+        token_expanded = start != raw_dest_start or end != raw_dest_end
     if end <= start:
         return None
 
@@ -199,7 +233,7 @@ def _build_single_page_candidate(
     )
     return _FuzzyCandidate(
         strategy='rapidfuzz-single-page',
-        score=float(alignment.score),
+        score=score,
         matched_page=page.page_number,
         matched_query=matched_query,
         matched_range=matched_range,
@@ -208,7 +242,7 @@ def _build_single_page_candidate(
         cross_page=False,
         anchor_word_count=_count_words(matched_query),
         full_match_length=max(0, end - start),
-        token_expanded=(start != raw_dest_start or end != raw_dest_end),
+        token_expanded=token_expanded,
         variant_priority=variant_priority,
     )
 
@@ -275,14 +309,22 @@ def _build_stitched_page_candidate(
     if not stitched_text.strip():
         return None
 
-    alignment = fuzz.partial_ratio_alignment(quote, stitched_text)
-    raw_dest_start = int(alignment.dest_start)
-    raw_dest_end = int(alignment.dest_end)
-    start, end = _expand_match_to_token_boundaries(
-        stitched_text,
-        raw_dest_start,
-        raw_dest_end,
-    )
+    exact_range = _find_exact_token_aligned_range(stitched_text, quote)
+    if exact_range is not None:
+        start, end = exact_range
+        score = 100.0
+        token_expanded = False
+    else:
+        alignment = fuzz.partial_ratio_alignment(quote, stitched_text)
+        raw_dest_start = int(alignment.dest_start)
+        raw_dest_end = int(alignment.dest_end)
+        start, end = _expand_match_to_token_boundaries(
+            stitched_text,
+            raw_dest_start,
+            raw_dest_end,
+        )
+        score = float(alignment.score)
+        token_expanded = start != raw_dest_start or end != raw_dest_end
     if end <= start:
         return None
 
@@ -306,7 +348,7 @@ def _build_stitched_page_candidate(
 
     return _FuzzyCandidate(
         strategy='rapidfuzz-stitched-page',
-        score=float(alignment.score),
+        score=score,
         matched_page=center_page.page_number,
         matched_query=center_page_range.query,
         matched_range=center_page_range,
@@ -315,7 +357,7 @@ def _build_stitched_page_candidate(
         cross_page=cross_page,
         anchor_word_count=_count_words(center_page_range.query),
         full_match_length=max(0, end - start),
-        token_expanded=(start != raw_dest_start or end != raw_dest_end),
+        token_expanded=token_expanded,
         variant_priority=variant_priority,
     )
 
@@ -327,9 +369,9 @@ def _candidate_sort_key(
     distance = _page_distance(candidate.matched_page, page_hints)
     return (
         candidate.score,
-        1 if not candidate.token_expanded else 0,
         1 if page_hints and distance == 0 else 0,
         -distance,
+        1 if not candidate.token_expanded else 0,
         -candidate.variant_priority,
         candidate.anchor_word_count,
         candidate.full_match_length,

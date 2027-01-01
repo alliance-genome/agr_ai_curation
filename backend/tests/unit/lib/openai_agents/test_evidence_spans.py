@@ -191,10 +191,11 @@ def test_spaced_bracket_and_post_period_numeric_citations_split_cleanly():
         "[24] Li et al. 2018.",
     ]
 
-    sameline_refs = "[23] Liu et al. 2019. [24] Li et al. 2018."
+    sameline_refs = "[23] Liu et al. 2019. Mouse models. [24] Li et al. 2018."
     sameline_spans = build_evidence_spans(chunk_id="sameline-bracket", chunk_text=sameline_refs)
     assert [span.text for span in sameline_spans] == [
         "[23] Liu et al. 2019.",
+        "Mouse models.",
         "[24] Li et al. 2018.",
     ]
 

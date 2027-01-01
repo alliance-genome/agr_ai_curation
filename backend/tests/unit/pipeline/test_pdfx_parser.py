@@ -178,6 +178,14 @@ def test_markdown_to_pipeline_elements_keeps_bracket_numbered_references_separat
         "[24] Li et al. 2018.",
     ]
 
+    # Wrapped inline prose citations stay inside their paragraph rather than becoming ListItems.
+    wrapped_prose = "Mice were described previously\n[23] and crossed with controls. Genotypes were identified by PCR [21]."
+    prose_elements = markdown_to_pipeline_elements(wrapped_prose)
+    assert [element["type"] for element in prose_elements] == ["NarrativeText"]
+    assert [element["text"] for element in prose_elements] == [
+        "Mice were described previously [23] and crossed with controls. Genotypes were identified by PCR [21].",
+    ]
+
 
 def test_markdown_to_pipeline_elements_cleans_each_text_exactly_once():
     # An escaped pair of asterisks becomes literal asterisks after one clean-up
