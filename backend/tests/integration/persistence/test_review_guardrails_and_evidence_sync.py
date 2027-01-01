@@ -977,7 +977,102 @@ async def test_child_sync_does_not_invalidate_parent_pending_proposal_from_same_
 
 
 @pytest.mark.asyncio
-async def test_indexed_evidence_replacement_reconciles_ordered_equality(scope):
+async def test_separate_child_followup_invalidates_parent_retirement_and_selection_proposals(
+    scope, monkeypatch
+):
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", "4")
+    item = _build_multi_object_fixture(scope)
+    mention1_tid = item.targets["entity-mention-1"]
+    assoc1_tid = item.targets["entity-assoc-1"]
+    assoc2_tid = item.targets["entity-assoc-2"]
+    mention2_tid = item.targets["entity-mention-2"]
+    ev_child1 = _ev("ev-child-sep-1", "Methods quote proving assoc1 in-scope.", page=5, section="Methods")
+    ev_child2 = _ev("ev-child-sep-2", "Methods quote for assoc2.", page=6, section="Methods")
+
+    # 1) Follow-up A recommends retiring assoc1; separate follow-up B adds evidence to mention1.
+    retire_ref = _retain_followup(
+        item, target_id=assoc1_tid, outcome="propose_retirement", operation_id="req-parent-retire"
+    )
+    child1_ref = _retain_followup(
+        item,
+        target_id=mention1_tid,
+        outcome="additional_information",
+        new_evidence=[ev_child1],
+        operation_id="req-child-evidence-1",
+    )
+    with store.SessionLocal() as db:
+        digest1 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-child-sep-1",
+        contribution_ref=child1_ref,
+        field_paths=[],
+        evidence_ids=["ev-child-sep-1"],
+        expected_source_sha=digest1,
+        reason="Attach new child evidence.",
+    )
+    # Approving outdated retirement proposal A must fail because assoc1 now has new evidence!
+    with store.SessionLocal() as db:
+        digest2 = selections.source_state_digest(db, item.aid)
+    with pytest.raises(store.HistoryConflict, match="The entry changed after this retirement proposal"):
+        await item.adapter.select_source(
+            item.context,
+            item.checkpoint,
+            operation_id="approve-stale-retire",
+            contribution_ref=retire_ref,
+            retirement_decision="approve",
+            expected_source_sha=digest2,
+            reason="Attempt stale retirement approval.",
+        )
+
+    # 2) Separate follow-up requests for parent selection (assoc2) vs child sync (mention2) must
+    #    also fail the stale check (only same-request child sync is tolerated).
+    ev_parent2 = _ev("ev-parent-sep-2", "Results quote for assoc2.", page=7, section="Results")
+    parent2_ref = _retain_followup(
+        item,
+        target_id=assoc2_tid,
+        outcome="additional_information",
+        new_evidence=[ev_parent2],
+        operation_id="req-parent-select-2",
+    )
+    child2_ref = _retain_followup(
+        item,
+        target_id=mention2_tid,
+        outcome="additional_information",
+        new_evidence=[ev_child2],
+        operation_id="req-child-evidence-2",
+    )
+    with store.SessionLocal() as db:
+        digest3 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-child-sep-2",
+        contribution_ref=child2_ref,
+        field_paths=[],
+        evidence_ids=["ev-child-sep-2"],
+        expected_source_sha=digest3,
+        reason="Attach child evidence from separate request.",
+    )
+    with store.SessionLocal() as db:
+        digest4 = selections.source_state_digest(db, item.aid)
+    with pytest.raises(store.HistoryConflict, match="The entry changed after this extractor proposal"):
+        await item.adapter.select_source(
+            item.context,
+            item.checkpoint,
+            operation_id="select-stale-parent-2",
+            contribution_ref=parent2_ref,
+            field_paths=[],
+            evidence_ids=["ev-parent-sep-2"],
+            expected_source_sha=digest4,
+            reason="Attempt stale parent selection from separate request.",
+        )
+
+
+@pytest.mark.asyncio
+async def test_indexed_evidence_replacement_reconciles_ordered_equality(scope, monkeypatch):
+    monkeypatch.setenv("VALIDATION_REVIEW_EXTRACTION_ATTEMPTS_PER_ENTRY", "3")
     item = _build_multi_object_fixture(scope)
     assoc1_tid = item.targets["entity-assoc-1"]
     ev_b = _ev("ev-b", "Additional verified quote B.", page=6, section="Methods")
@@ -1009,6 +1104,7 @@ async def test_indexed_evidence_replacement_reconciles_ordered_equality(scope):
         for obj in item.checkpoint().envelope.extracted_objects
         if obj.metadata["validation_history"]["target_id"] == assoc1_tid
     )
+    orig_ev1_tid = current_obj["metadata"]["validation_history"]["elements"]["evidence_record_ids"][0]
     wid = extraction_scheduling.request(
         item.context,
         operation_id="indexed-evidence-edit",
@@ -1068,6 +1164,107 @@ async def test_indexed_evidence_replacement_reconciles_ordered_equality(scope):
         assoc1 = next(o for o in env.extracted_objects if o.pending_ref_id == "entity-assoc-1")
         assert assoc1.evidence_record_ids == ["ev-1", "ev-b"]
         assert assoc1.payload["evidence_record_ids"] == ["ev-1", "ev-b"]
+        elem_tids = assoc1.metadata["validation_history"]["elements"]["evidence_record_ids"]
+        assert elem_tids[0] == orig_ev1_tid
+        assert elem_tids[1] != orig_ev1_tid
+    ev_b_tid = elem_tids[1]
+    with store.SessionLocal() as db:
+        assert store._current(db, item.aid, orig_ev1_tid)["active"] is True
+        assert store._current(db, item.aid, ev_b_tid)["active"] is True
+
+    # Case 2: [ev-1, ev-b] with indexed proposal changing index 0 to ev-b (proposed [ev-b, ev-b])
+    # must preserve BOTH orig_ev1_tid for ev-1 AND ev_b_tid for ev-b without retiring either!
+    updated_obj = next(
+        obj.model_dump(mode="json")
+        for obj in item.checkpoint().envelope.extracted_objects
+        if obj.metadata["validation_history"]["target_id"] == assoc1_tid
+    )
+    # Use a fresh curator round so assoc1 has a follow-up attempt available.
+    with store.SessionLocal.begin() as db:
+        op2 = uuid4().hex
+        parent2 = store._append(
+            db,
+            item.aid,
+            operation_id="decision:" + op2,
+            kind="decision",
+            body={
+                "actor": {"type": "agent", "id": "supervisor.validation_review"},
+                "entries": [{"target_id": assoc1_tid, "action": "defer", "reason": "Re-check evidence"}],
+            },
+        )
+        store._append(
+            db,
+            item.aid,
+            operation_id="episode-disposition:" + op2,
+            kind="episode_disposition",
+            parent_id=item.ep,
+            body={"selection_ids": []},
+        )
+        parent2_id = parent2.id
+
+    wid2 = extraction_scheduling.request(
+        item.context,
+        operation_id="indexed-evidence-duplicate-edit",
+        parent_decision_id=parent2_id,
+        entry_ids=[assoc1_tid],
+        instructions="Re-check evidence.",
+        receipt={"agent_key": "saved-extractor", "execution_receipt": None, "contract": {"instructions": "Keep."}},
+        current_entries={assoc1_tid: updated_obj},
+    )
+    claim2 = work.claim(item.scope, wid2)
+    assert claim2 is not None
+    work.mark_submitted(item.scope, wid2, claim2["lease_token"])
+    retained2 = extraction_results.retain(
+        item.scope,
+        wid2,
+        claim2["lease_token"],
+        {
+            "entries": [
+                {
+                    "entry_id": assoc1_tid,
+                    "outcome": "additional_information",
+                    "assessment": "Overwrite index 0 with ev-b.",
+                    "remaining_uncertainty": "",
+                    "proposed_values": [
+                        {
+                            "field_path": "evidence_record_ids[0]",
+                            "value": "ev-b",
+                            "evidence_record_ids": ["ev-b"],
+                        }
+                    ],
+                    "evidence_record_ids": ["ev-b"],
+                }
+            ]
+        },
+        evidence_records=[ev_b],
+    )
+    work.finish(item.scope, wid2, claim2["lease_token"], outcome=retained2)
+    with store.SessionLocal() as db:
+        digest2 = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(
+        item.context,
+        item.checkpoint,
+        operation_id="select-indexed-duplicate-evidence",
+        contribution_ref=retained2["contributions"][0],
+        field_paths=["evidence_record_ids[0]"],
+        evidence_ids=["ev-b"],
+        expected_source_sha=digest2,
+        reason="Apply duplicate indexed evidence update.",
+    )
+    for env in (
+        item.checkpoint().envelope,
+        projection.read_dispatch_source(item.plan.history_binding, item.plan.envelope),
+    ):
+        assoc1 = next(o for o in env.extracted_objects if o.pending_ref_id == "entity-assoc-1")
+        assert assoc1.evidence_record_ids == ["ev-1", "ev-b"]
+        assert assoc1.payload["evidence_record_ids"] == ["ev-1", "ev-b"]
+        assert assoc1.metadata["validation_history"]["elements"]["evidence_record_ids"] == [
+            orig_ev1_tid,
+            ev_b_tid,
+        ]
+    with store.SessionLocal() as db:
+        assert store._current(db, item.aid, orig_ev1_tid)["active"] is True
+        assert store._current(db, item.aid, ev_b_tid)["active"] is True
 
 
 @pytest.mark.asyncio

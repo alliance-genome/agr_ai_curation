@@ -73,7 +73,7 @@ def _require_followup_allows_retirement(db, artifact_id, ep, roots, supporting):
         contribution = contrib_by_req_target.get((request_fact.id, target_id))
         if contribution is None:
             raise store.HistoryConflict(
-                f"{owner}: Targeted follow-up ran for this record without producing a "
+                f"{owner}: Targeted follow-up was requested for this record without producing a "
                 "retirement recommendation. Do not retire it; accept it with remaining "
                 "uncertainty recorded or leave it pending for the curator."
             )
@@ -420,9 +420,8 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
     if supplied_fact.body_sha != body["context_ref"]["sha256"]:
         raise store.HistoryConflict("Contribution input reference changed")
     supplied = store._content(db, supplied_fact)["current_selected_entries"][root.id]
-    from .source_selection import _entry_matches_supplied
-
-    if not _entry_matches_supplied(db, artifact_id, current, supplied):
+    if (current["payload"], current["metadata"]["validation_history"]) != (
+            supplied["payload"], supplied["metadata"]["validation_history"]):
         raise store.HistoryConflict("The entry changed after this retirement proposal")
     state = store._current(db, artifact_id, root.id)
     family = None

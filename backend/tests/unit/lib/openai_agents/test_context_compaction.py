@@ -485,6 +485,8 @@ async def test_reviewer_continuation_reuses_real_sdk_compaction_history_and_acco
     monkeypatch.setattr(provider.admission, "reserve", reserve)
     monkeypatch.setattr(provider.admission, "reconcile", lambda *a, **kw: settled.append(kw["actual"]))
     monkeypatch.setattr(provider.admission, "remaining_reviewer_turns", remaining)
+    from src.lib.validation_review.policy import ReviewLimits
+    monkeypatch.setattr(provider.admission, "episode_limits", Mock(return_value=ReviewLimits.configured()))
     deadline = Mock(return_value=None)
     monkeypatch.setattr(provider, "remaining_seconds", deadline)
     monkeypatch.setattr(continuation, "inspect", lambda *a: {

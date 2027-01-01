@@ -27,6 +27,11 @@ class ReviewLimits:
     def configured(cls):
         return cls(**get_validation_review_limits())
 
+    @classmethod
+    def from_policy(cls, policy):
+        """Hydrate a persisted episode policy, filling legacy missing keys with frozen defaults."""
+        return cls(**policy)
+
     def snapshot(self):
         return asdict(self)
 

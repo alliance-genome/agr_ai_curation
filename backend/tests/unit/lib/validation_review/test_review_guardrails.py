@@ -43,20 +43,21 @@ def test_new_validation_review_loop_limit_getters_defaults_and_validation(monkey
     assert configured.max_followup_rounds == 3
     assert configured.max_repeated_tool_calls == 3
 
-    # Existing persisted episode policies predating these keys still deserialize cleanly.
+    # Existing persisted episode policies predating these keys still hydrate with
+    # fixed frozen defaults, independent of live environment changes.
     legacy_policy = {
         k: v
         for k, v in configured.snapshot().items()
         if k not in {"followup_max_turns", "max_followup_rounds", "max_repeated_tool_calls"}
     }
-    hydrated = ReviewLimits(**legacy_policy)
+    monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "10")
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", "2")
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS", "4")
+    hydrated = ReviewLimits.from_policy(legacy_policy)
     assert hydrated.followup_max_turns == 16
     assert hydrated.max_followup_rounds == 3
     assert hydrated.max_repeated_tool_calls == 3
 
-    monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "10")
-    monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", "2")
-    monkeypatch.setenv("VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS", "4")
     assert get_validation_review_followup_max_turns() == 10
     assert get_validation_review_max_followup_rounds() == 2
     assert get_validation_review_max_repeated_tool_calls() == 4
@@ -74,6 +75,9 @@ def test_new_validation_review_loop_limit_getters_defaults_and_validation(monkey
             monkeypatch.setenv(name, bad)
             with pytest.raises(ValueError):
                 getter()
+            with pytest.raises(ValueError):
+                ReviewLimits.configured()
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_new_validation_review_loop_limits_reach_compose_services():
@@ -164,6 +168,58 @@ def test_observations_alternating_packet_read_and_conflict_triggers_repeat_guard
     assert fresh_stopped.value.reason == "repeated_tool_call_limit"
 
 
+def test_observations_idempotent_not_claimed_and_replayed_mutations_trigger_repeat_guard():
+    # 1) Packet read -> not_claimed follow-up retry must not reset counters.
+    seen_not_claimed = Observations(max_repeated_tool_calls=2)
+    for idx in range(2):
+        seen_not_claimed.record_tool(
+            "read_review_packet", {"packet_id": f"p{idx}", "page": idx}, {"packet_id": f"p{idx}", "records": []}
+        )
+        seen_not_claimed.record_tool(
+            "request_targeted_extraction",
+            {"operation_id": "same-op", "entry_ids": ["e1"], "instructions": "Check"},
+            {"state": "not_claimed", "work_id": "w1"},
+        )
+    seen_not_claimed.record_tool("read_review_packet", {"packet_id": "p2", "page": 2}, {"packet_id": "p2", "records": []})
+    with pytest.raises(admission.ReviewStopped) as stopped_nc:
+        seen_not_claimed.record_tool(
+            "request_targeted_extraction",
+            {"operation_id": "same-op", "entry_ids": ["e1"], "instructions": "Check"},
+            {"state": "not_claimed", "work_id": "w1"},
+        )
+    assert stopped_nc.value.reason == "repeated_tool_call_limit"
+    assert stopped_nc.value.resource == "request_targeted_extraction"
+
+    # 2) Packet read -> identical replayed saved decision response must not reset counters.
+    seen_replay = Observations(max_repeated_tool_calls=2)
+    saved_response = {"decision_id": "dec-1", "ready": False, "applied": ["u1"]}
+    # First call commits genuine progress.
+    seen_replay.record_tool(
+        "record_validation_review",
+        {"operation_id": "op-1", "packet_id": "p0", "packet_decisions": [{"handle": "D1", "action": "defer"}]},
+        saved_response,
+    )
+    # Subsequent identical replays (even alternating with packet reads) trip the guard.
+    for idx in range(1, 3):
+        seen_replay.record_tool(
+            "read_review_packet", {"packet_id": f"p{idx}", "page": idx}, {"packet_id": f"p{idx}", "records": []}
+        )
+        seen_replay.record_tool(
+            "record_validation_review",
+            {"operation_id": "op-1", "packet_id": f"p{idx}", "packet_decisions": [{"handle": "D1", "action": "defer"}]},
+            saved_response,
+        )
+    seen_replay.record_tool("read_review_packet", {"packet_id": "p3", "page": 3}, {"packet_id": "p3", "records": []})
+    with pytest.raises(admission.ReviewStopped) as stopped_replay:
+        seen_replay.record_tool(
+            "record_validation_review",
+            {"operation_id": "op-1", "packet_id": "p3", "packet_decisions": [{"handle": "D1", "action": "defer"}]},
+            saved_response,
+        )
+    assert stopped_replay.value.reason == "repeated_tool_call_limit"
+    assert stopped_replay.value.resource == "record_validation_review"
+
+
 def test_observations_legitimate_pagination_and_progress_reset_repeat_guard():
     seen = Observations(max_repeated_tool_calls=2)
     conflict = {"state": "conflict", "code": "HistoryConflict", "message": "blocked"}
@@ -198,6 +254,9 @@ async def test_reviewer_run_handles_repeated_tool_call_limit_gracefully(monkeypa
     monkeypatch.setattr(reviewer, "flush_phase_config", Mock())
     monkeypatch.setattr("src.lib.observability.cost_context.get_agent_cost_identity", lambda a: {"agent_id": "supervisor"})
     monkeypatch.setattr("src.lib.validation_history.store.SessionLocal", MagicMock())
+    from src.lib.validation_review.policy import ReviewLimits
+
+    monkeypatch.setattr(reviewer.admission, "episode_limits", Mock(return_value=ReviewLimits.configured()))
     monkeypatch.setattr(reviewer.admission, "remaining_reviewer_turns", Mock(return_value=None))
     monkeypatch.setattr("src.lib.validation_review.provider.remaining_seconds", Mock(return_value=None))
     monkeypatch.setattr(
@@ -234,12 +293,39 @@ async def test_reviewer_run_handles_repeated_tool_call_limit_gracefully(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_reviewer_run_propagates_and_reports_episode_limits_db_failure(monkeypatch):
+    context = ReviewContext(
+        HistoryScope("owner", "00000000-0000-0000-0000-000000000001", "session"),
+        "episode",
+        "supervisor",
+    )
+    surface = SimpleNamespace(source_tools=[SimpleNamespace(name="read_review_packet")], run_history=object())
+    agent = SimpleNamespace(tools=surface.source_tools, tool_surface=surface)
+    monkeypatch.setattr("src.lib.validation_history.store.SessionLocal", MagicMock())
+    monkeypatch.setattr(
+        reviewer.admission,
+        "episode_limits",
+        Mock(side_effect=RuntimeError("db connection lost")),
+    )
+    reports = Mock()
+    monkeypatch.setattr("src.lib.validation_review.audit.report_operational_failure", reports)
+
+    with pytest.raises(RuntimeError, match="db connection lost"):
+        await reviewer.run(context, agent, input="review")
+    reports.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_extraction_execution_caps_followup_turns_and_handles_max_turns_gracefully(monkeypatch):
     from agents import MaxTurnsExceeded
     from src.lib.validation_review import extraction_execution, extractor_phase, work
+    from src.lib.validation_review.policy import ReviewLimits
 
     scope = HistoryScope("owner", "00000000-0000-0000-0000-000000000001", "session")
     monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "6")
+    frozen_policy = ReviewLimits.configured().snapshot()
+    # Changing live env after admission must not alter the frozen episode cap.
+    monkeypatch.setenv("VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS", "25")
     monkeypatch.setattr(work, "recover", Mock())
     monkeypatch.setattr(
         work,
@@ -268,7 +354,7 @@ async def test_extraction_execution_caps_followup_turns_and_handles_max_turns_gr
         def get(self, model, key):
             if key == "work-1":
                 return SimpleNamespace(kind="extraction_followup", episode_id="ep-1")
-            return SimpleNamespace(id="ep-1", artifact_id="art-1", policy={"packet_bytes": 4096, "lease_seconds": 60})
+            return SimpleNamespace(id="ep-1", artifact_id="art-1", policy=frozen_policy)
 
     monkeypatch.setattr("src.lib.validation_history.store.SessionLocal", lambda: _FakeSession())
     monkeypatch.setattr("src.lib.validation_history.store._artifact", Mock())

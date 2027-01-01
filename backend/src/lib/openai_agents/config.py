@@ -5498,12 +5498,12 @@ def get_validation_review_limits() -> dict[str, int | None]:
         "warning_percent": 75, "critical_percent": 90,
         "instruction_chars": 8000,
         "packet_bytes": 65536, "lease_seconds": 60,
-        "followup_max_turns": 16,
-        "max_followup_rounds": 3,
-        "max_repeated_tool_calls": 3,
     }
     limits = {key: _get_env_int_with_fallback("VALIDATION_REVIEW_" + key.upper(), value)
               for key, value in defaults.items()}
+    limits["followup_max_turns"] = get_validation_review_followup_max_turns()
+    limits["max_followup_rounds"] = get_validation_review_max_followup_rounds()
+    limits["max_repeated_tool_calls"] = get_validation_review_max_repeated_tool_calls()
     if any(value <= 0 for value in limits.values()):
         raise ValueError("Validation review limits must be positive")
     for key in ("reviewer_turns", "reviewer_tools", "deadline_seconds"):

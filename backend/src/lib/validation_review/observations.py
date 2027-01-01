@@ -52,6 +52,7 @@ class Observations:
     _seen_reads: set[tuple] = field(default_factory=set, repr=False)
     _unchanged_read_counts: dict[tuple, int] = field(default_factory=dict, repr=False)
     _refused_call_counts: dict[tuple, int] = field(default_factory=dict, repr=False)
+    _seen_mutation_responses: set[tuple] = field(default_factory=set, repr=False)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def progress(self, signature):
@@ -97,6 +98,7 @@ class Observations:
         # Never retain free text, evidence bodies, or operation IDs in diagnostics.
         keys = [(name, identity) for identity in sorted(identities)] or [(name, None)]
         is_refusal = result.get("state") in {"not_applied", "conflict", "not_runnable"}
+        is_no_progress = is_refusal or result.get("state") == "not_claimed"
         repeat_exceeded = False
         with self._lock:
             self._packet_handles |= handles
@@ -117,10 +119,21 @@ class Observations:
                 else:
                     self.refusals.pop(key, None)
             if _track_repeat:
-                if name in _MUTATING_REVIEW_TOOLS and not is_refusal:
-                    self._unchanged_read_counts.clear()
-                    self._refused_call_counts.clear()
-                elif name in _MUTATING_REVIEW_TOOLS and is_refusal:
+                if name in _MUTATING_REVIEW_TOOLS and not is_no_progress:
+                    from src.lib.validation_history import store
+
+                    response_key = (name, store.canonical(result)[0])
+                    if response_key in self._seen_mutation_responses:
+                        sig = (*_tool_call_signature(name, arguments, ignore_keys=("operation_id", "packet_id")), "replayed")
+                        count = self._refused_call_counts.get(sig, 0) + 1
+                        self._refused_call_counts[sig] = count
+                        if self.max_repeated_tool_calls is not None and count > self.max_repeated_tool_calls:
+                            repeat_exceeded = True
+                    else:
+                        self._seen_mutation_responses.add(response_key)
+                        self._unchanged_read_counts.clear()
+                        self._refused_call_counts.clear()
+                elif name in _MUTATING_REVIEW_TOOLS and is_no_progress:
                     refusal_code = result.get("code") or result.get("reason") or result.get("state")
                     sig = (*_tool_call_signature(name, arguments, ignore_keys=("operation_id", "packet_id")), refusal_code)
                     count = self._refused_call_counts.get(sig, 0) + 1

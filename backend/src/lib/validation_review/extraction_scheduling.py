@@ -80,11 +80,9 @@ def followup_available(db, episode, entry_ids, check_followup):
     """All records in this packet share one artifact and its configured extractor."""
     if not entry_ids or check_followup is None:
         return dict.fromkeys(entry_ids, False)
-    from src.lib.openai_agents.config import get_validation_review_max_followup_rounds
+    from .policy import ReviewLimits
 
-    round_limit = episode.policy.get("max_followup_rounds")
-    if round_limit is None:
-        round_limit = get_validation_review_max_followup_rounds()
+    round_limit = ReviewLimits.from_policy(episode.policy).max_followup_rounds
     if followup_round_request_count(db, episode) >= round_limit:
         return dict.fromkeys(entry_ids, False)
     counts = attempt_counts(db, episode, entry_ids)
@@ -237,11 +235,9 @@ def request(context, *, operation_id, entry_ids, instructions,
         if not all(any(item["target_id"] in descendants for item in declared)
                    for descendants in coverage.values()):
             raise store.HistoryAccessError("Follow-up entry is outside this episode")
-        from src.lib.openai_agents.config import get_validation_review_max_followup_rounds
+        from .policy import ReviewLimits
 
-        round_limit = ep.policy.get("max_followup_rounds")
-        if round_limit is None:
-            round_limit = get_validation_review_max_followup_rounds()
+        round_limit = ReviewLimits.from_policy(ep.policy).max_followup_rounds
         if followup_round_request_count(db, ep) >= round_limit:
             raise admission.ReviewStopped("followup_rounds_exhausted", resource=ep.id)
         counts = attempt_counts(db, ep, entry_ids)

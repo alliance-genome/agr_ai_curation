@@ -46,15 +46,13 @@ async def execute(scope, work_id, *, resolve_agent):
 
     async def invoke():
         from agents import MaxTurnsExceeded
-        from src.lib.openai_agents.config import get_validation_review_followup_max_turns
+        from .policy import ReviewLimits
 
         await work.submit_owned(scope, work_id, claim["lease_token"], execution=budget.execution)
         agent = await asyncio.to_thread(resolve_agent, payload["receipt"])
         pinned = payload["receipt"]["contract"]
         extractor_phase.require_matching_contract(agent, pinned)
-        followup_turn_cap = policy.get("followup_max_turns")
-        if followup_turn_cap is None:
-            followup_turn_cap = get_validation_review_followup_max_turns()
+        followup_turn_cap = ReviewLimits.from_policy(policy).followup_max_turns
         effective_max_turns = min(pinned["max_turns"], followup_turn_cap)
         try:
             result = await extractor_phase.invoke(agent, scope=scope, artifact_id=artifact_id,
