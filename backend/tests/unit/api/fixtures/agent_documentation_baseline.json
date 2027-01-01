@@ -143,7 +143,7 @@
         "name": "Genotype string parsing"
       },
       {
-        "description": "Passes each proposed allele \u2014 with its exact notation, its likely gene, the organism, and the supporting quote \u2014 to the Allele Validation Agent, the stronger specialist that authoritatively confirms each one against the Alliance database. The extractor proposes; the validator confirms and settles the official allele ID.",
+        "description": "Passes each proposed allele \u2014 with its exact notation, its likely gene, the organism, supporting quotes (including paired Methods and Results quotes), and any structured cited bibliography references \u2014 to the Allele Validation Agent, the stronger specialist that authoritatively confirms each one against the Alliance database. The extractor proposes; the validator confirms and settles the official allele ID.",
         "example_query": "Extract the alleles and pass them on for confirmation",
         "example_result": "Returns each proposed allele with its exact notation and supporting quote, ready for the Allele Validation Agent to confirm",
         "name": "Hands alleles to the validator"
@@ -201,6 +201,12 @@
         "name": "Allele ID lookup"
       },
       {
+        "description": "Look up alleles linked to a cited reference (PMID, AGRKB, MGI, or DOI) as corroborating evidence and candidate discovery alongside paper clues \u2014 never blind auto-resolution.",
+        "example_query": "Find mouse alleles linked to PMID:29532590",
+        "example_result": "Returns unconfirmed candidate alleles linked to that reference with curated reference counts and mutation descriptions for corroboration",
+        "name": "Cited-reference lookup"
+      },
+      {
         "description": "Look up multiple alleles in a single request",
         "example_query": "Look up these alleles: e1370, n765, tm1234",
         "example_result": "Returns validation results for each allele, with not_found list for any missing",
@@ -215,6 +221,8 @@
           "full names",
           "synonyms",
           "gene associations",
+          "curated reference counts",
+          "mutation descriptions",
           "obsolete/extinct status"
         ],
         "description": "Comprehensive allele/variant data from all Model Organism Databases, including symbols, names, synonyms, obsolete status, and extinction status",

@@ -2010,8 +2010,11 @@ def test_batch_review_cleanup_reports_sanitized_failure(monkeypatch):
         flow_steps.interrupt_batch_document(run_id="batch", document_id="doc", owner_id="owner")
     capture.assert_called_once()
     (safe,), details = capture.call_args
-    assert details == {"component": "validation_review", "operation": "interrupt_batch_review"}
+    assert details["component"] == "validation_review"
+    assert details["operation"] == "interrupt_batch_review"
+    assert details["context"]["exception_type"] == "RuntimeError"
     assert secret not in str(safe)
+    assert secret not in str(details)
     assert safe.__context__ is safe.__cause__ is None
 
 

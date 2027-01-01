@@ -27,6 +27,7 @@ from tests.unit.lib.openai_agents.test_model_request_measurement import FakeResp
 async def test_review_crosses_old_call_and_tool_ceilings_and_exports_uncertain_tsv(scope, tmp_path, monkeypatch, record_count):
     for key in ("REVIEWER_TURNS", "REVIEWER_TOOLS", "DEADLINE_SECONDS"):
         monkeypatch.delenv("VALIDATION_REVIEW_" + key, raising=False)
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS", "100")
     # Replace only the provider/capacity endpoint. SDK tools, runtime policy,
     # durable decisions, publication reads and finalization remain real.
     monkeypatch.setenv("AGENT_MODEL_CAPACITY_OVERRIDES_JSON", '{"gpt-test":{"context_window_tokens":1050000,"max_input_tokens":922000,"max_output_tokens":128000}}')

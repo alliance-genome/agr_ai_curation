@@ -19,7 +19,7 @@ from src.lib.openai_agents.evidence_summary import (
 )
 from src.lib.validation_review import admission, continuation, flow_outcome, reviewer
 from src.lib.validation_review.decisions import ReviewContext
-from src.lib.validation_review.observations import Observations, observation_scope, record_tool
+from src.lib.validation_review.observations import Observations, record_tool
 from src.lib.validation_review.protocol import REVIEW_PROTOCOL
 from src.lib.validation_history.store import HistoryScope
 

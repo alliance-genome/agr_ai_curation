@@ -492,13 +492,9 @@ def test_allele_prompt_and_contract_resolve_explicit_official_symbols_with_distr
     assert "an uncorroborated distributor differing from the creator does not block an explicit official symbol" in instruction
     assert "creator attribution alone does not establish supplier distribution" in instruction
 
-    cc._load_allele_group_rule_content.cache_clear()
-    try:
-        mgi_rubric = cc._build_fast_path_rubric(
-            "AlleleResultEnvelope", request, authenticated_groups=("MGI",)
-        )
-    finally:
-        cc._load_allele_group_rule_content.cache_clear()
+    mgi_rubric = cc._build_fast_path_rubric(
+        "AlleleResultEnvelope", request, authenticated_groups=("MGI",)
+    )
     assert mgi_rubric is not None
     assert mgi_rubric.group_rules_context is not None
     assert "During fast-path screening," in mgi_rubric.group_rules_context

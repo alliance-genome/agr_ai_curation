@@ -143,7 +143,7 @@ async def test_executor_uses_shared_budget_without_reviewer_tool_charge_and_neve
         assert budget.token_pool == "reviewer_tokens"
         assert budget.reviewer is False
         assert budget.work_id == work_id
-        assert kwargs["max_turns"] == 17
+        assert kwargs["max_turns"] == 16
         calls.append(actual)
         if cancel:
             budget.execution.provider_admitted = True

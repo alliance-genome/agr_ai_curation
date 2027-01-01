@@ -88,6 +88,7 @@ def paper(scope, tmp_path, monkeypatch, request):
     from src.lib.config.agent_loader import AgentDefinition
 
     labels = getattr(request, "param", {"a": "statement", "b": "statement"})
+    monkeypatch.setenv("VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS", str(RECORDS))
     install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
     pack = _pack(tmp_path)
     records, objects = [], []

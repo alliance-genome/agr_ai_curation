@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -43,7 +42,6 @@ from src.schemas.curation_workspace import (
     CurationExtractionResultRecord,
     CurationExtractionSourceKind,
 )
-from src.lib.domain_packs.registry import LoadedDomainPack
 from src.schemas.domain_pack_metadata import DomainPackMetadata
 from src.schemas.domain_validator import DomainValidationRequest
 from tests.sdk_tool_context_support import tool_context
