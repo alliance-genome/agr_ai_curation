@@ -103,3 +103,95 @@ def test_an_empty_resolved_value_fills_nothing(empty, outcomes, classification):
 
     result = _result(outcomes, missing=("curie", "name"), resolved_values={"curie": empty})
     assert validator_failure_classification(result) == classification
+
+
+def test_single_retained_candidate_classifies_as_unresolved_not_ambiguous():
+    """Single plausible candidate (with or without excluded rows) is not 'Several matches'."""
+    from src.schemas.domain_validator import CandidateSearchSummary
+
+    class SearchResult(DomainValidatorResultBase):
+        search_summary: CandidateSearchSummary
+
+    single_hit = SearchResult.model_validate({
+        **_result(("ambiguous",)).model_dump(),
+        "candidates": [
+            {
+                "value": "MGI:5750793",
+                "label": "Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>",
+                "details": {"scientific_assessment": {"disposition": "plausible", "explanation": "Sole Ai47 hit."}},
+            },
+            {
+                "value": "MGI:9999999",
+                "label": "Other<sup>1</sup>",
+                "details": {"scientific_assessment": {"disposition": "excluded", "explanation": "Wrong gene."}},
+            },
+        ],
+        "search_summary": {
+            "discovered_count": 2,
+            "displayed_count": 2,
+            "assessed_count": 2,
+            "retained_count": 1,
+            "resolved_count": 0,
+            "search_incomplete": False,
+        },
+    })
+    assert validator_failure_classification(single_hit) == "unresolved"
+    assert lookup_outcome_for_failure("unresolved") == "unresolved"
+    assert "unresolved" in DECISIVE_OUTCOMES
+
+    multi_hit = SearchResult.model_validate({
+        **_result(("ambiguous",)).model_dump(),
+        "candidates": [
+            {
+                "value": "MGI:3590684",
+                "label": "Pvalb<sup>tm1(cre)Arbr</sup>",
+                "details": {"scientific_assessment": {"disposition": "plausible"}},
+            },
+            {
+                "value": "MGI:4421793",
+                "label": "Pvalb<sup>tm1.1(cre)Aibs</sup>",
+                "details": {"scientific_assessment": {"disposition": "plausible"}},
+            },
+        ],
+        "search_summary": {
+            "discovered_count": 2,
+            "displayed_count": 2,
+            "assessed_count": 2,
+            "retained_count": 2,
+            "resolved_count": 0,
+            "search_incomplete": False,
+        },
+    })
+    assert validator_failure_classification(multi_hit) == "ambiguous"
+
+
+def test_single_assessed_candidate_without_search_summary_classifies_as_unresolved():
+    base = _result(("ambiguous",)).model_dump()
+    single_without_summary = DomainValidatorResultBase.model_validate({
+        **base,
+        "candidates": [
+            {"value": "MGI:5750793", "label": "Ai47", "details": {"scientific_assessment": {"disposition": "plausible"}}},
+            {"value": "MGI:111", "label": "Wrong", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+        ],
+    })
+    assert validator_failure_classification(single_without_summary) == "unresolved"
+
+    two_without_summary = DomainValidatorResultBase.model_validate({
+        **base,
+        "candidates": [
+            {"value": "MGI:1", "label": "A"},
+            {"value": "MGI:2", "label": "B"},
+        ],
+    })
+    assert validator_failure_classification(two_without_summary) == "ambiguous"
+
+    unassessed_single_without_summary = DomainValidatorResultBase.model_validate({
+        **base,
+        "lookup_attempts": [
+            {"provider": "fixture", "method": "search", "query": {}, "result_count": 1, "outcome": "ambiguous"},
+        ],
+        "candidates": [
+            {"value": "MGI:1", "label": "A"},
+        ],
+    })
+    assert validator_failure_classification(unassessed_single_without_summary) == "ambiguous"

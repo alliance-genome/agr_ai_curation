@@ -675,6 +675,66 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     )
     expect(screen.getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
   })
+
+  it('renders persisted candidate_matches on unresolved Validation & Edit tab and hides them when resolved', () => {
+    const unresolvedTarget: HorizontalGridEvidencePopoverTarget = {
+      scope: 'field',
+      candidateId: 'cand-1',
+      sessionId: 'session-1',
+      canonicalFieldValue: null,
+      extractorComparison: null,
+      fieldLabel: 'Allele label',
+      fieldValue: 'UNRESOLVED',
+      onEvidence: vi.fn(),
+      projections: [],
+      resolutionValues: [],
+      sourceMention: 'Ai47',
+      state: 'needs-review',
+      curatorOverride: false,
+      validatorResolved: false,
+      validationMessages: ['Single candidate requires confirmation.'],
+      candidateMatches: [
+        {
+          label: 'Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>',
+          identifier: 'MGI:5750793',
+          scientific_assessment: {
+            disposition: 'plausible',
+            explanation: 'Sole exact synonym hit for Ai47.',
+          },
+        },
+      ],
+      candidateStatus: 'pending',
+      initialTab: 'validation',
+      tabRequestId: 1,
+    }
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={unresolvedTarget}
+        />
+      </ThemeProvider>,
+    )
+
+    const panel = screen.getByTestId('validator-candidate-matches')
+    expect(within(panel).getByText('Validator candidate matches (1)')).toBeInTheDocument()
+    expect(within(panel).getByText('MGI:5750793')).toBeInTheDocument()
+    expect(within(panel).getByText('Plausible')).toBeInTheDocument()
+    expect(panel.querySelector('sup')?.textContent).toBe('tm47(CAG-EGFP*)Hze')
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{ ...unresolvedTarget, state: 'resolved', validatorResolved: true }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.queryByTestId('validator-candidate-matches')).not.toBeInTheDocument()
+  })
 })
 
 describe('InteractiveHorizontalCurationGrid evidence popover file wiring', () => {

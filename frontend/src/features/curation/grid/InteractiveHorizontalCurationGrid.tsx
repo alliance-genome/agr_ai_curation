@@ -68,6 +68,7 @@ import {
   horizontalGridRemoveOverridePatch,
   type HorizontalGridOverridePatch,
 } from './horizontalGridOverride'
+import { collectRowCandidateMatches } from './candidateMatches'
 
 interface EditingTarget {
   candidateId: string
@@ -1125,6 +1126,7 @@ export default function InteractiveHorizontalCurationGrid({
         curatorOverride: false,
         validatorResolved: false,
         validationMessages: row.validation.summaries.flatMap((summary) => summary.messages),
+        candidateMatches: collectRowCandidateMatches(row.cells),
       }
     }
 
@@ -1172,6 +1174,7 @@ export default function InteractiveHorizontalCurationGrid({
           status === 'resolved' || status === 'waived'
         )),
       validationMessages: activeCell.validation.summaries.flatMap((summary) => summary.messages),
+      candidateMatches: activeCell.fieldValidation?.candidate_matches ?? [],
       canEdit: Boolean(field && !readOnly),
       onEdit: field && !readOnly
         ? () => openFieldEditor(row.candidateId, activeCell, field)
@@ -1591,6 +1594,7 @@ export default function InteractiveHorizontalCurationGrid({
       />
       {overrideTarget ? (
         <HorizontalGridOverrideEditorDialog
+          candidateMatches={overrideCell?.fieldValidation?.candidate_matches ?? []}
           cvPickerPaths={overrideCvPickerPaths}
           typeaheadPickerPaths={overrideTypeaheadPickerPaths}
           cvResolutionValues={overrideCvResolutionValues}

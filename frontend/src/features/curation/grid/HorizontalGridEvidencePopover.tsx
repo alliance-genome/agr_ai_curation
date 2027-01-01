@@ -26,6 +26,7 @@ import type {
   CurationCandidateStatus,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeReviewResolvedValue,
+  ValidationCandidateMatch,
 } from '@/features/curation/types'
 import {
   formatHorizontalGridValue,
@@ -37,6 +38,7 @@ import {
   stripScientificMarkup,
 } from '@/features/curation/scientificMarkup'
 import type { HorizontalGridExtractorComparison } from './horizontalGridModel'
+import CandidateMatchList from './CandidateMatchList'
 import RevalidationControls from './RevalidationControls'
 import ValidationHistoryPanel from './ValidationHistoryPanel'
 
@@ -68,6 +70,7 @@ export interface HorizontalGridEvidencePopoverTarget {
   curatorOverride?: boolean
   validatorResolved: boolean
   validationMessages: readonly string[]
+  candidateMatches?: readonly ValidationCandidateMatch[]
   recordTitle?: string
   recordSubtitle?: string | null
   recordRationale?: string | null
@@ -1020,6 +1023,14 @@ export default function HorizontalGridEvidencePopover({
                 </Typography>
               </Stack>
             </Box>
+
+            {/* Validator candidate matches for unresolved fields/records */}
+            {target.state !== 'resolved' && target.candidateMatches && target.candidateMatches.length > 0 ? (
+              <CandidateMatchList
+                candidates={target.candidateMatches}
+                variant="readonly"
+              />
+            ) : null}
 
             {/* Edit / Override Actions */}
             {target.canEdit || target.canRemoveOverride ? (

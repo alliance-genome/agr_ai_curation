@@ -52,6 +52,29 @@ ValidatorFailureClassification = Literal[
 VALIDATOR_FAILURE_CLASSIFICATIONS: tuple[str, ...] = get_args(ValidatorFailureClassification)
 
 
+def _has_single_unconfirmed_candidate(result: DomainValidatorResultBase) -> bool:
+    """Return True when an unresolved result scientifically retained one plausible candidate."""
+
+    summary = getattr(result, "search_summary", None)
+    if isinstance(summary, CandidateSearchSummary):
+        return summary.retained_count == 1
+
+    has_scientific_assessment = False
+    retained_values: set[str] = set()
+    for candidate in result.candidates:
+        details = candidate.details if isinstance(candidate.details, dict) else {}
+        assessment = details.get("scientific_assessment")
+        if isinstance(assessment, dict):
+            has_scientific_assessment = True
+            disposition = str(assessment.get("disposition") or "").strip().lower()
+            if disposition == "excluded":
+                continue
+        value = str(candidate.value or "").strip()
+        if value:
+            retained_values.add(value)
+    return has_scientific_assessment and len(retained_values) == 1
+
+
 def validator_failure_classification(
     result: DomainValidatorResultBase,
     *,
@@ -100,6 +123,8 @@ def validator_failure_classification(
         # Some expected fields filled and others not: incomplete.
         return "missing_expected_result_field"
     if "ambiguous" in outcomes:
+        if _has_single_unconfirmed_candidate(result):
+            return "unresolved"
         return "ambiguous"
     if "conflict" in outcomes:
         return "conflict"

@@ -30,6 +30,9 @@ import {
   horizontalGridValidationDetails,
   horizontalGridValidatorWords,
 } from './horizontalGridFormatting'
+import { normalizeCandidateMatches } from './candidateMatches'
+
+const TOOLTIP_CANDIDATE_CAP = 5
 
 export function contextEvidenceFieldPath(
   projection: DomainEnvelopeEvidenceAnchorProjection,
@@ -534,16 +537,61 @@ export function HorizontalGridFieldCellContent({
 
     if (state === 'needs-review' || state === 'ai-unconfirmed') {
       const isWarning = state === 'needs-review'
+      const allCandidates = normalizeCandidateMatches(cell.fieldValidation?.candidate_matches)
+      const primaryCandidates = allCandidates.filter((item) => item.disposition !== 'excluded')
+      const tooltipPool = primaryCandidates.length > 0 ? primaryCandidates : allCandidates
+      const tooltipCandidates = tooltipPool.slice(0, TOOLTIP_CANDIDATE_CAP)
+      const overflowCandidates = Math.max(0, tooltipPool.length - tooltipCandidates.length)
       return (
         <Tooltip
           arrow
           title={(
-            <Stack spacing={0.5}>
+            <Stack spacing={0.625} sx={{ maxWidth: 320 }}>
               {stateMessages.length > 0
                 ? stateMessages.map((message, index) => (
                     <Typography key={`${index}:${message}`} variant="caption">{message}</Typography>
                   ))
                 : <Typography variant="caption">{stateLabel}</Typography>}
+              {tooltipCandidates.length > 0 ? (
+                <Stack
+                  data-slot="field-tooltip-candidates"
+                  spacing={0.375}
+                  sx={{
+                    borderTop: '1px solid rgba(255, 255, 255, 0.22)',
+                    pt: 0.5,
+                  }}
+                >
+                  <Typography sx={{ fontSize: '0.6875rem', fontWeight: 700 }} variant="caption">
+                    {primaryCandidates.length > 0
+                      ? `Candidate matches (${tooltipPool.length})`
+                      : `Excluded candidates (${tooltipPool.length})`}
+                  </Typography>
+                  {tooltipCandidates.map((candidate) => (
+                    <Box key={candidate.key} sx={{ fontSize: '0.6875rem', lineHeight: 1.3 }}>
+                      <Box component="span" sx={{ fontWeight: 600 }}>
+                        {candidate.label
+                          ? <ScientificMarkupText text={candidate.label} />
+                          : candidate.identifier}
+                      </Box>
+                      {candidate.identifier && candidate.identifier !== candidate.label ? (
+                        <Box component="span" sx={{ fontFamily: MONO_FONT_FAMILY, ml: 0.5, opacity: 0.9 }}>
+                          {candidate.identifier}
+                        </Box>
+                      ) : null}
+                      {candidate.dispositionLabel ? (
+                        <Box component="span" sx={{ ml: 0.5, opacity: 0.8 }}>
+                          {`· ${candidate.dispositionLabel}`}
+                        </Box>
+                      ) : null}
+                    </Box>
+                  ))}
+                  {overflowCandidates > 0 ? (
+                    <Typography sx={{ fontSize: '0.65625rem', opacity: 0.85 }} variant="caption">
+                      {`+${overflowCandidates} more`}
+                    </Typography>
+                  ) : null}
+                </Stack>
+              ) : null}
             </Stack>
           )}
         >

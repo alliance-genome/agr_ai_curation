@@ -230,11 +230,20 @@ export interface DomainEnvelopeReviewRowsResponse {
   rows: DomainEnvelopeReviewRow[]
 }
 
+export interface ValidationCandidateScientificAssessment {
+  disposition?: string | null
+  explanation?: string | null
+  reason?: string | null
+  evidence_record_ids?: string[]
+  [key: string]: unknown
+}
+
 export interface ValidationCandidateMatch {
   label: string | null
   identifier?: string | null
   matched_value?: string | null
   score?: number | null
+  scientific_assessment?: ValidationCandidateScientificAssessment | null
 }
 
 export const FIELD_VALIDATION_STATUSES = [

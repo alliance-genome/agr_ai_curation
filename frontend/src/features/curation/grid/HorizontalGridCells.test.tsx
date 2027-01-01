@@ -319,6 +319,48 @@ describe('HorizontalGridFieldCellContent', () => {
     expect(slot(container, 'field-lookup-result')).toBeNull()
   })
 
+  it('shows bounded candidate matches with superscripts and IDs in the validation marker tooltip', async () => {
+    const user = userEvent.setup()
+    const unresolved = resolvedValue({
+      display_text: 'UNRESOLVED',
+      mention: 'Nfatc1fl/fl',
+      resolution_state: 'unresolved',
+      lookup_outcome: 'ambiguous',
+      lookup_result: 'Several matches',
+      validator_explanation: 'Multiple conditional Nfatc1 alleles fit.',
+    })
+    const gridCell = cell('UNRESOLVED', { display_text: 'UNRESOLVED', values: [unresolved] })
+    gridCell.state = 'needs-review'
+    gridCell.fieldValidation = {
+      status: 'ambiguous',
+      warnings: ['Multiple conditional Nfatc1 alleles fit.'],
+      candidate_matches: [
+        {
+          label: 'Nfatc3<sup>tm1</sup>',
+          identifier: 'MGI:6502862',
+          scientific_assessment: { disposition: 'excluded' },
+        },
+        ...Array.from({ length: 6 }, (_, index) => ({
+          label: `Nfatc1<sup>tm${index + 1}</sup>`,
+          identifier: `MGI:${5000 + index}`,
+          scientific_assessment: { disposition: 'plausible' },
+        })),
+      ],
+    }
+
+    renderCell(gridCell)
+
+    const marker = screen.getByRole('img', { name: /Needs review/i })
+    await user.hover(marker)
+
+    const tooltip = await screen.findByRole('tooltip')
+    expect(within(tooltip).getByText('Candidate matches (6)')).toBeInTheDocument()
+    expect(within(tooltip).getByText('MGI:5000')).toBeInTheDocument()
+    expect(within(tooltip).getByText('+1 more')).toBeInTheDocument()
+    expect(within(tooltip).queryByText('MGI:6502862')).not.toBeInTheDocument()
+    expect(tooltip.querySelector('sup')?.textContent).toBe('tm1')
+  })
+
   it('renders coupled Name + ID pairs with allowlisted scientific markup and toggleable ID badge', () => {
     const gridCell = cell('<i>pax2a</i><sup>tm1</sup> (CURIE:ALT-980203-1)', {
       display_text: '<i>pax2a</i><sup>tm1</sup> (CURIE:ALT-980203-1)',
