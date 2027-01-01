@@ -25,6 +25,50 @@ CURATOR_ROUND_REFUSAL = ("The curator asked to re-review this record in this rou
                          "accept it or leave it pending with a reason, and the curator decides")
 
 
+def _require_followup_allows_retirement(db, artifact_id, ep, roots, supporting):
+    """Block direct supervisor retirement when targeted follow-up did not recommend it."""
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from .extraction_scheduling import review_round
+
+    target_owners = {root: root for root in roots}
+    for target, detail in supporting.items():
+        owners = detail.get("supporting_for") or ()
+        target_owners[target] = owners[0] if owners else target
+    contributions = list(db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == "extraction_contribution",
+        ValidationFact.target_id.in_(list(target_owners)),
+    ).order_by(ValidationFact.sequence.desc())))
+    if not contributions:
+        return
+    current_round = review_round(db, ep)
+    episode_rounds = {}
+    checked = set()
+    for contribution in contributions:
+        if contribution.target_id in checked:
+            continue
+        request_fact = store._fact(
+            db, artifact_id, contribution.parent_id, kind="extraction_followup_request"
+        )
+        ep_id = request_fact.parent_id
+        if ep_id not in episode_rounds:
+            ep_row = db.get(ValidationReviewEpisode, ep_id)
+            episode_rounds[ep_id] = review_round(db, ep_row) if ep_row is not None else None
+        if episode_rounds[ep_id] != current_round:
+            continue
+        checked.add(contribution.target_id)
+        body = store._shared_content(db, contribution)
+        proposal = body.get("proposal") or {}
+        outcome = proposal.get("outcome")
+        if outcome != "propose_retirement" or body.get("selectable") is False:
+            owner = target_owners[contribution.target_id]
+            raise store.HistoryConflict(
+                f"{owner}: Targeted follow-up did not recommend retiring this record "
+                f"(outcome: {outcome or 'unknown'}). Do not retire it; accept it with "
+                "remaining uncertainty recorded or leave it pending for the curator."
+            )
+
+
 def _require_no_curator_authority(db, artifact_id, root, descendants, source_envelope):
     """A curator decision, row decision, edit or authored record outranks any review actor."""
     if store._has_curator_subject(db, artifact_id, root.id):
@@ -473,6 +517,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     roots = list(snapshots)
     family = _family_removal(
         db, context, artifact_id, episode, source_envelope, roots, groups=groups, origin="review")
+    _require_followup_allows_retirement(db, artifact_id, ep, roots, family.supporting)
     primary = snapshots.pop(roots[0])
     fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=roots[0], parent_id=ep.id,

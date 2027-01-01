@@ -4,13 +4,14 @@ The runtime callback resolves actual binding inputs and commits coverage/project
 within this transaction. It cannot be supplied by the model or perform provider IO.
 """
 from copy import deepcopy
+from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import select
 
 from src.lib.validation_history import store, selections
 from src.lib.validation_history.curator_authority import active_overlays, anchored_path
 from src.lib.validation_history.evidence_labels import bind_evidence_labels
 from src.models.sql.validation_history import ValidationFact
-from src.schemas.domain_envelope import parse_field_path
+from src.schemas.domain_envelope import CuratableObjectEnvelope, ObjectRef, parse_field_path
 from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_projection, source_inputs
 from .audit import append_fact
@@ -33,6 +34,216 @@ def selected_entries(db, artifact_id):
         ValidationFact.kind == "extraction_source_selection").order_by(ValidationFact.sequence)):
         selected[fact.target_id] = (fact, store._content(db, fact))
     return selected
+
+
+def selection_facts(db, artifact_id):
+    """All extraction source selections for an artifact in immutable sequence order."""
+    return [(fact, store._content(db, fact)) for fact in db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == "extraction_source_selection").order_by(ValidationFact.sequence))]
+
+
+def _sync_payload_evidence_ids(db, artifact_id, entry_dict, *, contribution_id):
+    """Keep payload.evidence_record_ids and its stable element targets aligned with object evidence."""
+    payload = entry_dict.get("payload")
+    if not isinstance(payload, dict) or not isinstance(payload.get("evidence_record_ids"), list):
+        return
+    current_ids = payload["evidence_record_ids"]
+    new_ids = [eid for eid in entry_dict.get("evidence_record_ids") or () if eid not in current_ids]
+    if not new_ids:
+        return
+    refs = entry_dict["metadata"]["validation_history"]
+    field_target = refs.get("fields", {}).get("evidence_record_ids")
+    elements = refs.setdefault("elements", {}).setdefault("evidence_record_ids", []) if field_target is not None else None
+    for eid in new_ids:
+        idx = len(current_ids)
+        current_ids.append(eid)
+        if field_target is not None:
+            tid = str(uuid5(
+                NAMESPACE_URL,
+                f"extraction-contribution:{contribution_id}:evidence-element:{field_target}:{eid}",
+            ))
+            if db.scalar(select(ValidationFact.id).where(
+                ValidationFact.artifact_id == artifact_id,
+                ValidationFact.id == tid,
+            )) is None:
+                store._append(
+                    db, artifact_id,
+                    operation_id="contributed-target:" + tid,
+                    kind="target",
+                    fact_id=tid,
+                    parent_id=field_target,
+                    body={
+                        "initial_path": f"evidence_record_ids[{idx}]",
+                        "value": eid,
+                        "object_target": refs["target_id"],
+                        "origin": {
+                            "kind": "extraction_contribution",
+                            "contribution_id": contribution_id,
+                            "predecessor_ids": [],
+                        },
+                    },
+                )
+            elements.append(tid)
+
+
+def _is_quote_object(obj: CuratableObjectEnvelope) -> bool:
+    return (
+        obj.object_role in {"metadata_only", "evidence_quote"}
+        and isinstance(obj.payload, dict)
+        and "evidence_record_id" in obj.payload
+        and "verified_quote" in obj.payload
+    )
+
+
+def _build_quote_payload(evidence_id: str, evidence_record: dict) -> dict | None:
+    quote = str(
+        evidence_record.get("verified_quote")
+        or evidence_record.get("quote")
+        or ""
+    ).strip()
+    if not quote:
+        return None
+    payload: dict = {
+        "evidence_record_id": evidence_id,
+        "verified_quote": quote,
+    }
+    for field_name in ("entity", "page", "section", "subsection", "chunk_id", "figure_reference"):
+        value = evidence_record.get(field_name)
+        if value is not None and not (isinstance(value, str) and not value.strip()):
+            payload[field_name] = deepcopy(value)
+    return payload
+
+
+def _allocate_unique_ref_id(base: str, used: set[str]) -> str:
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _sync_metadata_evidence_records(metadata: dict, evidence_ids: list[str], evidence: dict) -> dict[str, int]:
+    """Append selected evidence to metadata.evidence_records and extraction_metadata.evidence_records."""
+    records = metadata.setdefault("evidence_records", [])
+    by_id = {record["evidence_record_id"]: record for record in records if isinstance(record, dict) and "evidence_record_id" in record}
+    extraction_meta = metadata.get("extraction_metadata")
+    extraction_records = (
+        extraction_meta.get("evidence_records")
+        if isinstance(extraction_meta, dict) and isinstance(extraction_meta.get("evidence_records"), list)
+        else None
+    )
+    extraction_by_id = (
+        {record["evidence_record_id"]: record for record in extraction_records if isinstance(record, dict) and "evidence_record_id" in record}
+        if extraction_records is not None
+        else {}
+    )
+    for evidence_id in evidence_ids:
+        chosen_record = evidence[evidence_id]
+        if evidence_id in by_id and by_id[evidence_id] != chosen_record:
+            raise store.HistoryConflict("Selected evidence conflicts with existing immutable evidence")
+        if evidence_id in extraction_by_id and extraction_by_id[evidence_id] != chosen_record:
+            raise store.HistoryConflict("Selected evidence conflicts with existing immutable evidence")
+        if evidence_id not in by_id:
+            records.append(deepcopy(chosen_record))
+            by_id[evidence_id] = chosen_record
+        if extraction_records is not None and evidence_id not in extraction_by_id:
+            extraction_records.append(deepcopy(chosen_record))
+            extraction_by_id[evidence_id] = chosen_record
+    if extraction_records is None:
+        return {}
+    return {
+        record["evidence_record_id"]: idx
+        for idx, record in enumerate(extraction_records)
+        if isinstance(record, dict) and isinstance(record.get("evidence_record_id"), str)
+    }
+
+
+def _sync_owner_quote_objects(
+    owner_dict: dict,
+    *,
+    updated,
+    evidence: dict,
+    contribution_id: str,
+    used_ref_ids: set[str],
+    added_quote_ref_ids: set[str],
+) -> bool:
+    """Materialize missing quote objects matching any existing quote-object pattern on owner."""
+    objects_by_key = {
+        key: obj for obj in updated.extracted_objects for key in obj.ref_keys()
+    }
+    existing_quotes = []
+    for raw_ref in owner_dict.get("object_refs") or ():
+        ref = ObjectRef.model_validate(raw_ref)
+        referenced = objects_by_key.get(ref.ref_key())
+        if referenced is not None and _is_quote_object(referenced):
+            existing_quotes.append(referenced)
+    if not existing_quotes:
+        return False
+    template = existing_quotes[0]
+    covered_eids = {str(q.payload.get("evidence_record_id") or "") for q in existing_quotes}
+    changed = False
+    for eid in owner_dict.get("evidence_record_ids") or ():
+        if eid in covered_eids or eid not in evidence:
+            continue
+        quote_payload = _build_quote_payload(eid, evidence[eid])
+        if quote_payload is None:
+            continue
+        quote_ref_id = _allocate_unique_ref_id(
+            f"evidence-quote-{contribution_id[:8]}-{eid}", used_ref_ids
+        )
+        clean_metadata = {
+            k: deepcopy(v) for k, v in template.metadata.items() if k != "validation_history"
+        }
+        new_quote = CuratableObjectEnvelope(
+            object_type=template.object_type,
+            object_role=template.object_role,
+            pending_ref_id=quote_ref_id,
+            status=template.status,
+            definition_state=template.definition_state,
+            model_ref=template.model_ref,
+            schema_ref=deepcopy(template.schema_ref),
+            payload=quote_payload,
+            evidence_record_ids=[eid],
+            metadata=clean_metadata,
+        )
+        updated.extracted_objects.append(new_quote)
+        added_quote_ref_ids.add(quote_ref_id)
+        owner_dict.setdefault("object_refs", []).append(
+            ObjectRef(pending_ref_id=quote_ref_id, object_type=template.object_type).model_dump(
+                mode="json", exclude_none=True
+            )
+        )
+        covered_eids.add(eid)
+        changed = True
+    return changed
+
+
+def _sync_verified_evidence_metadata_refs(
+    entry_dict: dict,
+    new_eids: list[str],
+    extraction_ev_positions: dict[str, int],
+) -> None:
+    if not new_eids or not extraction_ev_positions:
+        return
+    metadata_refs = entry_dict.get("metadata_refs")
+    if not isinstance(metadata_refs, list) or not any(
+        isinstance(ref, dict) and ref.get("role") == "verified_evidence" for ref in metadata_refs
+    ):
+        return
+    existing_paths = {
+        ref.get("metadata_path") for ref in metadata_refs if isinstance(ref, dict)
+    }
+    for eid in new_eids:
+        position = extraction_ev_positions.get(eid)
+        if position is None:
+            continue
+        path = f"evidence_records[{position}]"
+        if path not in existing_paths:
+            metadata_refs.append({"metadata_path": path, "role": "verified_evidence"})
+            existing_paths.add(path)
 
 
 def _overlap(left, right):
@@ -145,25 +356,125 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                 "target_id": target, "expected_version": store._current(db, artifact_id, target)["version"],
                 "action": "retire", "reason": reason} for target in planned["retired_ids"]])
     selected = planned["entry"]
+    new_target_eids = [key for key in evidence_ids if key not in original["evidence_record_ids"]]
     bind_evidence_labels(selected["metadata"]["validation_history"],
-                         (evidence[key] for key in evidence_ids if key not in original["evidence_record_ids"]))
+                         (evidence[key] for key in new_target_eids))
     selected["evidence_record_ids"] = list(dict.fromkeys([*selected["evidence_record_ids"], *evidence_ids]))
+    _sync_payload_evidence_ids(db, artifact_id, selected, contribution_id=contribution.id)
     selected["metadata"]["selected_extractor_contribution"] = contribution_ref
     updated = source_envelope.model_copy(deep=True)
+    extraction_ev_positions = _sync_metadata_evidence_records(
+        updated.metadata, evidence_ids, evidence
+    )
+    _sync_verified_evidence_metadata_refs(selected, new_target_eids, extraction_ev_positions)
+    target_index = None
     for index, obj in enumerate(updated.extracted_objects):
         if obj.metadata["validation_history"]["target_id"] == contribution.target_id:
             updated.extracted_objects[index] = type(obj).model_validate(selected)
-    records = updated.metadata.setdefault("evidence_records", [])
-    by_id = {record["evidence_record_id"]: record for record in records}
-    for evidence_id in evidence_ids:
-        if evidence_id in by_id and by_id[evidence_id] != evidence[evidence_id]:
-            raise store.HistoryConflict("Selected evidence conflicts with existing immutable evidence")
-        if evidence_id not in by_id:
-            records.append(deepcopy(evidence[evidence_id]))
+            target_index = index
+            break
+    assert target_index is not None
+    target_obj = updated.extracted_objects[target_index]
+    used_ref_ids = {
+        ref for obj in updated.extracted_objects
+        for ref in (obj.pending_ref_id, obj.object_id) if ref
+    }
+    added_quote_ref_ids: set[str] = set()
+    synced_entries: dict[str, dict] = {}
+    if evidence_ids:
+        # Directly selected owner objects that declare quote-object refs also get missing quote objects.
+        if _sync_owner_quote_objects(
+            selected,
+            updated=updated,
+            evidence=evidence,
+            contribution_id=contribution.id,
+            used_ref_ids=used_ref_ids,
+            added_quote_ref_ids=added_quote_ref_ids,
+        ):
+            updated.extracted_objects[target_index] = type(target_obj).model_validate(selected)
+            target_obj = updated.extracted_objects[target_index]
+
+        target_ref_keys = set(target_obj.ref_keys())
+        referrers = [
+            (idx, candidate)
+            for idx, candidate in enumerate(updated.extracted_objects)
+            if idx != target_index
+            and any(ref.ref_key() in target_ref_keys for ref in candidate.object_refs)
+        ]
+        # Propagate evidence from a supporting child (e.g. metadata_only mention) to its
+        # owning parent(s) via declared object_refs, never from shared validated_reference objects.
+        propagate_to_parents = (
+            target_obj.object_role == "metadata_only"
+            or (target_obj.object_role != "validated_reference" and len(referrers) == 1)
+        )
+        if propagate_to_parents:
+            for parent_idx, parent_obj in referrers:
+                parent_dict = parent_obj.model_dump(mode="json")
+                parent_target_id = parent_dict["metadata"]["validation_history"]["target_id"]
+                parent_new_eids = [
+                    eid for eid in evidence_ids if eid not in parent_dict["evidence_record_ids"]
+                ]
+                parent_changed = False
+                if parent_new_eids:
+                    bind_evidence_labels(
+                        parent_dict["metadata"]["validation_history"],
+                        (evidence[key] for key in parent_new_eids),
+                    )
+                    parent_dict["evidence_record_ids"] = list(
+                        dict.fromkeys([*parent_dict["evidence_record_ids"], *parent_new_eids])
+                    )
+                    _sync_payload_evidence_ids(
+                        db, artifact_id, parent_dict, contribution_id=contribution.id
+                    )
+                    _sync_verified_evidence_metadata_refs(
+                        parent_dict, parent_new_eids, extraction_ev_positions
+                    )
+                    parent_changed = True
+                if _sync_owner_quote_objects(
+                    parent_dict,
+                    updated=updated,
+                    evidence=evidence,
+                    contribution_id=contribution.id,
+                    used_ref_ids=used_ref_ids,
+                    added_quote_ref_ids=added_quote_ref_ids,
+                ):
+                    parent_changed = True
+                if parent_changed:
+                    parent_dict["metadata"]["synced_extractor_contribution"] = contribution_ref
+                    updated.extracted_objects[parent_idx] = type(parent_obj).model_validate(parent_dict)
+                    synced_entries[parent_target_id] = parent_dict
+
+    added_object_dicts: list[dict] = []
+    if added_quote_ref_ids:
+        from src.lib.validation_history.runtime import attach_object_targets_in_transaction
+
+        updated = attach_object_targets_in_transaction(
+            db,
+            updated,
+            artifact_id,
+            updated.metadata["validation_history"]["target_id"],
+            origin={"kind": "extraction_contribution", "contribution_id": contribution.id},
+        )
+        added_object_dicts = [
+            obj.model_dump(mode="json")
+            for obj in updated.extracted_objects
+            if obj.pending_ref_id in added_quote_ref_ids
+        ]
+
+    selection_body = {
+        "identity": identity,
+        "entry": selected,
+        "evidence": [evidence[key] for key in evidence_ids],
+        "relationships": planned["relationships"],
+        "retired_ids": planned["retired_ids"],
+    }
+    if synced_entries:
+        selection_body["synced_entries"] = synced_entries
+    if added_object_dicts:
+        selection_body["added_objects"] = added_object_dicts
     selection = append_fact(db, artifact_id, operation_id="source-selection:" + op_key,
         kind="extraction_source_selection", target_id=contribution.target_id, parent_id=contribution.id,
-        body={"identity": identity, "entry": selected, "evidence": [evidence[key] for key in evidence_ids],
-              "relationships": planned["relationships"], "retired_ids": planned["retired_ids"]})
+        body=selection_body)
     from src.lib.validation_history.runtime import reconcile_absent_binding_targets
     reconcile_absent_binding_targets(db, context.history_scope, artifact_id,
         updated.extracted_objects, operation_id=op_key, actor=identity["actor"], reason=reason)

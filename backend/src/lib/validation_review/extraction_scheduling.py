@@ -60,9 +60,29 @@ def attempt_counts(db, episode, entry_ids):
     return counts
 
 
+def followup_round_request_count(db, episode) -> int:
+    """Count targeted follow-up invocations already admitted in this review round."""
+    current = review_round(db, episode)
+    rounds = {}
+    count = 0
+    for fact in db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == episode.artifact_id,
+        ValidationFact.kind == "extraction_followup_request",
+    )):
+        if fact.parent_id not in rounds:
+            rounds[fact.parent_id] = review_round(db, db.get(Episode, fact.parent_id))
+        if rounds[fact.parent_id] == current:
+            count += 1
+    return count
+
+
 def followup_available(db, episode, entry_ids, check_followup):
     """All records in this packet share one artifact and its configured extractor."""
     if not entry_ids or check_followup is None:
+        return dict.fromkeys(entry_ids, False)
+    from src.lib.openai_agents.config import get_validation_review_max_followup_rounds
+
+    if followup_round_request_count(db, episode) >= get_validation_review_max_followup_rounds():
         return dict.fromkeys(entry_ids, False)
     counts = attempt_counts(db, episode, entry_ids)
     ceiling = episode.policy["extraction_attempts_per_entry"]
@@ -214,6 +234,10 @@ def request(context, *, operation_id, entry_ids, instructions,
         if not all(any(item["target_id"] in descendants for item in declared)
                    for descendants in coverage.values()):
             raise store.HistoryAccessError("Follow-up entry is outside this episode")
+        from src.lib.openai_agents.config import get_validation_review_max_followup_rounds
+
+        if followup_round_request_count(db, ep) >= get_validation_review_max_followup_rounds():
+            raise admission.ReviewStopped("followup_rounds_exhausted", resource=ep.id)
         counts = attempt_counts(db, ep, entry_ids)
         ceiling = ep.policy["extraction_attempts_per_entry"]
         # Entries with no follow-up left are reported, not investigated; the

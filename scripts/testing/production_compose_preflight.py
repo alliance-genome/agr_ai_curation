@@ -127,6 +127,9 @@ BENCHMARK_SHARED_EXECUTION_ENV_KEYS = (
     "VALIDATION_REVIEW_REVIEWER_TURNS",
     "VALIDATION_REVIEW_REVIEWER_TOOLS",
     "VALIDATION_REVIEW_DEADLINE_SECONDS",
+    "VALIDATION_REVIEW_FOLLOWUP_MAX_TURNS",
+    "VALIDATION_REVIEW_MAX_FOLLOWUP_ROUNDS",
+    "VALIDATION_REVIEW_MAX_REPEATED_TOOL_CALLS",
 )
 # Keys read in backend/src/lib/openai_agents/config.py whose sole runtime owner
 # in Compose is a non-backend service. Every other config.py key must reach

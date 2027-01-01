@@ -1547,15 +1547,23 @@ def extract_evidence_records_from_structured_result(
     if evidence_records:
         return evidence_records
 
-    evidence_records = normalize_evidence_records(_metadata_payload(payload).get("evidence_records"))
-    if evidence_records:
-        return evidence_records
-
-    evidence_records = normalize_evidence_records(
+    top_metadata_records = normalize_evidence_records(
+        _metadata_payload(payload).get("evidence_records")
+    )
+    extraction_metadata_records = normalize_evidence_records(
         _extraction_metadata_payload(payload).get("evidence_records")
     )
-    if evidence_records:
-        return evidence_records
+    if top_metadata_records or extraction_metadata_records:
+        merged: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for record in (*extraction_metadata_records, *top_metadata_records):
+            eid = str(record.get("evidence_record_id") or "").strip()
+            if eid:
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+            merged.append(record)
+        return merged
 
     return _extract_object_payload_evidence_records(payload)
 

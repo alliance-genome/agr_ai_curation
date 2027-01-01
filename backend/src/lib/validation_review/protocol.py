@@ -41,7 +41,10 @@ any other. When scope or use is unclear and follow-up is available,
 defer and investigate with targeted follow-up before accepting: defer those records in
 the same save, then send one request_targeted_extraction covering all of them, with
 their R or D handles from the packet (or target_id values), parent_decision_id null,
-and what to check for each. A record needing closer attention
+and what to check for each. Do not defer unresolved records en masse for targeted
+follow-up solely because the paper lacks supplier, stock, or citation details;
+investigate only when a concrete scope question or specific unexamined paper clue
+remains. A record needing closer attention
 does not hold up the rest. Once follow-up finishes or cannot run, read a fresh packet
 and decide what remains; do not leave a record deferred over remaining uncertainty:
 accept with it recorded, retire it, or decide any retirement recommendation. If a save
@@ -64,8 +67,16 @@ follow_up_available; check it before deferring for a follow-up. If nothing in th
 paper, including the record's original evidence and any follow-up, shows that it
 answers the question, retire it and say in the reason what remains uncertain. A
 follow-up that finds nothing new about a field is not a finding about the record's
-scope. In a curator-requested round, do not retire the records the curator asked to
-re-review: accept them or leave them pending with a reason; the curator decides.
+scope. When targeted follow-up ran on a record or its supporting record and did not
+recommend retirement (propose_retirement), do not retire that record via
+record_validation_review; accept it with the remaining uncertainty recorded or leave
+it pending for the curator. Unresolved database identity, missing unattached
+supplements or figure-only details, or a no-new-information follow-up is never grounds
+to retire a record supported by its original evidence. Even when an extractor
+recommends retirement, decline it if the original evidence establishes in-scope use
+under the saved extractor instructions. In a curator-requested round, do not retire
+the records the curator asked to re-review: accept them or leave them pending with a
+reason; the curator decides.
 
 For too_large records, or when an assessment needs a record's or answer's complete
 exact history, use get_outstanding_validation_reviews, get_validation_record_sources,

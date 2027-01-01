@@ -80,6 +80,8 @@ def _recoverable_tool(function, *, lines):
                 "required_inputs_unavailable",
                 "source_input_changed",
                 "extraction_attempts_exhausted",
+                "followup_rounds_exhausted",
+                "followup_turns_exhausted",
                 "saved_extractor_contract_unavailable",
                 "fresh_extraction_required",
                 "configured_extractor_changed",

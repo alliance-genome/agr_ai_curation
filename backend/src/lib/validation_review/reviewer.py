@@ -242,11 +242,16 @@ def create_supervisor_phase(
 async def run(context, agent, *, input, run_config=None, check_followup=None):
     """A model's final prose cannot mark the episode complete; consult the ledger."""
     from src.lib.validation_history import store
-    from src.lib.openai_agents.config import get_validation_review_initial_corrective_continuations
+    from src.lib.openai_agents.config import (
+        get_validation_review_initial_corrective_continuations,
+        get_validation_review_max_repeated_tool_calls,
+    )
     from . import continuation
     from .observations import Observations, observation_scope
 
-    observations = Observations()
+    observations = Observations(
+        max_repeated_tool_calls=get_validation_review_max_repeated_tool_calls()
+    )
     allowance = get_validation_review_initial_corrective_continuations()
     consecutive_idle = 0
     last_output = None

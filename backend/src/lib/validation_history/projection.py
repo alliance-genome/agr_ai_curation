@@ -130,10 +130,38 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
             raise store.HistoryConflict("Projection references an unknown source target")
         return targets[tid][1]
 
+    from src.lib.validation_review.source_selection import selection_facts
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, ObjectRef
+
+    all_selections = selection_facts(db, artifact_id)
+    latest_selected: dict[str, dict] = {}
+    added_objects_by_target: dict[str, dict] = {}
+    selection_evidence: list[dict] = []
+    for fact, body in all_selections:
+        latest_selected[fact.target_id] = body["entry"]
+        for synced_target_id, synced_entry in (body.get("synced_entries") or {}).items():
+            latest_selected[synced_target_id] = synced_entry
+        for added_obj in body.get("added_objects") or ():
+            added_tid = added_obj.get("metadata", {}).get("validation_history", {}).get("target_id")
+            if added_tid:
+                added_objects_by_target[added_tid] = added_obj
+        selection_evidence.extend(body.get("evidence") or ())
+
+    input_objects = list(envelope.extracted_objects)
     supplied_roots = {
         obj.metadata.get("validation_history", {}).get("target_id")
-        for obj in envelope.extracted_objects
+        for obj in input_objects
     }
+    for target_id, added_obj in added_objects_by_target.items():
+        if target_id in supplied_roots or target_id not in targets:
+            continue
+        try:
+            store._require_active_target(db, artifact_id, target_id)
+        except store.HistoryConflict:
+            continue
+        input_objects.append(CuratableObjectEnvelope.model_validate(added_obj))
+        supplied_roots.add(target_id)
+
     for target_id, (_, body) in targets.items():
         if "object_ref" not in body or body.get("origin", {}).get("kind") == "validator_contribution":
             continue
@@ -146,10 +174,8 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
     baseline_objects = {
         obj.get("object_id") or obj.get("pending_ref_id"): obj for obj in baseline["extracted_objects"]
     }
-    from src.lib.validation_review.source_selection import selected_entries
-    source_selections = selected_entries(db, artifact_id)
     objects = []
-    for obj in envelope.extracted_objects:
+    for obj in input_objects:
         refs = obj.metadata.get("validation_history")
         if not isinstance(refs, dict):
             raise store.HistoryConflict("Projection object has no immutable source")
@@ -165,23 +191,42 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
             raise store.HistoryConflict("Projection object identity mismatch")
 
         selected_values = {}
-        selected_record = source_selections.get(refs["target_id"])
-        if selected_record is not None:
+        selected = latest_selected.get(refs["target_id"])
+        if selected is not None:
             from src.lib.validation_review.item_relationships import value_at as selected_value_at
-            selected = selected_record[1]["entry"]
             selected_refs = selected["metadata"]["validation_history"]
-            if obj.metadata.get("selected_extractor_contribution") != selected["metadata"]["selected_extractor_contribution"]:
+            selected_marker = (
+                selected["metadata"].get("selected_extractor_contribution")
+                if "selected_extractor_contribution" in selected["metadata"]
+                else selected["metadata"].get("synced_extractor_contribution")
+            )
+            current_marker = (
+                obj.metadata.get("selected_extractor_contribution")
+                if "selected_extractor_contribution" in selected["metadata"]
+                else obj.metadata.get("synced_extractor_contribution")
+            )
+            if current_marker != selected_marker:
                 refs = selected_refs
             for path, target in selected_refs["fields"].items():
                 selected_values[target] = selected_value_at(selected["payload"], path)
             for path, ids in selected_refs["elements"].items():
                 values = selected_value_at(selected["payload"], path)
                 selected_values.update(zip(ids, values, strict=True))
-            obj = obj.model_copy(update={
-                "metadata": {**obj.metadata, "validation_history": deepcopy(refs),
-                    "selected_extractor_contribution": selected["metadata"]["selected_extractor_contribution"]},
+            updated_metadata = {**obj.metadata, "validation_history": deepcopy(refs)}
+            if "selected_extractor_contribution" in selected["metadata"]:
+                updated_metadata["selected_extractor_contribution"] = selected["metadata"]["selected_extractor_contribution"]
+            if "synced_extractor_contribution" in selected["metadata"]:
+                updated_metadata["synced_extractor_contribution"] = selected["metadata"]["synced_extractor_contribution"]
+            obj_updates = {
+                "metadata": updated_metadata,
                 "evidence_record_ids": list(selected["evidence_record_ids"]),
-            })
+            }
+            if "metadata_refs" in selected:
+                from src.schemas.domain_envelope import EnvelopeMetadataRef
+                obj_updates["metadata_refs"] = [
+                    EnvelopeMetadataRef.model_validate(ref) for ref in selected["metadata_refs"]
+                ]
+            obj = obj.model_copy(update=obj_updates)
 
         def source_value(tid, body):
             # A later curator source replacement has its own ID and immutable
@@ -223,23 +268,35 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
                 return result
             return deepcopy(value)
 
-        payload = value_at(selected_record[1]["entry"]["payload"] if selected_record else root["payload"], "", refs["target_id"])
-        from src.schemas.domain_envelope import ObjectRef
-        source_record = baseline_objects.get(root["object_ref"], root)
-        source_refs = [ObjectRef.model_validate(ref) for ref in source_record.get("object_refs", [])]
+        payload = value_at(selected["payload"] if selected is not None else root["payload"], "", refs["target_id"])
+        if selected is not None and "object_refs" in selected:
+            source_refs = [ObjectRef.model_validate(ref) for ref in selected["object_refs"]]
+        else:
+            source_record = baseline_objects.get(root["object_ref"], root)
+            source_refs = [ObjectRef.model_validate(ref) for ref in source_record.get("object_refs", [])]
         objects.append(obj.model_copy(update={"payload": payload, "object_refs": source_refs}))
     metadata = deepcopy(envelope.metadata)
-    if source_selections:
+    if selection_evidence:
         from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
         records = metadata.setdefault("evidence_records", [])
-        for _, body in source_selections.values():
-            for record in body["evidence"]:
-                snapshot = EvidenceSnapshot([*records, record])
-                resolved, error = snapshot.resolve(record["evidence_record_id"])
-                if error:
-                    raise store.HistoryConflict("Selected extractor evidence has conflicting provenance")
-                if not any(item.get("evidence_record_id") == record["evidence_record_id"] for item in records):
-                    records.append(resolved)
+        extraction_meta = metadata.get("extraction_metadata")
+        extraction_records = (
+            extraction_meta.get("evidence_records")
+            if isinstance(extraction_meta, dict) and isinstance(extraction_meta.get("evidence_records"), list)
+            else None
+        )
+        for record in selection_evidence:
+            existing_all = [*records, *(extraction_records or ())]
+            snapshot = EvidenceSnapshot([*existing_all, record])
+            resolved, error = snapshot.resolve(record["evidence_record_id"])
+            if error:
+                raise store.HistoryConflict("Selected extractor evidence has conflicting provenance")
+            if not any(item.get("evidence_record_id") == record["evidence_record_id"] for item in records):
+                records.append(deepcopy(resolved))
+            if extraction_records is not None and not any(
+                item.get("evidence_record_id") == record["evidence_record_id"] for item in extraction_records
+            ):
+                extraction_records.append(deepcopy(resolved))
     findings = [finding for finding in envelope.validation_findings if not derived_finding(finding)]
     return with_resolvable_history(envelope.model_copy(update={
         "extracted_objects": objects, "validation_findings": findings, "metadata": metadata}),
