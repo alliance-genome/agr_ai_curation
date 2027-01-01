@@ -232,6 +232,33 @@ def test_single_assessed_candidate_without_search_summary_classifies_as_unresolv
     })
     assert validator_failure_classification(incomplete_excluded_without_summary) == "unresolved"
 
+    mixed_attempts_unassessed_row = DomainValidatorResultBase.model_validate({
+        **base,
+        "lookup_attempts": [
+            {
+                "provider": "fixture",
+                "method": "search",
+                "query": {},
+                "result_count": 2,
+                "outcome": "ambiguous",
+                "coverage": {"complete": True},
+            },
+            {
+                "provider": "fixture",
+                "method": "get_by_id",
+                "query": {},
+                "result_count": 1,
+                "outcome": "success",
+                "coverage": {"complete": True},
+            },
+        ],
+        "candidates": [
+            {"value": "MGI:1", "label": "A", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+            {"value": "MGI:2", "label": "B", "details": {"scientific_assessment": {"disposition": "excluded"}}},
+        ],
+    })
+    assert validator_failure_classification(mixed_attempts_unassessed_row) == "unresolved"
+
 
 def test_ambiguous_lookup_with_zero_retained_candidates_classifies_rejected_or_unresolved():
     from src.schemas.domain_validator import CandidateSearchSummary

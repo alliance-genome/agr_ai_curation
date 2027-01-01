@@ -52,15 +52,17 @@ ValidatorFailureClassification = Literal[
 VALIDATOR_FAILURE_CLASSIFICATIONS: tuple[str, ...] = get_args(ValidatorFailureClassification)
 
 
-def _ambiguous_attempts_complete_for_rejection(
+def _lookup_attempts_complete_for_rejection(
     result: DomainValidatorResultBase,
+    *,
+    assessed_count: int,
 ) -> bool:
-    """Return True only when no ambiguous lookup attempt is capped/incomplete
-    and assessed candidates cover all returned rows."""
+    """Return True only when no candidate-producing lookup attempt is
+    capped/incomplete and assessed candidates cover all returned rows."""
 
     returned_total = 0
     for attempt in result.lookup_attempts:
-        if attempt.outcome != "ambiguous":
+        if attempt.outcome not in {"ambiguous", "success"}:
             continue
         returned_total += attempt.result_count
         coverage = attempt.coverage if isinstance(attempt.coverage, dict) else {}
@@ -74,7 +76,7 @@ def _ambiguous_attempts_complete_for_rejection(
             or coverage.get("input_cap_skipped")
         ):
             return False
-    return len(result.candidates) >= returned_total
+    return assessed_count >= returned_total
 
 
 def _classify_ambiguous_outcomes(
@@ -98,26 +100,26 @@ def _classify_ambiguous_outcomes(
             return "rejected_candidates"
         return "unresolved"
 
-    has_scientific_assessment = False
+    assessed_count = 0
     retained_values: set[str] = set()
     for candidate in result.candidates:
         details = candidate.details if isinstance(candidate.details, dict) else {}
         assessment = details.get("scientific_assessment")
         if isinstance(assessment, dict):
-            has_scientific_assessment = True
+            assessed_count += 1
             disposition = str(assessment.get("disposition") or "").strip().lower()
             if disposition == "excluded":
                 continue
         value = str(candidate.value or "").strip()
         if value:
             retained_values.add(value)
-    if not has_scientific_assessment:
+    if assessed_count == 0:
         return "ambiguous"
     if len(retained_values) >= 2:
         return "ambiguous"
     if len(retained_values) == 1:
         return "unresolved"
-    if _ambiguous_attempts_complete_for_rejection(result):
+    if _lookup_attempts_complete_for_rejection(result, assessed_count=assessed_count):
         return "rejected_candidates"
     return "unresolved"
 
