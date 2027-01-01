@@ -90,6 +90,8 @@ class _FuzzyCandidate:
     cross_page: bool
     anchor_word_count: int
     full_match_length: int
+    token_expanded: bool = False
+    variant_priority: int = 0
 
 
 def _count_words(value: str) -> int:
@@ -168,15 +170,22 @@ def _map_stitched_range_to_page_ranges(
     return tuple(page_ranges)
 
 
-def _build_single_page_candidate(page: PdfPageText, quote: str) -> _FuzzyCandidate | None:
+def _build_single_page_candidate(
+    page: PdfPageText,
+    quote: str,
+    *,
+    variant_priority: int = 0,
+) -> _FuzzyCandidate | None:
     if not page.raw_text.strip():
         return None
 
     alignment = fuzz.partial_ratio_alignment(quote, page.raw_text)
+    raw_dest_start = int(alignment.dest_start)
+    raw_dest_end = int(alignment.dest_end)
     start, end = _expand_match_to_token_boundaries(
         page.raw_text,
-        int(alignment.dest_start),
-        int(alignment.dest_end),
+        raw_dest_start,
+        raw_dest_end,
     )
     if end <= start:
         return None
@@ -199,6 +208,8 @@ def _build_single_page_candidate(page: PdfPageText, quote: str) -> _FuzzyCandida
         cross_page=False,
         anchor_word_count=_count_words(matched_query),
         full_match_length=max(0, end - start),
+        token_expanded=(start != raw_dest_start or end != raw_dest_end),
+        variant_priority=variant_priority,
     )
 
 
@@ -206,6 +217,8 @@ def _build_stitched_page_candidate(
     pages: Sequence[PdfPageText],
     center_index: int,
     quote: str,
+    *,
+    variant_priority: int = 0,
 ) -> _FuzzyCandidate | None:
     center_page = pages[center_index]
     context_chars = _context_chars_for_quote(quote)
@@ -263,10 +276,12 @@ def _build_stitched_page_candidate(
         return None
 
     alignment = fuzz.partial_ratio_alignment(quote, stitched_text)
+    raw_dest_start = int(alignment.dest_start)
+    raw_dest_end = int(alignment.dest_end)
     start, end = _expand_match_to_token_boundaries(
         stitched_text,
-        int(alignment.dest_start),
-        int(alignment.dest_end),
+        raw_dest_start,
+        raw_dest_end,
     )
     if end <= start:
         return None
@@ -300,15 +315,22 @@ def _build_stitched_page_candidate(
         cross_page=cross_page,
         anchor_word_count=_count_words(center_page_range.query),
         full_match_length=max(0, end - start),
+        token_expanded=(start != raw_dest_start or end != raw_dest_end),
+        variant_priority=variant_priority,
     )
 
 
-def _candidate_sort_key(candidate: _FuzzyCandidate, page_hints: Sequence[int]) -> tuple[float, int, int, int, int, int]:
+def _candidate_sort_key(
+    candidate: _FuzzyCandidate,
+    page_hints: Sequence[int],
+) -> tuple[float, int, int, int, int, int, int, int]:
     distance = _page_distance(candidate.matched_page, page_hints)
     return (
         candidate.score,
+        1 if not candidate.token_expanded else 0,
         1 if page_hints and distance == 0 else 0,
         -distance,
+        -candidate.variant_priority,
         candidate.anchor_word_count,
         candidate.full_match_length,
         1 if candidate.strategy == 'rapidfuzz-single-page' else 0,
@@ -340,13 +362,22 @@ def match_quote_to_pdf_pages(
         )
 
     candidates: list[_FuzzyCandidate] = []
-    for query_variant in _quote_variants(normalized_quote):
+    for variant_priority, query_variant in enumerate(_quote_variants(normalized_quote)):
         for index, page in enumerate(pages):
-            single_page_candidate = _build_single_page_candidate(page, query_variant)
+            single_page_candidate = _build_single_page_candidate(
+                page,
+                query_variant,
+                variant_priority=variant_priority,
+            )
             if single_page_candidate is not None:
                 candidates.append(single_page_candidate)
 
-            stitched_page_candidate = _build_stitched_page_candidate(pages, index, query_variant)
+            stitched_page_candidate = _build_stitched_page_candidate(
+                pages,
+                index,
+                query_variant,
+                variant_priority=variant_priority,
+            )
             if stitched_page_candidate is not None:
                 candidates.append(stitched_page_candidate)
 

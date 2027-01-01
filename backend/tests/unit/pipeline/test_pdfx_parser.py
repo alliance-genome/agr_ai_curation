@@ -162,6 +162,23 @@ def test_markdown_to_pipeline_elements_preserves_attached_allele_superscripts():
     ]
 
 
+def test_markdown_to_pipeline_elements_keeps_bracket_numbered_references_separate():
+    markdown = """# References
+
+[23] Liu et al. 2019.
+[24] Li et al. 2018.
+"""
+
+    elements = markdown_to_pipeline_elements(markdown)
+
+    assert [element["type"] for element in elements] == ["Title", "ListItem", "ListItem"]
+    assert [element["text"] for element in elements] == [
+        "References",
+        "[23] Liu et al. 2019.",
+        "[24] Li et al. 2018.",
+    ]
+
+
 def test_markdown_to_pipeline_elements_cleans_each_text_exactly_once():
     # An escaped pair of asterisks becomes literal asterisks after one clean-up
     # pass; a second pass would read them as emphasis and delete them.

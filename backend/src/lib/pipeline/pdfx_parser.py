@@ -1112,7 +1112,7 @@ def markdown_to_pipeline_elements(
     i = 0
 
     heading_re = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
-    list_re = re.compile(r"^\s*([-*+]|\d+[.)])\s+(.+)$")
+    list_re = re.compile(r"^\s*([-*+]|\d+[.)]|\[\d+[A-Za-z]?\])\s+(.+)$")
     page_markers = [
         re.compile(r"^<!--\s*page\s*[:=]?\s*(\d+)\s*-->$", re.IGNORECASE),
         re.compile(r"^\[\s*page\s+(\d+)\s*\]$", re.IGNORECASE),

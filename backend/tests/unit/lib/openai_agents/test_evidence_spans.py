@@ -163,10 +163,40 @@ def test_spaced_bracket_and_post_period_numeric_citations_split_cleanly():
         assert span.text == sup[span.char_start:span.char_end]
         assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=sup).text == span.text
 
-    # A bracketed citation on a new line is not pulled back onto the preceding sentence.
+    # Multiple space-separated bracket citations and words ending in "al." (like "survival.")
+    # still split cleanly before the following sentence, while genuine "et al." does not.
+    multi_bracket = "Mice were described previously. [23] [9b] Genotypes were identified by PCR [21]."
+    multi_bracket_spans = build_evidence_spans(chunk_id="multi-bracket", chunk_text=multi_bracket)
+    assert [span.text for span in multi_bracket_spans] == [
+        "Mice were described previously. [23] [9b]",
+        "Genotypes were identified by PCR [21].",
+    ]
+
+    survival = "The mice showed normal survival.23 Genotypes were identified by PCR [21]."
+    survival_spans = build_evidence_spans(chunk_id="survival-al", chunk_text=survival)
+    assert [span.text for span in survival_spans] == [
+        "The mice showed normal survival.23",
+        "Genotypes were identified by PCR [21].",
+    ]
+
+    et_al = "Smith et al. reported the original knockout line."
+    assert [span.text for span in build_evidence_spans(chunk_id="et-al", chunk_text=et_al)] == [et_al]
+
+    # Bracket-numbered bibliography entries split into distinct spans on both
+    # newline-separated and same-line boundaries without pulling [24] backward.
     multiline_refs = "[23] Liu et al. 2019.\n[24] Li et al. 2018."
     multiline_spans = build_evidence_spans(chunk_id="multiline-bracket", chunk_text=multiline_refs)
-    assert not any(span.text.endswith("[24]") for span in multiline_spans)
+    assert [span.text for span in multiline_spans] == [
+        "[23] Liu et al. 2019.",
+        "[24] Li et al. 2018.",
+    ]
+
+    sameline_refs = "[23] Liu et al. 2019. [24] Li et al. 2018."
+    sameline_spans = build_evidence_spans(chunk_id="sameline-bracket", chunk_text=sameline_refs)
+    assert [span.text for span in sameline_spans] == [
+        "[23] Liu et al. 2019.",
+        "[24] Li et al. 2018.",
+    ]
 
 
 def test_bibliography_numbers_and_dois_do_not_split_citations():
