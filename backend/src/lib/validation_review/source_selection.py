@@ -489,10 +489,25 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
             kind="target", body=addition["body"], fact_id=addition["id"], parent_id=addition["parent_id"])
     selected = planned["entry"]
     new_target_eids = [key for key in evidence_ids if key not in original["evidence_record_ids"]]
+    bind_evidence_labels(selected["metadata"]["validation_history"],
+                         (evidence[key] for key in new_target_eids))
     selected["evidence_record_ids"] = list(dict.fromkeys([*selected["evidence_record_ids"], *evidence_ids]))
     extra_retired_ids = _sync_payload_evidence_ids(
         db, artifact_id, selected, contribution_id=contribution.id, original_entry=original
     )
+    if extra_retired_ids:
+        retired_set = set(extra_retired_ids)
+        anchors = selected["metadata"]["validation_history"].get("evidence_label_anchors")
+        if isinstance(anchors, dict):
+            for eid in list(anchors):
+                mapping = anchors[eid]
+                for label_path in [
+                    p for p, anchor in mapping.items()
+                    if isinstance(anchor, dict) and anchor.get("target_id") in retired_set
+                ]:
+                    del mapping[label_path]
+                if not mapping:
+                    del anchors[eid]
     bind_evidence_labels(selected["metadata"]["validation_history"],
                          (evidence[key] for key in new_target_eids))
     surviving_evidence_targets = set(
@@ -599,7 +614,6 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                     parent_changed = True
                 if parent_changed:
                     parent_dict["metadata"]["synced_extractor_contribution"] = contribution_ref
-                    parent_dict["metadata"]["synced_followup_request_id"] = contribution.parent_id
                     updated.extracted_objects[parent_idx] = type(parent_obj).model_validate(parent_dict)
                     synced_entries[parent_target_id] = parent_dict
 

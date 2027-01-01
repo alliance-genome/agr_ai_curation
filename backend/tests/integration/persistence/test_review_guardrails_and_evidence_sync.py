@@ -1657,7 +1657,7 @@ async def test_post_review_evidence_sync_on_directly_selected_owner_updates_payl
 
 @pytest.mark.asyncio
 async def test_whole_list_evidence_addition_preserves_planned_target_relationship_and_label_routing(
-    scope,
+    scope, monkeypatch
 ):
     from src.lib.domain_packs.evidence_scope import EvidenceRecordView
     from src.lib.validation_history.evidence_labels import projected_evidence_record
@@ -1797,6 +1797,159 @@ async def test_whole_list_evidence_addition_preserves_planned_target_relationshi
         )
         assert projected is not None
         assert projected.field_paths == ("evidence_record_ids[1]",)
+
+    # Reorder + add: [ev-1, ev-b2] proposed as [ev-b2, ev-1, ev-c2] with
+    # ev-c2 tagged evidence_record_ids[0] (referring to ev-b2 in the proposal).
+    # Reconciliation orders [ev-1, ev-b2, ev-c2], so ev-c2 must stay anchored
+    # to tid_evb2 and project to evidence_record_ids[1] after replay!
+    monkeypatch.setenv("VALIDATION_REVIEW_EXTRACTION_ATTEMPTS_PER_ENTRY", "3")
+    item2 = _build_multi_object_fixture(scope)
+    assoc_tid = item2.targets["entity-assoc-1"]
+    ev_b2 = _ev("ev-b2", "Second evidence quote.", page=5, section="Methods")
+    ev_c2 = {
+        **_ev("ev-c2", "Quote anchored to ev-b2 at proposed index 0.", page=6, section="Methods"),
+        "field_paths": ["evidence_record_ids[0]"],
+    }
+    # First attach ev_b2 so assoc has [ev-1, ev-b2].
+    c_b2 = _retain_followup(
+        item2, target_id=assoc_tid, outcome="additional_information", new_evidence=[ev_b2], operation_id="add-b2"
+    )
+    with store.SessionLocal() as db:
+        d_b2 = selections.source_state_digest(db, item2.aid)
+    await item2.adapter.select_source(
+        item2.context,
+        item2.checkpoint,
+        operation_id="sel-b2",
+        contribution_ref=c_b2,
+        field_paths=[],
+        evidence_ids=["ev-b2"],
+        expected_source_sha=d_b2,
+        reason="Attach ev-b2.",
+    )
+    obj_now = next(
+        o.model_dump(mode="json")
+        for o in item2.checkpoint().envelope.extracted_objects
+        if o.metadata["validation_history"]["target_id"] == assoc_tid
+    )
+    vh_now = obj_now["metadata"]["validation_history"]
+    tid_ev1, tid_evb2 = vh_now["elements"]["evidence_record_ids"]
+    fld_tid = vh_now["fields"]["evidence_record_ids"]
+    with store.SessionLocal.begin() as db:
+        op_r2 = uuid4().hex
+        p_r2 = store._append(
+            db,
+            item2.aid,
+            operation_id="decision:" + op_r2,
+            kind="decision",
+            body={
+                "actor": {"type": "agent", "id": "supervisor.validation_review"},
+                "entries": [{"target_id": assoc_tid, "action": "defer", "reason": "Reorder check"}],
+            },
+        )
+        store._append(
+            db,
+            item2.aid,
+            operation_id="episode-disposition:" + op_r2,
+            kind="episode_disposition",
+            parent_id=item2.ep,
+            body={"selection_ids": []},
+        )
+        p_r2_id = p_r2.id
+    wid_r = extraction_scheduling.request(
+        item2.context,
+        operation_id="whole-list-reorder-add",
+        parent_decision_id=p_r2_id,
+        entry_ids=[assoc_tid],
+        instructions="Reorder and add ev-c2.",
+        receipt={"agent_key": "saved-extractor", "execution_receipt": None, "contract": {"instructions": "Keep."}},
+        current_entries={assoc_tid: obj_now},
+    )
+    claim_r = work.claim(scope, wid_r)
+    assert claim_r is not None
+    work.mark_submitted(scope, wid_r, claim_r["lease_token"])
+    ret_r = extraction_results.retain(
+        scope,
+        wid_r,
+        claim_r["lease_token"],
+        {
+            "entries": [
+                {
+                    "entry_id": assoc_tid,
+                    "outcome": "additional_information",
+                    "assessment": "Reordered [ev-b2, ev-1, ev-c2].",
+                    "remaining_uncertainty": "",
+                    "proposed_values": [
+                        {
+                            "field_path": "evidence_record_ids",
+                            "value": ["ev-b2", "ev-1", "ev-c2"],
+                            "evidence_record_ids": ["ev-c2"],
+                            "collection_mappings": [
+                                {
+                                    "collection_path": "evidence_record_ids",
+                                    "source_collection_id": fld_tid,
+                                    "items": [
+                                        {
+                                            "item_key": "move-b2",
+                                            "relationship": "retain",
+                                            "predecessor_ids": [tid_evb2],
+                                            "reason": "Move ev-b2 first.",
+                                        },
+                                        {
+                                            "item_key": "move-ev1",
+                                            "relationship": "retain",
+                                            "predecessor_ids": [tid_ev1],
+                                            "reason": "Move ev-1 second.",
+                                        },
+                                        {
+                                            "item_key": "add-c2",
+                                            "relationship": "add",
+                                            "predecessor_ids": [],
+                                            "reason": "Add ev-c2.",
+                                        },
+                                    ],
+                                    "retired_item_ids": [],
+                                    "retirement_reason": "",
+                                }
+                            ],
+                        }
+                    ],
+                    "evidence_record_ids": ["ev-c2"],
+                }
+            ]
+        },
+        evidence_records=[ev_c2],
+    )
+    work.finish(scope, wid_r, claim_r["lease_token"], outcome=ret_r)
+    with store.SessionLocal() as db:
+        d_r = selections.source_state_digest(db, item2.aid)
+    await item2.adapter.select_source(
+        item2.context,
+        item2.checkpoint,
+        operation_id="select-whole-list-reorder-add",
+        contribution_ref=ret_r["contributions"][0],
+        field_paths=["evidence_record_ids"],
+        evidence_ids=["ev-c2"],
+        expected_source_sha=d_r,
+        reason="Apply reorder + add.",
+    )
+    for env in (
+        item2.checkpoint().envelope,
+        projection.read_dispatch_source(item2.plan.history_binding, item2.plan.envelope),
+    ):
+        assoc_r = next(o for o in env.extracted_objects if o.pending_ref_id == "entity-assoc-1")
+        assert assoc_r.evidence_record_ids == ["ev-1", "ev-b2", "ev-c2"]
+        assert assoc_r.payload["evidence_record_ids"] == ["ev-1", "ev-b2", "ev-c2"]
+        vh_r = assoc_r.metadata["validation_history"]
+        assert vh_r["elements"]["evidence_record_ids"][:2] == [tid_ev1, tid_evb2]
+        assert vh_r["evidence_label_anchors"]["ev-c2"]["evidence_record_ids[0]"]["target_id"] == tid_evb2
+        proj_c2 = projected_evidence_record(
+            EvidenceRecordView(record=ev_c2, field_paths=("evidence_record_ids[0]",)),
+            vh_r,
+            {},
+            whole_record=False,
+        )
+        assert proj_c2 is not None
+        assert proj_c2.field_paths == ("evidence_record_ids[1]",)
 
 
 @pytest.mark.asyncio

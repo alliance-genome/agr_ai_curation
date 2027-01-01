@@ -215,8 +215,6 @@ def source_envelope_in_transaction(db, scope, artifact_id, envelope):
                 updated_metadata["selected_extractor_contribution"] = selected["metadata"]["selected_extractor_contribution"]
             if "synced_extractor_contribution" in selected["metadata"]:
                 updated_metadata["synced_extractor_contribution"] = selected["metadata"]["synced_extractor_contribution"]
-            if "synced_followup_request_id" in selected["metadata"]:
-                updated_metadata["synced_followup_request_id"] = selected["metadata"]["synced_followup_request_id"]
             if "synced_child_evidence_by_request" in selected["metadata"]:
                 updated_metadata["synced_child_evidence_by_request"] = deepcopy(
                     selected["metadata"]["synced_child_evidence_by_request"]
