@@ -196,6 +196,11 @@ def capture_lookup(contract, tool_name, arguments, payload):
         path = urlsplit(str(arguments.get("url", ""))).path.rstrip("/")
         if path.startswith("/api/gene/") and not path.endswith("/orthologs"):
             role = "query_gene"
+    elif schema.__name__ == "AlleleResultEnvelope":
+        from .compact_contracts import _is_allele_summary_attempt
+
+        if not _is_allele_summary_attempt(attempt):
+            role = "auxiliary_context"
     records = []
     for path, record in entries:
         canonical = canonical_record(record, schema, record_role=role)

@@ -1627,6 +1627,35 @@ def test_allele_search_summary_gene_exclusion_and_capped_dedup_and_supersession(
         }
         assert assembled_f.allele_candidates == []
         assert len(assembled_f.candidates) == 2
+        gene_cand = next(c for c in assembled_f.candidates if c.value == "MGI:98765")
+        assert gene_cand.object_type is None
+        assert gene_cand.details["record_role"] == "auxiliary_context"
+
+        # End-to-end materialization & CSV export must also exclude auxiliary gene records
+        from src.lib.domain_packs.materialization import _candidate_matches
+        from src.lib.flows.output_projection import _format_candidate_matches_for_export
+
+        materialized_matches = _candidate_matches(assembled_f)
+        assert [m["value"] for m in materialized_matches] == ["MGI:101"]
+        assert _format_candidate_matches_for_export(materialized_matches, max_items=5) is None
+        assert validator_failure_classification(assembled_f) == "rejected_candidates"
+
+        # When an actual allele is plausible alongside an auxiliary gene, only the allele exports
+        assembled_f_plausible = rt_f.assemble({
+            "request_id": "req-summary",
+            "status": "unresolved",
+            "explanation": "Gene scope plausible and allele plausible.",
+            "candidates": [
+                {"record_ref": g_refs[0], "disposition": "plausible", "explanation": "Gene match."},
+                {"record_ref": a_refs[0], "disposition": "plausible", "explanation": "Candidate allele."},
+            ],
+        })
+        assert [row.allele_id for row in assembled_f_plausible.allele_candidates] == ["MGI:101"]
+        plausible_matches = _candidate_matches(assembled_f_plausible)
+        assert [m["value"] for m in plausible_matches] == ["MGI:101"]
+        assert _format_candidate_matches_for_export(plausible_matches, max_items=5) == (
+            "Tlr4<sup>tm1A</sup> (MGI:101)"
+        )
 
         with pytest.raises(ValueError, match="authoritative allele lookup"):
             rt_f.assemble({

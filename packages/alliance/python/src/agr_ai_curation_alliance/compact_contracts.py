@@ -1324,14 +1324,20 @@ def simple_decision_contract(
                 candidate_call_ids=candidate_call_ids,
             )
             additions["allele_candidates"] = [
-                row
-                for row, assessment, origin_call_id in zip(
-                    payload.get("allele_candidates", []),
+                deepcopy(row)
+                for assessment, origin_call_id in zip(
                     decision.candidates,
                     candidate_call_ids,
                     strict=True,
                 )
-                if assessment.disposition != "excluded" and origin_call_id in allele_call_ids
+                if assessment.disposition != "excluded"
+                and origin_call_id in allele_call_ids
+                and (
+                    row := workspace.record(
+                        request.request_id, assessment.record_ref
+                    ).result_rows.get("allele_candidates")
+                )
+                is not None
             ]
         elif name == "OntologyTermValidationResult" and "terms" in request.expected_result_fields:
             values = deepcopy(payload["resolved_values"])
