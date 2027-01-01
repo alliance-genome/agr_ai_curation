@@ -523,13 +523,16 @@ async def _run_flow_curation_handoff_impl(
                 "Curation handoff requires extraction results for at least one adapter key."
             )
 
-        has_custom_flow_layout = bool(_layout_source_node_ids(curation_layout))
+        effective_curation_layout = (
+            curation_layout if _layout_source_node_ids(curation_layout) else None
+        )
+        has_custom_flow_layout = effective_curation_layout is not None
 
         prep_groups = _handoff_prep_groups(
             db,
             extraction_results,
             adapter_keys=adapter_keys,
-            curation_layout=curation_layout,
+            curation_layout=effective_curation_layout,
         )
 
         reusable_session_ids = _find_reusable_flow_handoff_sessions(
@@ -540,7 +543,7 @@ async def _run_flow_curation_handoff_impl(
             flow_run_id=flow_run_id,
             adapter_keys=adapter_keys,
             prep_groups=prep_groups,
-            curation_layout=curation_layout,
+            curation_layout=effective_curation_layout,
         )
         if reusable_session_ids is not None:
             if committed_sources is not None:
@@ -607,7 +610,7 @@ async def _run_flow_curation_handoff_impl(
                         apply_flow_curation_layout_to_session(
                             db,
                             session_id=session_id,
-                            curation_layout=curation_layout,
+                            curation_layout=effective_curation_layout,
                             extraction_results=matched_group.records,
                         )
             else:
@@ -695,7 +698,7 @@ async def _run_flow_curation_handoff_impl(
                 apply_flow_curation_layout_to_session(
                     db,
                     session_id=bootstrap_response.session.session_id,
-                    curation_layout=curation_layout,
+                    curation_layout=effective_curation_layout,
                     extraction_results=group.records,
                 )
             else:
@@ -712,7 +715,7 @@ async def _run_flow_curation_handoff_impl(
                 if (
                     not has_custom_flow_layout
                     and group.adapter_key not in {None, "generic"}
-                    and (cleared or not getattr(bootstrap_response, "created", True))
+                    and (cleared or not bootstrap_response.created)
                 ):
                     apply_default_supporting_row_layout_to_session(
                         db,

@@ -280,7 +280,7 @@ class TestHandoffLayoutApplication:
             return SimpleNamespace(envelope_refs=[])
 
         async def _fake_bootstrap(*args, **kwargs):
-            return SimpleNamespace(session=SimpleNamespace(session_id="sess-new"))
+            return SimpleNamespace(created=True, session=SimpleNamespace(session_id="sess-new"))
 
         monkeypatch.setattr(bootstrap_service, "gen_ai_invoke_agent_span", _fake_span)
         monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
@@ -871,7 +871,7 @@ class TestHandoffLayoutApplication:
             bootstrap_calls.append(
                 (request.adapter_key, kwargs.get("exclude_session_ids", ()))
             )
-            return SimpleNamespace(session=SimpleNamespace(session_id=sid))
+            return SimpleNamespace(created=True, session=SimpleNamespace(session_id=sid))
 
         monkeypatch.setattr(bootstrap_service, "gen_ai_invoke_agent_span", _fake_span)
         monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
@@ -1894,7 +1894,7 @@ class TestCuratorOnly409GuardsAndNavigation:
 
         async def _fake_bootstrap(document_id, request, **kwargs):
             bootstrapped_prep_ids.append(kwargs.get("prep_extraction_result_id"))
-            return SimpleNamespace(session=SimpleNamespace(session_id=pdf_session_id))
+            return SimpleNamespace(created=True, session=SimpleNamespace(session_id=pdf_session_id))
 
         monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
         monkeypatch.setattr(bootstrap_service, "bootstrap_document_session", _fake_bootstrap)
@@ -3962,7 +3962,10 @@ class TestDefaultSupportingRowLayoutForChatSessions:
             bootstrap_flags.append(
                 (request.adapter_key, kwargs.get("apply_default_supporting_layout"))
             )
-            return SimpleNamespace(session=SimpleNamespace(session_id=f"sess-{request.adapter_key}"))
+            return SimpleNamespace(
+                created=True,
+                session=SimpleNamespace(session_id=f"sess-{request.adapter_key}"),
+            )
 
         monkeypatch.setattr(
             bootstrap_service,
@@ -4070,8 +4073,6 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         ],
     )
     def test_default_supporting_layout_skips_sessions_with_custom_flow_layout_state(self, scenario):
-        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
-
         sid = uuid4()
         c_primary = _make_candidate(
             session_id=sid,
@@ -4244,6 +4245,69 @@ class TestDefaultSupportingRowLayoutForChatSessions:
             trace_id=None,
         )
         assert default_applied == [str(sid_reuse)]
+
+        # 3) Empty-sources layout {"sources": []} does NOT split mixed generic custom-profile + PDF into 2 sessions
+        ext_custom_id = uuid4()
+        ext_pdf_id = uuid4()
+        custom_receipt = _profile_receipt("ca_widget", _widget_profile_contract())
+        ext_custom = CurationExtractionResultRecord(
+            extraction_result_id=str(ext_custom_id),
+            document_id=doc_id,
+            adapter_key="generic",
+            agent_key="ca_widget",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            metadata={"execution_context": {"step_id": "step_custom"}},
+            created_at=_now(),
+        )
+        ext_pdf = CurationExtractionResultRecord(
+            extraction_result_id=str(ext_pdf_id),
+            document_id=doc_id,
+            adapter_key="generic",
+            agent_key="pdf_extraction",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            metadata={"execution_context": {"step_id": "step_pdf"}},
+            created_at=_now(),
+        )
+        db_generic = Mock()
+        db_generic.in_transaction.return_value = True
+        db_generic.get.side_effect = lambda _model, uid: (
+            SimpleNamespace(execution_receipt=custom_receipt)
+            if str(uid) == str(ext_custom_id)
+            else SimpleNamespace(execution_receipt=None)
+        )
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: None,
+        )
+        generic_bootstraps: list[str] = []
+
+        async def _fake_generic_bootstrap(_doc_id, request, **kwargs):
+            sid_gen = f"sess-gen-{len(generic_bootstraps) + 1}"
+            generic_bootstraps.append(sid_gen)
+            return SimpleNamespace(created=True, session=SimpleNamespace(session_id=sid_gen))
+
+        monkeypatch.setattr(
+            bootstrap_service, "bootstrap_document_session", _fake_generic_bootstrap
+        )
+        res_empty_generic = await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_custom, ext_pdf],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-empty-generic",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout={"sources": []},
+            db=db_generic,
+            adapter_keys=["generic"],
+            trace_id=None,
+        )
+        assert res_empty_generic.review_session_ids == ["sess-gen-1"]
 
     def test_clear_flow_curation_layout_with_clear_supporting_restores_unconfigured_adapter(self):
         sid = uuid4()
