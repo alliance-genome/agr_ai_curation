@@ -617,6 +617,7 @@ export default function InteractiveHorizontalCurationGrid({
       envelopeRevision,
       pickerPaths,
       resolutionValues: cell?.resolution?.values ?? [],
+      candidateMatches: cell?.fieldValidation?.candidate_matches ?? [],
       recordLabel: row?.contextCell.value.identityLabel ?? candidate?.display_label ?? null,
     }
   }, [candidates, model, typeaheadPickerTarget])
@@ -1679,6 +1680,7 @@ export default function InteractiveHorizontalCurationGrid({
       ) : null}
       {typeaheadPickerTarget && typeaheadPickerContext ? (
         <TypeaheadOptionPickerDialog
+          candidateMatches={typeaheadPickerContext.candidateMatches}
           envelopeId={typeaheadPickerContext.envelopeId}
           envelopeRevision={typeaheadPickerContext.envelopeRevision}
           fieldLabel={typeaheadPickerTarget.fieldLabel}

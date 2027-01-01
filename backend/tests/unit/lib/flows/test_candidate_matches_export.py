@@ -192,3 +192,142 @@ def test_candidate_matches_field_does_not_alter_catalog_fingerprint():
     assert refs[-2:] == [export_fields.REVIEW_UNCERTAINTY_REF, export_fields.REVIEW_REASON_REF]
     without = export_fields.catalog_fingerprint([*fields, *export_fields.COMMON_FIELDS], {"receipt": 1})
     assert catalog["schema_fingerprint"] == without
+
+
+def test_materialized_single_candidate_allele_exports_unresolved_label_and_candidate_matches():
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.domain_packs.materialization import (
+        ValidatorResultMaterializationInput,
+        materialize_validator_results_into_envelope,
+    )
+    from src.lib.domain_packs.resolvable_values import unresolved_value
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+    from src.schemas.domain_validator import CandidateSearchSummary, DomainValidatorResultBase
+    from tests.validation_history_unit_support import result_with_history_receipt
+
+    class AlleleSearchResult(DomainValidatorResultBase):
+        search_summary: CandidateSearchSummary
+
+    pack = export_fields.packaged_domain_pack(
+        "allele", {"curation": {"domain_pack_id": "agr.alliance.allele"}}
+    )
+    assert pack is not None
+    envelope = DomainEnvelope(
+        envelope_id="env-ai47",
+        domain_pack_id=pack.metadata.pack_id,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_type="AlleleMention",
+                pending_ref_id="allele-mention-1",
+                status="pending",
+                payload={
+                    "mention": {"text": "Ai47"},
+                    "allele": unresolved_value(
+                        "Ai47", identity_keys=("primary_external_id", "allele_symbol", "taxon")
+                    ),
+                },
+            ),
+            CuratableObjectEnvelope(
+                object_type="AllelePaperEvidenceAssociation",
+                pending_ref_id="allele-ai47",
+                status="pending",
+                object_refs=[{"object_type": "AlleleMention", "pending_ref_id": "allele-mention-1"}],
+                payload={
+                    "association_kind": "allele_paper_evidence",
+                    **unresolved_value(
+                        "Ai47", identity_keys=("allele_identifier", "allele_label", "allele_taxon")
+                    ),
+                    "rationale": "Reporter line reported in Methods.",
+                },
+            ),
+        ],
+    )
+    from src.lib.domain_packs.validation_registry import (
+        DomainPackValidationRegistry,
+        ValidationBindingState,
+    )
+
+    [match] = DomainPackValidationRegistry.from_domain_pack(pack).match_bindings(
+        envelope, states=[ValidationBindingState.ACTIVE]
+    )
+    request = build_domain_validation_request(match).request
+    assert request is not None
+
+    validator_result = result_with_history_receipt(
+        AlleleSearchResult.model_validate(
+            {
+                "status": "unresolved",
+                "request_id": request.request_id,
+                "validator_binding_id": request.validator_binding_id,
+                "validator_agent": request.validator_agent.model_dump(),
+                "target": request.target.model_dump(),
+                "resolved_values": {},
+                "resolved_objects": [],
+                "missing_expected_fields": ["curie", "symbol", "taxon"],
+                "candidates": [
+                    {
+                        "value": "MGI:5750793",
+                        "label": "Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup>",
+                        "details": {
+                            "scientific_assessment": {
+                                "disposition": "plausible",
+                                "explanation": "Sole exact synonym hit for Ai47.",
+                            }
+                        },
+                    }
+                ],
+                "lookup_attempts": [
+                    {
+                        "provider": "agr_curation_query",
+                        "method": "search_alleles",
+                        "query": {"allele_symbol": "Ai47"},
+                        "result_count": 1,
+                        "outcome": "ambiguous",
+                    }
+                ],
+                "curator_message": "Single plausible candidate MGI:5750793 requires confirmation.",
+                "explanation": "Synonym-only hit.",
+                "search_summary": {
+                    "discovered_count": 1,
+                    "displayed_count": 1,
+                    "assessed_count": 1,
+                    "retained_count": 1,
+                    "resolved_count": 0,
+                    "search_incomplete": False,
+                },
+            }
+        )
+    )
+    materialized = materialize_validator_results_into_envelope(
+        envelope,
+        pack.metadata,
+        [ValidatorResultMaterializationInput(match=match, request=request, result=validator_result)],
+    )
+    assoc = next(
+        obj
+        for obj in materialized.envelope.extracted_objects
+        if obj.object_type == "AllelePaperEvidenceAssociation"
+    )
+    assert assoc.payload["lookup_outcome"] == "unresolved"
+
+    dumped = materialized.envelope.model_dump(mode="json")
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[
+            _envelope_step(
+                "allele_extractor",
+                "agr.alliance.allele",
+                dumped["extracted_objects"],
+                dumped["validation_findings"],
+            )
+        ],
+        flow_name="Allele Materialized Export",
+        output_format="csv",
+    )
+    plan = default_projection_plan(bundle, output_format="csv", row_source="object")
+    projection = finalize_output_projection(bundle, plan)
+    csv_text = _projection_content_for_file_type(output_format="csv", projection=projection)
+    parsed = list(csv.DictReader(io.StringIO(csv_text)))
+
+    assert len(parsed) == 1
+    assert parsed[0]["Allele paper/evidence association (lookup result)"] == "Unresolved by validator"
+    assert parsed[0]["Candidate matches"] == "Gt(ROSA)26Sor<sup>tm47(CAG-EGFP*)Hze</sup> (MGI:5750793)"

@@ -20,6 +20,7 @@ export interface CandidateMatchListProps {
   candidates: readonly ValidationCandidateMatch[]
   variant: 'readonly' | 'selectable'
   maxVisible?: number
+  actionHint?: string
   onSelectCandidate?: (candidate: NormalizedCandidateMatch) => void
   selectedIdentifier?: string | null
   selectedLabel?: string | null
@@ -66,6 +67,7 @@ export default function CandidateMatchList({
   candidates,
   variant,
   maxVisible = DEFAULT_VISIBLE_CANDIDATE_MATCHES,
+  actionHint = 'Click a candidate to pre-fill',
   onSelectCandidate,
   selectedIdentifier,
   selectedLabel,
@@ -184,24 +186,44 @@ export default function CandidateMatchList({
             </Box>
           ) : null}
         </Stack>
-        {candidate.reason ? (
-          <Typography
-            color="text.secondary"
-            data-slot="candidate-match-reason"
-            title={candidate.reason}
-            sx={{
-              display: '-webkit-box',
-              fontSize: '0.6875rem',
-              lineHeight: 1.35,
-              overflow: 'hidden',
-              overflowWrap: 'anywhere',
-              WebkitBoxOrient: 'vertical',
-              WebkitLineClamp: 2,
-            }}
-          >
-            {candidate.reason}
-          </Typography>
-        ) : null}
+        {(() => {
+          const explanationNotes = candidate.assessments.filter((item) => Boolean(item.explanation))
+          if (explanationNotes.length === 0) {
+            return null
+          }
+          return (
+            <Stack spacing={0.25}>
+              {explanationNotes.map((note, noteIndex) => {
+                const showDispositionPrefix =
+                  explanationNotes.length > 1
+                  && note.dispositionLabel !== null
+                  && note.disposition !== candidate.disposition
+                const fullText = showDispositionPrefix
+                  ? `${note.dispositionLabel}: ${note.explanation}`
+                  : note.explanation!
+                return (
+                  <Typography
+                    color="text.secondary"
+                    data-slot="candidate-match-reason"
+                    key={`${note.disposition}:${noteIndex}:${note.explanation}`}
+                    title={fullText}
+                    sx={{
+                      display: '-webkit-box',
+                      fontSize: '0.6875rem',
+                      lineHeight: 1.35,
+                      overflow: 'hidden',
+                      overflowWrap: 'anywhere',
+                      WebkitBoxOrient: 'vertical',
+                      WebkitLineClamp: 2,
+                    }}
+                  >
+                    {fullText}
+                  </Typography>
+                )
+              })}
+            </Stack>
+          )
+        })()}
       </Stack>
     )
 
@@ -291,7 +313,7 @@ export default function CandidateMatchList({
         </Typography>
         {isSelectable ? (
           <Typography sx={{ color: 'text.secondary', fontSize: '0.65625rem' }}>
-            Click a candidate to pre-fill
+            {actionHint}
           </Typography>
         ) : null}
       </Stack>

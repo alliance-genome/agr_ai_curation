@@ -1028,6 +1028,7 @@ export default function HorizontalGridEvidencePopover({
             {target.state !== 'resolved' && target.candidateMatches && target.candidateMatches.length > 0 ? (
               <CandidateMatchList
                 candidates={target.candidateMatches}
+                key={`${target.candidateId ?? 'none'}:${target.scope ?? 'field'}:${target.fieldLabel}`}
                 variant="readonly"
               />
             ) : null}

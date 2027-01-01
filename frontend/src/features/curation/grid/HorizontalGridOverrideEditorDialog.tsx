@@ -283,13 +283,14 @@ export default function HorizontalGridOverrideEditorDialog({
               <CandidateMatchList
                 candidates={candidateMatches}
                 disabled={isSaving}
+                key={value.value_path}
                 onSelectCandidate={(candidate) => {
                   const nextIdentity: HorizontalGridOverrideIdentity = { ...identity }
-                  if (value.id_key && candidate.identifier) {
-                    nextIdentity[value.id_key] = candidate.identifier
+                  if (value.id_key) {
+                    nextIdentity[value.id_key] = candidate.identifier ?? ''
                   }
-                  if (value.label_key && candidate.label) {
-                    nextIdentity[value.label_key] = candidate.label
+                  if (value.label_key) {
+                    nextIdentity[value.label_key] = candidate.label ?? ''
                   }
                   setEntries((current) => ({
                     ...current,
@@ -299,7 +300,11 @@ export default function HorizontalGridOverrideEditorDialog({
                 }}
                 selectedIdentifier={value.id_key ? (identity[value.id_key] ?? null) : null}
                 selectedLabel={value.label_key ? (identity[value.label_key] ?? null) : null}
-                variant="selectable"
+                variant={
+                  targets.length === 1 && cvPickerPaths.length === 0 && typeaheadPickerPaths.length === 0
+                    ? 'selectable'
+                    : 'readonly'
+                }
               />
             ) : null}
             {shownError ? (

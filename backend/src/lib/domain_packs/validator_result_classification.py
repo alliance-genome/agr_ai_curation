@@ -52,12 +52,26 @@ ValidatorFailureClassification = Literal[
 VALIDATOR_FAILURE_CLASSIFICATIONS: tuple[str, ...] = get_args(ValidatorFailureClassification)
 
 
-def _has_single_unconfirmed_candidate(result: DomainValidatorResultBase) -> bool:
-    """Return True when an unresolved result scientifically retained one plausible candidate."""
+def _classify_ambiguous_outcomes(
+    result: DomainValidatorResultBase,
+) -> Literal["ambiguous", "unresolved", "rejected_candidates"]:
+    """Classify an unresolved result whose lookup attempts include ``ambiguous``.
+
+    Uses only structural candidate accounting (``CandidateSearchSummary`` or
+    explicit ``scientific_assessment.disposition`` values) so a single
+    unconfirmed candidate or all-excluded search does not read as "Several
+    matches". Unassessed results without a search summary stay ``ambiguous``.
+    """
 
     summary = getattr(result, "search_summary", None)
     if isinstance(summary, CandidateSearchSummary):
-        return summary.retained_count == 1
+        if summary.retained_count >= 2:
+            return "ambiguous"
+        if summary.retained_count == 1:
+            return "unresolved"
+        if summary.assessed_count > 0 and not summary.search_incomplete:
+            return "rejected_candidates"
+        return "unresolved"
 
     has_scientific_assessment = False
     retained_values: set[str] = set()
@@ -72,7 +86,13 @@ def _has_single_unconfirmed_candidate(result: DomainValidatorResultBase) -> bool
         value = str(candidate.value or "").strip()
         if value:
             retained_values.add(value)
-    return has_scientific_assessment and len(retained_values) == 1
+    if not has_scientific_assessment:
+        return "ambiguous"
+    if len(retained_values) >= 2:
+        return "ambiguous"
+    if len(retained_values) == 1:
+        return "unresolved"
+    return "rejected_candidates"
 
 
 def validator_failure_classification(
@@ -96,10 +116,10 @@ def validator_failure_classification(
        incomplete (missing_expected_result_field). An unresolved result that
        filled none lists every expected field as missing whatever the
        reason, so that list alone does not decide.
-    4. Otherwise what the lookups found decides: several matches
-       (ambiguous), a conflict, nothing anywhere (not_found), or lookups that
-       found something the validator judged does not fit
-       (rejected_candidates).
+    4. Otherwise what the lookups found decides: multiple retained/unassessed
+       matches (ambiguous), a single retained or incomplete unconfirmed search
+       (unresolved), a conflict, nothing anywhere (not_found), or lookups that
+       found candidates the validator judged do not fit (rejected_candidates).
     """
 
     if getattr(result, "output_issues", []):
@@ -123,9 +143,7 @@ def validator_failure_classification(
         # Some expected fields filled and others not: incomplete.
         return "missing_expected_result_field"
     if "ambiguous" in outcomes:
-        if _has_single_unconfirmed_candidate(result):
-            return "unresolved"
-        return "ambiguous"
+        return _classify_ambiguous_outcomes(result)
     if "conflict" in outcomes:
         return "conflict"
     if outcomes == {"not_found"}:

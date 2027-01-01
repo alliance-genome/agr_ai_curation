@@ -233,9 +233,7 @@ export interface DomainEnvelopeReviewRowsResponse {
 export interface ValidationCandidateScientificAssessment {
   disposition?: string | null
   explanation?: string | null
-  reason?: string | null
   evidence_record_ids?: string[]
-  [key: string]: unknown
 }
 
 export interface ValidationCandidateMatch {

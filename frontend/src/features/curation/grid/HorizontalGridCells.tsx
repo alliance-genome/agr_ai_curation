@@ -583,6 +583,24 @@ export function HorizontalGridFieldCellContent({
                           {`· ${candidate.dispositionLabel}`}
                         </Box>
                       ) : null}
+                      {candidate.reason ? (
+                        <Typography
+                          data-slot="field-tooltip-candidate-reason"
+                          sx={{
+                            display: '-webkit-box',
+                            fontSize: '0.65625rem',
+                            lineHeight: 1.25,
+                            opacity: 0.88,
+                            overflow: 'hidden',
+                            overflowWrap: 'anywhere',
+                            WebkitBoxOrient: 'vertical',
+                            WebkitLineClamp: 2,
+                          }}
+                          variant="caption"
+                        >
+                          {candidate.reason}
+                        </Typography>
+                      ) : null}
                     </Box>
                   ))}
                   {overflowCandidates > 0 ? (

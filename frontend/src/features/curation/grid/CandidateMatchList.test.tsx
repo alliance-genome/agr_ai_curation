@@ -80,7 +80,15 @@ describe('normalizeCandidateMatches', () => {
       {
         label: 'Selected<sup>1</sup>',
         identifier: 'MGI:2222222',
-        scientific_assessment: { disposition: 'selected', reason: 'Strongest match.' },
+        scientific_assessment: { disposition: 'selected', explanation: 'Strongest match.' },
+      },
+      {
+        label: 'Nfatc1<sup>tm1Rao</sup>',
+        identifier: 'MGI:5295237',
+        scientific_assessment: {
+          disposition: 'plausible',
+          explanation: 'Second distinct supporting observation from gene-scoped search.',
+        },
       },
     ])
 
@@ -92,6 +100,10 @@ describe('normalizeCandidateMatches', () => {
       ['MGI:6502862', 'excluded'],
     ])
     expect(normalized[0]?.reason).toBe('Strongest match.')
+    expect(normalized[1]?.assessments.map((entry) => entry.explanation)).toEqual([
+      'Conditional-ready Nfatc1 allele consistent with fl/fl.',
+      'Second distinct supporting observation from gene-scoped search.',
+    ])
   })
 })
 
@@ -193,5 +205,77 @@ describe('HorizontalGridOverrideEditorDialog candidate pre-fill', () => {
         allele_taxon: '',
       }),
     )
+  })
+
+  it('clears the missing counterpart when switching from a complete candidate to an incomplete one', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn()
+
+    render(
+      <HorizontalGridOverrideEditorDialog
+        candidateMatches={[
+          {
+            label: 'Nfatc1<sup>tm1Rao</sup>',
+            identifier: 'MGI:5295237',
+            scientific_assessment: { disposition: 'plausible' },
+          },
+          {
+            label: null,
+            identifier: 'MGI:9999999',
+            scientific_assessment: { disposition: 'plausible' },
+          },
+        ]}
+        error={null}
+        fieldLabel="Allele label"
+        fieldPath="allele_label"
+        isSaving={false}
+        onClose={vi.fn()}
+        onRemove={vi.fn()}
+        onRemoveElement={vi.fn()}
+        onSave={onSave}
+        onSelectValue={vi.fn()}
+        open
+        targets={[unresolvedAlleleTarget()]}
+      />,
+    )
+
+    await user.click(screen.getByTestId('candidate-match-option-MGI:5295237'))
+    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('MGI:5295237')
+    expect(screen.getByLabelText(/Name/i)).toHaveValue('Nfatc1<sup>tm1Rao</sup>')
+
+    await user.click(screen.getByTestId('candidate-match-option-MGI:9999999'))
+    expect(screen.getByLabelText(/Identifier/i)).toHaveValue('MGI:9999999')
+    expect(screen.getByLabelText(/Name/i)).toHaveValue('')
+
+    await user.click(screen.getByRole('button', { name: 'Save override' }))
+    expect(onSave).not.toHaveBeenCalled()
+    expect(screen.getByTestId('horizontal-grid-override-error')).toHaveTextContent(
+      'Enter both the identifier and the name for a curator override.',
+    )
+  })
+
+  it('renders candidate matches read-only when the override dialog spans multiple targets', () => {
+    render(
+      <HorizontalGridOverrideEditorDialog
+        candidateMatches={sampleAlleleCandidates()}
+        error={null}
+        fieldLabel="Alleles"
+        fieldPath="alleles"
+        isSaving={false}
+        onClose={vi.fn()}
+        onRemove={vi.fn()}
+        onRemoveElement={vi.fn()}
+        onSave={vi.fn()}
+        onSelectValue={vi.fn()}
+        open
+        targets={[
+          unresolvedAlleleTarget({ value_path: 'alleles[0]' }),
+          unresolvedAlleleTarget({ value_path: 'alleles[1]', mention: 'Nfatc2-/-' }),
+        ]}
+      />,
+    )
+
+    expect(screen.getByTestId('candidate-match-item-MGI:5295237')).toBeInTheDocument()
+    expect(screen.queryByTestId('candidate-match-option-MGI:5295237')).not.toBeInTheDocument()
   })
 })

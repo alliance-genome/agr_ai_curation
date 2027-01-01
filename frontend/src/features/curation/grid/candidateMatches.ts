@@ -4,6 +4,12 @@ import type { HorizontalGridFieldCell } from './horizontalGridModel'
 
 export type CandidateDisposition = 'selected' | 'plausible' | 'unassessed' | 'excluded'
 
+export interface NormalizedCandidateAssessment {
+  disposition: CandidateDisposition
+  dispositionLabel: string | null
+  explanation: string | null
+}
+
 export interface NormalizedCandidateMatch {
   key: string
   label: string | null
@@ -11,8 +17,7 @@ export interface NormalizedCandidateMatch {
   disposition: CandidateDisposition
   dispositionLabel: string | null
   reason: string | null
-  score: number | null
-  raw: ValidationCandidateMatch
+  assessments: NormalizedCandidateAssessment[]
 }
 
 const DISPOSITION_PRIORITY: Record<CandidateDisposition, number> = {
@@ -45,18 +50,27 @@ function normalizeDisposition(match: ValidationCandidateMatch): CandidateDisposi
   return 'unassessed'
 }
 
-function candidateReason(match: ValidationCandidateMatch): string | null {
-  const assessment = match.scientific_assessment
-  if (!assessment) {
-    return null
+function candidateExplanation(match: ValidationCandidateMatch): string | null {
+  return cleanText(match.scientific_assessment?.explanation)
+}
+
+function appendUniqueAssessment(
+  assessments: NormalizedCandidateAssessment[],
+  next: NormalizedCandidateAssessment,
+): NormalizedCandidateAssessment[] {
+  if (next.disposition === 'unassessed' && !next.explanation) {
+    return assessments
   }
-  return cleanText(assessment.explanation) ?? cleanText(assessment.reason)
+  const alreadyPresent = assessments.some(
+    (item) => item.disposition === next.disposition && item.explanation === next.explanation,
+  )
+  return alreadyPresent ? assessments : [...assessments, next]
 }
 
 /**
- * Deduplicate and order validator candidate matches with plausible/selected
- * candidates first and excluded candidates last, preserving validator rank
- * order within each disposition bucket.
+ * Deduplicate mirrored candidate matches per identity while preserving distinct
+ * scientific assessments (explanations and dispositions) attached to repeated
+ * records, ordered with selected/plausible candidates first and excluded last.
  */
 export function normalizeCandidateMatches(
   matches: readonly ValidationCandidateMatch[] | null | undefined,
@@ -74,50 +88,51 @@ export function normalizeCandidateMatches(
       return
     }
     const disposition = normalizeDisposition(raw)
-    const reason = candidateReason(raw)
-    const score = typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : null
+    const explanation = candidateExplanation(raw)
     const key = identifier ? `id:${identifier}` : `label:${label}`
-    const candidate: NormalizedCandidateMatch = {
-      key,
-      label,
-      identifier,
+    const assessment: NormalizedCandidateAssessment = {
       disposition,
       dispositionLabel: DISPOSITION_LABELS[disposition],
-      reason,
-      score,
-      raw,
+      explanation,
     }
 
     const existing = deduped.get(key)
     if (!existing) {
-      deduped.set(key, { item: candidate, order: index })
+      deduped.set(key, {
+        order: index,
+        item: {
+          key,
+          label,
+          identifier,
+          disposition,
+          dispositionLabel: DISPOSITION_LABELS[disposition],
+          reason: explanation,
+          assessments: appendUniqueAssessment([], assessment),
+        },
+      })
       return
     }
 
+    const assessments = appendUniqueAssessment(existing.item.assessments, assessment)
     const existingPriority = DISPOSITION_PRIORITY[existing.item.disposition]
     const nextPriority = DISPOSITION_PRIORITY[disposition]
-    if (nextPriority < existingPriority) {
-      deduped.set(key, {
-        order: existing.order,
-        item: {
-          ...candidate,
-          label: candidate.label ?? existing.item.label,
-          identifier: candidate.identifier ?? existing.item.identifier,
-          reason: candidate.reason ?? existing.item.reason,
-          score: candidate.score ?? existing.item.score,
-        },
-      })
-    } else if (!existing.item.label || !existing.item.reason || existing.item.score === null) {
-      deduped.set(key, {
-        order: existing.order,
-        item: {
-          ...existing.item,
-          label: existing.item.label ?? candidate.label,
-          reason: existing.item.reason ?? candidate.reason,
-          score: existing.item.score ?? candidate.score,
-        },
-      })
-    }
+    const bestDisposition = nextPriority < existingPriority ? disposition : existing.item.disposition
+    const bestReason = nextPriority < existingPriority
+      ? (explanation ?? existing.item.reason)
+      : (existing.item.reason ?? explanation)
+
+    deduped.set(key, {
+      order: existing.order,
+      item: {
+        key,
+        label: existing.item.label ?? label,
+        identifier: existing.item.identifier ?? identifier,
+        disposition: bestDisposition,
+        dispositionLabel: DISPOSITION_LABELS[bestDisposition],
+        reason: bestReason,
+        assessments,
+      },
+    })
   })
 
   return [...deduped.values()]
