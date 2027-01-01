@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Iterable, Mapping
+
+from agr_ai_curation_runtime.tool_result_bounds import env_positive_int
 
 from agr_ai_curation_runtime.agr_lookup import (
     DEFAULT_BULK_TOTAL_MATCH_CAP,
@@ -515,24 +516,9 @@ ALLELE_MUTATION_DESCRIPTION_MAX_CHARS_ENV = "AGR_ALLELE_MUTATION_DESCRIPTION_MAX
 ALLELE_MUTATION_DESCRIPTION_MAX_CHARS_DEFAULT = 1000
 
 
-def _positive_env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        logger.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
-        return default
-    if value < 1:
-        logger.warning("Non-positive integer for %s=%r; using default %d", name, raw, default)
-        return default
-    return value
-
-
 def allele_mutation_description_max_notes() -> int:
     """Maximum distinct public mutation_description notes joined per allele."""
-    return _positive_env_int(
+    return env_positive_int(
         ALLELE_MUTATION_DESCRIPTION_MAX_NOTES_ENV,
         ALLELE_MUTATION_DESCRIPTION_MAX_NOTES_DEFAULT,
     )
@@ -540,7 +526,7 @@ def allele_mutation_description_max_notes() -> int:
 
 def allele_mutation_description_max_chars() -> int:
     """Maximum characters retained in an allele's hydrated mutation_description text."""
-    return _positive_env_int(
+    return env_positive_int(
         ALLELE_MUTATION_DESCRIPTION_MAX_CHARS_ENV,
         ALLELE_MUTATION_DESCRIPTION_MAX_CHARS_DEFAULT,
     )
@@ -755,103 +741,6 @@ def hydrate_allele_reference_counts(
     return {"status": "ok"}
 
 
-def hydrate_allele_mutation_descriptions(
-    db: Any,
-    rows: Iterable[dict[str, Any]],
-    *,
-    timeout_ms: int = 15000,
-    max_notes: int | None = None,
-    max_chars: int | None = None,
-) -> dict[str, Any]:
-    """Attach public non-obsolete biologicalentity_note mutation_description text in batched SQL.
-
-    Preserves any non-empty ``mutation_description`` already present on a row. When the DB
-    client does not expose a SQL session (stubbed DBs), returns ``{"status": "skipped_no_session"}``
-    and leaves ``mutation_description`` unset. On failure, returns a sanitized error status without
-    fabricating note text.
-    """
-    row_list = [row for row in rows if isinstance(row, dict)]
-    if not row_list:
-        return {"status": "ok"}
-
-    missing_curies = list(
-        dict.fromkeys(
-            str(row.get("curie")).strip()
-            for row in row_list
-            if isinstance(row.get("curie"), str)
-            and row["curie"].strip()
-            and not (
-                isinstance(row.get("mutation_description"), str)
-                and row["mutation_description"].strip()
-            )
-        )
-    )
-    if not missing_curies:
-        return {"status": "ok"}
-
-    effective_max_notes = (
-        max(1, int(max_notes)) if max_notes is not None else allele_mutation_description_max_notes()
-    )
-    effective_max_chars = (
-        max(1, int(max_chars)) if max_chars is not None else allele_mutation_description_max_chars()
-    )
-
-    try:
-        from sqlalchemy import text
-
-        session = create_db_session(db)
-    except Exception as exc:
-        error_info = structured_error_payload(exc)
-        logger.warning(
-            "Allele mutation-description session setup failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
-            len(missing_curies),
-            error_info.get("type"),
-            error_info.get("cause_type"),
-            error_info.get("category"),
-            error_info.get("sqlstate"),
-            extra={"sentry_skip_event": True},
-        )
-        return {"status": "error", "error": error_info}
-    if session is None:
-        return {"status": "skipped_no_session"}
-
-    try:
-        session.execute(
-            text("SELECT set_config('statement_timeout', :timeout, true)"),
-            {"timeout": str(max(1, int(timeout_ms)))},
-        )
-        notes_by_curie = _query_mutation_descriptions_on_session(session, missing_curies)
-    except Exception as exc:
-        error_info = structured_error_payload(exc)
-        logger.warning(
-            "Batch allele mutation-description query failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
-            len(missing_curies),
-            error_info.get("type"),
-            error_info.get("cause_type"),
-            error_info.get("category"),
-            error_info.get("sqlstate"),
-            extra={"sentry_skip_event": True},
-        )
-        return {"status": "error", "error": error_info}
-    finally:
-        session.close()
-
-    queried_set = set(missing_curies)
-    for row in row_list:
-        curie = row.get("curie")
-        if isinstance(curie, str) and curie.strip() in queried_set:
-            formatted, truncated = _format_mutation_description_notes(
-                notes_by_curie.get(curie.strip(), ()),
-                max_notes=effective_max_notes,
-                max_chars=effective_max_chars,
-            )
-            if formatted is not None:
-                row["mutation_description"] = formatted
-                if truncated:
-                    _mark_annotation_capped(row, "mutation_description")
-    return {"status": "ok"}
-
-
 def hydrate_allele_supplementary_facts(
     db: Any,
     rows: Iterable[dict[str, Any]],
@@ -864,7 +753,8 @@ def hydrate_allele_supplementary_facts(
     """Hydrate reference_count and mutation_description (and optional impact check) in one SQL session.
 
     Using one read-only session avoids extra connection checkouts while reporting
-    reference-count and mutation-description failures independently without fabricating values.
+    reference-count, mutation-description, and functional-impact check failures independently
+    without fabricating values.
     """
     row_list = [row for row in rows if isinstance(row, dict)]
     missing_ref_curies = list(
@@ -899,13 +789,13 @@ def hydrate_allele_supplementary_facts(
 
     ref_status: dict[str, Any] = {"status": "ok"}
     note_status: dict[str, Any] = {"status": "ok"}
-    impact_valid: bool | None = None
+    impact_status: dict[str, Any] = {"status": "skipped"}
 
     if not missing_ref_curies and not missing_note_curies and not impact_to_check:
         return {
             "reference_count": ref_status,
             "mutation_description": note_status,
-            "functional_impact_valid": impact_valid,
+            "functional_impact_check": impact_status,
         }
 
     effective_max_notes = (
@@ -935,17 +825,21 @@ def hydrate_allele_supplementary_facts(
             ref_status = {"status": "error", "error": error_info}
         if missing_note_curies:
             note_status = {"status": "error", "error": error_info}
+        if impact_to_check:
+            impact_status = {"status": "error", "error": error_info}
         return {
             "reference_count": ref_status,
             "mutation_description": note_status,
-            "functional_impact_valid": impact_valid,
+            "functional_impact_check": impact_status,
         }
 
     if session is None:
         return {
             "reference_count": {"status": "skipped_no_session"} if missing_ref_curies else ref_status,
             "mutation_description": {"status": "skipped_no_session"} if missing_note_curies else note_status,
-            "functional_impact_valid": False if impact_to_check else None,
+            "functional_impact_check": (
+                {"status": "skipped_no_session"} if impact_to_check else impact_status
+            ),
         }
 
     timeout_str = str(max(1, int(timeout_ms)))
@@ -956,16 +850,41 @@ def hydrate_allele_supplementary_facts(
             {"timeout": timeout_str},
         )
 
-    def _safe_rollback() -> None:
+    def _recover_session_for_next_query() -> dict[str, Any] | None:
+        """Reset aborted transaction and re-establish statement_timeout; return error info if recovery fails."""
         rollback = getattr(session, "rollback", None)
         if callable(rollback):
             try:
                 rollback()
-            except Exception:
-                pass
+            except Exception as exc:
+                err = structured_error_payload(exc)
+                logger.warning(
+                    "Allele hydration rollback failed (exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                    err.get("type"),
+                    err.get("cause_type"),
+                    err.get("category"),
+                    err.get("sqlstate"),
+                    extra={"sentry_skip_event": True},
+                )
+                return err
+        try:
+            _set_timeout()
+        except Exception as exc:
+            err = structured_error_payload(exc)
+            logger.warning(
+                "Allele hydration timeout restoration failed (exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                err.get("type"),
+                err.get("cause_type"),
+                err.get("category"),
+                err.get("sqlstate"),
+                extra={"sentry_skip_event": True},
+            )
+            return err
+        return None
 
     counts_by_curie: dict[str, int] | None = None
     notes_by_curie: dict[str, list[str]] | None = None
+    session_unusable_error: dict[str, Any] | None = None
     try:
         _set_timeout()
         if missing_ref_curies:
@@ -983,53 +902,51 @@ def hydrate_allele_supplementary_facts(
                     extra={"sentry_skip_event": True},
                 )
                 ref_status = {"status": "error", "error": error_info}
-                _safe_rollback()
                 if missing_note_curies or impact_to_check:
-                    try:
-                        _set_timeout()
-                    except Exception:
-                        pass
+                    session_unusable_error = _recover_session_for_next_query()
 
         if missing_note_curies:
-            try:
-                notes_by_curie = _query_mutation_descriptions_on_session(session, missing_note_curies)
-            except Exception as exc:
-                error_info = structured_error_payload(exc)
-                logger.warning(
-                    "Batch allele mutation-description query failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
-                    len(missing_note_curies),
-                    error_info.get("type"),
-                    error_info.get("cause_type"),
-                    error_info.get("category"),
-                    error_info.get("sqlstate"),
-                    extra={"sentry_skip_event": True},
-                )
-                note_status = {"status": "error", "error": error_info}
-                _safe_rollback()
-                if impact_to_check:
-                    try:
-                        _set_timeout()
-                    except Exception:
-                        pass
+            if session_unusable_error is not None:
+                note_status = {"status": "error", "error": session_unusable_error}
+            else:
+                try:
+                    notes_by_curie = _query_mutation_descriptions_on_session(session, missing_note_curies)
+                except Exception as exc:
+                    error_info = structured_error_payload(exc)
+                    logger.warning(
+                        "Batch allele mutation-description query failed (count=%d, exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                        len(missing_note_curies),
+                        error_info.get("type"),
+                        error_info.get("cause_type"),
+                        error_info.get("category"),
+                        error_info.get("sqlstate"),
+                        extra={"sentry_skip_event": True},
+                    )
+                    note_status = {"status": "error", "error": error_info}
+                    if impact_to_check:
+                        session_unusable_error = _recover_session_for_next_query()
 
         if impact_to_check:
-            try:
-                found = session.execute(
-                    text(ALLELE_FUNCTIONAL_IMPACT_CHECK_SQL_TEXT),
-                    {"impact": impact_to_check},
-                ).fetchall()
-                impact_valid = bool(found)
-            except Exception as exc:
-                error_info = structured_error_payload(exc)
-                logger.warning(
-                    "Allele functional-impact vocabulary check failed (exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
-                    error_info.get("type"),
-                    error_info.get("cause_type"),
-                    error_info.get("category"),
-                    error_info.get("sqlstate"),
-                    extra={"sentry_skip_event": True},
-                )
-                impact_valid = None
+            if session_unusable_error is not None:
+                impact_status = {"status": "error", "error": session_unusable_error}
+            else:
+                try:
+                    found = session.execute(
+                        text(ALLELE_FUNCTIONAL_IMPACT_CHECK_SQL_TEXT),
+                        {"impact": impact_to_check},
+                    ).fetchall()
+                    impact_status = {"status": "valid" if found else "invalid"}
+                except Exception as exc:
+                    error_info = structured_error_payload(exc)
+                    logger.warning(
+                        "Allele functional-impact vocabulary check failed (exception_type=%s, cause_type=%s, category=%s, sqlstate=%s)",
+                        error_info.get("type"),
+                        error_info.get("cause_type"),
+                        error_info.get("category"),
+                        error_info.get("sqlstate"),
+                        extra={"sentry_skip_event": True},
+                    )
+                    impact_status = {"status": "error", "error": error_info}
     except Exception as exc:
         error_info = structured_error_payload(exc)
         logger.warning(
@@ -1044,6 +961,8 @@ def hydrate_allele_supplementary_facts(
             ref_status = {"status": "error", "error": error_info}
         if missing_note_curies and notes_by_curie is None:
             note_status = {"status": "error", "error": error_info}
+        if impact_to_check and impact_status.get("status") == "skipped":
+            impact_status = {"status": "error", "error": error_info}
     finally:
         session.close()
 
@@ -1072,7 +991,7 @@ def hydrate_allele_supplementary_facts(
     return {
         "reference_count": ref_status,
         "mutation_description": note_status,
-        "functional_impact_valid": impact_valid,
+        "functional_impact_check": impact_status,
     }
 
 
@@ -1086,7 +1005,7 @@ __all__ = [
     "allele_mutation_description_max_notes", "alliance_object_type", "alliance_projection_metadata",
     "alliance_projection_type", "bulk_item_status_from_lookup_status", "candidate_from_result",
     "cap_bulk_total_matches", "entity_detail_lookup_attempts", "fetch_allele_details_bulk",
-    "fetch_gene_details_bulk", "hydrate_allele_mutation_descriptions",
-    "hydrate_allele_reference_counts", "hydrate_allele_supplementary_facts", "lookup_attempt",
-    "lookup_response_payload", "projection_from_entity_match", "projection_from_result",
+    "fetch_gene_details_bulk", "hydrate_allele_reference_counts",
+    "hydrate_allele_supplementary_facts", "lookup_attempt", "lookup_response_payload",
+    "projection_from_entity_match", "projection_from_result",
 ]

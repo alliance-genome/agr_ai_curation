@@ -338,8 +338,8 @@ class ValidatorDecisionWorkspace:
 
     def scoped_lookup_records(
         self, request_id: str
-    ) -> list[tuple[ValidatorLookupAttempt, list[CanonicalValidatorRecord]]]:
-        """Return detached (attempt, records) pairs registered for one request."""
+    ) -> list[tuple[str, ValidatorLookupAttempt, list[CanonicalValidatorRecord]]]:
+        """Return detached (call_id, attempt, records) triples registered for one request."""
         self._contract(request_id)
         by_call: dict[str, list[CanonicalValidatorRecord]] = {
             call_id: [] for call_id, _ in self._lookups[request_id]
@@ -348,7 +348,7 @@ class ValidatorDecisionWorkspace:
             if owner == request_id and call_id in by_call:
                 by_call[call_id].append(deepcopy(record))
         return [
-            (attempt.model_copy(deep=True), by_call[call_id])
+            (call_id, attempt.model_copy(deep=True), by_call[call_id])
             for call_id, attempt in self._lookups[request_id]
         ]
 

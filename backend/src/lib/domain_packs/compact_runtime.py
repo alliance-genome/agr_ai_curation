@@ -61,7 +61,7 @@ def fail_compact_assembly() -> NoReturn:
 
 def _stored_response_cap_metadata(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     """Detect whether a captured provider response was already truncated before buffering."""
-    cap_keys = ("display_capped", "result_capped", "bulk_display_capped")
+    cap_keys = ("display_capped", "discovery_capped", "result_capped", "bulk_display_capped")
 
     def _is_capped(mapping: Any) -> bool:
         return isinstance(mapping, Mapping) and any(bool(mapping.get(key)) for key in cap_keys)
@@ -426,10 +426,10 @@ class CompactValidatorRuntime:
                 and "past the end of the" in str(exc)
             ):
                 raise ValueError(
-                    f"result_offset {offset} is past the buffered rows of this display-capped "
+                    f"result_offset {offset} is past the buffered rows of this provider-capped "
                     "lookup; lookup_ref only pages rows already returned by the provider. "
-                    "Run a new lookup without lookup_ref using a higher limit (or discovery_limit) "
-                    "to retrieve additional rows."
+                    "Run a new lookup without lookup_ref using a higher limit or narrower query "
+                    "filters to retrieve additional rows."
                 ) from exc
             raise
         if cap_info and not detail_path and isinstance(bounded, dict):
@@ -445,17 +445,17 @@ class CompactValidatorRuntime:
                 if returned_items == 0:
                     page_meta["instructions"] = (
                         f"The stored lookup buffer contains only {total_buffered} row(s) because "
-                        f"the provider response was display-capped; result_offset={actual_offset} "
+                        f"the provider response was capped; result_offset={actual_offset} "
                         "is at the end of the buffered rows. Do not keep paging with "
                         "lookup_ref/result_offset; run a new lookup without lookup_ref using a "
-                        "higher limit (or discovery_limit) to retrieve remaining rows."
+                        "higher limit or narrower query filters to retrieve remaining rows."
                     )
                 else:
                     page_meta["instructions"] = (
                         f"Returned {returned_items} buffered row(s) from offset {actual_offset} of "
                         f"{total_buffered} stored row(s), but the underlying provider response was "
-                        "display-capped. Run a new lookup without lookup_ref using a higher limit "
-                        "(or discovery_limit) to retrieve rows beyond the stored buffer."
+                        "capped. Run a new lookup without lookup_ref using a higher limit or "
+                        "narrower query filters to retrieve rows beyond the stored buffer."
                     )
         return bounded
 

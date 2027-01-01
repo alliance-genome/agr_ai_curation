@@ -32,12 +32,15 @@ Each validator request receives the counts, outcomes, records and skipped symbol
 for its own inputs. A detail-source outage is reported as transient even when
 some candidate rows were retrieved. The allele result includes a request-level
 `search_summary`.
-Discovered and displayed counts include repeat observations across calls.
-Assessed counts explicit assessments of record references. Retained and
-resolved count distinct identifiers. A cap, a failed search or an unassessed
-row leaves the search incomplete even when independent evidence resolves the
-identity. All assessed candidates keep their dispositions and explanations,
-including exclusions. Only selected or plausible records enter `allele_candidates`.
+Discovered and displayed counts track distinct allele identifiers returned across
+allele lookup attempts (excluding auxiliary non-allele calls such as `search_genes`),
+plus conservative undisplayed counts for unsuperseded capped scopes. Re-running a
+display-capped query with a larger `limit` for the same scope supersedes the earlier
+display cap. Assessed, retained, and resolved counts track distinct allele identifiers.
+A cap, a failed search or an unassessed row leaves the search incomplete even when
+independent evidence resolves the identity. All assessed candidates keep their
+dispositions and explanations, including exclusions. Only selected or plausible
+records enter `allele_candidates`.
 
 The result schema change requires a new authenticated validation and review
 round to replay an older allele recipe. Previously published snapshots remain

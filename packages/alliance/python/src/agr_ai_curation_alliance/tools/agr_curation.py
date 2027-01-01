@@ -45,8 +45,6 @@ from .agr_lookup import (
     entity_detail_lookup_attempts as _entity_detail_lookup_attempts,
     fetch_allele_details_bulk as _fetch_allele_details_bulk,
     fetch_gene_details_bulk as _fetch_gene_details_bulk,
-    hydrate_allele_mutation_descriptions as _hydrate_allele_mutation_descriptions,
-    hydrate_allele_reference_counts as _hydrate_allele_reference_counts,
     hydrate_allele_supplementary_facts as _hydrate_allele_supplementary_facts,
     lookup_attempt as _lookup_attempt,
     lookup_response_payload as _lookup_response_payload,
@@ -1447,28 +1445,39 @@ _GREEK_SHORT_TRANSLITERATION: Dict[str, str] = {
 }
 _KNOWN_ALLELE_FUNCTIONAL_IMPACT_TERMS: Tuple[str, ...] = (
     "RMCE-ready",
+    "altered_localization",
     "amorphic_(null/knockout)",
-    "antimorphic_(dominant_negative)",
-    "chemogenetic",
     "conditional_ready",
-    "degron",
+    "constitutively_active",
+    "dominant_negative_(antimorphic)",
     "epitope_tag",
     "humanized_sequence",
-    "hypermorphic_(gain_of_function)",
     "hypomorphic_(reduction_of_function)",
     "inducible",
     "inserted_expressed_sequence",
-    "neomorphic",
+    "modified_isoform(s)",
+    "modified_regulatory_region",
     "no_functional_change",
-    "optogenetic",
     "recombinase",
     "reporter",
     "transactivator",
-    "transrepressor",
 )
 _KNOWN_ALLELE_FUNCTIONAL_IMPACTS_LOWER = frozenset(
     term.casefold() for term in _KNOWN_ALLELE_FUNCTIONAL_IMPACT_TERMS
 )
+_LITERAL_ALLELE_MATCH_TYPES = frozenset({"exact_id", "exact", "starts_with", "contains"})
+_CLIENT_LITERAL_RANK_BY_MATCH_TYPE: Dict[str, int] = {
+    "exact_id": 0,
+    "exact": 1,
+    "starts_with": 2,
+    "contains": 3,
+    "gene_association": 4,
+}
+_CLIENT_HINT_REASONS = frozenset({
+    "full_name_attribution_text",
+    "structured_functional_impact",
+    "verified_is_allele_of",
+})
 
 
 def _normalize_allele_punctuation_and_glyphs(text: str) -> str:
@@ -1579,17 +1588,26 @@ def _apply_allele_attribution_ranking(
     *,
     preserve_literal_tier: bool,
 ) -> List[Dict[str, Any]]:
-    """Apply normalized, apostrophe-insensitive attribution ranking stably across hydrated rows."""
+    """Apply normalized, apostrophe-insensitive attribution ranking stably across hydrated rows.
+
+    On literal/gene-scoped paths (``preserve_literal_tier=True``), the pinned client's SQL
+    ordering is preserved verbatim unless Python discovers an attribution match that SQL missed
+    (for example, apostrophe mismatch). When Python adds a new attribution match, sorting uses
+    the client's exact tiering: ``LEAST(literal_rank, 2)``, combined hint count descending,
+    ``literal_rank`` ascending, then original order.
+    """
     attribution_key = _attribution_comparison_key(attribution)
     if not attribution_key or not rows:
         return rows
     matched_flags: List[bool] = []
     any_match = False
+    newly_matched = False
     for row in rows:
         reasons = row.get("match_reasons")
         already_matched = isinstance(reasons, list) and "full_name_attribution_text" in reasons
         matched = already_matched or _row_matches_allele_attribution(row, attribution_key)
         if matched and not already_matched:
+            newly_matched = True
             if isinstance(reasons, list):
                 reasons.append("full_name_attribution_text")
             else:
@@ -1599,14 +1617,21 @@ def _apply_allele_attribution_ranking(
             any_match = True
     if not any_match:
         return rows
+    if preserve_literal_tier and not newly_matched:
+        return rows
 
     indexed = list(enumerate(zip(rows, matched_flags)))
     if preserve_literal_tier:
-        def _sort_key(item: Tuple[int, Tuple[Dict[str, Any], bool]]) -> Tuple[int, int, int]:
-            idx, (row, matched) = item
-            match_type = row.get("match_type")
-            tier = 0 if match_type in {"exact_id", "exact"} else 1 if match_type == "starts_with" else 2
-            return (tier, 0 if matched else 1, idx)
+        def _sort_key(item: Tuple[int, Tuple[Dict[str, Any], bool]]) -> Tuple[int, int, int, int]:
+            idx, (row, _matched) = item
+            literal_rank = _CLIENT_LITERAL_RANK_BY_MATCH_TYPE.get(str(row.get("match_type") or ""), 4)
+            reasons_list = row.get("match_reasons")
+            hint_score = (
+                len(_CLIENT_HINT_REASONS.intersection(reasons_list))
+                if isinstance(reasons_list, list)
+                else 0
+            )
+            return (min(literal_rank, 2), -hint_score, literal_rank, idx)
     else:
         def _sort_key(item: Tuple[int, Tuple[Dict[str, Any], bool]]) -> Tuple[int, int]:
             idx, (_row, matched) = item
@@ -1908,12 +1933,77 @@ def _apply_mutation_description_hydration_error(
     return result
 
 
+def _apply_functional_impact_check_error(
+    result: AgrQueryResult,
+    check_status: Mapping[str, Any],
+    *,
+    method: str,
+    impact: str,
+) -> AgrQueryResult:
+    """Surface a transient DB failure during functional-impact vocabulary validation."""
+    if check_status.get("status") != "error":
+        return result
+    error_info = check_status.get("error") if isinstance(check_status.get("error"), Mapping) else {}
+    note = (
+        f"Allele functional-impact term {impact!r} could not be verified against the curation "
+        "database vocabulary due to a database failure; allele rows are retained."
+    )
+    coverage = {
+        **(result.coverage or {}),
+        "functional_impact_check_unavailable": True,
+        "source_failed": True,
+        "complete": False,
+    }
+    if error_info.get("category"):
+        coverage["functional_impact_error_category"] = error_info["category"]
+    if error_info.get("sqlstate"):
+        coverage["functional_impact_sqlstate"] = error_info["sqlstate"]
+    result.coverage = coverage
+    warnings = list(result.warnings or [])
+    if "functional_impact_check_failed" not in warnings:
+        warnings.append("functional_impact_check_failed")
+    result.warnings = warnings
+    result.status = "error"
+    result.lookup_status = LOOKUP_STATUS_TRANSIENT
+    result.failure_classification = LOOKUP_STATUS_TRANSIENT
+    result.message = " ".join(filter(None, (result.message, note)))
+    result.explanation = " ".join(filter(None, (result.explanation, note)))
+    for projection in result.result_projections or []:
+        projection["projection_status"] = "candidate"
+    check_attempt = _lookup_attempt(
+        method=method,
+        attempted_query={
+            "method": method,
+            "lookup_stage": "check_allele_functional_impact",
+            "allele_functional_impact": impact,
+        },
+        lookup_status=LOOKUP_STATUS_TRANSIENT,
+        explanation=note,
+        candidate_count=0,
+    )
+    check_attempt["coverage"] = {
+        "lookup_stage": "check_allele_functional_impact",
+        "functional_impact_check_unavailable": True,
+        "source_failed": True,
+        "complete": False,
+        **({"functional_impact_error_category": error_info["category"]} if error_info.get("category") else {}),
+        **({"functional_impact_sqlstate": error_info["sqlstate"]} if error_info.get("sqlstate") else {}),
+    }
+    if error_info:
+        check_attempt["error"] = dict(error_info)
+    attempts = list(result.lookup_attempts or [])
+    attempts.append(check_attempt)
+    result.lookup_attempts = attempts
+    return result
+
+
 def _apply_allele_hydration_errors(
     result: AgrQueryResult,
     supplementary_status: Mapping[str, Any],
     *,
     method: str,
     curies: Sequence[str] = (),
+    impact: Optional[str] = None,
 ) -> AgrQueryResult:
     ref_status = supplementary_status.get("reference_count")
     if isinstance(ref_status, Mapping):
@@ -1921,6 +2011,9 @@ def _apply_allele_hydration_errors(
     note_status = supplementary_status.get("mutation_description")
     if isinstance(note_status, Mapping):
         _apply_mutation_description_hydration_error(result, note_status, method=method, curies=curies)
+    impact_status = supplementary_status.get("functional_impact_check")
+    if isinstance(impact_status, Mapping) and impact:
+        _apply_functional_impact_check_error(result, impact_status, method=method, impact=impact)
     return result
 
 
@@ -2511,7 +2604,12 @@ def _rich_allele_search(
     rows = result["candidates"]
     coverage = dict(result["coverage"])
     matched_query_variant: Optional[str] = None
-    if not rows and not coverage.get("detail_missing_count"):
+    has_literal_match = any(
+        row.get("match_type") in _LITERAL_ALLELE_MATCH_TYPES for row in rows
+    )
+    # Trigger normalized literal fallback whenever a non-empty literal symbol produced no
+    # literal match (including gene-scoped calls that only returned gene_association rows).
+    if symbol.strip() and not has_literal_match and not coverage.get("detail_missing_count"):
         for query_variant in _allele_literal_query_variants(symbol):
             try:
                 variant_result = db.search_allele_candidates(
@@ -2526,18 +2624,24 @@ def _rich_allele_search(
                 )
             except Exception as exc:
                 return _literal_search_error(exc, stage="Allele normalized literal retry")
-            if variant_result["candidates"] or variant_result["coverage"].get("detail_missing_count"):
-                rows = variant_result["candidates"]
+            variant_rows = variant_result["candidates"]
+            variant_has_literal = any(
+                row.get("match_type") in _LITERAL_ALLELE_MATCH_TYPES for row in variant_rows
+            )
+            if variant_has_literal or (
+                not rows and (variant_rows or variant_result["coverage"].get("detail_missing_count"))
+            ):
+                rows = variant_rows
                 coverage = dict(variant_result["coverage"])
                 matched_query_variant = query_variant
                 coverage["matched_query_variant"] = query_variant
                 break
-    # If an apostrophe-bearing attribution hint missed in SQL on a capped result,
-    # retry once with apostrophes removed so "Ji'nan" <-> "Jinan" matches before display truncation.
+    # When a display-capped literal/gene-scoped search had 0 SQL attribution matches
+    # (for example, "Jinan University" vs stored "Ji'nan University" or vice versa),
+    # rerank the bounded discovered pool apostrophe-insensitively before slicing to limit.
     if (
         rows
         and normalized_attribution
-        and "'" in normalized_attribution
         and coverage.get("display_capped")
         and not any(
             isinstance(row.get("match_reasons"), list)
@@ -2545,28 +2649,44 @@ def _rich_allele_search(
             for row in rows
         )
     ):
-        no_apostrophe_attr = normalized_attribution.replace("'", "")
-        if no_apostrophe_attr and no_apostrophe_attr != normalized_attribution:
+        pool_limit = min(
+            max(limit, int(coverage.get("discovered_count") or discovery_limit)),
+            discovery_limit,
+        )
+        retry_attr = (
+            normalized_attribution.replace("'", "")
+            if "'" in normalized_attribution
+            else normalized_attribution
+        )
+        if pool_limit > limit or retry_attr != normalized_attribution:
             try:
                 attr_retry = db.search_allele_candidates(
                     matched_query_variant or symbol,
                     taxon_curie=taxon,
                     gene_identifier=gene,
-                    attribution_hint=no_apostrophe_attr,
+                    attribution_hint=retry_attr or normalized_attribution,
                     functional_impact_hint=impact,
                     include_synonyms=include_synonyms,
-                    limit=limit,
+                    limit=pool_limit,
                     discovery_limit=discovery_limit,
                 )
             except Exception as exc:
                 return _literal_search_error(exc, stage="Allele attribution retry")
+            full_rows = _apply_allele_attribution_ranking(
+                list(attr_retry["candidates"]),
+                normalized_attribution,
+                preserve_literal_tier=True,
+            )
             if any(
                 isinstance(row.get("match_reasons"), list)
                 and "full_name_attribution_text" in row["match_reasons"]
-                for row in attr_retry["candidates"]
+                for row in full_rows
             ):
-                rows = attr_retry["candidates"]
+                rows = full_rows[:limit]
                 coverage = dict(attr_retry["coverage"])
+                coverage["returned_count"] = len(rows)
+                coverage["display_limit"] = limit
+                coverage["display_capped"] = len(full_rows) > limit
                 if matched_query_variant:
                     coverage["matched_query_variant"] = matched_query_variant
     if rows and normalized_attribution:
@@ -2724,11 +2844,17 @@ def _rich_allele_search(
         supplementary_status,
         method="search_alleles",
         curies=[row.get("curie") for row in rows if isinstance(row, Mapping) and row.get("curie")],
+        impact=need_impact_db_check,
     )
     if retrieval_method == "fuzzy_trigram":
         # allele_attribution is applied on hydrated fuzzy candidates; only impact remains unsupported.
         _report_unsupported_allele_hints(result, None, impact)
-    if need_impact_db_check and supplementary_status.get("functional_impact_valid") is False:
+    impact_check = supplementary_status.get("functional_impact_check")
+    if (
+        need_impact_db_check
+        and isinstance(impact_check, Mapping)
+        and impact_check.get("status") in {"invalid", "skipped_no_session"}
+    ):
         _apply_unrecognized_functional_impact_warning(result, need_impact_db_check)
     return result
 
@@ -4011,6 +4137,7 @@ def agr_curation_query(
                 taxon_ids = list(PROVIDER_TO_TAXON.values())
 
             symbol_variants = _allele_exact_symbol_variants(allele_symbol)
+            variant_casefolds = {variant.casefold() for variant in symbol_variants}
 
             alleles_data: List[Dict[str, Any]] = []
             seen_curies: set[str] = set()  # Avoid duplicates across variants
@@ -4125,6 +4252,15 @@ def agr_curation_query(
                                     )
                                 )
                             else:
+                                # If an earlier variant matched a synonym/plain annotation of an active
+                                # allele whose official symbol matches a later normalized/HTML variant,
+                                # do not poison seen_curies or miscount it as inactive.
+                                if (
+                                    detail
+                                    and isinstance(public_symbol, str)
+                                    and public_symbol.casefold() in variant_casefolds
+                                ):
+                                    continue
                                 seen_curies.add(curie)
                                 excluded_inactive_count += 1
 

@@ -453,3 +453,62 @@ def test_live_db_cited_reference_allele_lookup_and_reference_counts(live_db_engi
             "Seq Scan on allele_reference" in line or "Seq Scan on biologicalentity" in line
             for line in count_plan
         ), count_plan
+
+
+def test_live_db_mutation_description_and_functional_impact_sql(live_db_engine):
+    """Verify shipped mutation_description and functional-impact SQL against live Postgres."""
+    from pathlib import Path
+    import sys
+
+    from sqlalchemy import bindparam
+
+    repo_root = Path(__file__).resolve().parents[5]
+    alliance_src = str(repo_root / "packages" / "alliance" / "python" / "src")
+    if alliance_src not in sys.path:
+        sys.path.insert(0, alliance_src)
+
+    from agr_ai_curation_alliance.tools.agr_curation import _KNOWN_ALLELE_FUNCTIONAL_IMPACT_TERMS
+    from agr_ai_curation_alliance.tools.agr_lookup import (
+        ALLELE_FUNCTIONAL_IMPACT_CHECK_SQL_TEXT,
+        ALLELE_MUTATION_DESCRIPTION_SQL_TEXT,
+    )
+
+    note_sql = text(ALLELE_MUTATION_DESCRIPTION_SQL_TEXT).bindparams(
+        bindparam("allele_curies", expanding=True)
+    )
+    impact_sql = text(ALLELE_FUNCTIONAL_IMPACT_CHECK_SQL_TEXT)
+
+    with live_db_engine.connect() as conn:
+        # 1) Public non-obsolete mutation_description notes exist for known MGI alleles
+        note_rows = conn.execute(
+            note_sql,
+            {"allele_curies": ["MGI:3026635", "MGI:7451128", "MGI:7586351"]},
+        ).fetchall()
+        curies_with_notes = {str(row[0]) for row in note_rows}
+        assert {"MGI:3026635", "MGI:7451128", "MGI:7586351"}.issubset(curies_with_notes)
+        assert all(isinstance(row[2], str) and row[2].strip() for row in note_rows)
+
+        # 2) Verify indexed execution plan for ALLELE_MUTATION_DESCRIPTION_SQL_TEXT
+        explain_note_sql = text(f"EXPLAIN {ALLELE_MUTATION_DESCRIPTION_SQL_TEXT}").bindparams(
+            bindparam("allele_curies", expanding=True)
+        )
+        note_plan = [
+            row[0]
+            for row in conn.execute(
+                explain_note_sql,
+                {"allele_curies": ["MGI:3026635", "MGI:7451128", "MGI:7586351"]},
+            ).fetchall()
+        ]
+        assert any("Index" in line for line in note_plan), note_plan
+        assert not any(
+            "Seq Scan on biologicalentity" in line or "Seq Scan on note" in line
+            for line in note_plan
+        ), note_plan
+
+        # 3) Functional-impact vocabulary check accepts real terms and rejects typos
+        assert conn.execute(impact_sql, {"impact": "reporter"}).fetchall()
+        assert not conn.execute(impact_sql, {"impact": "amorphic_(null/knout)"}).fetchall()
+
+        # 4) Every term in _KNOWN_ALLELE_FUNCTIONAL_IMPACT_TERMS matches live DB vocabulary
+        for term in sorted(_KNOWN_ALLELE_FUNCTIONAL_IMPACT_TERMS):
+            assert conn.execute(impact_sql, {"impact": term}).fetchall(), f"Missing live impact term: {term}"

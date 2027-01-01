@@ -79,14 +79,60 @@ def _is_allele_summary_attempt(attempt) -> bool:
     return False
 
 
-def _allele_search_summary(attempts, candidates, status, *, attempt_records=None):
+def _allele_attempt_scope_key(attempt, group: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Canonical query scope ignoring cap/paging keys so wider retries supersede display/discovery caps."""
+    query = getattr(attempt, "query", None) or {}
+    method = getattr(attempt, "method", None)
+    normalized_method = "search_alleles" if method == "search_alleles_bulk" else method
+    ignored = {
+        "method",
+        "limit",
+        "discovery_limit",
+        "result_offset",
+        "lookup_ref",
+        "detail_path",
+        "detail_cursor",
+        "validator_request_ids",
+        "allele_symbols",
+    }
+    items = []
+    for key in sorted(query):
+        if key in ignored:
+            continue
+        value = query[key]
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+        items.append((key, value if not isinstance(value, (dict, list)) else repr(value)))
+    if method == "search_alleles_bulk" and group.get("input") is not None:
+        items.append(("allele_symbol", str(group["input"]).strip()))
+    items.sort()
+    return (getattr(attempt, "provider", None), normalized_method, tuple(items))
+
+
+def _allele_search_summary(
+    attempts,
+    candidates,
+    status,
+    *,
+    attempt_records=None,
+    candidate_call_ids=None,
+):
     """Count allele discovery and assessment without conflating non-allele calls or double-counting repeat CURIEs."""
+    allele_call_ids: set[str] | None = None
     if attempt_records is not None:
-        pairs = [
-            (attempt, recs)
-            for attempt, recs in attempt_records
-            if _is_allele_summary_attempt(attempt)
-        ]
+        pairs = []
+        allele_call_ids = set()
+        for entry in attempt_records:
+            if len(entry) == 3:
+                call_id, attempt, recs = entry
+            else:
+                call_id, attempt, recs = None, entry[0], entry[1]
+            if _is_allele_summary_attempt(attempt):
+                if call_id is not None:
+                    allele_call_ids.add(call_id)
+                pairs.append((attempt, recs))
     else:
         pairs = [
             (attempt, None)
@@ -96,7 +142,7 @@ def _allele_search_summary(attempts, candidates, status, *, attempt_records=None
 
     distinct_displayed: set[str] = set()
     opaque_displayed = 0
-    unreturned_discovered = 0
+    scope_states: dict[tuple[Any, ...], dict[str, Any]] = {}
     incomplete = not pairs
     for attempt, recs in pairs:
         coverage = attempt.coverage or {}
@@ -111,18 +157,52 @@ def _allele_search_summary(attempts, candidates, status, *, attempt_records=None
             returned = group["returned_count"]
             group_discovered = facts.get("discovered_count", returned)
             attempt_returned += returned
-            unreturned_discovered += max(0, group_discovered - returned)
-            if (group["outcome"] in {"error", "blocked", "conflict"}
-                    or (attempt.method in {"search_alleles", "search_alleles_bulk", "get_alleles_by_reference"} and "discovered_count" not in facts)
-                    or facts.get("allele_search_performed") is False
-                    or facts.get("complete") is False
-                    or facts.get("discovery_capped") or facts.get("display_capped")
-                    or facts.get("detail_missing_count") or facts.get("source_failed")):
-                incomplete = True
+            unreturned = max(0, group_discovered - returned)
+            capped = bool(facts.get("display_capped") or facts.get("discovery_capped"))
+            hard_incomplete = bool(
+                group["outcome"] in {"error", "blocked", "conflict"}
+                or (attempt.method in {"search_alleles", "search_alleles_bulk", "get_alleles_by_reference"} and "discovered_count" not in facts)
+                or facts.get("allele_search_performed") is False
+                or facts.get("detail_missing_count")
+                or facts.get("source_failed")
+                or facts.get("provenance_missing_count")
+                or (facts.get("complete") is False and not capped)
+            )
+            scope_key = _allele_attempt_scope_key(attempt, group)
+            state = scope_states.setdefault(
+                scope_key,
+                {
+                    "hard_incomplete": False,
+                    "has_uncapped_complete": False,
+                    "max_unreturned_capped": 0,
+                    "max_unreturned_hard": 0,
+                    "any_capped": False,
+                },
+            )
+            if hard_incomplete:
+                state["hard_incomplete"] = True
+                state["max_unreturned_hard"] = max(state["max_unreturned_hard"], unreturned)
+            elif capped:
+                state["any_capped"] = True
+                state["max_unreturned_capped"] = max(state["max_unreturned_capped"], unreturned)
+            else:
+                state["has_uncapped_complete"] = True
         if recs is not None and (recs or attempt_returned == 0):
             distinct_displayed.update(rec.candidate.value for rec in recs)
         else:
             opaque_displayed += attempt_returned
+
+    unreturned_discovered = 0
+    for state in scope_states.values():
+        if state["hard_incomplete"]:
+            incomplete = True
+            unreturned_discovered += max(
+                state["max_unreturned_hard"],
+                0 if state["has_uncapped_complete"] else state["max_unreturned_capped"],
+            )
+        elif state["any_capped"] and not state["has_uncapped_complete"]:
+            incomplete = True
+            unreturned_discovered += state["max_unreturned_capped"]
 
     displayed = len(distinct_displayed) + opaque_displayed
     discovered = displayed + unreturned_discovered
@@ -130,7 +210,11 @@ def _allele_search_summary(attempts, candidates, status, *, attempt_records=None
     assessed_ids = set()
     retained = set()
     selected = set()
-    for candidate in candidates:
+    for idx, candidate in enumerate(candidates):
+        if allele_call_ids is not None and candidate_call_ids is not None:
+            origin_call_id = candidate_call_ids[idx]
+            if origin_call_id not in allele_call_ids:
+                continue
         assessed_ids.add(candidate.value)
         disposition = candidate.details["scientific_assessment"]["disposition"]
         if disposition != "excluded":
@@ -138,13 +222,14 @@ def _allele_search_summary(attempts, candidates, status, *, attempt_records=None
         if disposition == "selected":
             selected.add(candidate.value)
     assessed_count = len(assessed_ids)
-    if assessed_count > displayed:
-        displayed = assessed_count
-        discovered = max(discovered, displayed)
+    missing_displayed = bool(distinct_displayed and not distinct_displayed.issubset(assessed_ids))
     return {
-        "discovered_count": discovered, "displayed_count": displayed, "assessed_count": assessed_count,
-        "retained_count": len(retained), "resolved_count": len(selected) if status == "resolved" else 0,
-        "search_incomplete": incomplete or assessed_count < discovered,
+        "discovered_count": discovered,
+        "displayed_count": displayed,
+        "assessed_count": assessed_count,
+        "retained_count": len(retained),
+        "resolved_count": len(selected) if status == "resolved" else 0,
+        "search_incomplete": incomplete or missing_displayed or assessed_count < discovered,
     }
 
 
@@ -589,7 +674,10 @@ def _check_allele_eligibility(
         for mapping in (rec.values, rec.candidate.details.get("source_record") or {}):
             if not isinstance(mapping, Mapping):
                 continue
-            if mapping.get("annotations_capped") is True:
+            capped_annotations = mapping.get("annotations_capped")
+            if capped_annotations is True or (
+                isinstance(capped_annotations, (list, tuple, set)) and len(capped_annotations) > 0
+            ):
                 return "allele_annotations_capped"
             match_type = str(mapping.get("match_type") or "")
             if match_type.startswith("fuzzy_"):
@@ -1198,11 +1286,16 @@ def simple_decision_contract(
                     raise ValueError("Resolved identity decisions require a selected authoritative record")
         if name == "AlleleResultEnvelope":
             candidates = payload["candidates"]
+            candidate_call_ids = [
+                workspace.source_call_id(request.request_id, item.record_ref)
+                for item in decision.candidates
+            ]
             additions["search_summary"] = _allele_search_summary(
                 attempts,
                 candidates,
                 decision.status,
                 attempt_records=workspace.scoped_lookup_records(request.request_id),
+                candidate_call_ids=candidate_call_ids,
             )
             additions["allele_candidates"] = [
                 row for row, assessment in zip(payload.get("allele_candidates", []), decision.candidates, strict=True)
