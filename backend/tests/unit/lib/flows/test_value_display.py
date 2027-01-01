@@ -1224,6 +1224,93 @@ def test_evidence_record_display_text_omits_internal_provenance_and_formats_quot
     )
 
 
+def test_evidence_record_display_text_renders_per_fragment_section_labels_for_multi_section_quotes():
+    record = {
+        "evidence_record_id": "ev-multi-1",
+        "entity": "MyD88f/f",
+        "page": 2,
+        "section": "Materials and Methods",
+        "subsection": "Animals",
+        "verified_quote": (
+            "MyD88<f/f> mice were obtained from GemPharmatech.\n\n"
+            "Cardiomyocyte MyD88 knockout reduced hypertrophy.\n\n"
+            "Additional phenotype measurement in the same subsection."
+        ),
+        "chunk_id": "chunk-1",
+        "source_fragments": [
+            {
+                "text": "MyD88<f/f> mice were obtained from GemPharmatech.",
+                "page": 2,
+                "section": "Materials and Methods",
+                "subsection": "Animals",
+                "chunk_id": "chunk-1",
+                "span_id": "span-1",
+            },
+            {
+                "text": "Cardiomyocyte MyD88 knockout reduced hypertrophy.",
+                "page": 5,
+                "section": "Results",
+                "subsection": "Cardiac hypertrophy",
+                "figure_reference": "Supplementary Figure 1C",
+                "chunk_id": "chunk-2",
+                "span_id": "span-2",
+            },
+            {
+                "text": "Additional phenotype measurement in the same subsection.",
+                "page": 5,
+                "section": "Results",
+                "subsection": "Cardiac hypertrophy",
+                "figure_reference": "Supplementary Figure 1C",
+                "chunk_id": "chunk-2",
+                "span_id": "span-3",
+            },
+        ],
+    }
+
+    rendered = display_text(record)
+
+    assert rendered == (
+        'MyD88f/f: (p. 2, Materials and Methods > Animals) '
+        '"MyD88<f/f> mice were obtained from GemPharmatech."; '
+        '(p. 5, Results > Cardiac hypertrophy, Supplementary Figure 1C) '
+        '"Cardiomyocyte MyD88 knockout reduced hypertrophy.\n\n'
+        'Additional phenotype measurement in the same subsection."'
+    )
+    for forbidden in ("chunk-1", "chunk-2", "span-1", "span-2", "ev-multi-1"):
+        assert forbidden not in rendered
+
+    # Multiple fragments sharing the exact same location keep the compact single-location form.
+    same_section_record = {
+        "entity": "MyD88f/f",
+        "page": 2,
+        "section": "Materials and Methods",
+        "subsection": "Animals",
+        "verified_quote": "Sentence one.\n\nSentence two.",
+        "source_fragments": [
+            {"text": "Sentence one.", "page": 2, "section": "Materials and Methods", "subsection": "Animals"},
+            {"text": "Sentence two.", "page": 2, "section": "Materials and Methods", "subsection": "Animals"},
+        ],
+    }
+    assert display_text(same_section_record) == (
+        'MyD88f/f (p. 2, Materials and Methods > Animals): "Sentence one.\n\nSentence two."'
+    )
+
+    # Incomplete fragment text coverage never silently drops verified_quote text.
+    partial_fragment_record = {
+        "entity": "MyD88f/f",
+        "section": "Methods",
+        "verified_quote": "Source.\n\nTreatment.\n\nResult.",
+        "source_fragments": [
+            {"section": "Methods", "text": "Source."},
+            {"section": "Methods", "span_id": "span-missing-text"},
+            {"section": "Results", "text": "Result."},
+        ],
+    }
+    assert display_text(partial_fragment_record) == (
+        'MyD88f/f (Methods; Results): "Source.\n\nTreatment.\n\nResult."'
+    )
+
+
 @pytest.mark.parametrize("output_format", ["chat", "csv", "tsv", "json"])
 def test_topic_entity_tag_negated_uses_value_labels_in_human_outputs_and_bool_in_json(output_format):
     ev_record = {

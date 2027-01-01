@@ -46,5 +46,25 @@
     "synonyms": [
       "If no allele finding has direct experimental support in this paper, stage nothing and explicitly call `finalize_allele_extraction(candidate_ids=[])`"
     ]
+  },
+  {
+    "phrase": "One allele with two distinct retained quotes is two pairings, so it is two stage calls; a sentence naming several alleles is one stage call per allele.",
+    "category": "relocated",
+    "reason": "AE-09 update (KANBAN-2383 / ALL-2037). Forcing two stage calls for one allele with a Methods provenance quote and a Results quote caused extractors to drop Methods source descriptions or trigger expensive validation-review deferrals. AlleleStageInput.evidence_record_ids already accepts multiple evidence record IDs on one staged observation, so both quotes attach on a single stage call while multi-allele sentences remain one stage call per allele.",
+    "old_source": "packages/alliance/agents/allele_extractor/prompt.yaml:<success_criteria>",
+    "new_home": "render",
+    "synonyms": [
+      "When one allele is supported by both a Methods provenance/source quote and an experimental Results/figure quote, record each disjoint passage with its own `record_evidence` call and pass all of their `evidence_record_ids` on a single `stage_allele_observation` call rather than forcing duplicate stage calls; a sentence naming several alleles is still one stage call per allele."
+    ]
+  },
+  {
+    "phrase": "When one allele needs two retained quotes, make two stage calls that share the same `mention` and selector hints but use a different `pending_ref_id` and evidence IDs.",
+    "category": "relocated",
+    "reason": "AE-46 update (KANBAN-2383 / ALL-2037). Replaced duplicate stage calls for a single allele with attaching multiple disjoint record_evidence IDs onto a single stage_allele_observation call.",
+    "old_source": "packages/alliance/agents/allele_extractor/prompt.yaml:<output_and_handoff_contract>",
+    "new_home": "render",
+    "synonyms": [
+      "When one allele needs multiple supporting quotes (for example, a Methods source/provenance quote paired with a Results or figure-legend quote), record each disjoint passage with its own `record_evidence` call and pass all resulting `evidence_record_ids` on that single `stage_allele_observation` call rather than staging duplicate observations for the same allele."
+    ]
   }
 ]

@@ -111,3 +111,17 @@ def test_allele_extractor_excludes_somatic_cre_excision_genotypes_and_splits_com
     assert "internal symbol slashes like `cre/ERT2` or `cre/Esr1*`" in mgi_content
     assert "repository substrain suffixes like `/J` intact" in mgi_content
     assert "never fuse two alleles into one `mention`" in mgi_content
+
+
+def test_allele_extractor_pairs_methods_and_results_on_single_stage_call_and_excludes_genotyping_protocol_refs():
+    """KANBAN-2383 / ALL-2037: multi-section pairing on one stage call & exclude genotyping-protocol refs."""
+    base_content = _load_allele_extractor_prompt()
+
+    assert "rather than forcing duplicate stage calls" in base_content
+    assert "a sentence naming several alleles is still one stage call per allele" in base_content
+    assert "record the Results/figure quote and the Methods source quote as separate `record_evidence` records" in base_content
+    assert "attach both `evidence_record_ids` to that single staged allele observation" in base_content
+    assert "routine PCR or genotyping-protocol citations" in base_content
+    assert "do NOT attach unrelated genotyping-protocol references to allele evidence records" in base_content
+    assert "One allele with two distinct retained quotes is two pairings, so it is two stage calls" not in base_content
+    assert "When one allele needs two retained quotes, make two stage calls" not in base_content

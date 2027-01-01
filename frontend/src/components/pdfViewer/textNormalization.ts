@@ -18,8 +18,24 @@ const INLINE_MARKDOWN_WRAPPER_PATTERNS: Array<[RegExp, string]> = [
   [/(^|[\s([{])_([^_]+?)_(?=$|[\s)\]}.,;:!?])/g, '$1$2'],
   [/(^|[\s([{])`([^`]+?)`(?=$|[\s)\]}.,;:!?])/g, '$1$2'],
 ]
+const ATTACHED_SUPERSCRIPT_PATTERN = /([^\s<])<([^\s<>]+)>/g
 
 const isWhitespaceCharacter = (value: string): boolean => /\s/.test(value)
+
+export const flattenSuperscriptBrackets = (value: string, separator = ''): string => {
+  if (!value) {
+    return ''
+  }
+
+  let current = value
+  while (true) {
+    const next = current.replace(ATTACHED_SUPERSCRIPT_PATTERN, `$1${separator}$2`)
+    if (next === current) {
+      return current
+    }
+    current = next
+  }
+}
 
 export const sanitizeEvidenceSearchText = (value: string): string => {
   if (!value) {
