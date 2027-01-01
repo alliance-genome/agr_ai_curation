@@ -790,3 +790,320 @@ async def test_workspace_operation_failure_persists_sanitized_diagnostics(
     assert terminal_event["output_summary"]["state"] == "failed"
     assert terminal_event["output_summary"]["diagnostics"]["error_code"] == "AccessDeniedException"
     assert "SECRET-TOKEN" not in repr(terminal_event)
+
+
+def test_record_targets_preserves_object_id_vs_pending_ref_id_namespaces(scope):
+    """A parent referencing pending_ref_id='shared' must never match a sibling with object_id='shared'."""
+    pack = resolve_curation_domain_pack_by_id("agr.alliance.allele")
+    assert pack is not None
+    raw = DomainEnvelope(
+        envelope_id=f"env-ns-{uuid4().hex[:8]}",
+        domain_pack_id="agr.alliance.allele",
+        domain_pack_version="0.1.2",
+        status=DomainEnvelopeStatus.EXTRACTED,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_type="AlleleMention",
+                object_role="metadata_only",
+                object_id="alpha",
+                pending_ref_id="shared",
+                payload={"mention": {"text": "Il22tm1.1(icre)Stck/J"}},
+            ),
+            CuratableObjectEnvelope(
+                object_type="AlleleMention",
+                object_role="metadata_only",
+                object_id="shared",
+                payload={"mention": {"text": "KrasLSL-G12D"}},
+            ),
+            CuratableObjectEnvelope(
+                object_type="AllelePaperEvidenceAssociation",
+                object_role="curatable_unit",
+                pending_ref_id="assoc-parent",
+                payload={
+                    "association_kind": "allele_paper_evidence",
+                    "mention": "Il22tm1.1(icre)Stck/J",
+                },
+                object_refs=[
+                    ObjectRef(pending_ref_id="shared", object_type="AlleleMention"),
+                ],
+            ),
+        ],
+    )
+    captured = runtime.capture_extraction(
+        scope=scope,
+        producer_id="allele_extractor",
+        typed=raw.model_dump(mode="json"),
+        envelope=raw,
+        provenance={"agent_key": "allele_extractor"},
+    )
+    aid = captured.metadata["validation_history"]["artifact_id"]
+    ctx = ValidatorRuntimeContext(
+        document_id=scope.document_id, user_id=scope.owner_id, authenticated_groups=()
+    )
+    plan = prepare_validator_dispatch(captured, pack, runtime_context=ctx)
+
+    with h.SessionLocal() as db:
+        target_facts = list(
+            db.scalars(
+                select(ValidationFact).where(
+                    ValidationFact.artifact_id == aid, ValidationFact.kind == "target"
+                )
+            )
+        )
+        binding_by_obj_ref = {}
+        for fact in target_facts:
+            fbody = h._content(db, fact)
+            if fbody.get("binding_id") == "allele_mention_reference_validation":
+                obj_target = h._fact(db, aid, fbody["object_target"], kind="target")
+                binding_by_obj_ref[h._content(db, obj_target)["object_ref"]] = fact.id
+
+        # Check both live envelope AND retired-parent (baseline fallback) resolution.
+        live_targets = history.record_targets(db, plan.envelope, aid, "assoc-parent")
+        assert binding_by_obj_ref["alpha"] in live_targets
+        assert binding_by_obj_ref["shared"] not in live_targets
+
+        retired_env = plan.envelope.model_copy(
+            update={"extracted_objects": []}
+        )
+        retired_targets = history.record_targets(db, retired_env, aid, "assoc-parent")
+        assert binding_by_obj_ref["alpha"] in retired_targets
+        assert binding_by_obj_ref["shared"] not in retired_targets
+
+
+def test_record_targets_prefers_saved_plan_registry_over_live_pack(
+    scope, allele_workspace, monkeypatch
+):
+    """When a review_chat_plan exists, History reads ownership from that pinned plan."""
+    with h.SessionLocal.begin() as db:
+        saved = operations.submit(
+            db,
+            owner_id=scope.owner_id,
+            session_id=allele_workspace.session_id,
+            request_id=str(uuid4()),
+            candidate_ids=[allele_workspace.il22_cid],
+            guidance=None,
+            groups=[],
+        )
+        row = db.get(WorkspaceReviewOperation, saved["operation_id"])
+        row.state, row.lease_token = "preparing", "lease-plan-pin"
+    operations.prepare(saved["operation_id"], "lease-plan-pin")
+
+    # Even if live pack resolution returns None (or changes), the pinned plan governs History.
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+        lambda _pack_id: None,
+    )
+    with h.SessionLocal() as db:
+        targets = history.record_targets(
+            db, allele_workspace.envelope, allele_workspace.aid, "assoc-il22"
+        )
+    assert allele_workspace.il22_binding_target in targets
+    assert allele_workspace.kras_binding_target not in targets
+
+
+def test_delegated_curator_overlay_scoping_visibility_and_structural_guard(
+    scope, allele_workspace
+):
+    """Delegated revalidation authorizes only owned binding destinations and surfaces mirrored edits."""
+    from src.lib.validation_history import curator_authority
+
+    env = allele_workspace.envelope
+    mention = next(
+        obj for obj in env.extracted_objects if obj.pending_ref_id == "allele-mention-il22"
+    )
+    assoc = next(
+        obj for obj in env.extracted_objects if obj.pending_ref_id == "assoc-il22"
+    )
+    mention_target = mention.metadata["validation_history"]["target_id"]
+    assoc_target = assoc.metadata["validation_history"]["target_id"]
+
+    # 1) Record an overlay on an UNOWNED field of AlleleMention (associated_gene.symbol)
+    #    and an overlay on an OWNED destination field (allele.primary_external_id) with a
+    #    mirrored change on AllelePaperEvidenceAssociation.
+    unowned_body = curator_authority.bind_patch_anchors(
+        env,
+        {
+            "target_id": mention_target,
+            "object_id": "allele-mention-il22",
+            "value_path": "associated_gene.symbol",
+            "action": "override",
+            "atomic": False,
+            "changes": [
+                {
+                    "target_id": mention_target,
+                    "path": "associated_gene.symbol",
+                    "present": True,
+                    "value": "Il22-custom",
+                }
+            ],
+        },
+    )
+    owned_body = curator_authority.bind_patch_anchors(
+        env,
+        {
+            "target_id": mention_target,
+            "object_id": "allele-mention-il22",
+            "value_path": "allele.primary_external_id",
+            "action": "override",
+            "atomic": False,
+            "changes": [
+                {
+                    "target_id": mention_target,
+                    "path": "allele.primary_external_id",
+                    "present": True,
+                    "value": "MGI:5632146",
+                },
+                {
+                    "target_id": assoc_target,
+                    "path": "allele_identifier",
+                    "present": True,
+                    "value": "MGI:5632146",
+                },
+            ],
+        },
+    )
+    with h.SessionLocal.begin() as db:
+        unowned_overlay_id = curator_authority.record_patch(
+            db,
+            scope,
+            allele_workspace.aid,
+            event_id=f"ev-unowned-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=unowned_body,
+        )
+        # Note: atomic=True keeps both changes in one curator_value fact so mirrored
+        # association change stays attached to the mention overlay.
+        owned_body_atomic = {**owned_body, "atomic": True}
+        owned_overlay_id = curator_authority.record_patch(
+            db,
+            scope,
+            allele_workspace.aid,
+            event_id=f"ev-owned-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=owned_body_atomic,
+        )
+
+    # Parent History pages surface the mirrored curator override on AllelePaperEvidenceAssociation.
+    def all_history_entries(db_session):
+        collected = []
+        cursor = 0
+        last_page = None
+        while True:
+            last_page = history.history_page(
+                db_session, allele_workspace.il22_cid, owner_id=scope.owner_id, after=cursor
+            )
+            collected.extend(last_page["entries"])
+            if last_page["next_after"] is None:
+                return collected, last_page
+            cursor = last_page["next_after"]
+
+    with h.SessionLocal() as db:
+        entries, page = all_history_entries(db)
+    assert any(entry["id"] == owned_overlay_id and entry["kind"] == "curator_value" for entry in entries)
+    assert not any(entry["id"] == unowned_overlay_id for entry in entries)
+    assert page["record"]["curator_overrides"]
+
+    # Revalidating the parent association authorizes ONLY the owned overlay (not the unowned
+    # associated_gene.symbol overlay on the same AlleleMention).
+    registry = DomainPackValidationRegistry.from_domain_pack(allele_workspace.pack)
+    matches = registry.match_bindings(env)
+    with patch.object(
+        curator_authority,
+        "_atomic_identity_anchors",
+        lambda _db, _aid, body, _cp: [body["anchor"]],
+    ):
+        updated = selections.declare_envelope_episode(
+            runtime.CapturedArtifact(scope, allele_workspace.aid),
+            env,
+            matches,
+            episode_key=str(uuid4()),
+            review_object_ids=("assoc-il22",),
+            curator_revalidation=[
+                {
+                    "actor_id": scope.owner_id,
+                    "object_id": "assoc-il22",
+                    "field_paths": [],
+                    "guidance": "Revalidate Il22",
+                }
+            ],
+            object_definitions=registry.object_definitions_by_type,
+        )
+    ep_id = updated.metadata["review_episode_id"]
+    with h.SessionLocal() as db:
+        intent_fact = db.scalar(
+            select(ValidationFact).where(
+                ValidationFact.artifact_id == allele_workspace.aid,
+                ValidationFact.kind == "curator_revalidation_intent",
+                ValidationFact.parent_id == ep_id,
+            )
+        )
+        assert intent_fact is not None
+        intent_body = h._content(db, intent_fact)
+        assert owned_overlay_id in intent_body["overlay_ids"]
+        assert unowned_overlay_id not in intent_body["overlay_ids"]
+
+    # Recording a curator_revalidation_release for owned_overlay_id is visible on parent History.
+    with h.SessionLocal.begin() as db:
+        release_fact = h._append(
+            db,
+            allele_workspace.aid,
+            operation_id=f"curator-release-test-{uuid4().hex}",
+            kind="curator_revalidation_release",
+            parent_id=ep_id,
+            body={
+                "overlay_ids": [owned_overlay_id],
+                "reason": "Explicit curator revalidation accepted",
+            },
+        )
+        entries_after, _ = all_history_entries(db)
+    assert any(
+        entry["id"] == release_fact.id and entry["kind"] == "curator_revalidation_release"
+        for entry in entries_after
+    )
+
+    # A non-atomic structural edit on a delegated child's owned destination triggers HistoryConflict.
+    structural_body = curator_authority.bind_patch_anchors(
+        env,
+        {
+            "target_id": mention_target,
+            "object_id": "allele-mention-il22",
+            "value_path": "allele.allele_symbol",
+            "action": "override",
+            "atomic": False,
+            "changes": [
+                {
+                    "target_id": mention_target,
+                    "path": "allele.allele_symbol",
+                    "present": True,
+                    "value": {"nested": "structural"},
+                    "structural": True,
+                }
+            ],
+        },
+    )
+    with h.SessionLocal.begin() as db:
+        curator_authority.record_patch(
+            db,
+            scope,
+            allele_workspace.aid,
+            event_id=f"ev-structural-{uuid4().hex}",
+            actor_id=scope.owner_id,
+            body=structural_body,
+        )
+    with pytest.raises(h.HistoryConflict, match="structural curator edit"):
+        selections.declare_envelope_episode(
+            runtime.CapturedArtifact(scope, allele_workspace.aid),
+            env,
+            matches,
+            episode_key=str(uuid4()),
+            review_object_ids=("assoc-il22",),
+            curator_revalidation=[
+                {
+                    "actor_id": scope.owner_id,
+                    "object_id": "assoc-il22",
+                    "field_paths": [],
+                    "guidance": "Revalidate Il22",
+                }
+            ],
+            object_definitions=registry.object_definitions_by_type,
+        )

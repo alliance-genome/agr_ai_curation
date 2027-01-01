@@ -337,16 +337,9 @@ def decide(candidate_id, *, owner_id, request, groups):
 
 
 def _object_definitions_for_history(db, envelope, artifact_id):
-    from src.lib.curation_workspace.adapter_registry import (
-        resolve_curation_domain_pack_by_id,
-    )
-
-    pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
-    if pack is not None:
-        return {
-            definition.object_type: definition
-            for definition in pack.metadata.object_definitions
-        }
+    """Resolve object definitions from the pinned saved review plan when present,
+    matching workspace revalidation; otherwise resolve from the live domain pack.
+    """
     plan_fact = db.scalar(
         select(ValidationFact)
         .where(
@@ -356,22 +349,25 @@ def _object_definitions_for_history(db, envelope, artifact_id):
         .order_by(ValidationFact.sequence.desc())
         .limit(1)
     )
-    if plan_fact is None:
-        return {}
-    from src.schemas.domain_pack_metadata import DomainPackObjectDefinition
+    if plan_fact is not None:
+        from src.lib.validation_review.validator_adapter import REGISTRY
 
-    raw_defs = (
-        store._content(db, plan_fact)
-        .get("registry", {})
-        .get("domain_pack", {})
-        .get("metadata", {})
-        .get("object_definitions", [])
+        saved_registry = REGISTRY.validate_python(
+            store._content(db, plan_fact)["registry"]
+        )
+        return saved_registry.object_definitions_by_type
+
+    from src.lib.curation_workspace.adapter_registry import (
+        resolve_curation_domain_pack_by_id,
     )
-    definitions = {}
-    for raw in raw_defs:
-        definition = DomainPackObjectDefinition.model_validate(raw)
-        definitions[definition.object_type] = definition
-    return definitions
+
+    pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
+    if pack is None:
+        return {}
+    return {
+        definition.object_type: definition
+        for definition in pack.metadata.object_definitions
+    }
 
 
 def _ref_keys_from_raw_refs(raw_refs) -> set[tuple[str, str]]:
@@ -433,7 +429,8 @@ def record_targets(db, envelope, artifact_id, object_id):
         (
             obj
             for obj in envelope.extracted_objects
-            if object_id in (obj.object_id, obj.pending_ref_id)
+            if (obj.metadata.get("validation_history") or {}).get("target_id") == root_id
+            or object_id in (obj.object_id, obj.pending_ref_id)
         ),
         None,
     )
@@ -452,14 +449,16 @@ def record_targets(db, envelope, artifact_id, object_id):
     if not parent_ref_keys:
         return result
 
-    # Map every non-self object target to all of its known object_id / pending_ref_id keys,
-    # checking live envelope objects and the immutable baseline so retired rows resolve too.
-    ref_keys_by_object_ref: dict[str, set[tuple[str, str]]] = {}
+    # Preserve distinct (object_id, ...) vs (pending_ref_id, ...) namespaces using
+    # live target IDs and the immutable baseline object identities. Never synthesize
+    # both namespaces from an untyped object_ref string.
+    live_keys_by_target_id: dict[str, set[tuple[str, str]]] = {}
     for obj in envelope.extracted_objects:
-        keys = set(obj.ref_keys())
-        for identity in (obj.object_id, obj.pending_ref_id):
-            if identity is not None:
-                ref_keys_by_object_ref.setdefault(identity, set()).update(keys)
+        vh = obj.metadata.get("validation_history")
+        if isinstance(vh, dict) and isinstance(vh.get("target_id"), str):
+            live_keys_by_target_id[vh["target_id"]] = set(obj.ref_keys())
+
+    baseline_keys_by_object_ref: dict[str, set[tuple[str, str]]] = {}
     artifact = db.get(ValidationArtifact, artifact_id)
     if artifact is not None:
         baseline_body = db.get(ValidationBody, artifact.baseline_sha)
@@ -470,13 +469,11 @@ def record_targets(db, envelope, artifact_id, object_id):
             ):
                 if not isinstance(raw_obj, dict):
                     continue
-                keys = _ref_keys_from_raw_refs([raw_obj])
-                for identity in (
-                    raw_obj.get("object_id"),
-                    raw_obj.get("pending_ref_id"),
-                ):
-                    if isinstance(identity, str) and identity:
-                        ref_keys_by_object_ref.setdefault(identity, set()).update(keys)
+                object_key = raw_obj.get("object_id") or raw_obj.get("pending_ref_id")
+                if isinstance(object_key, str) and object_key:
+                    baseline_keys_by_object_ref[object_key] = _ref_keys_from_raw_refs(
+                        [raw_obj]
+                    )
 
     for fact in target_rows:
         if fact.id == root_id:
@@ -484,11 +481,9 @@ def record_targets(db, envelope, artifact_id, object_id):
         obj_ref = bodies[fact.id].get("object_ref")
         if not isinstance(obj_ref, str) or not obj_ref:
             continue
-        child_keys = {
-            ("object_id", obj_ref),
-            ("pending_ref_id", obj_ref),
-            *ref_keys_by_object_ref.get(obj_ref, ()),
-        }
+        child_keys = live_keys_by_target_id.get(fact.id)
+        if child_keys is None:
+            child_keys = baseline_keys_by_object_ref.get(obj_ref, set())
         if not parent_ref_keys.intersection(child_keys):
             continue
         for candidate_tid in subtree(fact.id):

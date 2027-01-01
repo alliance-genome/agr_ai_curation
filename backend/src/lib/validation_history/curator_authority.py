@@ -312,7 +312,7 @@ def revalidation_intents(value):
     return [] if value is None else [value] if isinstance(value, dict) else list(value)
 
 
-def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_id, object_id, field_paths, actor_id, guidance=None, through_sequence=None, delegated_object_ids=()):
+def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_id, object_id, field_paths, actor_id, guidance=None, through_sequence=None, delegated_targets=()):
     from .selections import _lock_artifact
     _lock_artifact(db, binding.scope, binding.artifact_id, write=True)
     if actor_id != binding.scope.owner_id:
@@ -320,8 +320,7 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
     store._fact(db, binding.artifact_id, episode_id, kind="review_episode")
     by_target, by_object = projection_refs(envelope)
     checkpoints = {}
-    delegated_ids = set(delegated_object_ids)
-    owned_object_ids = {object_id, *delegated_ids}
+    delegated_list = list(delegated_targets)
     def refs_for(body):
         refs = overlay_refs(by_target, by_object, body)
         if refs is None:
@@ -334,18 +333,22 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
             # the edit is still named by the path it was recorded at.
             return body["value_path"]
         return overlay_path(refs_for(body), body, body["anchor"], body["value_path"])
+    def matches_overlay_paths(body, target_paths, *, allow_empty_paths):
+        if not target_paths:
+            return allow_empty_paths
+        if body.get("atomic"):
+            members = _atomic_identity_anchors(db, binding.artifact_id, body, checkpoints)
+            return any(_anchor_covers(db, binding.artifact_id,
+                anchor_for_path(refs_for(body), path), member, atomic=True)
+                for path in target_paths for member in members)
+        return any(_covers(path, current_path(body)) for path in target_paths)
     def requested(body):
         if body["object_id"] == object_id:
-            if not field_paths:
-                return True
-            if body.get("atomic"):
-                members = _atomic_identity_anchors(db, binding.artifact_id, body, checkpoints)
-                return any(_anchor_covers(db, binding.artifact_id,
-                    anchor_for_path(refs_for(body), path), member, atomic=True)
-                    for path in field_paths for member in members)
-            return any(_covers(path, current_path(body)) for path in field_paths)
-        if body["object_id"] in delegated_ids:
-            return True
+            return matches_overlay_paths(body, field_paths, allow_empty_paths=True)
+        for delegated in delegated_list:
+            if body["object_id"] in delegated["object_ids"]:
+                if matches_overlay_paths(body, delegated["field_paths"], allow_empty_paths=False):
+                    return True
         contributor = body.get("contributor_completion_id")
         if contributor is None:
             return False
@@ -356,25 +359,40 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
         if root_id is None:
             return False
         root = store._content(db, store._fact(db, binding.artifact_id, root_id, kind="target"))
-        if root["object_ref"] not in owned_object_ids:
-            return False
         destinations = {**frozen["request"]["expected_result_fields"], **(frozen["request"].get("optional_result_fields") or {})}
-        return not field_paths or any(isinstance(destination, str) and _overlap(destination, path)
-            for destination in destinations.values() for path in field_paths)
+        if root["object_ref"] == object_id:
+            return not field_paths or any(isinstance(destination, str) and _overlap(destination, path)
+                for destination in destinations.values() for path in field_paths)
+        for delegated in delegated_list:
+            if (root["object_ref"] in delegated["object_ids"]
+                    and target.get("binding_id") == delegated["binding_id"]
+                    and delegated["field_paths"]
+                    and any(isinstance(destination, str) and _overlap(destination, path)
+                            for destination in destinations.values() for path in delegated["field_paths"])):
+                return True
+        return False
     active = active_overlays(db, binding.artifact_id, through_sequence=through_sequence)
-    for _, body in active:
-        if body["object_id"] != object_id or body.get("atomic"):
-            continue
-        if field_paths and not any(_overlap(current_path(body), path) for path in field_paths):
-            continue
-        path = current_path(body)
-        nested_scope = any(path != requested and _covers(path, requested) for requested in field_paths)
-        nested_edit = any(other["object_id"] == object_id and current_path(other) != path
-            and _covers(path, current_path(other)) for _, other in active)
-        if nested_scope or nested_edit or any(change.get("structural") or not change["present"]
-                or isinstance(change.get("value"), (dict, list)) for change in body["changes"]):
-            raise store.HistoryConflict("Revalidation cannot replace the structural curator edit at " + current_path(body)
-                + "; individual-field validation cannot replace this aggregate edit")
+    guard_scopes = [({object_id}, field_paths, True)]
+    for delegated in delegated_list:
+        if delegated["field_paths"]:
+            guard_scopes.append((set(delegated["object_ids"]), delegated["field_paths"], False))
+    for scope_ids, scope_paths, allow_empty in guard_scopes:
+        for _, body in active:
+            if body["object_id"] not in scope_ids or body.get("atomic"):
+                continue
+            path = current_path(body)
+            if scope_paths:
+                if not any(_overlap(path, requested_path) for requested_path in scope_paths):
+                    continue
+            elif not allow_empty:
+                continue
+            nested_scope = any(path != requested_path and _covers(path, requested_path) for requested_path in scope_paths)
+            nested_edit = any(other["object_id"] == body["object_id"] and current_path(other) != path
+                and _covers(path, current_path(other)) for _, other in active)
+            if nested_scope or nested_edit or any(change.get("structural") or not change["present"]
+                    or isinstance(change.get("value"), (dict, list)) for change in body["changes"]):
+                raise store.HistoryConflict("Revalidation cannot replace the structural curator edit at " + path
+                    + "; individual-field validation cannot replace this aggregate edit")
     overlays = [(fact, body) for fact, body in active if requested(body)]
     return store._append(db, binding.artifact_id,
         operation_id="curator-revalidation:" + episode_id + ":" + object_id,

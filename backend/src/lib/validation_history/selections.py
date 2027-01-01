@@ -559,16 +559,6 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
             "mode": "extraction_only",
         })
     obligations = list({item["target_id"]: item for item in obligations}.values())
-    if object_definitions is None and (review_object_ids is not None or curator_revalidation):
-        from src.lib.curation_workspace.adapter_registry import (
-            resolve_curation_domain_pack_by_id,
-        )
-        pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
-        if pack is not None:
-            object_definitions = {
-                definition.object_type: definition
-                for definition in pack.metadata.object_definitions
-            }
     from .curator_authority import (
         _overlap,
         record_revalidation_intent_in_transaction,
@@ -577,6 +567,7 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
     from src.lib.validation_review.record_scope import (
         compile_matches,
         delegated_matches_for_object,
+        delegated_ownership_index,
         retained_coverage,
     )
     with store.SessionLocal.begin() as db:
@@ -609,34 +600,76 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
             "obligations": obligations, "unavailable_bindings": list(unavailable_bindings), "excluded_bindings": exclusions,
             **scoped,
         })
+        parents_by_id, matches_by_key = delegated_ownership_index(
+            source, matches, object_definitions=object_definitions
+        )
         intent_ids = []
         for intent in revalidation_intents(curator_revalidation):
-            delegated_ids = set()
+            delegated_targets = []
             intent_paths = intent.get("field_paths") or ()
-            for match, parent_field_paths in delegated_matches_for_object(
+            for match, parent_field_defs in delegated_matches_for_object(
                 source,
                 matches,
                 intent["object_id"],
                 object_definitions=object_definitions,
+                parents_by_id=parents_by_id,
+                matches_by_key=matches_by_key,
             ):
-                if not intent_paths or any(
-                    _overlap(parent_path, requested_path)
-                    for parent_path in parent_field_paths
-                    for requested_path in intent_paths
-                ):
-                    for key in (
-                        match.object_envelope.object_id,
-                        match.object_envelope.pending_ref_id,
-                    ):
-                        if key is not None:
-                            delegated_ids.add(key)
+                child = match.object_envelope
+                if child is None:
+                    continue
+                bound = match.binding.for_payload(child.payload)
+                result_map = {
+                    **(bound.expected_result_fields or {}),
+                    **(bound.optional_result_fields or {}),
+                }
+                all_dest_paths = {
+                    path for path in result_map.values() if isinstance(path, str) and path
+                }
+                if not intent_paths:
+                    scoped_dest_paths = all_dest_paths
+                else:
+                    matching_fields = [
+                        field_def
+                        for field_def in parent_field_defs
+                        if any(
+                            _overlap(field_def.field_path, requested_path)
+                            for requested_path in intent_paths
+                        )
+                    ]
+                    if not matching_fields:
+                        continue
+                    scoped_dest_paths = set()
+                    for field_def in matching_fields:
+                        rf = field_def.metadata.get("validation_result_field")
+                        if isinstance(rf, str) and isinstance(result_map.get(rf.strip()), str):
+                            scoped_dest_paths.add(result_map[rf.strip()])
+                        else:
+                            scoped_dest_paths.update(all_dest_paths)
+                child_ids = tuple(
+                    sorted(
+                        {
+                            key
+                            for key in (child.object_id, child.pending_ref_id)
+                            if key is not None
+                        }
+                    )
+                )
+                if child_ids and scoped_dest_paths:
+                    delegated_targets.append(
+                        {
+                            "object_ids": child_ids,
+                            "binding_id": match.binding.binding_id,
+                            "field_paths": tuple(sorted(scoped_dest_paths)),
+                        }
+                    )
             intent_ids.append(
                 record_revalidation_intent_in_transaction(
                     db,
                     binding,
                     envelope=envelope,
                     episode_id=episode_id,
-                    delegated_object_ids=tuple(sorted(delegated_ids)),
+                    delegated_targets=tuple(delegated_targets),
                     **intent,
                 )
             )

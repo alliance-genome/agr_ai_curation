@@ -144,6 +144,69 @@ def test_audit_rejects_free_text_or_secret_error_codes():
     assert "secret" not in repr(diag).lower()
 
 
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ("sk", "-" + "a" * 24),
+        ("AKIA", "1" * 16),
+        ("ghp", "_" + "a" * 36),
+        ("xoxb", "-" + "1" * 10 + "-" + "2" * 10 + "-" + "a" * 16),
+    ],
+)
+def test_audit_scrubs_standalone_space_free_credentials_from_all_diagnostic_fields(prefix, suffix):
+    token = prefix + suffix
+
+    class _TokenError(Exception):
+        def __init__(self):
+            super().__init__(token)
+            self.code = token
+            self.operation_name = token
+            self.pgcode = token
+            self.response = {"Error": {"Code": token}}
+
+    diag = audit.sanitized_failure_diagnostics(_TokenError())
+    assert "error_code" not in diag
+    assert "provider_operation" not in diag
+    assert "sqlstate" not in diag
+    assert token not in repr(diag)
+
+
+def test_audit_validates_sqlstate_format_strictly():
+    class _BadSqlError(Exception):
+        pgcode = "NOT_A_SQLSTATE"
+
+    assert "sqlstate" not in audit.sanitized_failure_diagnostics(_BadSqlError())
+
+    class _GoodSqlError(Exception):
+        pgcode = "23505"
+
+    assert audit.sanitized_failure_diagnostics(_GoodSqlError())["sqlstate"] == "23505"
+
+
+def test_runtime_safe_context_bounds_string_lists_by_entries_and_aggregate_chars(monkeypatch):
+    from src.lib.observability.runtime import _safe_context
+
+    monkeypatch.setenv("SENTRY_STRUCTURED_ERROR_MAX_ENTRIES", "3")
+    monkeypatch.setenv("SENTRY_STRUCTURED_ERROR_MAX_CHARS", "256")
+    monkeypatch.setenv("RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS", "100")
+
+    entry_capped = _safe_context(
+        {"traceback_frames": ["f1", "f2", "f3", "f4", "f5"]},
+        component="validation_review",
+        operation="execute_review_work",
+    )
+    assert entry_capped["traceback_frames"] == ["f1", "f2", "f3"]
+
+    monkeypatch.setenv("SENTRY_STRUCTURED_ERROR_MAX_ENTRIES", "10")
+    char_capped = _safe_context(
+        {"traceback_frames": ["a" * 100, "b" * 100, "c" * 100, "d" * 100]},
+        component="validation_review",
+        operation="execute_review_work",
+    )
+    assert char_capped["traceback_frames"] == ["a" * 100, "b" * 100]
+    assert sum(len(item) for item in char_capped["traceback_frames"]) <= 256
+
+
 def test_sentry_before_send_retains_sanitized_diagnostics_under_content_redaction(monkeypatch):
     monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
     error = _raise_cognito_access_denied()
@@ -397,7 +460,12 @@ def test_allele_domain_pack_declares_ownership_for_allele_mention_only():
         object_definitions=registry.object_definitions_by_type,
     )
     assert len(delegated) == 1
-    match, parent_fields = delegated[0]
+    match, parent_field_defs = delegated[0]
     assert match.binding.binding_id == "allele_mention_reference_validation"
     assert match.object_envelope.pending_ref_id == "allele-mention-1"
-    assert set(parent_fields) >= {"allele", "allele_identifier", "allele_label", "allele_taxon"}
+    assert {field.field_path for field in parent_field_defs} >= {
+        "allele",
+        "allele_identifier",
+        "allele_label",
+        "allele_taxon",
+    }

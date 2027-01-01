@@ -467,6 +467,7 @@ def prepare(operation_id, lease_token):
                     from src.lib.validation_review.audit import append_fact
                     from src.lib.validation_review.record_scope import (
                         delegated_matches_for_object,
+                        delegated_ownership_index,
                     )
 
                     with store.SessionLocal.begin() as db:
@@ -477,6 +478,11 @@ def prepare(operation_id, lease_token):
                             if key is not None
                         }
                         object_definitions = plan.registry.object_definitions_by_type
+                        parents_by_id, matches_by_key = delegated_ownership_index(
+                            plan.envelope,
+                            plan.matches,
+                            object_definitions=object_definitions,
+                        )
                         request_entries = []
                         seen_entries = set()
                         for intent in item["intents"]:
@@ -491,6 +497,8 @@ def prepare(operation_id, lease_token):
                                 plan.matches,
                                 intent["object_id"],
                                 object_definitions=object_definitions,
+                                parents_by_id=parents_by_id,
+                                matches_by_key=matches_by_key,
                             ):
                                 child = delegated_match.object_envelope
                                 if child is not None:

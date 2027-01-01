@@ -12,19 +12,45 @@ from src.lib.validation_history import store
 
 logger = logging.getLogger(__name__)
 
-_SAFE_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
+_SAFE_IDENTIFIER_CHARS = re.compile(r"^[A-Za-z0-9_.:/-]+$")
+_SQLSTATE_PATTERN = re.compile(r"^[0-9A-Z]{5}$")
+# Match sentry._SAFE_TRACE_TEXT_PATTERN ceiling (100 chars) while respecting configured context cap.
+_SENTRY_TRACE_TEXT_CEILING = 100
 
 
-def _safe_identifier(value) -> str | None:
+def _identifier_max_chars() -> int:
+    from src.lib.openai_agents.config import (
+        get_runtime_observability_context_value_max_chars,
+    )
+
+    configured = int(get_runtime_observability_context_value_max_chars())
+    return max(1, min(_SENTRY_TRACE_TEXT_CEILING, configured))
+
+
+def _safe_identifier(value, *, max_chars: int | None = None) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if not text or not _SAFE_IDENTIFIER_PATTERN.fullmatch(text):
+    limit = _identifier_max_chars() if max_chars is None else max_chars
+    if not text or len(text) > limit or not _SAFE_IDENTIFIER_CHARS.fullmatch(text):
+        return None
+    from src.lib.security.redaction import redact_secrets
+
+    if redact_secrets(text) != text:
         return None
     return text
 
 
-def _normalize_frame_path(filename: str) -> str | None:
+def _safe_sqlstate(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper()
+    if not _SQLSTATE_PATTERN.fullmatch(text):
+        return None
+    return text
+
+
+def _normalize_frame_path(filename: str, *, max_chars: int) -> str | None:
     normalized = str(filename or "").replace("\\", "/")
     if "/src/" in normalized:
         candidate = "src/" + normalized.split("/src/", 1)[1]
@@ -32,13 +58,15 @@ def _normalize_frame_path(filename: str) -> str | None:
         candidate = "site-packages/" + normalized.split("/site-packages/", 1)[1]
     else:
         candidate = os.path.basename(normalized)
-    candidate = candidate[-80:]
-    return _safe_identifier(candidate) or _safe_identifier(os.path.basename(normalized)[-80:])
+    candidate = candidate[-max_chars:]
+    return _safe_identifier(candidate, max_chars=max_chars) or _safe_identifier(
+        os.path.basename(normalized)[-max_chars:], max_chars=max_chars
+    )
 
 
-def _normalize_func_name(name: str) -> str | None:
+def _normalize_func_name(name: str, *, max_chars: int) -> str | None:
     cleaned = str(name or "").strip().replace("<", "").replace(">", "")
-    return _safe_identifier(cleaned[-80:])
+    return _safe_identifier(cleaned[-max_chars:], max_chars=max_chars)
 
 
 def _root_traceback(error: BaseException):
@@ -66,10 +94,11 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
     from src.lib.openai_agents.config import get_sentry_structured_error_max_entries
 
     max_entries = max(1, int(get_sentry_structured_error_max_entries()))
+    max_chars = _identifier_max_chars()
     diagnostics: dict = {
         "exception_type": type(error).__name__,
     }
-    module_name = _safe_identifier(type(error).__module__)
+    module_name = _safe_identifier(type(error).__module__, max_chars=max_chars)
     if module_name is not None:
         diagnostics["exception_module"] = module_name
 
@@ -85,8 +114,12 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
         cause_types = [
             name
             for link in chain[1 : max_entries + 1]
-            if (name := _safe_identifier(f"{type(link).__module__}.{type(link).__name__}")
-                or _safe_identifier(type(link).__name__))
+            if (
+                name := _safe_identifier(
+                    f"{type(link).__module__}.{type(link).__name__}", max_chars=max_chars
+                )
+                or _safe_identifier(type(link).__name__, max_chars=max_chars)
+            )
             is not None
         ]
         if cause_types:
@@ -97,7 +130,7 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
         if isinstance(response, Mapping):
             err_block = response.get("Error")
             if "error_code" not in diagnostics and isinstance(err_block, Mapping):
-                code = _safe_identifier(err_block.get("Code"))
+                code = _safe_identifier(err_block.get("Code"), max_chars=max_chars)
                 if code is not None:
                     diagnostics["error_code"] = code
             meta_block = response.get("ResponseMetadata")
@@ -111,7 +144,9 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
                 diagnostics["http_status"] = status
 
         if "provider_operation" not in diagnostics:
-            op_name = _safe_identifier(getattr(link, "operation_name", None))
+            op_name = _safe_identifier(
+                getattr(link, "operation_name", None), max_chars=max_chars
+            )
             if op_name is not None:
                 diagnostics["provider_operation"] = op_name
 
@@ -121,17 +156,17 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
                 diagnostics["http_status"] = status
 
         if "error_code" not in diagnostics:
-            code = _safe_identifier(getattr(link, "code", None))
+            code = _safe_identifier(getattr(link, "code", None), max_chars=max_chars)
             if code is not None:
                 diagnostics["error_code"] = code
 
         orig = getattr(link, "orig", None)
         if "db_error_type" not in diagnostics and isinstance(orig, BaseException):
-            db_type = _safe_identifier(type(orig).__name__)
+            db_type = _safe_identifier(type(orig).__name__, max_chars=max_chars)
             if db_type is not None:
                 diagnostics["db_error_type"] = db_type
         if "sqlstate" not in diagnostics:
-            sqlstate = _safe_identifier(
+            sqlstate = _safe_sqlstate(
                 getattr(orig, "pgcode", None) or getattr(link, "pgcode", None)
             )
             if sqlstate is not None:
@@ -147,8 +182,8 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
         sanitized_frames = []
         last_origin = None
         for frame in raw_frames:
-            rel_path = _normalize_frame_path(frame.filename)
-            func_name = _normalize_func_name(frame.name)
+            rel_path = _normalize_frame_path(frame.filename, max_chars=max_chars)
+            func_name = _normalize_func_name(frame.name, max_chars=max_chars)
             lineno = frame.lineno if type(frame.lineno) is int else None
             if rel_path is not None:
                 last_origin = (rel_path, func_name, lineno)
@@ -157,7 +192,7 @@ def sanitized_failure_diagnostics(error: BaseException) -> dict:
                     parts.append(str(lineno))
                 if func_name is not None:
                     parts.append(func_name)
-                frame_label = _safe_identifier(":".join(parts)[:80])
+                frame_label = _safe_identifier(":".join(parts)[-max_chars:], max_chars=max_chars)
                 if frame_label is not None:
                     sanitized_frames.append(frame_label)
         if last_origin is not None:
