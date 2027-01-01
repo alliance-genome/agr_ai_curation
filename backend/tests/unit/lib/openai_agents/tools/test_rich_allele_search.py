@@ -780,12 +780,19 @@ def test_synonym_hit_and_gene_only_continuation_retain_distinct_plausible_allele
 
     first, refs = search("literal-miss", allele_symbol="Rosa26 LSL-DTR")
     assert first.coverage["retrieval_method"] == "fuzzy_trigram"
-    assert first.coverage["unsupported_hints"] == ["allele_attribution", "allele_functional_impact"]
+    # KANBAN-2378 applies allele_attribution ranking on hydrated fuzzy candidates;
+    # only allele_functional_impact remains unsupported on fuzzy_trigram.
+    assert first.coverage["unsupported_hints"] == ["allele_functional_impact"]
     assert all(key in first.message for key in first.coverage["unsupported_hints"])
     assert first.coverage["display_capped"]
     assert first.coverage["discovered_count"] == 91 and len(refs) == 20
+    # Attribution-matched Shanghai Model Organisms Center allele is boosted ahead of Ari Waisman.
+    assert first.data[0]["curie"] == "MGI:7450805"
+    assert "full_name_attribution_text" in first.data[0]["match_reasons"]
+    assert first.data[1]["curie"] == "MGI:3772576"
+    refs_by_curie = {row["curie"]: ref for row, ref in zip(first.data, refs)}
 
-    assessments = [{"record_ref": refs[0], "disposition": "plausible",
+    assessments = [{"record_ref": refs_by_curie["MGI:3772576"], "disposition": "plausible",
                     "explanation": "The synonym fits. Distribution by the paper's supplier is unknown."}]
 
     def assemble():
@@ -810,7 +817,7 @@ def test_synonym_hit_and_gene_only_continuation_retain_distinct_plausible_allele
     assert follow_up.coverage["retrieval_method"] == "gene_scoped"
     assert follow_up.coverage["unsupported_hints"] == []
     assessments.extend([
-        {"record_ref": refs[1], "disposition": "excluded", "explanation": "Different construct."},
+        {"record_ref": refs_by_curie["MGI:7450805"], "disposition": "excluded", "explanation": "Different construct."},
         {"record_ref": scoped_refs[0], "disposition": "plausible",
          "explanation": "The design and attribution fit. Distribution remains unknown."},
     ])

@@ -89,6 +89,9 @@ def canonical_record(record: Mapping[str, Any], result_schema: type, *, record_r
     row_field, object_type, aliases = _ROWS[name]
     if name == "OrthologsResult" and record_role == "query_gene":
         row_field = None
+    elif name == "AlleleResultEnvelope" and record_role == "auxiliary_context":
+        row_field = None
+        object_type = None
     raw = deepcopy(dict(record))
     if name == "GOTermResultEnvelope":
         record = _go_record(record)
@@ -119,7 +122,7 @@ def canonical_record(record: Mapping[str, Any], result_schema: type, *, record_r
         provenance = record.get("provenance")
         identity = provenance.get("source_record_id") if isinstance(provenance, Mapping) else None
     if identity is None:
-        raise ValueError(f"Returned {object_type} record has no authoritative identity")
+        raise ValueError(f"Returned {object_type or 'auxiliary'} record has no authoritative identity")
     values = deepcopy(dict(record))
     rows = {}
     if row_field:
@@ -146,8 +149,14 @@ def canonical_record(record: Mapping[str, Any], result_schema: type, *, record_r
         details={"source_record": raw, **({"record_role": record_role} if record_role else {})},
     )
     return CanonicalValidatorRecord(
-        candidate=candidate, values=values, result_rows=rows,
-        resolved_object={"object_type": object_type, **deepcopy(values)},
+        candidate=candidate,
+        values=values,
+        result_rows=rows,
+        resolved_object=(
+            {"object_type": object_type, **deepcopy(values)}
+            if object_type is not None
+            else None
+        ),
     )
 
 

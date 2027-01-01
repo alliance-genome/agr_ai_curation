@@ -64,6 +64,10 @@ class AlleleCandidateDetail(DomainValidatorBaseModel):
         default=None,
         description="Number of active curated references linked to this allele in the Alliance Curation Database",
     )
+    mutation_description: Optional[StrictStr] = Field(
+        default=None,
+        description="Public curated mutation_description note from the Alliance Curation Database when present",
+    )
 
 
 class AlleleResultEnvelope(DomainValidatorResultBase):

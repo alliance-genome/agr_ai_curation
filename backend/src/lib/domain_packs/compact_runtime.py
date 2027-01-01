@@ -59,6 +59,35 @@ def fail_compact_assembly() -> NoReturn:
     raise failure from None
 
 
+def _stored_response_cap_metadata(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Detect whether a captured provider response was already truncated before buffering."""
+    cap_keys = ("display_capped", "discovery_capped", "result_capped", "bulk_display_capped")
+
+    def _is_capped(mapping: Any) -> bool:
+        return isinstance(mapping, Mapping) and any(bool(mapping.get(key)) for key in cap_keys)
+
+    coverage = payload.get("coverage")
+    data = payload.get("data")
+    capped = _is_capped(coverage)
+    if not capped and isinstance(coverage, Mapping) and isinstance(coverage.get("items"), list):
+        capped = any(
+            _is_capped(item.get("coverage")) for item in coverage["items"] if isinstance(item, Mapping)
+        )
+    if not capped and isinstance(data, Mapping) and isinstance(data.get("items"), list):
+        capped = any(
+            _is_capped(item.get("coverage")) for item in data["items"] if isinstance(item, Mapping)
+        )
+    if not capped:
+        return None
+    info: dict[str, Any] = {"provider_capped": True}
+    if isinstance(coverage, Mapping):
+        for key in ("discovered_count", "returned_count", "display_limit", "limit"):
+            value = coverage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                info[key] = value
+    return info
+
+
 class CompactValidatorRuntime:
     """One runtime per invocation, shared by its lookup and finalization tools."""
 
@@ -102,12 +131,23 @@ class CompactValidatorRuntime:
             "lookup_ref": {
                 "type": ["string", "null"],
                 "description": (
-                    "Only to continue a lookup whose result was paged: its lookup_ref. "
-                    "The stored result is paged; the lookup is not run again."
+                    "Only to read a slice or detail field of an already-returned stored lookup "
+                    "(the lookup is not run again). If coverage reports display_capped or "
+                    "result_capped, omitted rows are not in the stored buffer; run a new lookup "
+                    "without lookup_ref using a higher limit (or narrower filters) instead."
                 ),
             },
             **{name: view_properties[name] for name in ("result_offset", "detail_path", "detail_cursor")},
         })
+        if "result_offset" in properties and isinstance(properties["result_offset"], dict):
+            properties["result_offset"] = {
+                **properties["result_offset"],
+                "description": (
+                    "Optional starting row offset within the stored lookup buffer. Cannot "
+                    "retrieve rows omitted by a provider's limit/display_capped cutoff; run a "
+                    "new lookup without lookup_ref using a higher limit for those."
+                ),
+            }
         if getattr(tool, "strict_json_schema", False):
             schema["required"] = sorted({*schema.get("required", []), *_LOOKUP_VIEW_ARGUMENTS})
         batch = len(self.contracts) != 1
@@ -216,6 +256,7 @@ class CompactValidatorRuntime:
                 "catalog": catalog,
                 "lookup_refs": [{"request_id": request_id, "lookup_ref": call_id}
                                 for request_id in request_ids],
+                "cap_info": _stored_response_cap_metadata(payload),
             }
             self._lookup_views[call_id] = stored
             return json.dumps(self._bounded_lookup_view(stored, {}))
@@ -323,6 +364,7 @@ class CompactValidatorRuntime:
                 {"request_id": request_id, "lookup_ref": concrete_call_id}
                 for request_id in request_ids
             ],
+            "cap_info": _stored_response_cap_metadata(model_payload),
         }
         self._lookup_views[concrete_call_id] = stored
         return {
@@ -361,16 +403,61 @@ class CompactValidatorRuntime:
                             if not (entry.get("source_path") or "").startswith(root + "/"))
             return _record_refs_view(rows)
 
-        return bounded_json_result(
-            {**model_view, "validator_lookup_refs": stored["lookup_refs"]},
-
-            offset=view.get("result_offset", 0),
-            detail_path=view.get("detail_path"),
-            detail_cursor=view.get("detail_cursor"),
-            continuation_args={"lookup_ref": stored["call_id"]},
-            stateless=False,
-            page_extras=refs_for_page,
-        )
+        cap_info = stored.get("cap_info")
+        offset = view.get("result_offset", 0)
+        detail_path = view.get("detail_path")
+        try:
+            bounded = bounded_json_result(
+                {**model_view, "validator_lookup_refs": stored["lookup_refs"]},
+                offset=offset,
+                detail_path=detail_path,
+                detail_cursor=view.get("detail_cursor"),
+                continuation_args={"lookup_ref": stored["call_id"]},
+                stateless=False,
+                page_extras=refs_for_page,
+            )
+        except ValueError as exc:
+            if (
+                cap_info
+                and not detail_path
+                and isinstance(offset, int)
+                and not isinstance(offset, bool)
+                and offset > 0
+                and "past the end of the" in str(exc)
+            ):
+                raise ValueError(
+                    f"result_offset {offset} is past the buffered rows of this provider-capped "
+                    "lookup; lookup_ref only pages rows already returned by the provider. "
+                    "Run a new lookup without lookup_ref using a higher limit or narrower query "
+                    "filters to retrieve additional rows."
+                ) from exc
+            raise
+        if cap_info and not detail_path and isinstance(bounded, dict):
+            page_meta = bounded.get("result_page")
+            if isinstance(page_meta, dict):
+                total_buffered = page_meta.get("total_items", 0)
+                returned_items = page_meta.get("returned_items", 0)
+                actual_offset = page_meta.get("offset", 0)
+                page_meta["complete"] = False
+                page_meta["provider_capped"] = True
+                if "discovered_count" in cap_info:
+                    page_meta["discovered_count"] = cap_info["discovered_count"]
+                if returned_items == 0:
+                    page_meta["instructions"] = (
+                        f"The stored lookup buffer contains only {total_buffered} row(s) because "
+                        f"the provider response was capped; result_offset={actual_offset} "
+                        "is at the end of the buffered rows. Do not keep paging with "
+                        "lookup_ref/result_offset; run a new lookup without lookup_ref using a "
+                        "higher limit or narrower query filters to retrieve remaining rows."
+                    )
+                else:
+                    page_meta["instructions"] = (
+                        f"Returned {returned_items} buffered row(s) from offset {actual_offset} of "
+                        f"{total_buffered} stored row(s), but the underlying provider response was "
+                        "capped. Run a new lookup without lookup_ref using a higher limit or "
+                        "narrower query filters to retrieve rows beyond the stored buffer."
+                    )
+        return bounded
 
     def assemble(
         self,

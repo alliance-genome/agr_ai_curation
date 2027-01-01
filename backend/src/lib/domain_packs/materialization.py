@@ -3514,6 +3514,10 @@ def _candidate_matches(result: DomainValidatorResultBase) -> list[dict[str, Any]
     return [
         _compact_candidate_payload(candidate.model_dump(mode="json", exclude_none=True))
         for candidate in result.candidates
+        if not (
+            isinstance(candidate.details, Mapping)
+            and candidate.details.get("record_role") == "auxiliary_context"
+        )
     ]
 
 

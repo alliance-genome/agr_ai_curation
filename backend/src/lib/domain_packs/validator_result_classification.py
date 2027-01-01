@@ -81,7 +81,7 @@ def _lookup_attempts_complete_for_rejection(
 
 def _classify_ambiguous_outcomes(
     result: DomainValidatorResultBase,
-) -> Literal["ambiguous", "unresolved", "rejected_candidates"]:
+) -> Literal["ambiguous", "unresolved", "rejected_candidates", "not_found"]:
     """Classify an unresolved result whose lookup attempts include ``ambiguous``.
 
     Uses only structural candidate accounting (``CandidateSearchSummary`` or
@@ -96,6 +96,12 @@ def _classify_ambiguous_outcomes(
             return "ambiguous"
         if summary.retained_count == 1:
             return "unresolved"
+        if (
+            summary.discovered_count == 0
+            and summary.assessed_count == 0
+            and not summary.search_incomplete
+        ):
+            return "not_found"
         if summary.assessed_count > 0 and not summary.search_incomplete:
             return "rejected_candidates"
         return "unresolved"
@@ -179,9 +185,13 @@ def validator_failure_classification(
         return "not_found"
     if "success" in outcomes:
         summary = getattr(result, "search_summary", None)
-        if isinstance(summary, CandidateSearchSummary) and (summary.retained_count or summary.search_incomplete):
-            # A successful ID lookup can leave plausible or unassessed records.
-            return "unresolved"
+        if isinstance(summary, CandidateSearchSummary):
+            if summary.retained_count or summary.search_incomplete:
+                # A successful ID lookup can leave plausible or unassessed records.
+                return "unresolved"
+            if summary.discovered_count == 0 and summary.assessed_count == 0:
+                # Auxiliary lookups succeeded, but the complete target search found nothing to reject.
+                return "not_found"
         # A lookup found something, and the validator judged no candidate fits.
         return "rejected_candidates"
     raise error_type(
