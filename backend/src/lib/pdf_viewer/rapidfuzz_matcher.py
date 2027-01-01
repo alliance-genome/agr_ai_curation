@@ -22,6 +22,22 @@ STITCHED_CONTEXT_MIN_CHARS = get_pdf_stitched_context_min_chars()
 STITCHED_CONTEXT_MAX_CHARS = get_pdf_stitched_context_max_chars()
 STITCHED_ADJACENT_WORD_MIN = 4
 WORD_PATTERN = re.compile(r"\S+")
+ATTACHED_SUPERSCRIPT_PATTERN = re.compile(r"(?<=[^\s<])<([^\s<>]+)>")
+
+
+def _quote_variants(quote: str) -> tuple[str, ...]:
+    """Return preserved, flattened, and spaced superscript forms for PDF matching."""
+
+    variants: list[str] = [quote]
+    if ATTACHED_SUPERSCRIPT_PATTERN.search(quote):
+        for separator in ("", " "):
+            candidate = ATTACHED_SUPERSCRIPT_PATTERN.sub(
+                lambda match: f"{separator}{match.group(1)}",
+                quote,
+            ).strip()
+            if candidate and candidate not in variants:
+                variants.append(candidate)
+    return tuple(variants)
 
 
 @dataclass(frozen=True)
@@ -324,14 +340,15 @@ def match_quote_to_pdf_pages(
         )
 
     candidates: list[_FuzzyCandidate] = []
-    for index, page in enumerate(pages):
-        single_page_candidate = _build_single_page_candidate(page, normalized_quote)
-        if single_page_candidate is not None:
-            candidates.append(single_page_candidate)
+    for query_variant in _quote_variants(normalized_quote):
+        for index, page in enumerate(pages):
+            single_page_candidate = _build_single_page_candidate(page, query_variant)
+            if single_page_candidate is not None:
+                candidates.append(single_page_candidate)
 
-        stitched_page_candidate = _build_stitched_page_candidate(pages, index, normalized_quote)
-        if stitched_page_candidate is not None:
-            candidates.append(stitched_page_candidate)
+            stitched_page_candidate = _build_stitched_page_candidate(pages, index, query_variant)
+            if stitched_page_candidate is not None:
+                candidates.append(stitched_page_candidate)
 
     if not candidates:
         return FuzzyQuoteMatchResult(

@@ -64,5 +64,10 @@ describe('textNormalization', () => {
     expect(candidates).toContain(quote)
     expect(candidates).toContain('Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX.')
     expect(candidates).toContain('Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX.')
+
+    // Adjacent split superscripts flatten completely while standalone angle brackets stay intact.
+    expect(flattenSuperscriptBrackets('Esr1<tm1Ksk><+/-> and Ca<2><+> with <UAS:GFP>', '')).toBe(
+      'Esr1tm1Ksk+/- and Ca2+ with <UAS:GFP>',
+    )
   })
 })

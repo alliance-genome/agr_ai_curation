@@ -1146,7 +1146,7 @@ async def test_common_supplementary_continuation_label_is_structured(
         (
             "Mice lacking Il22ra1 were tested (Supp Fig. 1C).",
             {"text": "Supp Fig. 1C", "kind": "figure", "number": "1", "panels": ["C"], "supplemental": False},
-            "Supplementary Figure 1C",
+            "Figure 1C",
         ),
         (
             "See Supplementary Figure 1C for the full curve.",
@@ -1171,7 +1171,7 @@ async def test_common_supplementary_continuation_label_is_structured(
     ],
     ids=[
         "supp-fig-classifier-flagged",
-        "supp-fig-text-fallback",
+        "explicit-false-not-overridden-by-regex",
         "supplementary-figure",
         "supplemental-fig-s1c",
         "supp-table",

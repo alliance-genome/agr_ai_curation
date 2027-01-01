@@ -197,22 +197,45 @@ def _format_evidence_location(value: Mapping[str, Any]) -> str:
     return ", ".join(location_parts)
 
 
-def _multi_fragment_evidence_groups(value: Mapping[str, Any]) -> list[tuple[str, str]]:
+def _multi_fragment_evidence_groups(
+    value: Mapping[str, Any],
+    quote: str,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return per-location fragment groups when fragments cover ``quote`` completely.
+
+    If any fragment omits text or the fragment texts do not cover ``quote``,
+    returns no groups (so the caller preserves the full ``verified_quote``)
+    along with any distinct fragment locations for explicit attribution.
+    """
+
     raw_fragments = value.get("source_fragments")
     if not isinstance(raw_fragments, Sequence) or isinstance(raw_fragments, (str, bytes)):
-        return []
+        return [], []
+    if len(raw_fragments) < 2:
+        return [], []
 
     fragment_items: list[tuple[str, str]] = []
+    locations_seen: list[str] = []
+    complete_text_coverage = True
     for fragment in raw_fragments:
         if not isinstance(fragment, Mapping):
+            complete_text_coverage = False
             continue
+        location = _format_evidence_location(fragment)
+        if location and location not in locations_seen:
+            locations_seen.append(location)
         fragment_text = _first(fragment, ("text", *_EVIDENCE_QUOTE_KEYS))
         if not fragment_text:
+            complete_text_coverage = False
             continue
-        fragment_items.append((_format_evidence_location(fragment), fragment_text))
+        fragment_items.append((location, fragment_text))
 
-    if len(fragment_items) < 2:
-        return []
+    if not complete_text_coverage or len(fragment_items) < 2:
+        return [], locations_seen if len(locations_seen) >= 2 else []
+
+    joined_fragment_text = "\n\n".join(text for _, text in fragment_items)
+    if " ".join(joined_fragment_text.split()) != " ".join(quote.split()):
+        return [], locations_seen if len(locations_seen) >= 2 else []
 
     groups: list[tuple[str, str]] = []
     for location, fragment_text in fragment_items:
@@ -224,8 +247,8 @@ def _multi_fragment_evidence_groups(value: Mapping[str, Any]) -> list[tuple[str,
 
     distinct_locations = {location for location, _ in groups}
     if len(groups) < 2 or not any(distinct_locations):
-        return []
-    return groups
+        return [], []
+    return groups, []
 
 
 def _evidence_record_text(value: Mapping[str, Any]) -> str:
@@ -234,8 +257,9 @@ def _evidence_record_text(value: Mapping[str, Any]) -> str:
     Shows only human-readable fields (entity, location, verbatim quote) and
     never dumps internal provenance such as file/chunk/span UUIDs or char offsets.
     When an evidence record spans multiple source fragments with distinct
-    locations, each fragment group renders with its own location label rather
-    than attributing later fragments to only the first fragment's section.
+    locations and complete fragment text coverage, each fragment group renders
+    with its own location label rather than attributing later fragments to only
+    the first fragment's section.
     """
 
     quote = _first(value, _EVIDENCE_QUOTE_KEYS)
@@ -243,7 +267,7 @@ def _evidence_record_text(value: Mapping[str, Any]) -> str:
         return ""
     entity = _first(value, ("entity",))
 
-    fragment_groups = _multi_fragment_evidence_groups(value)
+    fragment_groups, fallback_locations = _multi_fragment_evidence_groups(value, quote)
     if fragment_groups:
         rendered_groups = [
             f'({group_location}) "{group_text}"' if group_location else f'"{group_text}"'
@@ -254,7 +278,11 @@ def _evidence_record_text(value: Mapping[str, Any]) -> str:
             return f"{entity}: {joined_groups}"
         return joined_groups
 
-    location = _format_evidence_location(value)
+    location = (
+        LIST_SEPARATOR.join(fallback_locations)
+        if fallback_locations
+        else _format_evidence_location(value)
+    )
 
     if entity and location:
         return f'{entity} ({location}): "{quote}"'

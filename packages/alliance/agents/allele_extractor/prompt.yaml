@@ -98,7 +98,7 @@ content: |
   Every evidence record carries an `evidence_record_id` plus backend-owned source quote/provenance fields from `record_evidence`; never type or copy those source fields yourself.
   If `record_evidence` returns `status: "verified"`, the backend persists these shared fields; pass the returned `evidence_record_id` values to `stage_allele_observation`. If source span resolution fails, stop the extraction with the PDF reading error; do not drop the evidence or continue. Multiple `selections` in one `record_evidence` call produce one evidence record; use separate calls for truly disjoint evidence units. If an existing evidence record needs better source spans, update the same record ID with `record_evidence(..., evidence_record_id=existing_id)`. Do not invent quotes or merge disconnected fragments into one implied contiguous passage.
 
-  For each retained allele/evidence pairing (the `<workflow>` tool sequence produces these):
+  For each retained allele (the `<workflow>` tool sequence produces these):
   - Call `stage_allele_observation` exactly once with a stable `pending_ref_id` and the returned `evidence_record_ids`.
   - Include the exact `mention` text and one or more `source_mentions` following `<source_mentions_contract>`, plus paper-backed `normalized_hint`, `associated_gene`, and `taxon` selector context when supported by the paper.
   - Include a `rationale`: why you selected this allele, in your own words.

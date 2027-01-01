@@ -52,7 +52,10 @@ _COMMON_ABBREVIATIONS = frozenset(
     }
 )
 _TRAILING_BRACKET_CITATION_PATTERN = re.compile(
-    r"(?:\[\s*\d+[A-Za-z]?(?:\s*[,;\-\u2010-\u2014]\s*\d+[A-Za-z]?)*\s*\])+"
+    r"[ \t]*(?:\[\s*\d+[A-Za-z]?(?:\s*[,;\-\u2010-\u2014]\s*\d+[A-Za-z]?)*\s*\])+(?=\s|$)"
+)
+_TRAILING_SUPERSCRIPT_CITATION_PATTERN = re.compile(
+    r"[1-9]\d*(?:\s*[,;\-\u2010-\u2014]\s*[1-9]\d*)*(?=\s|$)"
 )
 _BIBLIOGRAPHY_NUMBER_PATTERN = re.compile(r"(?:\d+(?:\.\d+)*|\d+[A-Za-z])")
 
@@ -318,12 +321,20 @@ def _iter_sentence_offsets(text: str) -> list[tuple[int, int]]:
         while end < len(text) and text[end] in _CLOSING_PUNCTUATION:
             end += 1
 
-        # Keep trailing bracketed citations attached immediately after terminal
-        # punctuation (for example "previously.[23]" or "before.[9b]") on the
-        # sentence they cite instead of detaching them onto the next sentence.
+        # Keep trailing bracketed citations (attached or inline-spaced, e.g.
+        # "previously.[23]", "previously. [23]", "before.[9b]") and post-period
+        # numeric superscript citations ("previously.23", "previously.1,2") on
+        # the sentence they cite, then split cleanly before the next sentence.
         citation_match = _TRAILING_BRACKET_CITATION_PATTERN.match(text, end)
         if citation_match is not None:
             end = citation_match.end()
+        elif (
+            not _is_decimal_point(text, index)
+            and not _is_abbreviation_period(text, index)
+        ):
+            superscript_citation_match = _TRAILING_SUPERSCRIPT_CITATION_PATTERN.match(text, end)
+            if superscript_citation_match is not None:
+                end = superscript_citation_match.end()
 
         next_start = _next_non_whitespace(text, end)
         if next_start >= len(text):

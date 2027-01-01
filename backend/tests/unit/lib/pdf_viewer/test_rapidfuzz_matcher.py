@@ -137,3 +137,48 @@ def test_a_long_table_row_matches_better_by_its_cell_text():
 
     assert with_pipes.found is True and with_pipes.score < 100.0
     assert by_cells.found is True and by_cells.score == 100.0
+
+
+@pytest.mark.parametrize(
+    ("quote", "page_raw_text", "expected_matched"),
+    [
+        (
+            "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.",
+            "Mice. Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX. Additional details.",
+            "Ptprca (B6 CD45.1) and Esr1tm1Ksk+/- mice were purchased from JAX.",
+        ),
+        (
+            "Ptprc<a> (B6 CD45.1) and Esr1<tm1Ksk+/-> mice were purchased from JAX.",
+            "Mice. Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX. Additional details.",
+            "Ptprc a (B6 CD45.1) and Esr1 tm1Ksk+/- mice were purchased from JAX.",
+        ),
+        (
+            "Ca<2+>",
+            "Buffer contained Ca2+ at 1 mM.",
+            "Ca2+",
+        ),
+        (
+            "Esr1<tm1Ksk><+/->",
+            "Mice carried Esr1tm1Ksk+/- alleles.",
+            "Esr1tm1Ksk+/-",
+        ),
+    ],
+    ids=["flattened-sentence", "spaced-sentence", "short-ca2plus", "adjacent-split"],
+)
+def test_preserved_superscript_quotes_match_raw_pdf_text_exactly(
+    quote: str,
+    page_raw_text: str,
+    expected_matched: str,
+):
+    result = match_quote_to_pdf_pages(
+        quote,
+        [PdfPageText(page_number=2, raw_text=page_raw_text)],
+        page_hints=[2],
+    )
+
+    assert result.found is True
+    assert result.score == 100.0
+    assert result.matched_page == 2
+    assert result.matched_query == expected_matched
+    assert result.matched_range is not None
+    assert page_raw_text[result.matched_range.raw_start:result.matched_range.raw_end_exclusive] == expected_matched

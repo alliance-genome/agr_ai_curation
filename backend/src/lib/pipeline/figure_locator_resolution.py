@@ -50,10 +50,6 @@ _LOCATOR_CANDIDATE_PATTERN = re.compile(
     r"\b(?:fig(?:ure)?s?|tables?|panels?)\b",
     re.IGNORECASE,
 )
-_SUPPLEMENTAL_QUALIFIER_PATTERN = re.compile(
-    r"\b(?:supp(?:l(?:ement(?:ary|al)?)?)?\.?|figure\s+supplement)\b",
-    re.IGNORECASE,
-)
 _STRUCTURED_REFERENCE_PATTERN = re.compile(
     r"^\s*(?:(?:(?P<modifier>supplementary|supplemental|suppl\.?|supp\.?)\s+)?"
     r"(?P<kind>fig(?:ure)?|table)\.?\s*)?"
@@ -462,7 +458,6 @@ def _map_mentions_to_chunk(
             return None
         start = offsets[0]
         cardinality = mention.cardinality
-        is_supplemental = _is_supplemental_mention(mention)
         canonical_reference = (
             _canonical_from_semantic_mention(mention)
             if cardinality == "single"
@@ -479,17 +474,13 @@ def _map_mentions_to_chunk(
                 kind=mention.kind,
                 number=mention.number,
                 panels=mention.panels,
-                supplemental=is_supplemental,
+                supplemental=mention.supplemental,
                 canonical_reference=(
                     canonical_reference if cardinality == "single" else None
                 ),
             )
         )
     return annotations
-
-
-def _is_supplemental_mention(mention: FigureLocatorMentionOutput) -> bool:
-    return bool(mention.supplemental or _SUPPLEMENTAL_QUALIFIER_PATTERN.search(mention.text))
 
 
 def _canonical_from_semantic_mention(
@@ -514,7 +505,7 @@ def _canonical_from_semantic_mention(
         kind,
         mention.number.strip().upper(),
         normalized_panels,
-        supplemental=_is_supplemental_mention(mention),
+        supplemental=mention.supplemental,
     )
 
 

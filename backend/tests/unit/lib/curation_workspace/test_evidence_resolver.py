@@ -547,6 +547,88 @@ def test_resolver_matches_flattened_quote_against_preserved_superscript_chunk():
     assert warnings == []
 
 
+@pytest.mark.parametrize(
+    ("query", "chunk_text", "expected_matched"),
+    [
+        ("Mice carrying Ptprca", "Mice carrying Ptprc<a>", "Mice carrying Ptprc<a>"),
+        ("Mice carrying Ptprc a", "Mice carrying Ptprc<a>", "Mice carrying Ptprc<a>"),
+        ("Esr1tm1Ksk+/-", "Mice carrying Esr1<tm1Ksk><+/->", "Esr1<tm1Ksk><+/->"),
+    ],
+    ids=["terminal-flattened", "terminal-spaced", "adjacent-split-superscripts"],
+)
+def test_resolver_preserves_closing_angle_bracket_on_terminal_and_adjacent_superscripts(
+    query: str,
+    chunk_text: str,
+    expected_matched: str,
+):
+    candidate = _make_candidate(
+        _make_anchor_payload(
+            snippet_text=None,
+            sentence_text=None,
+            normalized_text=query,
+            viewer_search_text=None,
+            page_number=None,
+            section_title=None,
+            subsection_title=None,
+            figure_reference=None,
+            chunk_ids=[],
+        )
+    )
+
+    anchor, warnings, _keys = _resolve_anchor(
+        candidate,
+        chunks=[
+            {
+                "id": "chunk-term",
+                "chunk_index": 0,
+                "content": chunk_text,
+                "page_number": 7,
+                "section_title": "Methods",
+                "metadata": {},
+            }
+        ],
+    )
+
+    assert anchor.locator_quality is EvidenceLocatorQuality.NORMALIZED_QUOTE
+    assert anchor.snippet_text == expected_matched
+    assert anchor.chunk_ids == ["chunk-term"]
+    assert warnings == []
+
+
+def test_resolver_flattens_adjacent_split_superscripts_in_quote_against_flattened_pdf():
+    quote = "Esr1<tm1Ksk><+/-> and Ca<2><+> were measured."
+    candidate = _make_candidate(
+        _make_anchor_payload(
+            snippet_text=quote,
+            sentence_text=quote,
+            viewer_search_text=quote,
+            page_number=None,
+            section_title=None,
+            subsection_title=None,
+            figure_reference=None,
+            chunk_ids=[],
+        )
+    )
+
+    anchor, warnings, _keys = _resolve_anchor(
+        candidate,
+        chunks=[
+            {
+                "id": "chunk-adj",
+                "chunk_index": 0,
+                "content": "Results. Esr1tm1Ksk+/- and Ca2+ were measured.",
+                "page_number": 5,
+                "section_title": "Results",
+                "metadata": {},
+            }
+        ],
+    )
+
+    assert anchor.locator_quality is EvidenceLocatorQuality.NORMALIZED_QUOTE
+    assert anchor.chunk_ids == ["chunk-adj"]
+    assert warnings == []
+
+
 def test_resolver_preserves_supplementary_figure_reference_when_coalescing():
     quote = "Mice lacking the IL-22 receptor (Il22ra1−/−) were tested (Supp Fig. 1C)."
     candidate = _make_candidate(

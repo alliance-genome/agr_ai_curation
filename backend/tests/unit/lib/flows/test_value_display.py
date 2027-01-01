@@ -1295,6 +1295,21 @@ def test_evidence_record_display_text_renders_per_fragment_section_labels_for_mu
         'MyD88f/f (p. 2, Materials and Methods > Animals): "Sentence one.\n\nSentence two."'
     )
 
+    # Incomplete fragment text coverage never silently drops verified_quote text.
+    partial_fragment_record = {
+        "entity": "MyD88f/f",
+        "section": "Methods",
+        "verified_quote": "Source.\n\nTreatment.\n\nResult.",
+        "source_fragments": [
+            {"section": "Methods", "text": "Source."},
+            {"section": "Methods", "span_id": "span-missing-text"},
+            {"section": "Results", "text": "Result."},
+        ],
+    }
+    assert display_text(partial_fragment_record) == (
+        'MyD88f/f (Methods; Results): "Source.\n\nTreatment.\n\nResult."'
+    )
+
 
 @pytest.mark.parametrize("output_format", ["chat", "csv", "tsv", "json"])
 def test_topic_entity_tag_negated_uses_value_labels_in_human_outputs_and_bool_in_json(output_format):

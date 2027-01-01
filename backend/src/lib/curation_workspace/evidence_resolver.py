@@ -47,7 +47,7 @@ TABLE_REFERENCE_PATTERN = re.compile(
     r"\b(?:(?:Supp(?:l(?:ement(?:ary|al)?)?)?\.?\s+)?Table\.?\s*[A-Za-z]?\d+[A-Za-z0-9-]*)\b",
     re.IGNORECASE,
 )
-ATTACHED_SUPERSCRIPT_PATTERN = re.compile(r"(?<=[^\s<>])<([^\s<>]+)>")
+ATTACHED_SUPERSCRIPT_PATTERN = re.compile(r"(?<=[^\s<])<([^\s<>]+)>")
 
 ChunkLoader = Callable[[str, str], Sequence[Mapping[str, Any]]]
 SessionFactory = Callable[[], Session]
@@ -80,6 +80,7 @@ class _PreparedDocument:
     raw_text: str
     normalized_text: str
     normalized_index_map: tuple[int, ...]
+    superscript_normalized_variants: tuple[tuple[str, str, tuple[int, ...], frozenset[int]], ...] = ()
 
     @classmethod
     def from_chunks(cls, chunks: Sequence[_ResolutionChunk]) -> "_PreparedDocument":
@@ -93,6 +94,7 @@ class _PreparedDocument:
                 raw_text="",
                 normalized_text="",
                 normalized_index_map=(),
+                superscript_normalized_variants=(),
             )
 
         parts: list[str] = []
@@ -108,13 +110,24 @@ class _PreparedDocument:
             spans.append(_ChunkSpan(chunk=chunk, raw_start=start, raw_end=cursor))
 
         raw_text = "".join(parts)
-        normalized_text, normalized_index_map = _normalize_text_with_mapping(raw_text)
+        normalized_text, normalized_index_map, _ = _normalize_text_with_mapping(raw_text)
+        superscript_variants: list[tuple[str, str, tuple[int, ...], frozenset[int]]] = []
+        if ATTACHED_SUPERSCRIPT_PATTERN.search(raw_text):
+            for separator in ("", " "):
+                alt_text, alt_index_map, sup_close_indexes = _normalize_text_with_mapping(
+                    raw_text,
+                    flatten_superscript_separator=separator,
+                )
+                superscript_variants.append(
+                    (separator, alt_text, tuple(alt_index_map), frozenset(sup_close_indexes))
+                )
         return cls(
             chunks=normalized_chunks,
             chunk_spans=tuple(spans),
             raw_text=raw_text,
             normalized_text=normalized_text,
             normalized_index_map=tuple(normalized_index_map),
+            superscript_normalized_variants=tuple(superscript_variants),
         )
 
 
@@ -711,16 +724,12 @@ def _resolve_normalized_quote_spans(
         index_map=document.normalized_index_map,
         query=query,
     )
-    if spans or not ATTACHED_SUPERSCRIPT_PATTERN.search(document.raw_text):
+    if spans or not document.superscript_normalized_variants:
         return spans
 
     # Match flattened or spaced PDF/legacy queries against chunks that preserve
     # attached angle-bracket superscripts (e.g. "Ptprca" or "Ptprc a" vs "Ptprc<a>").
-    for separator in ("", " "):
-        alt_text, alt_index_map = _normalize_text_with_mapping(
-            document.raw_text,
-            flatten_superscript_separator=separator,
-        )
+    for separator, alt_text, alt_index_map, sup_close_indexes in document.superscript_normalized_variants:
         alt_query = _normalize_text(
             _flatten_superscript_brackets(query, separator=separator)
         )
@@ -731,6 +740,7 @@ def _resolve_normalized_quote_spans(
             haystack=alt_text,
             index_map=alt_index_map,
             query=alt_query,
+            sup_close_indexes=sup_close_indexes,
         )
         if spans:
             return spans
@@ -744,6 +754,7 @@ def _find_normalized_spans(
     haystack: str,
     index_map: Sequence[int],
     query: str,
+    sup_close_indexes: frozenset[int] = frozenset(),
 ) -> list[_ResolvedSpan]:
     if not query or not haystack or not index_map:
         return []
@@ -757,6 +768,8 @@ def _find_normalized_spans(
     for match_index in match_indexes:
         raw_start = index_map[match_index]
         raw_end = index_map[match_index + len(query) - 1] + 1
+        while raw_end in sup_close_indexes:
+            raw_end += 1
         span_key = (raw_start, raw_end)
         if span_key in seen_spans:
             continue
@@ -990,7 +1003,7 @@ def _normalize_text_with_mapping(
     value: str,
     *,
     flatten_superscript_separator: str | None = None,
-) -> tuple[str, list[int]]:
+) -> tuple[str, list[int], set[int]]:
     sup_open_indexes: set[int] = set()
     sup_close_indexes: set[int] = set()
     if flatten_superscript_separator is not None:
@@ -1034,7 +1047,7 @@ def _normalize_text_with_mapping(
         output.pop()
         index_map.pop()
 
-    return "".join(output), index_map
+    return "".join(output), index_map, sup_close_indexes
 
 
 def _canonicalize_character(value: str) -> str | None:

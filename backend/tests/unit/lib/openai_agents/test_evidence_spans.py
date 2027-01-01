@@ -137,13 +137,36 @@ def test_trailing_bracket_citations_stay_attached_to_the_preceding_sentence():
         assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=text).text == span.text
 
 
-def test_spaced_bracket_citation_does_not_start_a_new_sentence():
-    text = "Mice were described previously. [23] Next observation."
-    spans = build_evidence_spans(chunk_id="spaced-bracket", chunk_text=text)
-
-    assert [span.text for span in spans] == [
-        "Mice were described previously. [23] Next observation.",
+def test_spaced_bracket_and_post_period_numeric_citations_split_cleanly():
+    spaced = "Mice were described previously. [23] Genotypes were identified by PCR [21]."
+    spaced_spans = build_evidence_spans(chunk_id="spaced-bracket", chunk_text=spaced)
+    assert [span.text for span in spaced_spans] == [
+        "Mice were described previously. [23]",
+        "Genotypes were identified by PCR [21].",
     ]
+    for span in spaced_spans:
+        assert span.text == spaced[span.char_start:span.char_end]
+        assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=spaced).text == span.text
+
+    sup = (
+        "Mice were described previously.23 Albumin-Cre mice were used.1,2 "
+        "The ratio was 3.14 in cohort alpha. Final sentence."
+    )
+    sup_spans = build_evidence_spans(chunk_id="sup-citations", chunk_text=sup)
+    assert [span.text for span in sup_spans] == [
+        "Mice were described previously.23",
+        "Albumin-Cre mice were used.1,2",
+        "The ratio was 3.14 in cohort alpha.",
+        "Final sentence.",
+    ]
+    for span in sup_spans:
+        assert span.text == sup[span.char_start:span.char_end]
+        assert resolve_evidence_span_id(span_id=span.span_id, chunk_text=sup).text == span.text
+
+    # A bracketed citation on a new line is not pulled back onto the preceding sentence.
+    multiline_refs = "[23] Liu et al. 2019.\n[24] Li et al. 2018."
+    multiline_spans = build_evidence_spans(chunk_id="multiline-bracket", chunk_text=multiline_refs)
+    assert not any(span.text.endswith("[24]") for span in multiline_spans)
 
 
 def test_bibliography_numbers_and_dois_do_not_split_citations():
