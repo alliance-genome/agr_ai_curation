@@ -3305,11 +3305,12 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         assert session.total_candidates == 1
         assert session.hidden_candidates == len(supporting_candidates)
 
-    def test_keeps_gene_validated_reference_rows_visible(self):
+    @pytest.mark.parametrize("flow_run_id", [None, "flow-run-gene-1"])
+    def test_keeps_gene_validated_reference_rows_visible(self, flow_run_id):
         from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
         sid = uuid4()
-        env_id = "env-gene-chat"
+        env_id = "env-gene-session"
         c_gene = _make_candidate(
             session_id=sid,
             order=0,
@@ -3335,7 +3336,7 @@ class TestDefaultSupportingRowLayoutForChatSessions:
             ],
         )
         session = _make_session([c_gene], adapter_key="gene")
-        session.flow_run_id = None
+        session.flow_run_id = flow_run_id
 
         db = Mock()
         db.scalars.return_value = SimpleNamespace(first=lambda: session)
@@ -3355,11 +3356,12 @@ class TestDefaultSupportingRowLayoutForChatSessions:
     @pytest.mark.parametrize(
         ("adapter_key", "flow_run_id"),
         [
-            ("allele", "flow-run-123"),
             ("generic", None),
+            ("generic", "flow-run-123"),
+            (None, "flow-run-123"),
         ],
     )
-    def test_skips_flow_and_generic_sessions(self, adapter_key, flow_run_id):
+    def test_skips_generic_sessions(self, adapter_key, flow_run_id):
         sid = uuid4()
         c_supp = _make_candidate(
             session_id=sid,
@@ -3384,6 +3386,530 @@ class TestDefaultSupportingRowLayoutForChatSessions:
         assert workspace_layout.is_visible_candidate(c_supp)
         assert not workspace_layout.is_supporting_layout_managed(c_supp)
         db.execute.assert_not_called()
+
+    def test_flow_allele_session_separates_clean_supporting_rows_and_aggregates_visible_only_counts(
+        self,
+    ):
+        from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+        sid = uuid4()
+        env_id = "env-allele-flow-sue"
+
+        # 11 primary AllelePaperEvidenceAssociation rows: 1 resolved (3 validated fields) + 10 with findings
+        primary_candidates = []
+        extracted_objects = []
+        for idx in range(11):
+            obj_id = f"allele-paper-evidence-association-{idx + 1}"
+            counts = {"validated": 3} if idx == 0 else {"not_found": 3}
+            cand = _make_candidate(
+                session_id=sid,
+                order=idx,
+                envelope_id=env_id,
+                object_id=obj_id,
+                display_label="Ptprc[a]" if idx == 0 else f"allele-{idx + 1}",
+                validation_counts=counts,
+            )
+            cand.candidate_metadata = {
+                "object_type": "AllelePaperEvidenceAssociation",
+                "object_role": "curatable_unit",
+            }
+            primary_candidates.append(cand)
+            extracted_objects.append(
+                CuratableObjectEnvelope(
+                    pending_ref_id=obj_id,
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={"association_kind": "allele_paper_evidence"},
+                )
+            )
+
+        # Supporting Reference + resolved Allele (3 validated fields that previously doubled footer counts)
+        c_ref = _make_candidate(
+            session_id=sid,
+            order=11,
+            envelope_id=env_id,
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+            validation_counts={},
+        )
+        c_ref.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+        c_allele = _make_candidate(
+            session_id=sid,
+            order=12,
+            envelope_id=env_id,
+            object_id="validated-reference:Allele:ptprca",
+            display_label="Ptprc[a]",
+            validation_counts={"validated": 3},
+        )
+        c_allele.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+        }
+        extracted_objects.extend(
+            [
+                CuratableObjectEnvelope(
+                    pending_ref_id="paper-reference-1",
+                    object_type="Reference",
+                    object_role="validated_reference",
+                    payload={},
+                ),
+                CuratableObjectEnvelope(
+                    object_id="validated-reference:Allele:ptprca",
+                    object_type="Allele",
+                    object_role="validated_reference",
+                    payload={"allele_symbol": "Ptprc[a]", "primary_external_id": "MGI:4819849"},
+                ),
+            ]
+        )
+
+        envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=extracted_objects,
+        )
+        session = _make_session([*primary_candidates, c_ref, c_allele], adapter_key="allele")
+        session.flow_run_id = "batch-run-40197396"
+        session.current_candidate_id = c_allele.id
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "agr.alliance.allele", envelope.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+
+        assert changed is True
+        assert session.workspace_layout is None
+        assert session.total_candidates == 11
+        assert session.pending_candidates == 11
+        assert session.hidden_candidates == 2
+        assert session.current_candidate_id == primary_candidates[0].id
+        for primary in primary_candidates:
+            assert workspace_layout.is_visible_candidate(primary)
+        for supporting, label in ((c_ref, "Reference"), (c_allele, "Allele")):
+            assert workspace_layout.is_supporting_layout_hidden(supporting)
+            assert workspace_layout.is_supporting_layout_managed(supporting)
+            assert supporting.candidate_metadata["layout_hidden_by"] == {
+                "field_label": "Supporting reference",
+                "value": label,
+            }
+
+        # Visible-only session validation snapshot reports 3 validated fields (not 6)
+        session_snaps = [s for s in session.validation_snapshots if s.candidate_id is None]
+        assert session_snaps
+        assert session_snaps[-1].summary["counts"]["validated"] == 3
+        assert session_snaps[-1].summary["counts"]["not_found"] == 30
+
+        # Idempotent on second call
+        assert (
+            workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+            is False
+        )
+
+    def test_flow_default_supporting_layout_keeps_blocking_and_unverified_rows_visible_and_syncs_on_revalidation(
+        self, monkeypatch
+    ):
+        from src.lib.validation_history.store import HistoryConflict
+        import src.lib.validation_history.projection as projection_mod
+        from src.schemas.domain_envelope import (
+            CuratableObjectEnvelope,
+            DomainEnvelope,
+            ObjectRef,
+            ValidationFinding,
+            ValidationFindingSeverity,
+            ValidationFindingStatus,
+        )
+
+        sid = uuid4()
+        env_id = "env-allele-flow-blocker"
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id=env_id,
+            object_id="allele-paper-evidence-association-1",
+            display_label="Ptprc[a]",
+        )
+        c_primary.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_ref_blocking = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id=env_id,
+            object_id="paper-reference-1",
+            display_label="paper-reference-1",
+        )
+        c_ref_blocking.candidate_metadata = {
+            "object_type": "Reference",
+            "object_role": "validated_reference",
+        }
+        c_allele_clean = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id=env_id,
+            object_id="validated-reference:Allele:clean",
+            display_label="Ptprc[a]",
+        )
+        c_allele_clean.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+        }
+
+        blocking_env = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    pending_ref_id="allele-paper-evidence-association-1",
+                    object_type="AllelePaperEvidenceAssociation",
+                    object_role="curatable_unit",
+                    payload={},
+                ),
+                CuratableObjectEnvelope(
+                    pending_ref_id="paper-reference-1",
+                    object_type="Reference",
+                    object_role="validated_reference",
+                    payload={},
+                ),
+                CuratableObjectEnvelope(
+                    object_id="validated-reference:Allele:clean",
+                    object_type="Allele",
+                    object_role="validated_reference",
+                    payload={},
+                ),
+            ],
+            validation_findings=[
+                ValidationFinding(
+                    finding_id="f-ref-err",
+                    code="reference_unresolved",
+                    severity=ValidationFindingSeverity.ERROR,
+                    status=ValidationFindingStatus.OPEN,
+                    message="Reference identity could not be resolved.",
+                    object_ref=ObjectRef(pending_ref_id="paper-reference-1", object_type="Reference"),
+                )
+            ],
+        )
+
+        session = _make_session([c_primary, c_ref_blocking, c_allele_clean], adapter_key="allele")
+        session.flow_run_id = "flow-run-blocker-1"
+
+        db = Mock()
+        db.scalars.return_value = SimpleNamespace(first=lambda: session)
+        db.execute.return_value.all.return_value = [
+            (env_id, "agr.alliance.allele", blocking_env.model_dump(mode="json"))
+        ]
+
+        changed = workspace_layout.apply_default_supporting_row_layout_to_session(db, session_id=sid)
+        assert changed is True
+        # Clean Allele is hidden; blocking Reference stays visible AND layout_supporting_managed!
+        assert workspace_layout.is_supporting_layout_hidden(c_allele_clean)
+        assert workspace_layout.is_supporting_layout_managed(c_allele_clean)
+        assert workspace_layout.is_visible_candidate(c_ref_blocking)
+        assert workspace_layout.is_supporting_layout_managed(c_ref_blocking)
+        assert session.total_candidates == 2
+        assert session.hidden_candidates == 1
+
+        # Revalidation with the same blocking envelope agrees with bootstrap (no flip-flop!)
+        env_row = SimpleNamespace(
+            envelope_id=env_id,
+            document_id=session.document_id,
+            envelope_json=blocking_env.model_dump(mode="json"),
+        )
+        c_ref_blocking.domain_envelope = env_row
+        c_allele_clean.domain_envelope = env_row
+        assert (
+            workspace_layout.sync_supporting_row_layout_visibility(
+                Mock(), session, write_session_snapshot=False
+            )
+            is False
+        )
+        assert workspace_layout.is_visible_candidate(c_ref_blocking)
+        assert workspace_layout.is_supporting_layout_hidden(c_allele_clean)
+
+        # Once the blocker clears, revalidation hides c_ref_blocking automatically
+        clean_env = blocking_env.model_copy(update={"validation_findings": []})
+        clean_env_row = SimpleNamespace(
+            envelope_id=env_id,
+            document_id=session.document_id,
+            envelope_json=clean_env.model_dump(mode="json"),
+        )
+        c_ref_blocking.domain_envelope = clean_env_row
+        c_allele_clean.domain_envelope = clean_env_row
+        assert (
+            workspace_layout.sync_supporting_row_layout_visibility(
+                Mock(), session, write_session_snapshot=False
+            )
+            is True
+        )
+        assert workspace_layout.is_supporting_layout_hidden(c_ref_blocking)
+        assert session.total_candidates == 1
+        assert session.hidden_candidates == 2
+
+        # Unverified selected_projection on a flow session never hides supporting rows
+        sid_unverified = uuid4()
+        c_unv = _make_candidate(
+            session_id=sid_unverified,
+            order=0,
+            envelope_id="env-unv",
+            object_id="validated-reference:Allele:unv",
+            display_label="Ptprc[a]",
+        )
+        c_unv.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+        }
+        unv_env = DomainEnvelope(
+            envelope_id="env-unv",
+            domain_pack_id="agr.alliance.allele",
+            domain_pack_version="0.1.2",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    object_id="validated-reference:Allele:unv",
+                    object_type="Allele",
+                    object_role="validated_reference",
+                    payload={},
+                )
+            ],
+            metadata={
+                "selected_projection": {"revision": 1},
+                "validation_history": {"session_id": "hist-1"},
+            },
+        )
+        unv_session = _make_session([c_unv], adapter_key="allele")
+        unv_session.flow_run_id = "flow-run-unverified"
+        unv_session.created_by_id = "curator-1"
+
+        def _raise_conflict(*_args, **_kwargs):
+            raise HistoryConflict("stale projection")
+
+        monkeypatch.setattr(projection_mod, "read_published_projection_in_transaction", _raise_conflict)
+        db_unv = Mock()
+        db_unv.scalars.return_value = SimpleNamespace(first=lambda: unv_session)
+        db_unv.execute.return_value.all.return_value = [
+            ("env-unv", "agr.alliance.allele", unv_env.model_dump(mode="json"))
+        ]
+
+        workspace_layout.apply_default_supporting_row_layout_to_session(
+            db_unv, session_id=sid_unverified
+        )
+        assert workspace_layout.is_visible_candidate(c_unv)
+        assert workspace_layout.is_supporting_layout_managed(c_unv)
+        assert unv_session.hidden_candidates == 0
+
+    def test_plain_flow_reuse_ignores_supporting_reference_hidden_rows_and_clear_preserves_them(self):
+        doc_id = str(uuid4())
+        ext_allele = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=doc_id,
+            adapter_key="allele",
+            agent_key="allele_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_allele"}},
+            created_at=_now(),
+        )
+        sid = uuid4()
+        c_primary = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-a",
+            object_id="assoc-1",
+        )
+        c_primary.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+        }
+        c_supp = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-a",
+            object_id="validated-reference:Allele:1",
+        )
+        c_supp.candidate_metadata = {
+            "object_type": "Allele",
+            "object_role": "validated_reference",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_SUPPORTING,
+            "layout_hidden_by": {"field_label": "Supporting reference", "value": "Allele"},
+            "layout_supporting_managed": True,
+            "layout_supporting_display_name": "Allele",
+        }
+        plain_session = _make_session([c_primary, c_supp], adapter_key="allele")
+        plain_session.id = sid
+        plain_session.status = bootstrap_service.CurationSessionStatus.PAUSED
+        plain_session.reviewed_candidates = 1
+        plain_session.workspace_layout = None
+        plain_session.hidden_candidates = 1
+
+        # Plain flow handoff reuses a session whose only hidden rows are supporting references
+        db = Mock()
+        db.execute.return_value.all.return_value = [
+            (sid, "allele", ext_allele.extraction_result_id)
+        ]
+        db.scalars.return_value = SimpleNamespace(first=lambda: plain_session)
+        plain_group = bootstrap_service._HandoffPrepGroup(
+            adapter_key="allele", records=(ext_allele,), apply_layout=False
+        )
+        reused = bootstrap_service._find_reusable_flow_handoff_sessions(
+            db,
+            extraction_results=[ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            flow_run_id="run-plain-reuse",
+            adapter_keys=["allele"],
+            prep_groups=[plain_group],
+            curation_layout=None,
+        )
+        assert reused == [str(sid)]
+
+        # clear_flow_curation_layout_from_session on plain supporting-only session is a no-op
+        db_clear = Mock()
+        db_clear.scalars.return_value = SimpleNamespace(first=lambda: plain_session)
+        workspace_layout.clear_flow_curation_layout_from_session(db_clear, session_id=sid)
+        assert workspace_layout.is_supporting_layout_hidden(c_supp)
+        assert plain_session.hidden_candidates == 1
+        db_clear.flush.assert_not_called()
+
+        # Adding a hide-rule hidden primary row + custom workspace_layout IS custom layout state:
+        # plain handoff must NOT short-circuit, and clear strips ONLY custom layout while
+        # preserving default supporting separation!
+        c_primary_hidden = _make_candidate(
+            session_id=sid,
+            order=2,
+            envelope_id="env-a",
+            object_id="assoc-2",
+        )
+        c_primary_hidden.candidate_metadata = {
+            "object_type": "AllelePaperEvidenceAssociation",
+            "object_role": "curatable_unit",
+            "layout_hidden": True,
+            "layout_hidden_reason": workspace_layout.LAYOUT_HIDDEN_REASON_HIDE_RULE,
+            "layout_hidden_by": {"field_label": "Mention", "value": "skip"},
+        }
+        plain_session.candidates = [c_primary, c_supp, c_primary_hidden]
+        plain_session.workspace_layout = {"columns": ["mention"]}
+        plain_session.hidden_candidates = 2
+
+        db_custom = Mock()
+        db_custom.execute.return_value.all.return_value = [
+            (sid, "allele", ext_allele.extraction_result_id)
+        ]
+        db_custom.scalars.return_value = SimpleNamespace(first=lambda: plain_session)
+        assert (
+            bootstrap_service._find_reusable_flow_handoff_sessions(
+                db_custom,
+                extraction_results=[ext_allele],
+                document_id=doc_id,
+                runner_user_id="curator-1",
+                flow_run_id="run-plain-reuse",
+                adapter_keys=["allele"],
+                prep_groups=[plain_group],
+                curation_layout=None,
+            )
+            is None
+        )
+
+        db_clear_custom = Mock()
+        db_clear_custom.scalars.return_value = SimpleNamespace(first=lambda: plain_session)
+        workspace_layout.clear_flow_curation_layout_from_session(db_clear_custom, session_id=sid)
+        assert plain_session.workspace_layout is None
+        assert workspace_layout.is_visible_candidate(c_primary_hidden)
+        assert "layout_hidden" not in c_primary_hidden.candidate_metadata
+        assert workspace_layout.is_supporting_layout_hidden(c_supp)
+        assert workspace_layout.is_supporting_layout_managed(c_supp)
+        assert plain_session.total_candidates == 2
+        assert plain_session.hidden_candidates == 1
+
+    @pytest.mark.asyncio
+    async def test_plain_flow_reusable_session_applies_default_supporting_layout_only_when_untouched(
+        self, monkeypatch
+    ):
+        doc_id = str(uuid4())
+        ext_allele = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id=doc_id,
+            adapter_key="allele",
+            agent_key="allele_extractor",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"items": []},
+            metadata={"execution_context": {"step_id": "step_allele"}},
+            created_at=_now(),
+        )
+        sid_new = uuid4()
+        untouched_row = SimpleNamespace(
+            id=sid_new,
+            adapter_key="allele",
+            status=bootstrap_service.CurationSessionStatus.NEW,
+            reviewed_candidates=0,
+            submissions=[],
+            action_log_entries=[],
+        )
+        applied_ids: list[str] = []
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: [str(sid_new)],
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_default_supporting_row_layout_to_session",
+            lambda _db, *, session_id: applied_ids.append(str(session_id)) or True,
+        )
+
+        db = Mock()
+        db.in_transaction.return_value = True
+        db.scalars.return_value = _FakeResult([untouched_row])
+
+        result = await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-plain-reusable",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout=None,
+            db=db,
+            adapter_keys=["allele"],
+            trace_id=None,
+        )
+        assert result.review_session_ids == [str(sid_new)]
+        assert applied_ids == [str(sid_new)]
+
+        # Already-started reusable session is NOT mutated
+        applied_ids.clear()
+        started_row = SimpleNamespace(
+            id=sid_new,
+            adapter_key="allele",
+            status=bootstrap_service.CurationSessionStatus.PAUSED,
+            reviewed_candidates=1,
+            submissions=[],
+            action_log_entries=[],
+        )
+        db.scalars.return_value = _FakeResult([started_row])
+        result2 = await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_allele],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-plain-reusable",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout=None,
+            db=db,
+            adapter_keys=["allele"],
+            trace_id=None,
+        )
+        assert result2.review_session_ids == [str(sid_new)]
+        assert applied_ids == []
 
     def test_upsert_prepared_session_preserves_supporting_layout_metadata_on_refresh(self, monkeypatch):
         import src.lib.curation_workspace.prepared_session_service as prep_svc

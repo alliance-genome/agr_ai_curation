@@ -1141,15 +1141,18 @@ async def test_ensure_bootstrap_extraction_result_does_not_run_chat_prep_when_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("source_kind", "flow_run_id", "expected_called"),
+    ("source_kind", "flow_run_id", "adapter_key", "apply_default", "expected_called"),
     [
-        (CurationExtractionSourceKind.CHAT, None, True),
-        (CurationExtractionSourceKind.CHAT, "flow-run-1", False),
-        (CurationExtractionSourceKind.FLOW, "flow-run-1", False),
+        (CurationExtractionSourceKind.CHAT, None, "allele", True, True),
+        (CurationExtractionSourceKind.CHAT, "flow-run-1", "allele", True, True),
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", "allele", True, True),
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", "generic", True, False),
+        (CurationExtractionSourceKind.CHAT, None, "generic", True, False),
+        (CurationExtractionSourceKind.FLOW, "flow-run-1", "allele", False, False),
     ],
 )
-async def test_bootstrap_document_session_applies_default_supporting_layout_only_for_chat_sessions(
-    monkeypatch, source_kind, flow_run_id, expected_called
+async def test_bootstrap_document_session_applies_default_supporting_layout_for_builtin_packs(
+    monkeypatch, source_kind, flow_run_id, adapter_key, apply_default, expected_called
 ):
     import src.lib.curation_workspace.workspace_layout as workspace_layout
 
@@ -1182,7 +1185,7 @@ async def test_bootstrap_document_session_applies_default_supporting_layout_only
         lambda db, *, document_id, request, current_user_id: extraction_result,
     )
     monkeypatch.setattr(module, "_replayable_prep_output", lambda extraction_result: object())
-    monkeypatch.setattr(module, "_resolved_adapter_key", lambda extraction_result: "allele")
+    monkeypatch.setattr(module, "_resolved_adapter_key", lambda extraction_result: adapter_key)
     monkeypatch.setattr(module, "find_reusable_prepared_session", lambda *args, **kwargs: None)
 
     async def _run_post_curation_pipeline(request, *, db):
@@ -1207,9 +1210,13 @@ async def test_bootstrap_document_session_applies_default_supporting_layout_only
 
     await module.bootstrap_document_session(
         "document-1",
-        CurationDocumentBootstrapRequest(origin_session_id="chat-session-1"),
+        CurationDocumentBootstrapRequest(
+            origin_session_id="chat-session-1",
+            flow_run_id=flow_run_id,
+        ),
         current_user_id="user-1",
         db=FakeDb(),
+        apply_default_supporting_layout=apply_default,
     )
 
     assert layout_calls == (["session-allele"] if expected_called else [])
