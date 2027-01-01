@@ -268,7 +268,7 @@ def _atomic_identity_anchors(db, artifact_id, body, checkpoints):
 
     def object_at(saved):
         objects = [obj for obj in saved.extracted_objects
-                   if body["object_id"] in {obj.object_id, obj.pending_ref_id}]
+                   if (obj.metadata.get("validation_history") or {}).get("target_id") == body["target_id"]]
         if len(objects) != 1:
             raise store.HistoryConflict("Atomic curator identity object is absent from its checkpoint")
         return objects[0]
@@ -347,8 +347,7 @@ def record_revalidation_intent_in_transaction(db, binding, *, envelope, episode_
         binding target IDs (delegated authority), or False (not authorized).
         """
         if body["object_id"] == object_id:
-            if matches_overlay_paths(body, field_paths, allow_empty_paths=True):
-                return None
+            return None if matches_overlay_paths(body, field_paths, allow_empty_paths=True) else False
         binding_targets: set[str] = set()
         for delegated in delegated_list:
             if body["target_id"] == delegated["target_id"]:

@@ -96,12 +96,12 @@ def history_page(db, candidate_id, *, owner_id, after=0):
     original_objects = [
         obj
         for obj in original.get("extracted_objects", [])
-        if candidate.object_id in (obj.get("object_id"), obj.get("pending_ref_id"))
+        if (obj.get("object_id") or obj.get("pending_ref_id")) == candidate.object_id
     ]
     current_objects = [
         obj
         for obj in envelope.extracted_objects
-        if candidate.object_id in (obj.object_id, obj.pending_ref_id)
+        if (obj.object_id or obj.pending_ref_id) == candidate.object_id
     ]
     answer_reviews = {}
     for decision in db.scalars(

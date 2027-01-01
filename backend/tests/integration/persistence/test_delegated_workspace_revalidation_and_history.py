@@ -1263,6 +1263,153 @@ def test_colliding_parent_and_child_namespaces_isolate_revalidation_history_and_
         assert binding_by_obj_ref["shared-child"] in targets_b
         assert binding_by_obj_ref["alpha-child"] not in targets_b
 
+    # Verify history_page() record summaries stay isolated for active and retired 'shared' parent.
+    with h.SessionLocal.begin() as db:
+        ns_session = CurationReviewSession(
+            adapter_key="allele",
+            document_id=UUID(scope.document_id),
+            created_by_id=scope.owner_id,
+            prepared_at=datetime.now(timezone.utc),
+        )
+        db.add(ns_session)
+        db.flush()
+        written_ns = write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="alliance",
+                adapter_key="allele",
+                envelope=captured,
+                expected_revision=0,
+                document_id=UUID(scope.document_id),
+                session_id=ns_session.id,
+                authenticated_groups=(),
+                curator_authority_groups=(),
+            ),
+        )
+        shared_cand = CurationCandidate(
+            session=ns_session,
+            adapter_key="allele",
+            source=CurationCandidateSource.EXTRACTED,
+            envelope_id=captured.envelope_id,
+            object_id="shared",
+            envelope_revision=written_ns.revision,
+        )
+        db.add(shared_cand)
+        db.flush()
+        shared_cid = str(shared_cand.id)
+
+        active_page = history.history_page(db, shared_cid, owner_id=scope.owner_id)
+        assert active_page["record"]["original"] is not None
+        assert active_page["record"]["current"] is not None
+        assert "KrasLSL-G12D" in repr(active_page["record"]["original"])
+        assert "KrasLSL-G12D" in repr(active_page["record"]["current"])
+        assert "Il22" not in repr(active_page["record"]["current"])
+
+    # Verify real _atomic_identity_anchors() resolves colliding child ('shared-child') by target_id
+    # without raising HistoryConflict even when 'alpha-child' also carries pending_ref_id='shared-child'.
+    from src.lib.domain_packs.resolvable_values import CURATOR_OVERRIDE_METADATA_KEY
+    from src.schemas.domain_envelope import HistoryEvent, HistoryEventKind
+
+    with h.SessionLocal.begin() as db:
+        event_id = f"atomic-ns-{uuid4().hex}"
+        patch_id = f"patch-{uuid4().hex}"
+        child_b_anchor = curator_authority.anchor_for_path(
+            child_b_live.metadata["validation_history"], "allele"
+        )
+        atomic_body = {
+            "target_id": child_b_target,
+            "object_id": "shared-child",
+            "value_path": "allele",
+            "anchor": child_b_anchor,
+            "action": "override",
+            "atomic": True,
+            "changes": [
+                {
+                    "target_id": child_b_target,
+                    "path": "allele.primary_external_id",
+                    "anchor": curator_authority.anchor_for_path(
+                        child_b_live.metadata["validation_history"],
+                        "allele.primary_external_id",
+                    ),
+                    "present": True,
+                    "value": "MGI:2429948",
+                }
+            ],
+        }
+        updated_child_b = child_b_live.model_copy(
+            update={
+                "metadata": {
+                    **child_b_live.metadata,
+                    CURATOR_OVERRIDE_METADATA_KEY: [
+                        {
+                            "patch_id": patch_id,
+                            "field_path": "allele.primary_external_id",
+                            "value_path": "allele",
+                            "actor_id": scope.owner_id,
+                            "identity": {"primary_external_id": "MGI:2429948"},
+                        }
+                    ],
+                }
+            }
+        )
+        rev2_env = captured.model_copy(
+            update={
+                "extracted_objects": [
+                    updated_child_b if obj.object_id == "shared-child" else obj
+                    for obj in captured.extracted_objects
+                ],
+                "history": [
+                    *captured.history,
+                    HistoryEvent(
+                        event_id=event_id,
+                        event_type=HistoryEventKind.CURATOR_FIELD_PATCH_ACCEPTED,
+                        actor_id=scope.owner_id,
+                        details={
+                            "patch_id": patch_id,
+                            "field_path": "allele.primary_external_id",
+                            "curator_value": atomic_body,
+                        },
+                    ),
+                ],
+            }
+        )
+        write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="alliance",
+                adapter_key="allele",
+                envelope=rev2_env,
+                expected_revision=written_ns.revision,
+                document_id=UUID(scope.document_id),
+                session_id=ns_session.id,
+                authenticated_groups=(),
+                curator_authority_groups=(),
+            ),
+        )
+        anchors = curator_authority._atomic_identity_anchors(
+            db, aid, {**atomic_body, "source_event_id": event_id}, {}
+        )
+        assert len(anchors) == 1
+        assert anchors[0]["target_id"] == curator_authority.anchor_for_path(
+            child_b_live.metadata["validation_history"], "allele.primary_external_id"
+        )["target_id"]
+
+        # Retiring 'shared' must yield current=None (never Parent A's payload) while preserving original.
+        env_row = db.get(DomainEnvelopeModel, captured.envelope_id)
+        retired_json = rev2_env.model_copy(
+            update={
+                "extracted_objects": [
+                    obj for obj in rev2_env.extracted_objects if obj.object_id != "shared"
+                ]
+            }
+        ).model_dump(mode="json")
+        env_row.envelope_json = retired_json
+        db.flush()
+        retired_page = history.history_page(db, shared_cid, owner_id=scope.owner_id)
+        assert retired_page["record"]["original"] is not None
+        assert "KrasLSL-G12D" in repr(retired_page["record"]["original"])
+        assert retired_page["record"]["current"] is None
+
 
 def test_delegated_release_requires_owned_binding_not_prerequisite_sharing_destination(
     scope, allele_workspace

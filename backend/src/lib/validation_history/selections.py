@@ -624,9 +624,8 @@ def declare_envelope_episode(binding, envelope, matches, *, episode_key=None, re
                     **(bound.expected_result_fields or {}),
                     **(bound.optional_result_fields or {}),
                 }
-                resolve_path = getattr(match, "resolve_input_path", None)
                 resolved_result_map = {
-                    key: (resolve_path(path) if callable(resolve_path) else path)
+                    key: match.resolve_input_path(path)
                     for key, path in result_map.items()
                     if isinstance(path, str) and path
                 }
